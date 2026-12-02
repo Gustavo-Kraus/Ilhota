@@ -5,6 +5,7 @@
 //! um evento muda o estado; os timers de animação existem só enquanto algo se move.
 
 mod audio;
+mod compose;
 mod config;
 mod gcal;
 mod http;
@@ -140,7 +141,10 @@ struct App {
     lyrics_mix: Tween,
     cal: gcal::Calendar,
     cal_state: gcal::CalState,
+    /// Avisos já mostrados: "id@instante".
     reminded: std::collections::HashSet<String>,
+    /// Lembrete escolhido na Ilhota por evento: id → (minutos antes, repetir a cada).
+    event_reminders: std::collections::HashMap<String, (u32, u32)>,
     api_q: Option<api::Queue>,
     focus_total: u32,
     /// Termina neste instante (rodando).
@@ -432,9 +436,17 @@ impl App {
         };
         self.cal_state = snapshot;
         match created {
-            Some(Ok((title, link))) => {
-                self.compose = None;
-                self.end_keyboard();
+            Some(Ok((title, link, id))) => {
+                let mut rem = String::new();
+                if let Some(c) = self.compose.take() {
+                    rem = compose::reminder_label(c.before, c.every);
+                    if !id.is_empty() {
+                        self.event_reminders.insert(id, (c.before, c.every));
+                        save_event_reminders(&self.event_reminders);
+                    }
+                    self.end_keyboard();
+                    self.close_settings();
+                }
                 let sub = match &link {
                     Some(l) => {
                         set_clipboard(l);
@@ -443,7 +455,8 @@ impl App {
                         }
                         "Evento criado · link do Meet copiado".to_string()
                     }
-                    None => "Evento criado".to_string(),
+                    None if rem.is_empty() => "Evento criado".to_string(),
+                    None => format!("Evento criado · {rem}"),
                 };
                 self.show_notice(ui::G_TODAY_PUB, title, sub, Tab::Today);
             }
@@ -466,23 +479,24 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, T_REMIND);
         }
-        let mins = self.cfg.calendar_reminder_min as i64;
-        if mins == 0 {
-            return;
-        }
         let now = gcal::now_unix();
         let mut next: Option<i64> = None;
         let events = self.cal_state.events.clone();
+        let default = (self.cfg.calendar_reminder_min, self.cfg.calendar_reminder_repeat_min);
         for e in events.iter().filter(|e| e.start > 0) {
-            let at = e.start - mins * 60;
-            if now >= at && now < e.start + 60 {
-                if self.reminded.insert(e.id.clone()) {
-                    let left = ((e.start - now) as f32 / 60.0).ceil().max(0.0) as i64;
-                    let sub = if left <= 0 { format!("Agora · {}", e.time) } else { format!("Em {left} min · {}", e.time) };
+            let (before, every) = self.event_reminders.get(&e.id).copied().unwrap_or(default);
+            let times = reminder_times(e.start, before, every);
+            // só o aviso mais recente que venceu (ao acordar do sono, não dispara todos)
+            let due = times.iter().rev().find(|t| now >= **t && now < **t + 90).copied();
+            if let Some(t) = due {
+                if self.reminded.insert(format!("{}@{t}", e.id)) {
+                    let left = ((e.start - now) as f32 / 60.0).round().max(0.0) as i64;
+                    let sub = if left <= 0 { format!("Começando agora · {}", e.time) } else { format!("Em {left} min · {}", e.time) };
                     self.show_notice(ui::G_TODAY_PUB, e.title.clone(), sub, Tab::Today);
                 }
-            } else if at > now {
-                next = Some(next.map_or(at, |n: i64| n.min(at)));
+            }
+            if let Some(t) = times.iter().find(|t| **t > now) {
+                next = Some(next.map_or(*t, |n: i64| n.min(*t)));
             }
         }
         if let Some(at) = next {
@@ -519,30 +533,60 @@ impl App {
     fn compose_action(&mut self, a: Action) {
         match a {
             Action::CalNew => {
-                let (day, start_min) = gcal::next_slot();
-                self.compose = Some(ui::Compose { day, start_min, dur: 30, meet: true, ..Default::default() });
+                let (off, start_min) = gcal::next_slot();
+                let (year, month, day) = gcal::date_after(off as i64);
+                let before = self.cfg.calendar_reminder_min;
+                let before = compose::BEFORE.iter().copied().min_by_key(|b| (*b as i64 - before as i64).abs()).unwrap_or(10);
+                let every = compose::EVERY.iter().copied().min_by_key(|e| (*e as i64 - self.cfg.calendar_reminder_repeat_min as i64).abs()).unwrap_or(0);
+                self.compose = Some(ui::Compose { year, month, day, view_year: year, view_month: month, start_min, dur: 30, before, every, meet: true, ..Default::default() });
+                self.open_panel();
                 self.compose_focus();
             }
             Action::CalMeetNow => {
                 let now = gcal::now_unix();
-                self.cal.send(gcal::Cmd::Create(gcal::NewEvent { title: "Reunião rápida".into(), start: now, end: now + 30 * 60, meet: true, open_link: true }));
+                self.cal.send(gcal::Cmd::Create(gcal::NewEvent { title: "Reunião rápida".into(), start: now, end: now + 30 * 60, meet: true, open_link: true, before: 0 }));
                 self.show_notice(ui::G_TODAY_PUB, "Criando Meet…".into(), "O link abre e vai para a área de transferência".into(), Tab::Today);
             }
             Action::ComposeTitle => self.compose_focus(),
             Action::ComposeDay(d) => {
                 if let Some(c) = self.compose.as_mut() {
-                    c.day = d;
+                    c.year = c.view_year;
+                    c.month = c.view_month;
+                    c.day = d as u32;
+                }
+            }
+            Action::ComposeMonth(d) => {
+                if let Some(c) = self.compose.as_mut() {
+                    let idx = c.view_year * 12 + c.view_month as i64 - 1 + d as i64;
+                    let (ty, tm, _) = gcal::today();
+                    // não volta para antes do mês atual
+                    if idx >= ty * 12 + tm as i64 - 1 {
+                        c.view_year = idx.div_euclid(12);
+                        c.view_month = (idx.rem_euclid(12) + 1) as u32;
+                    }
                 }
             }
             Action::ComposeTime(d) => {
                 if let Some(c) = self.compose.as_mut() {
-                    let step = 15i32 * d as i32;
-                    c.start_min = ((c.start_min as i32 + step).rem_euclid(24 * 60)) as u32;
+                    c.start_min = ((c.start_min as i32 + d as i32).rem_euclid(24 * 60)) as u32;
                 }
             }
             Action::ComposeDur(i) => {
                 if let Some(c) = self.compose.as_mut() {
-                    c.dur = [30, 60, 90][i as usize % 3];
+                    c.dur = compose::DURS[i as usize % compose::DURS.len()];
+                }
+            }
+            Action::ComposeBefore(i) => {
+                if let Some(c) = self.compose.as_mut() {
+                    c.before = compose::BEFORE[i as usize % compose::BEFORE.len()];
+                    if c.before == 0 {
+                        c.every = 0;
+                    }
+                }
+            }
+            Action::ComposeEvery(i) => {
+                if let Some(c) = self.compose.as_mut() {
+                    c.every = compose::EVERY[i as usize % compose::EVERY.len()];
                 }
             }
             Action::ComposeMeet => {
@@ -553,6 +597,7 @@ impl App {
             Action::ComposeCancel => {
                 self.compose = None;
                 self.end_keyboard();
+                self.close_settings();
             }
             Action::ComposeCreate => self.compose_submit(),
             _ => {}
@@ -575,15 +620,35 @@ impl App {
         }
         c.busy = true;
         c.editing = false;
-        let start = gcal::local_to_unix(c.day as i64, c.start_min);
-        let ev = gcal::NewEvent { title: c.title.trim().to_string(), start, end: start + c.dur as i64 * 60, meet: c.meet, open_link: false };
+        let start = gcal::local_date_to_unix(c.year, c.month, c.day, c.start_min);
+        if start < gcal::now_unix() - 60 {
+            c.busy = false;
+            return;
+        }
+        let ev = gcal::NewEvent { title: c.title.trim().to_string(), start, end: start + c.dur as i64 * 60, meet: c.meet, open_link: false, before: c.before };
         self.end_keyboard();
         self.cal.send(gcal::Cmd::Create(ev));
     }
 
     // ---------- configurações na ilha ----------
 
+    /// A ilha cresce para o tamanho de painel (configurações ou novo evento).
+    fn open_panel(&mut self) {
+        if !self.set_big {
+            self.set_big = true;
+            self.layout();
+        }
+        self.tab = Tab::Today;
+        if self.set_mix.go(1.0) {
+            self.start_anim();
+        }
+        self.animate_to(1.0);
+    }
+
     fn open_settings(&mut self) {
+        if self.compose.take().is_some() {
+            self.end_keyboard();
+        }
         if !self.set_big {
             self.set_big = true;
             self.layout();
@@ -1065,6 +1130,9 @@ impl App {
     }
 
     fn wheel(&mut self, delta: i16) {
+        if self.settings_open() && self.compose.is_some() {
+            return;
+        }
         if self.settings_open() {
             let s = self.r.scale;
             let max = settings::max_scroll(self.set_view.cat, s);
@@ -1255,7 +1323,18 @@ impl App {
         }
         if matches!(
             a,
-            Action::CalNew | Action::CalMeetNow | Action::ComposeTitle | Action::ComposeDay(_) | Action::ComposeTime(_) | Action::ComposeDur(_) | Action::ComposeMeet | Action::ComposeCancel | Action::ComposeCreate
+            Action::CalNew
+                | Action::CalMeetNow
+                | Action::ComposeTitle
+                | Action::ComposeDay(_)
+                | Action::ComposeMonth(_)
+                | Action::ComposeTime(_)
+                | Action::ComposeDur(_)
+                | Action::ComposeBefore(_)
+                | Action::ComposeEvery(_)
+                | Action::ComposeMeet
+                | Action::ComposeCancel
+                | Action::ComposeCreate
         ) {
             self.compose_action(a);
             return;
@@ -1391,6 +1470,40 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 fn xy(l: LPARAM) -> (f32, f32) {
     ((l.0 & 0xffff) as i16 as f32, ((l.0 >> 16) & 0xffff) as i16 as f32)
+}
+
+/// Instantes dos avisos de um evento: `before` min antes e, se `every` > 0,
+/// de `every` em `every` min até o início (incluindo o início).
+fn reminder_times(start: i64, before: u32, every: u32) -> Vec<i64> {
+    if before == 0 {
+        return Vec::new();
+    }
+    let first = start - before as i64 * 60;
+    if every == 0 {
+        return vec![first];
+    }
+    let mut out = Vec::new();
+    let mut t = first;
+    while t < start && out.len() < 200 {
+        out.push(t);
+        t += every as i64 * 60;
+    }
+    out.push(start);
+    out
+}
+
+fn reminders_path() -> std::path::PathBuf {
+    config::dir().join("reminders.json")
+}
+
+fn load_event_reminders() -> std::collections::HashMap<String, (u32, u32)> {
+    std::fs::read(reminders_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_event_reminders(map: &std::collections::HashMap<String, (u32, u32)>) {
+    if let Ok(text) = serde_json::to_string(map) {
+        let _ = std::fs::write(reminders_path(), text);
+    }
 }
 
 /// Digitação num campo simples: backspace, Ctrl+V e caracteres.
@@ -1758,7 +1871,8 @@ fn snapshot(dir: &str) -> Result<()> {
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
     let set_a = settings::View { cat: 1, ..Default::default() };
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
-    let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, day: 0, start_min: 15 * 60 + 30, dur: 30, meet: true, busy: false };
+    let (cy, cm, cd) = gcal::date_after(2);
+    let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
     let cases: [(&str, &Config, f32, bool, Option<f32>); 18] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
@@ -1781,7 +1895,7 @@ fn snapshot(dir: &str) -> Result<()> {
     ];
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
-        let big = name.starts_with("16-") || name.starts_with("17-");
+        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-");
         let (w, h) = window_size(cfg, s, big);
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
@@ -1961,6 +2075,7 @@ fn main() -> Result<()> {
             cal: cal_handle,
             cal_state: gcal::CalState::default(),
             reminded: Default::default(),
+            event_reminders: load_event_reminders(),
             api_q: api_queue,
             focus_total: 0,
             focus_end: None,
@@ -2009,4 +2124,19 @@ fn main() -> Result<()> {
         APP.with(|a| a.borrow_mut().take());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reminder_times;
+
+    #[test]
+    fn reminders_every_five() {
+        let start = 10_000;
+        let t = reminder_times(start, 30, 5);
+        let mins: Vec<i64> = t.iter().map(|x| (start - x) / 60).collect();
+        assert_eq!(mins, vec![30, 25, 20, 15, 10, 5, 0]);
+        assert_eq!(reminder_times(start, 10, 0), vec![start - 600]);
+        assert!(reminder_times(start, 0, 5).is_empty());
+    }
 }

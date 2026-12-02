@@ -44,7 +44,8 @@ pub struct CalState {
     pub events: Vec<Event>,
     pub error: Option<String>,
     /// Resultado do último "criar evento": Ok((título, link do Meet)) ou Err(motivo).
-    pub created: Option<Result<(String, Option<String>), String>>,
+    /// Ok((título, link do Meet, id do evento)).
+    pub created: Option<Result<(String, Option<String>, String), String>>,
     /// Abrir o link do Meet no navegador quando ficar pronto.
     pub open_link: bool,
 }
@@ -56,6 +57,8 @@ pub struct NewEvent {
     pub end: i64,
     pub meet: bool,
     pub open_link: bool,
+    /// Lembrete do próprio Google (notificação no celular), minutos antes. 0 = nenhum.
+    pub before: u32,
 }
 
 pub enum Cmd {
@@ -302,11 +305,13 @@ fn friendly(msg: &str) -> String {
 }
 
 /// Cria o evento na agenda principal; com `meet`, pede um link do Google Meet.
-fn create(token: &str, ev: &NewEvent) -> Result<(String, Option<String>), String> {
+fn create(token: &str, ev: &NewEvent) -> Result<(String, Option<String>, String), String> {
+    let overrides = if ev.before > 0 { serde_json::json!([{ "method": "popup", "minutes": ev.before }]) } else { serde_json::json!([]) };
     let mut body = serde_json::json!({
         "summary": ev.title,
         "start": { "dateTime": rfc3339_utc(ev.start) },
         "end": { "dateTime": rfc3339_utc(ev.end) },
+        "reminders": { "useDefault": false, "overrides": overrides },
     });
     if ev.meet {
         body["conferenceData"] = serde_json::json!({
@@ -329,7 +334,8 @@ fn create(token: &str, ev: &NewEvent) -> Result<(String, Option<String>), String
         .and_then(|v| v.as_str())
         .or_else(|| j.pointer("/conferenceData/entryPoints/0/uri").and_then(|v| v.as_str()))
         .map(str::to_string);
-    Ok((ev.title.clone(), link))
+    let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Ok((ev.title.clone(), link, id))
 }
 
 /// Dia local (0 = hoje, 1 = amanhã) + minutos desde a meia-noite local → Unix.
@@ -340,6 +346,25 @@ pub fn local_to_unix(day_offset: i64, minutes: u32) -> i64 {
     let offset = ((wall_now - now_unix()) as f64 / 900.0).round() as i64 * 900;
     let midnight = days_from_civil(lt.wYear as i64, lt.wMonth as u32, lt.wDay as u32) + day_offset;
     midnight * 86_400 + minutes as i64 * 60 - offset
+}
+
+/// Data local de hoje.
+pub fn today() -> (i64, u32, u32) {
+    let lt = unsafe { GetLocalTime() };
+    (lt.wYear as i64, lt.wMonth as u32, lt.wDay as u32)
+}
+
+/// Data local daqui a `days` dias.
+pub fn date_after(days: i64) -> (i64, u32, u32) {
+    let (y, m, d) = today();
+    civil(days_from_civil(y, m, d) + days)
+}
+
+/// Data local + minutos desde a meia-noite → Unix.
+pub fn local_date_to_unix(y: i64, m: u32, d: u32, minutes: u32) -> i64 {
+    let (ty, tm, td) = today();
+    let diff = days_from_civil(y, m, d) - days_from_civil(ty, tm, td);
+    local_to_unix(diff, minutes)
 }
 
 /// Próximo horário "redondo" (meia hora) a partir de agora: (dia, minutos).
@@ -393,7 +418,7 @@ pub fn now_unix() -> i64 {
 }
 
 /// Dias desde 1970-01-01 → (ano, mês, dia). (Howard Hinnant, "civil_from_days")
-fn civil(days: i64) -> (i64, u32, u32) {
+pub fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -406,7 +431,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);

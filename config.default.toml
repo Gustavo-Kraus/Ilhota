@@ -66,6 +66,7 @@ focus_minutes = 25
 google_client_id = ""
 google_client_secret = ""
 calendar_reminder_min = 10    # aviso antes do evento (0 = sem aviso)
+calendar_reminder_repeat_min = 0  # repetir o aviso a cada N min até começar (0 = não)
 
 # Endereço local para scripts: POST http://127.0.0.1:47821/notify {"title": "...", "body": "..."}
 # ou: ilhota.exe --notify "título" "detalhe"

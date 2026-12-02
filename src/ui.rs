@@ -25,11 +25,20 @@ pub struct Compose {
     pub title: String,
     pub caret: usize,
     pub editing: bool,
-    /// 0 = hoje, 1 = amanhã.
-    pub day: u8,
+    /// Data escolhida.
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    /// Mês mostrado no calendário.
+    pub view_year: i64,
+    pub view_month: u32,
     /// Minutos desde a meia-noite.
     pub start_min: u32,
     pub dur: u32,
+    /// Primeiro aviso, minutos antes (0 = sem aviso).
+    pub before: u32,
+    /// Repetir o aviso a cada N minutos (0 = não).
+    pub every: u32,
     pub meet: bool,
     pub busy: bool,
 }
@@ -74,10 +83,15 @@ pub enum Action {
     CalNew,
     CalMeetNow,
     ComposeTitle,
+    /// Dia do mês mostrado no calendário.
     ComposeDay(u8),
-    /// −1 ou +1 (passos de 15 min).
-    ComposeTime(i8),
+    /// −1 / +1 mês.
+    ComposeMonth(i8),
+    /// Minutos a somar no horário (−60, −15, +15, +60).
+    ComposeTime(i16),
     ComposeDur(u8),
+    ComposeBefore(u8),
+    ComposeEvery(u8),
     ComposeMeet,
     ComposeCancel,
     ComposeCreate,
@@ -453,7 +467,10 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     if f.settings_mix > 0.0 {
         let a = ((f.settings_mix - 0.5) / 0.5).clamp(0.0, 1.0) * ((p - 0.55) / 0.45).clamp(0.0, 1.0);
         if a > 0.0 {
-            let mut h = crate::settings::draw(r, cfg, t, isl, a, f.settings, f.hovered, a > 0.9);
+            let mut h = match f.compose {
+                Some(cp) => crate::compose::draw(r, t, accent, isl, a, cp, f.hovered, a > 0.9),
+                None => crate::settings::draw(r, cfg, t, isl, a, f.settings, f.hovered, a > 0.9),
+            };
             hits.append(&mut h);
         }
         return hits;
@@ -838,108 +855,8 @@ fn weather_glyph(w: &Weather) -> char {
     }
 }
 
-fn draw_compose(r: &mut Renderer, c: &Ctx, cp: &Compose, body: Rect, hits: &mut Vec<(Rect, Action)>) {
-    let s = r.scale;
-    let (t, a) = (c.t, c.a);
-    let fg = with_alpha(t.fg, a);
-    let dim = with_alpha(t.dim, a);
-    let push = |hits: &mut Vec<(Rect, Action)>, rect: Rect, act: Action| {
-        if c.live {
-            hits.push((rect, act));
-        }
-    };
-    let pill = |r: &mut Renderer, rect: Rect, label: &str, on: bool, hot: bool| {
-        r.round_rect(rect, rect.h / 2.0, if on { with_alpha(c.accent, a) } else { with_alpha(t.track, a * if hot { 2.4 } else { 1.5 }) });
-        r.text(label, rect, 11.5 * s, if on { [0.0, 0.0, 0.0, a] } else { fg }, Align::Center, on);
-    };
-
-    // 1: título
-    let tb = Rect::new(body.x, body.y, body.w, 30.0 * s);
-    r.round_rect(tb, 9.0 * s, if cp.editing { with_alpha(c.accent, a) } else { with_alpha(t.track, a * 1.8) });
-    r.round_rect(tb.inflate(-1.5 * s), 8.0 * s, [0.0, 0.0, 0.0, 0.6 * a]);
-    let inner = Rect::new(tb.x + 10.0 * s, tb.y, tb.w - 20.0 * s, tb.h);
-    if cp.editing {
-        let before: String = cp.title.chars().take(cp.caret).collect();
-        let tw = r.text_width(&before, 12.5 * s, false);
-        let shift = (tw - inner.w + 4.0 * s).max(0.0);
-        r.push_clip(inner);
-        r.text_raw(&cp.title, inner.x - shift, inner.y, inner.h, 12.5 * s, fg, false);
-        r.round_rect(Rect::new(inner.x - shift + tw, inner.y + 7.0 * s, 1.5 * s, inner.h - 14.0 * s), 0.0, with_alpha(c.accent, a));
-        r.pop_clip();
-    } else if cp.title.is_empty() {
-        r.text("Título do evento", inner, 12.5 * s, dim, Align::Left, false);
-    } else {
-        r.text(&cp.title, inner, 12.5 * s, fg, Align::Left, false);
-    }
-    push(hits, tb, Action::ComposeTitle);
-
-    // 2: dia | horário | duração
-    let y2 = body.y + 38.0 * s;
-    let h2 = 26.0 * s;
-    let mut x = body.x;
-    for (i, label) in ["Hoje", "Amanhã"].iter().enumerate() {
-        let rr = Rect::new(x, y2, 62.0 * s, h2);
-        let act = Action::ComposeDay(i as u8);
-        pill(r, rr, label, cp.day == i as u8, c.hovered == Some(act));
-        push(hits, rr, act);
-        x += 66.0 * s;
-    }
-    x += 8.0 * s;
-    for (d, glyph) in [(-1i8, '\u{E738}'), (1, '\u{E710}')] {
-        let act = Action::ComposeTime(d);
-        let cx = if d < 0 { x + h2 / 2.0 } else { x + h2 + 54.0 * s + h2 / 2.0 };
-        if c.hovered == Some(act) {
-            r.circle(cx, y2 + h2 / 2.0, h2 / 2.0, with_alpha(t.track, a * 2.0));
-        }
-        let br = Rect::new(cx - h2 / 2.0, y2, h2, h2);
-        r.icon(glyph, br, 10.0 * s, fg);
-        push(hits, br, act);
-    }
-    let hm = format!("{:02}:{:02}", cp.start_min / 60, cp.start_min % 60);
-    r.text(&hm, Rect::new(x + h2, y2, 54.0 * s, h2), 14.0 * s, fg, Align::Center, true);
-    x += h2 * 2.0 + 54.0 * s + 10.0 * s;
-    let left = body.x + body.w - x;
-    let dw = ((left - 8.0 * s) / 3.0).min(46.0 * s);
-    let mut dx = body.x + body.w - dw * 3.0 - 8.0 * s;
-    for (i, mins) in [30u32, 60, 90].iter().enumerate() {
-        let rr = Rect::new(dx, y2, dw, h2);
-        let act = Action::ComposeDur(i as u8);
-        pill(r, rr, &format!("{mins}m"), cp.dur == *mins, c.hovered == Some(act));
-        push(hits, rr, act);
-        dx += dw + 4.0 * s;
-    }
-
-    // 3: Meet | Cancelar | Criar
-    let y3 = body.y + body.h - 30.0 * s;
-    let h3 = 28.0 * s;
-    let mr = Rect::new(body.x, y3, 150.0 * s, h3);
-    let tw = 36.0 * s;
-    let th = 20.0 * s;
-    let tr = Rect::new(mr.x, mr.y + (h3 - th) / 2.0, tw, th);
-    r.round_rect(tr, th / 2.0, if cp.meet { with_alpha(c.accent, a) } else { with_alpha(t.track, a * 2.0) });
-    let kx = if cp.meet { tr.x + tr.w - th / 2.0 } else { tr.x + th / 2.0 };
-    r.circle(kx, tr.y + th / 2.0, th / 2.0 - 3.0 * s, if cp.meet { [0.0, 0.0, 0.0, a] } else { fg });
-    r.text("Google Meet", Rect::new(tr.x + tw + 8.0 * s, y3, 110.0 * s, h3), 12.0 * s, fg, Align::Left, false);
-    push(hits, mr, Action::ComposeMeet);
-
-    let bw = 82.0 * s;
-    let create = Rect::new(body.x + body.w - bw, y3, bw, h3);
-    let cancel = Rect::new(create.x - bw - 6.0 * s, y3, bw, h3);
-    pill(r, cancel, "Cancelar", false, c.hovered == Some(Action::ComposeCancel));
-    push(hits, cancel, Action::ComposeCancel);
-    let ready = !cp.title.trim().is_empty() && !cp.busy;
-    r.round_rect(create, h3 / 2.0, with_alpha(c.accent, a * if ready { if c.hovered == Some(Action::ComposeCreate) { 1.0 } else { 0.9 } } else { 0.35 }));
-    r.text(if cp.busy { "Criando…" } else { "Criar" }, create, 12.0 * s, [0.0, 0.0, 0.0, a], Align::Center, true);
-    if ready {
-        push(hits, create, Action::ComposeCreate);
-    }
-}
-
 fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
-    if let Some(cp) = f.compose {
-        return draw_compose(r, c, cp, body, hits);
-    }
     let (t, a) = (c.t, c.a);
     let fg = with_alpha(t.fg, a);
     let dim = with_alpha(t.dim, a);

@@ -124,6 +124,9 @@ pub struct Config {
     pub google_client_secret: String,
     /// Aviso na ilha N minutos antes de um evento (0 = sem aviso).
     pub calendar_reminder_min: u32,
+    /// Repetir o aviso a cada N minutos até o evento começar (0 = não repete).
+    /// Vale para eventos sem lembrete próprio escolhido na Ilhota.
+    pub calendar_reminder_repeat_min: u32,
     /// Endereço local para scripts mostrarem avisos (127.0.0.1).
     pub api_enabled: bool,
     pub api_port: u16,
@@ -181,6 +184,7 @@ impl Default for Config {
             google_client_id: String::new(),
             google_client_secret: String::new(),
             calendar_reminder_min: 10,
+            calendar_reminder_repeat_min: 0,
             api_enabled: true,
             api_port: 47821,
             hover_delay_ms: 120,

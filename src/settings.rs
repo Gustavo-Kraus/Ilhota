@@ -115,6 +115,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "google_client_id", label: "Google: ID do cliente", kind: Kind::Text { secret: false } },
     Item { cat: 6, key: "google_client_secret", label: "Google: chave secreta", kind: Kind::Text { secret: true } },
     Item { cat: 6, key: "calendar_reminder_min", label: "Aviso antes do evento (min)", kind: sl(0.0, 60.0, 5.0) },
+    Item { cat: 6, key: "calendar_reminder_repeat_min", label: "Repetir o aviso a cada (min)", kind: sl(0.0, 15.0, 1.0) },
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
     Item { cat: 7, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
@@ -125,7 +126,7 @@ pub const ITEMS: &[Item] = &[
 
 /// Chaves que guardam inteiros (u32/u16) no Config.
 fn is_int(key: &str) -> bool {
-    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "calendar_reminder_min" | "api_port")
+    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
 }
 
 fn pointer(key: &str) -> String {
