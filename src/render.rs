@@ -231,6 +231,16 @@ impl Renderer {
         Ok(())
     }
 
+    /// Termina o quadro e devolve os pixels BGRA (alfa pré-multiplicado), linha a linha.
+    pub fn end_pixels(&mut self) -> Option<Vec<u8>> {
+        unsafe {
+            self.target.EndDraw(None, None).ok()?;
+            let _ = GdiFlush();
+            let n = (self.width * self.height * 4) as usize;
+            Some(std::slice::from_raw_parts(self.bits as *const u8, n).to_vec())
+        }
+    }
+
     /// Termina o quadro e salva como PNG (usado pelo modo `--snapshot`).
     pub fn save_png(&mut self, path: &str) -> Result<()> {
         unsafe {

@@ -10,6 +10,8 @@ mod config;
 mod explorer;
 mod gcal;
 mod http;
+mod icon;
+mod install;
 mod lyrics;
 mod media;
 mod render;
@@ -163,6 +165,7 @@ struct App {
     compose: Option<ui::Compose>,
     /// Atalho registrado agora (para saber quando a config mudou).
     hotkey_text: String,
+    autostart: bool,
     // título rolando
     marquee_start: Option<Instant>,
     marquee_len: f32, // largura do texto + espaço (px)
@@ -1039,6 +1042,10 @@ impl App {
         }
         self.update_lyrics_mix();
         let hotkey_changed = self.hotkey_text != self.cfg.explorer_hotkey;
+        if self.autostart != self.cfg.start_with_windows {
+            self.autostart = self.cfg.start_with_windows;
+            install::set_autostart(self.autostart);
+        }
         self.layout();
         self.update_hook();
         if hotkey_changed {
@@ -1194,7 +1201,7 @@ impl App {
     }
 
     fn check_fullscreen(&mut self) {
-        let hide = self.cfg.hide_in_fullscreen && is_fullscreen(self.hwnd, self.shadow_hwnd);
+        let hide = (self.cfg.hide_in_fullscreen && is_fullscreen(self.hwnd, self.shadow_hwnd)) || foreground_app_hidden(&self.cfg.hide_for_apps);
         if hide != self.hidden {
             self.hidden = hide;
             if hide {
@@ -1427,6 +1434,41 @@ fn show_windows(main: HWND, shadow: HWND) {
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         let _ = SetWindowPos(main, HWND_TOPMOST, 0, 0, 0, 0, f);
         let _ = SetWindowPos(shadow, main, 0, 0, 0, 0, f); // sombra logo abaixo da ilha
+    }
+}
+
+/// Regra por app: o programa da janela da frente está na lista `hide_for_apps`?
+fn foreground_app_hidden(list: &str) -> bool {
+    let names: Vec<String> = list.split([',', ';', ' ']).map(|n| n.trim().trim_end_matches(".exe").to_lowercase()).filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        let Some(exe) = foreground_exe(pid) else { return false };
+        names.iter().any(|n| *n == exe)
+    }
+}
+
+fn foreground_exe(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let file = path.rsplit('\\').next().unwrap_or(&path).to_lowercase();
+        Some(file.trim_end_matches(".exe").to_string())
     }
 }
 
@@ -1677,6 +1719,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSELEAVE => {
             with_app(|a| a.mouse_leave());
+        }
+        install::WM_QUIT_APP => {
+            let _ = DestroyWindow(hwnd);
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_EXPLORER => {
             let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
@@ -2003,6 +2048,12 @@ fn register(class: PCWSTR, proc_: WNDPROC, hinst: HINSTANCE) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 {
+        // comandos (--install, --stats...): mostra as mensagens no console de quem chamou
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
         return media::debug(args.get(2).map(|s| s.as_str()));
     }
@@ -2012,6 +2063,32 @@ fn main() -> Result<()> {
         if let Err(e) = api::send_cli(cfg.api_port, arg(2), arg(3), arg(4)) {
             eprintln!("{e}");
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--stats") {
+        let mut sm = Sampler::default();
+        sm.sample();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let st = sm.sample();
+        println!("CPU {:.0}%  RAM {:.0}%  GPU {}", st.cpu * 100.0, st.ram * 100.0, st.gpu.map(|g| format!("{:.0}%", g * 100.0)).unwrap_or_else(|| "sem contador".into()));
+        return Ok(());
+    }
+    if matches!(args.get(1).map(|s| s.as_str()), Some("--install") | Some("--uninstall") | Some("--icon-png")) {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        match args[1].as_str() {
+            "--install" => match install::install(!args.iter().any(|a| a == "--no-start")) {
+                Ok(log) => println!("{log}\nPronto."),
+                Err(e) => {
+                    eprintln!("Erro: {e}");
+                    std::process::exit(1);
+                }
+            },
+            "--uninstall" => println!("{}", install::uninstall()),
+            _ => {
+                let out = args.get(2).cloned().unwrap_or_else(|| "ilhota-icone.png".into());
+                let _ = icon::save_png(256, std::path::Path::new(&out));
+            }
         }
         return Ok(());
     }
@@ -2149,6 +2226,7 @@ fn main() -> Result<()> {
             pending_save: Vec::new(),
             compose: None,
             hotkey_text: String::new(),
+            autostart: true,
             marquee_start: None,
             marquee_len: 0.0,
             tracking: false,
@@ -2166,6 +2244,7 @@ fn main() -> Result<()> {
             a.update_hook();
             a.hotkey_text = a.cfg.explorer_hotkey.clone();
             a.update_hotkey();
+            install::set_autostart(a.cfg.start_with_windows);
             a.paint();
             a.schedule_minute();
             a.check_fullscreen();

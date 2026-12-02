@@ -55,7 +55,18 @@ Se a música do Spotify não aparecer: Spotify → Configurações → Exibiçã
 Notificações: se a aba ficar vazia, confira se as notificações estão ligadas em
 Configurações → Sistema → Notificações.
 
-## Rodar
+## Instalar / atualizar
+
+```powershell
+cargo build --release
+target\release\ilhota.exe --install
+```
+
+Copia para `%LOCALAPPDATA%\Programs\Ilhota`, cria o atalho no menu Iniciar, liga o
+iniciar com o Windows e abre. Rodar de novo atualiza (fecha a aberta e troca).
+`ilhota.exe --uninstall` desfaz (a configuração fica).
+
+## Rodar sem instalar
 
 ```
 cargo build --release

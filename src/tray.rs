@@ -15,6 +15,22 @@ pub const CMD_CAL_DISCONNECT: usize = 15;
 pub const CMD_SETTINGS: usize = 16;
 pub const CMD_EXPLORER: usize = 17;
 
+thread_local! {
+    static ICON: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Ícone da Ilhota no tamanho da bandeja (criado uma vez).
+pub fn icon() -> HICON {
+    ICON.with(|c| {
+        if c.get() == 0 {
+            let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+            let h = crate::icon::hicon(size).unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() });
+            c.set(h.0 as isize);
+        }
+        HICON(c.get() as _)
+    })
+}
+
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -22,7 +38,7 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: icon(),
         ..Default::default()
     };
     for (i, ch) in "Ilhota".encode_utf16().enumerate() {

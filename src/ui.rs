@@ -498,14 +498,21 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let fg = with_alpha(t.fg, a_big);
         let dim = with_alpha(t.dim, a_big);
         let mut x = body.x;
+        let n_tabs = visible_tabs(cfg).len() as f32;
+        let tabs_room = if n_tabs > 1.0 { n_tabs * 27.0 * s + 8.0 * s } else { 0.0 };
         if cfg.modules.system {
-            for (label, val) in [("CPU", f.stats.cpu), ("RAM", f.stats.ram)] {
-                x = meter(r, t, accent, a_big, x, fy, fh, label, val);
+            let mut meters = vec![("CPU", f.stats.cpu), ("RAM", f.stats.ram)];
+            if let Some(g) = f.stats.gpu {
+                meters.push(("GPU", g));
+            }
+            // com barra se couber; senão só "CPU 23%"
+            let room = body.w - tabs_room;
+            let full = meters.len() as f32 * (104.0 + 10.0) * s <= room;
+            for (label, val) in meters {
+                x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, accent, a_big, x, fy, fh, label, val) };
                 x += 10.0 * s;
             }
         }
-        let n_tabs = visible_tabs(cfg).len() as f32;
-        let tabs_room = if n_tabs > 1.0 { n_tabs * 27.0 * s + 8.0 * s } else { 0.0 };
         if cfg.modules.battery && x + 76.0 * s < body.x + body.w - tabs_room {
             if let Some(b) = f.stats.battery {
                 if b.charging {
@@ -948,6 +955,16 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn meter_compact(r: &mut Renderer, t: &Theme, accent: Color, a: f32, x: f32, y: f32, h: f32, label: &str, val: f32) -> f32 {
+    let s = r.scale;
+    r.text(label, Rect::new(x, y, 30.0 * s, h), 11.0 * s, with_alpha(t.dim, a), Align::Left, true);
+    let col = if val > 0.85 { [1.0, 0.36, 0.33, 1.0] } else { t.fg };
+    let _ = accent;
+    r.text(&format!("{:.0}%", val * 100.0), Rect::new(x + 30.0 * s, y, 38.0 * s, h), 11.5 * s, with_alpha(col, a), Align::Left, false);
+    x + 66.0 * s
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -81,6 +81,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "animation_ms", label: "Duração da animação (ms)", kind: sl(80.0, 800.0, 10.0) },
     Item { cat: 2, key: "hide_in_fullscreen", label: "Esconder em tela cheia", kind: Kind::Toggle },
     Item { cat: 2, key: "auto_hide", label: "Esconder até o mouse encostar no topo", kind: Kind::Toggle },
+    Item { cat: 2, key: "hide_for_apps", label: "Esconder com estes apps na frente", kind: Kind::Text { secret: false } },
     Item { cat: 2, key: "marquee", label: "Título rolando", kind: Kind::Toggle },
     Item { cat: 2, key: "marquee_speed", label: "Velocidade do título", kind: sl(10.0, 90.0, 1.0) },
     Item { cat: 2, key: "marquee_loops", label: "Voltas do título", kind: sl(1.0, 6.0, 1.0) },
@@ -118,6 +119,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "calendar_reminder_repeat_min", label: "Repetir o aviso a cada (min)", kind: sl(0.0, 15.0, 1.0) },
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
+    Item { cat: 7, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
     Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
     Item { cat: 7, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },

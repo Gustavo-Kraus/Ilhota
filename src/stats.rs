@@ -18,12 +18,72 @@ pub struct Snapshot {
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
     pub battery: Option<Battery>,
+    /// Uso da GPU (motor 3D, somado entre processos). `None` = sem contador.
+    pub gpu: Option<f32>,
 }
 
 #[derive(Default)]
 pub struct Sampler {
     last: Option<(u64, u64)>, // (idle, total)
     pub current: Snapshot,
+    gpu: Option<Gpu>,
+    gpu_failed: bool,
+}
+
+/// Contador "GPU Engine" do Windows (o mesmo do Gerenciador de Tarefas). Nome em
+/// inglês: o PDH traduz para o idioma do sistema.
+struct Gpu {
+    query: isize,
+    counter: isize,
+}
+
+impl Gpu {
+    fn open() -> Option<Gpu> {
+        use windows::Win32::System::Performance::*;
+        unsafe {
+            let mut q = 0isize;
+            if PdhOpenQueryW(None, 0, &mut q) != 0 {
+                return None;
+            }
+            let mut c = 0isize;
+            if PdhAddEnglishCounterW(q, windows::core::w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"), 0, &mut c) != 0 {
+                let _ = PdhCloseQuery(q);
+                return None;
+            }
+            let _ = PdhCollectQueryData(q); // primeira leitura é a base
+            Some(Gpu { query: q, counter: c })
+        }
+    }
+
+    fn read(&self) -> Option<f32> {
+        use windows::Win32::System::Performance::*;
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            let (mut size, mut count) = (0u32, 0u32);
+            let _ = PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
+            if size == 0 {
+                return Some(0.0);
+            }
+            let mut buf = vec![0u8; size as usize];
+            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items)) != 0 {
+                return None;
+            }
+            let list = std::slice::from_raw_parts(items, count as usize);
+            let sum: f64 = list.iter().map(|it| it.FmtValue.Anonymous.doubleValue).filter(|v| v.is_finite()).sum();
+            Some((sum / 100.0).clamp(0.0, 1.0) as f32)
+        }
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Performance::PdhCloseQuery(self.query);
+        }
+    }
 }
 
 fn ft(f: FILETIME) -> u64 {
@@ -61,6 +121,12 @@ impl Sampler {
         if unsafe { GetSystemPowerStatus(&mut p) }.is_ok() && p.BatteryFlag != 128 && p.BatteryLifePercent <= 100 {
             s.battery = Some(Battery { percent: p.BatteryLifePercent, charging: p.ACLineStatus == 1 });
         }
+
+        if self.gpu.is_none() && !self.gpu_failed {
+            self.gpu = Gpu::open();
+            self.gpu_failed = self.gpu.is_none();
+        }
+        s.gpu = self.gpu.as_ref().and_then(|g| g.read());
 
         self.current = s;
         s

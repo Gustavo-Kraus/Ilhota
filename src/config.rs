@@ -132,6 +132,10 @@ pub struct Config {
     pub api_port: u16,
     /// Atalho do explorador de arquivos ("Alt+X", "Ctrl+Shift+E", "Win+E"...). Vazio = sem atalho.
     pub explorer_hotkey: String,
+    /// Abre sozinha quando o Windows inicia.
+    pub start_with_windows: bool,
+    /// Esconde a ilha quando um destes apps está na frente ("vlc.exe, obs64").
+    pub hide_for_apps: String,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
     pub hover_delay_ms: u32,
     /// Tempo depois que o ponteiro sai antes de fechar (ms).
@@ -190,6 +194,8 @@ impl Default for Config {
             api_enabled: true,
             api_port: 47821,
             explorer_hotkey: "Alt+X".into(),
+            start_with_windows: true,
+            hide_for_apps: String::new(),
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,

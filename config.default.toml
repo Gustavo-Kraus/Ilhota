@@ -76,6 +76,11 @@ api_port = 47821
 # Explorador de arquivos: atalho para abrir/fechar ("Alt+X", "Ctrl+Shift+E"...).
 explorer_hotkey = "Alt+X"
 
+# Abre sozinha quando o Windows inicia.
+start_with_windows = true
+# Esconde a ilha quando um destes apps está na frente (nomes separados por vírgula).
+hide_for_apps = ""
+
 # Tempos em milissegundos.
 hover_delay_ms = 120
 leave_delay_ms = 250

@@ -288,6 +288,7 @@ fn create(accent: Color) -> windows::core::Result<()> {
             hInstance: hinst,
             lpszClassName: w!("IlhotaExplorer"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: crate::icon::hicon(GetSystemMetrics(SM_CXICON).max(32)).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
