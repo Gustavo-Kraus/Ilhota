@@ -1133,6 +1133,9 @@ impl App {
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.hovered = None;
+                if tab == Tab::Today && self.cal_state.connected && self.cal_state.error.is_some() {
+                    self.cal.send(gcal::Cmd::Refresh); // tenta de novo na hora
+                }
                 self.paint();
             }
             Action::ToggleBt => self.sys.send(sys::Cmd::ToggleBt),
@@ -1638,6 +1641,11 @@ fn main() -> Result<()> {
             eprintln!("{e}");
             std::process::exit(1);
         }
+        return Ok(());
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--calendar-test") {
+        let (cfg, _) = config::load();
+        gcal::debug(&cfg.google_client_id, &cfg.google_client_secret);
         return Ok(());
     }
     if args.get(1).map(|s| s.as_str()) == Some("--weather") {

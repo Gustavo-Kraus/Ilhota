@@ -260,6 +260,17 @@ fn refresh_access(id: &str, secret: &str, refresh: &str) -> Result<(String, u64)
     Ok((j.get("access_token").and_then(|v| v.as_str()).ok_or("sem access_token")?.to_string(), j.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(3600)))
 }
 
+/// Erros comuns do Google em português curto.
+fn friendly(msg: &str) -> String {
+    if msg.contains("has not been used") || msg.contains("is disabled") {
+        "Ative a Google Calendar API no Google Cloud".into()
+    } else if msg.contains("insufficient") || msg.contains("Insufficient") {
+        "Sem permissão: conecte de novo".into()
+    } else {
+        msg.chars().take(80).collect()
+    }
+}
+
 // ---------- token cifrado (DPAPI) ----------
 
 fn token_path() -> std::path::PathBuf {
@@ -371,7 +382,8 @@ fn events(token: &str) -> Result<Vec<Event>, String> {
     let r = http::get(&url, &[("Authorization", &auth)])?;
     let j = r.json().ok_or("resposta inválida")?;
     if !r.ok() {
-        return Err(j.pointer("/error/message").and_then(|v| v.as_str()).unwrap_or("erro ao ler a agenda").to_string());
+        let msg = j.pointer("/error/message").and_then(|v| v.as_str()).unwrap_or("erro ao ler a agenda");
+        return Err(friendly(msg));
     }
     let mut out = Vec::new();
     for e in j.get("items").and_then(|v| v.as_array()).into_iter().flatten() {
@@ -414,5 +426,48 @@ mod tests {
     fn base64url() {
         assert_eq!(b64url(b"hello"), "aGVsbG8");
         assert_eq!(b64url(&sha256(b"abc"))[..10], "ungWv48Bz-"[..]);
+    }
+}
+
+/// `ilhota --calendar-test`: mostra o que o Google responde (sem imprimir títulos).
+pub fn debug(id: &str, secret: &str) {
+    let Some(rt) = load_token() else {
+        println!("sem login salvo");
+        return;
+    };
+    let at = match refresh_access(id, secret, &rt) {
+        Ok((at, _)) => {
+            println!("token: renovado ok");
+            at
+        }
+        Err(e) => {
+            println!("token: erro ao renovar: {e}");
+            return;
+        }
+    };
+    let auth = format!("Bearer {at}");
+    let now = now_unix();
+    let url = format!(
+        "https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin={}&timeMax={}&singleEvents=true&orderBy=startTime&maxResults=8",
+        http::encode(&rfc3339_utc(now - 3600)),
+        http::encode(&rfc3339_utc(now + 3 * 86_400))
+    );
+    match http::get(&url, &[("Authorization", &auth)]) {
+        Ok(r) => {
+            println!("eventos: HTTP {}", r.status);
+            let j = r.json();
+            if !r.ok() {
+                println!("erro: {}", j.as_ref().and_then(|j| j.pointer("/error/message")).and_then(|v| v.as_str()).unwrap_or("?"));
+            } else {
+                let n = j.as_ref().and_then(|j| j.get("items")).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                println!("itens nos próximos 3 dias: {n}");
+                println!("fuso da agenda: {}", j.as_ref().and_then(|j| j.get("timeZone")).and_then(|v| v.as_str()).unwrap_or("?"));
+            }
+        }
+        Err(e) => println!("eventos: falha de rede: {e}"),
+    }
+    match events(&at) {
+        Ok(ev) => println!("a Ilhota montou {} evento(s)", ev.len()),
+        Err(e) => println!("a Ilhota deu erro: {e}"),
     }
 }
