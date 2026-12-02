@@ -9,6 +9,7 @@ mod config;
 mod media;
 mod render;
 mod stats;
+mod sys;
 mod tray;
 mod ui;
 
@@ -22,7 +23,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_LAST_WRITE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -34,7 +35,7 @@ use config::Config;
 use media::{Cmd, Media, NowPlaying};
 use render::Renderer;
 use stats::Sampler;
-use ui::{Action, OsdKind, Theme};
+use ui::{Action, OsdKind, Tab, Theme};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_FOREGROUND: u32 = WM_APP + 3;
@@ -110,7 +111,17 @@ struct App {
     osd_kind: OsdKind,
     osd_value: f32,
     osd_muted: bool,
+    osd_glyph: char,
+    osd_title: String,
+    osd_sub: String,
     kb_hook: HHOOK,
+    // Bluetooth, rede, notificações
+    sys: sys::Sys,
+    sys_state: sys::State,
+    tab: Tab,
+    /// Aba sugerida pelo último aviso (abrir a ilha logo depois vai direto para ela).
+    tab_hint: Option<(Tab, Instant)>,
+    notif_scroll: usize,
     // título rolando
     marquee_start: Option<Instant>,
     marquee_len: f32, // largura do texto + espaço (px)
@@ -216,6 +227,10 @@ impl App {
     fn paint(&mut self) {
         let now = self.now.clone();
         let stats = self.sampler.current;
+        let now_ft = unsafe {
+            let f = GetSystemTimeAsFileTime();
+            ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
+        };
         let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active && self.osd.value <= 0.001 && !self.osd.active;
         let frame = ui::Frame {
             cfg: &self.cfg,
@@ -225,6 +240,10 @@ impl App {
             peek_only,
             media: now.as_ref(),
             stats: &stats,
+            sys: &self.sys_state,
+            tab: self.tab,
+            notif_scroll: self.notif_scroll,
+            now_ft,
             clock: clock(),
             hovered: self.hovered,
             marquee: self.marquee_offset(),
@@ -232,6 +251,9 @@ impl App {
             osd_kind: self.osd_kind,
             osd_value: self.osd_value,
             osd_muted: self.osd_muted,
+            osd_glyph: self.osd_glyph,
+            osd_title: &self.osd_title,
+            osd_sub: &self.osd_sub,
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -243,7 +265,7 @@ impl App {
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
             let s = self.sr.scale;
-            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value, self.osd.value);
+            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value, self.osd.value, self.osd_kind == OsdKind::Notice);
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
         }
@@ -263,6 +285,11 @@ impl App {
             self.start_anim();
         }
         if target > 0.5 {
+            if let Some((tab, when)) = self.tab_hint.take() {
+                if when.elapsed().as_secs_f32() < 8.0 {
+                    self.tab = tab;
+                }
+            }
             self.stop_marquee();
             self.sampler.sample();
             unsafe { SetTimer(self.hwnd, T_TICK, 1000, None) };
@@ -295,7 +322,7 @@ impl App {
         }
         let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
         let s = self.r.scale;
-        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, 0.0);
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, 0.0, false);
         let boxw = ui::collapsed_title_box(shape.rect, s).w;
         let text = label(m);
         let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
@@ -361,8 +388,9 @@ impl App {
 
     fn show_osd(&mut self, kind: OsdKind, value: f32, muted: bool) {
         let enabled = match kind {
-            OsdKind::Volume => self.cfg.osd_volume,
+            OsdKind::Volume | OsdKind::AppVolume => self.cfg.osd_volume,
             OsdKind::Brightness => self.cfg.osd_brightness,
+            OsdKind::Notice => true,
         };
         if !enabled || self.hidden {
             return;
@@ -374,8 +402,45 @@ impl App {
         if self.osd.go(1.0) {
             self.start_anim();
         }
-        unsafe { SetTimer(self.hwnd, T_OSD, self.cfg.osd_ms.max(200), None) };
+        let ms = if kind == OsdKind::Notice { self.cfg.notice_ms } else { self.cfg.osd_ms };
+        unsafe { SetTimer(self.hwnd, T_OSD, ms.max(200), None) };
         if changed && !self.animating() {
+            self.paint();
+        }
+    }
+
+    fn show_notice(&mut self, glyph: char, title: String, sub: String, tab: Tab) {
+        self.osd_glyph = glyph;
+        self.osd_title = title;
+        self.osd_sub = sub;
+        self.tab_hint = Some((tab, Instant::now()));
+        // força redesenho mesmo se o pop-up já estava aberto com outro texto
+        self.osd_kind = OsdKind::Notice;
+        self.osd_value = -1.0;
+        self.show_osd(OsdKind::Notice, 0.0, false);
+    }
+
+    fn sys_changed(&mut self) {
+        let (snapshot, events) = {
+            let mut st = self.sys.state.lock().unwrap();
+            let ev: Vec<sys::Event> = st.events.drain(..).collect();
+            (st.clone(), ev)
+        };
+        self.sys_state = snapshot;
+        let max_scroll = self.sys_state.notifs.len().saturating_sub(ui::notif_rows(&self.cfg));
+        self.notif_scroll = self.notif_scroll.min(max_scroll);
+        for e in events {
+            match e {
+                sys::Event::BtConnected(name) if self.cfg.notice_bluetooth => self.show_notice(ui::G_BT, name, "Conectado".into(), Tab::Controls),
+                sys::Event::BtDisconnected(name) if self.cfg.notice_bluetooth => self.show_notice(ui::G_BT, name, "Desconectado".into(), Tab::Controls),
+                sys::Event::Notification(n) if self.cfg.notice_notifications => {
+                    let title = if n.app.is_empty() { n.title.clone() } else { format!("{} · {}", n.app, n.title) };
+                    self.show_notice(ui::G_BELL, title, n.body.clone(), Tab::Notifs);
+                }
+                _ => {}
+            }
+        }
+        if !self.animating() {
             self.paint();
         }
     }
@@ -396,14 +461,28 @@ impl App {
     }
 
     fn wheel(&mut self, delta: i16) {
+        if self.open.value > 0.5 && self.tab == Tab::Notifs {
+            let max = self.sys_state.notifs.len().saturating_sub(ui::notif_rows(&self.cfg));
+            self.notif_scroll = if delta < 0 { (self.notif_scroll + 1).min(max) } else { self.notif_scroll.saturating_sub(1) };
+            self.paint();
+            return;
+        }
         if !self.cfg.wheel_volume {
             return;
         }
-        if let Some(a) = self.audio.as_ref() {
-            a.change(0.02 * (delta as f32 / 120.0));
-            if let Some((v, m)) = a.get() {
-                self.show_osd(OsdKind::Volume, v, m);
+        let step = 0.02 * (delta as f32 / 120.0);
+        let Some(a) = self.audio.as_ref() else { return };
+        if self.cfg.wheel_target == config::WheelTarget::App {
+            if let Some(app) = self.now.as_ref().map(|m| m.app.clone()).filter(|s| !s.is_empty()) {
+                if let Some((v, m)) = a.change_app(&app, step) {
+                    self.show_osd(OsdKind::AppVolume, v, m);
+                    return;
+                }
             }
+        }
+        a.change(step);
+        if let Some((v, m)) = a.get() {
+            self.show_osd(OsdKind::Volume, v, m);
         }
     }
 
@@ -510,6 +589,32 @@ impl App {
                     self.media.send(Cmd::Seek(frac * m.duration));
                 }
             }
+            Action::Tab(tab) => {
+                self.tab = tab;
+                self.hovered = None;
+                self.paint();
+            }
+            Action::ToggleBt => self.sys.send(sys::Cmd::ToggleBt),
+            Action::ToggleWifi => self.sys.send(sys::Cmd::ToggleWifi),
+            Action::OpenNet | Action::OpenNotifSettings => {
+                if let Some(page) = a.settings_page() {
+                    open_uri(page);
+                }
+            }
+            Action::NotifRemove(id) => self.sys.send(sys::Cmd::RemoveNotif(id)),
+            Action::NotifClear => {
+                self.notif_scroll = 0;
+                self.sys.send(sys::Cmd::ClearNotifs);
+            }
+        }
+    }
+
+    /// Botão direito: abre a página do Windows correspondente.
+    fn right_click(&mut self, x: f32, y: f32) {
+        if let Some((_, a)) = self.hits.iter().find(|(r, _)| r.contains(x, y)) {
+            if let Some(page) = a.settings_page() {
+                open_uri(page);
+            }
         }
     }
 }
@@ -588,6 +693,12 @@ fn xy(l: LPARAM) -> (f32, f32) {
     ((l.0 & 0xffff) as i16 as f32, ((l.0 >> 16) & 0xffff) as i16 as f32)
 }
 
+fn open_uri(uri: &str) {
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL);
+    }
+}
+
 fn open(path: &std::path::Path) {
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
@@ -630,6 +741,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             let (x, y) = xy(lp);
             with_app(|a| a.click(x, y));
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = xy(lp);
+            with_app(|a| a.right_click(x, y));
+        }
+        sys::WM_SYS => {
+            with_app(|a| a.sys_changed());
         }
         WM_TIMER => {
             let id = wp.0;
@@ -763,7 +881,17 @@ fn snapshot(dir: &str) -> Result<()> {
     let island = Config::default();
     let mut notch = Config::default();
     notch.mode = config::Mode::Notch;
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 8] = [
+    let mut sys_st = sys::State { bt: Some(true), wifi: None, notif_access: true, ..Default::default() };
+    sys_st.bt_devices.push(("1".into(), "MX Master 3S".into()));
+    sys_st.net = sys::Net { connected: true, internet: true, wlan: false, name: "Ethernet".into(), bars: None };
+    let now_ft = unsafe {
+        let f = GetSystemTimeAsFileTime();
+        ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
+    };
+    for (i, (app, title, body)) in [("WhatsApp", "Maria", "Chego em 10 minutos, pode descer"), ("Segurança do Windows", "Resumo do Microsoft Defender", "Nenhuma ameaça encontrada"), ("Outlook", "Reunião às 15h", "Sala 3 · Planejamento")].iter().enumerate() {
+        sys_st.notifs.push(sys::Notif { id: i as u32, app: app.to_string(), title: title.to_string(), body: body.to_string(), time: now_ft - (i as i64 * 7 + 2) * 600_000_000 });
+    }
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 11] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -772,6 +900,9 @@ fn snapshot(dir: &str) -> Result<()> {
         ("6-aberta-relogio", &island, 1.0, false, None),
         ("7-notch-aberto", &notch, 1.0, true, None),
         ("8-volume", &island, 0.0, true, None),
+        ("9-controles", &island, 1.0, true, None),
+        ("10-notificacoes", &island, 1.0, true, None),
+        ("11-aviso", &island, 0.0, true, None),
     ];
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
@@ -786,19 +917,26 @@ fn snapshot(dir: &str) -> Result<()> {
             peek_only: false,
             media,
             stats: &st,
+            sys: &sys_st,
+            tab: if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else { Tab::Media },
+            notif_scroll: 0,
+            now_ft,
             clock: (14, 37, 2, 12, 3),
             hovered: if p == 1.0 { Some(Action::TogglePlay) } else { None },
             marquee,
-            osd: if name.starts_with('8') { 1.0 } else { 0.0 },
-            osd_kind: OsdKind::Volume,
+            osd: if name.starts_with("8-") || name.starts_with("11-") { 1.0 } else { 0.0 },
+            osd_kind: if name.starts_with("11-") { OsdKind::Notice } else { OsdKind::Volume },
             osd_value: 0.64,
             osd_muted: false,
+            osd_glyph: ui::G_BT,
+            osd_title: "MX Master 3S",
+            osd_sub: "Conectado",
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
         sr.round_rect(render::Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);
         if cfg.shadow {
-            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.osd);
+            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.osd, frame.osd_kind == OsdKind::Notice);
             sr.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
         }
         ui::draw(&mut sr, &frame);
@@ -820,6 +958,27 @@ fn main() -> Result<()> {
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
         return media::debug(args.get(2).map(|s| s.as_str()));
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--sys-test") {
+        let sys = sys::Sys::start(HWND::default(), true);
+        let secs = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        let st = sys.state.lock().unwrap();
+        for e in &st.events {
+            match e {
+                sys::Event::Notification(n) => println!("aviso: notificação nova de [{}] {}", n.app, n.title),
+                sys::Event::BtConnected(n) => println!("aviso: {n} conectou"),
+                sys::Event::BtDisconnected(n) => println!("aviso: {n} desconectou"),
+            }
+        }
+        println!("bluetooth: {:?}  wifi: {:?}", st.bt, st.wifi);
+        println!("aparelhos: {:?}", st.bt_devices.iter().map(|(_, n)| n).collect::<Vec<_>>());
+        println!("rede: {:?}", st.net);
+        println!("acesso às notificações: {}  quantidade: {}", st.notif_access, st.notifs.len());
+        for n in st.notifs.iter().take(3) {
+            println!("  - [{}] {} ({} caracteres no corpo)", n.app, n.title.chars().take(40).collect::<String>(), n.body.chars().count());
+        }
+        return Ok(());
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--volume") {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
         let a = audio::Audio::new(HWND::default())?;
@@ -828,6 +987,9 @@ fn main() -> Result<()> {
             None => println!("sem dispositivo de áudio"),
         }
         println!("brilho via Windows: {}", audio::brightness_supported());
+        if let Some(id) = args.get(2) {
+            println!("volume do app {id}: {:?}", a.change_app(id, 0.0));
+        }
         return Ok(());
     }
     if args.len() >= 3 && args[1] == "--snapshot" {
@@ -859,6 +1021,7 @@ fn main() -> Result<()> {
         let r = Renderer::new(1, 1, scale, &cfg.font_family)?;
         let sr = Renderer::new(1, 1, scale, &cfg.font_family)?;
         let media = Media::start(hwnd);
+        let sys_handle = sys::Sys::start(hwnd, cfg.modules.notifications);
         let app = App {
             hwnd,
             shadow_hwnd,
@@ -876,7 +1039,15 @@ fn main() -> Result<()> {
             osd_kind: OsdKind::Volume,
             osd_value: 0.0,
             osd_muted: false,
+            osd_glyph: ui::G_BELL,
+            osd_title: String::new(),
+            osd_sub: String::new(),
             kb_hook: HHOOK::default(),
+            sys: sys_handle,
+            sys_state: sys::State::default(),
+            tab: Tab::Media,
+            tab_hint: None,
+            notif_scroll: 0,
             marquee_start: None,
             marquee_len: 0.0,
             tracking: false,

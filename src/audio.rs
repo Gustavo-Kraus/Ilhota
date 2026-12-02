@@ -7,10 +7,13 @@
 use windows::core::{implement, w, Result, BSTR, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl};
+use windows::core::Interface;
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
-    eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+    eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
 };
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Wmi::*;
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
@@ -123,6 +126,41 @@ impl Audio {
         }
     }
 
+    /// Muda o volume só do app que está tocando (a "sessão de áudio" dele no
+    /// mixer do Windows). `app_id` é o id que o Windows dá para a sessão de mídia
+    /// (ex.: `SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify` ou `Brave`).
+    /// Devolve o novo volume do app, ou `None` se o app não tem som aberto.
+    pub fn change_app(&self, app_id: &str, delta: f32) -> Option<(f32, bool)> {
+        unsafe {
+            let dev = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+            let mgr = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()?;
+            let list = mgr.GetSessionEnumerator().ok()?;
+            let n = list.GetCount().ok()?;
+            let mut target: Option<f32> = None;
+            let mut out = None;
+            for i in 0..n {
+                let Ok(ctl) = list.GetSession(i) else { continue };
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+                let Ok(pid) = ctl2.GetProcessId() else { continue };
+                if pid == 0 || !process_matches(pid, app_id) {
+                    continue;
+                }
+                let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
+                let Ok(cur) = vol.GetMasterVolume() else { continue };
+                // todas as sessões do app (Spotify abre várias) vão para o mesmo valor
+                let nv = *target.get_or_insert((((cur + delta) * 50.0).round() / 50.0).clamp(0.0, 1.0));
+                let _ = vol.SetMasterVolume(nv, std::ptr::null());
+                let mut muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                if muted && delta > 0.0 {
+                    let _ = vol.SetMute(false, std::ptr::null());
+                    muted = false;
+                }
+                out = Some((nv, muted));
+            }
+            out
+        }
+    }
+
     pub fn toggle_mute(&self) {
         let Some(ep) = self.endpoint.as_ref() else { return };
         let Some((_, muted)) = self.get() else { return };
@@ -141,6 +179,38 @@ impl Drop for Audio {
             let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.watcher);
         }
     }
+}
+
+fn process_path(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn process_matches(pid: u32, app_id: &str) -> bool {
+    process_path(pid).is_some_and(|p| path_matches(&p, app_id))
+}
+
+/// Liga o id da sessão de mídia ao executável do processo de áudio.
+fn path_matches(path: &str, app_id: &str) -> bool {
+    let path = path.to_lowercase();
+    let id = app_id.to_lowercase();
+    if let Some((family, _)) = id.split_once('!') {
+        // app da Store: "nome_hash!app" e o caminho é "...\windowsapps\nome_1.2.3_x64__hash\app.exe"
+        return match family.rsplit_once('_') {
+            Some((name, hash)) => path.contains(name) && path.contains(hash),
+            None => path.contains(family),
+        };
+    }
+    let stem = id.trim_end_matches(".exe");
+    let file = path.rsplit('\\').next().unwrap_or(&path);
+    let file_stem = file.trim_end_matches(".exe");
+    !stem.is_empty() && (file_stem == stem || file_stem.starts_with(stem))
 }
 
 fn connect_wmi() -> Result<IWbemServices> {
@@ -203,4 +273,23 @@ pub fn watch_brightness(hwnd: HWND) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_matches;
+
+    #[test]
+    fn store_app() {
+        let p = r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.310.2586.0_x64__zpdnekdrzrea0\Spotify.exe";
+        assert!(path_matches(p, "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
+        assert!(!path_matches(r"C:\x\brave.exe", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
+    }
+
+    #[test]
+    fn desktop_app() {
+        assert!(path_matches(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe", "Brave"));
+        assert!(path_matches(r"C:\Users\x\AppData\Roaming\Spotify\Spotify.exe", "Spotify.exe"));
+        assert!(!path_matches(r"C:\Windows\explorer.exe", "Brave"));
+    }
 }

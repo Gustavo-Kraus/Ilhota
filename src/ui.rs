@@ -4,6 +4,14 @@ use crate::config::{parse_color, Config, Mode};
 use crate::media::NowPlaying;
 use crate::render::{with_alpha, Align, Color, Fill, Rect, Renderer, Shape};
 use crate::stats::Snapshot;
+use crate::sys;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Media,
+    Controls,
+    Notifs,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -12,6 +20,26 @@ pub enum Action {
     Next,
     /// Clique na barra de progresso; a posição vem do x do clique.
     Seek,
+    Tab(Tab),
+    ToggleBt,
+    ToggleWifi,
+    /// Bloco de rede sem Wi-Fi: abre as configurações de rede.
+    OpenNet,
+    NotifRemove(u32),
+    NotifClear,
+    OpenNotifSettings,
+}
+
+impl Action {
+    /// Página das Configurações do Windows para o clique com o botão direito.
+    pub fn settings_page(&self) -> Option<&'static str> {
+        match self {
+            Action::ToggleBt => Some("ms-settings:bluetooth"),
+            Action::ToggleWifi | Action::OpenNet => Some("ms-settings:network-status"),
+            Action::Tab(Tab::Notifs) | Action::OpenNotifSettings | Action::NotifRemove(_) | Action::NotifClear => Some("ms-settings:notifications"),
+            _ => None,
+        }
+    }
 }
 
 pub struct Theme {
@@ -37,7 +65,11 @@ impl Theme {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OsdKind {
     Volume,
+    /// Volume do app que está tocando.
+    AppVolume,
     Brightness,
+    /// Aviso com texto: aparelho conectou, notificação nova.
+    Notice,
 }
 
 pub struct Frame<'a> {
@@ -51,15 +83,23 @@ pub struct Frame<'a> {
     pub peek_only: bool,
     pub media: Option<&'a NowPlaying>,
     pub stats: &'a Snapshot,
+    pub sys: &'a sys::State,
+    pub tab: Tab,
+    pub notif_scroll: usize,
+    /// Agora, em 100 ns desde 1601 (para "há 5 min").
+    pub now_ft: i64,
     pub clock: (u16, u16, u16, u16, u16), // hora, minuto, dia, mês, dia da semana
     pub hovered: Option<Action>,
     /// Deslocamento do título rolando (px); `None` = parado com reticências.
     pub marquee: Option<f32>,
-    /// Pop-up de volume/brilho: 0 = oculto, 1 = visível (animado).
+    /// Pop-up: 0 = oculto, 1 = visível (animado).
     pub osd: f32,
     pub osd_kind: OsdKind,
     pub osd_value: f32,
     pub osd_muted: bool,
+    pub osd_glyph: char,
+    pub osd_title: &'a str,
+    pub osd_sub: &'a str,
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -70,13 +110,20 @@ pub fn has_media(cfg: &Config, m: Option<&NowPlaying>) -> bool {
     cfg.modules.media && m.is_some_and(|m| !m.title.is_empty() || m.art.is_some())
 }
 
+pub const NOTICE_HEIGHT: f32 = 52.0;
+
 /// Forma da ilha dentro da janela, para o progresso dado.
-pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, osd: f32) -> Shape {
+#[allow(clippy::too_many_arguments)]
+pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, osd: f32, notice: bool) -> Shape {
+    let osd = osd.clamp(0.0, 1.0);
     let cw = lerp(cfg.collapsed_width, cfg.collapsed_media_width, media_mix);
-    let cw = lerp(cw, cfg.osd_width.max(cw), osd.clamp(0.0, 1.0));
+    let (ow, oh) = if notice { (cfg.notice_width, NOTICE_HEIGHT) } else { (cfg.osd_width, cfg.collapsed_height) };
+    let cw = lerp(cw, ow.max(cw), osd);
+    let ch = lerp(cfg.collapsed_height, oh.max(cfg.collapsed_height), osd);
     let w = lerp(cw, cfg.expanded_width, p) * s;
-    let h = lerp(cfg.collapsed_height, cfg.expanded_height, p) * s;
-    let r = lerp(cfg.corner_radius, cfg.expanded_corner_radius, p.clamp(0.0, 1.0)) * s;
+    let h = lerp(ch, cfg.expanded_height, p) * s;
+    let cr = lerp(cfg.corner_radius, if notice { 22.0 } else { cfg.corner_radius }, osd);
+    let r = lerp(cr, cfg.expanded_corner_radius, p.clamp(0.0, 1.0)) * s;
     let notch = cfg.mode == Mode::Notch;
     let y = if notch { 0.0 } else { cfg.offset_y * s };
     Shape {
@@ -97,6 +144,7 @@ pub fn collapsed_title_box(isl: Rect, s: f32) -> Rect {
 
 pub const COLLAPSED_TITLE_SIZE: f32 = 12.5;
 pub const MARQUEE_GAP: f32 = 36.0;
+pub const NOTIF_ROW_H: f32 = 32.0;
 
 const WEEKDAYS: [&str; 7] = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
 const MONTHS: [&str; 12] = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
@@ -105,11 +153,16 @@ const G_PREV: char = '\u{E892}';
 const G_NEXT: char = '\u{E893}';
 const G_PLAY: char = '\u{E768}';
 const G_PAUSE: char = '\u{E769}';
-const G_MUSIC: char = '\u{EC4F}';
+pub const G_MUSIC: char = '\u{EC4F}';
 const G_PLUG: char = '\u{E83E}';
 const G_VOLUME: char = '\u{E767}';
 const G_MUTE: char = '\u{E74F}';
 const G_BRIGHT: char = '\u{E706}';
+const G_SETTINGS: char = '\u{E713}';
+pub const G_BELL: char = '\u{EA8F}';
+pub const G_BT: char = '\u{E702}';
+const G_WIFI: char = '\u{E701}';
+const G_ETH: char = '\u{E839}';
 
 fn mmss(secs: f64) -> String {
     let t = secs.max(0.0) as u64;
@@ -118,6 +171,25 @@ fn mmss(secs: f64) -> String {
     } else {
         format!("{}:{:02}", t / 60, t % 60)
     }
+}
+
+fn ago(now: i64, then: i64) -> String {
+    if then <= 0 || now <= 0 {
+        return String::new();
+    }
+    let min = ((now - then).max(0) / 600_000_000) as u64;
+    match min {
+        0 => "agora".into(),
+        1..=59 => format!("{min} min"),
+        60..=1439 => format!("{} h", min / 60),
+        _ => format!("{} d", min / 1440),
+    }
+}
+
+/// Quantas notificações cabem na aba aberta.
+pub fn notif_rows(cfg: &Config) -> usize {
+    let body_h = cfg.expanded_height - 36.0 - 30.0;
+    (((body_h - 22.0) / NOTIF_ROW_H).floor() as usize).max(1)
 }
 
 /// Desenha um quadro e devolve as áreas clicáveis.
@@ -141,7 +213,8 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         _ => t.accent,
     };
 
-    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.osd);
+    let notice = f.osd_kind == OsdKind::Notice;
+    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.osd, notice);
     let isl = shape.rect;
     r.fill_shape(&shape, &Fill::Solid(t.bg));
 
@@ -152,8 +225,8 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     let a_osd = a_closed * osd;
     let a_big = ((p - 0.55) / 0.45).clamp(0.0, 1.0);
 
-    // brilho com a cor da capa, vindo do canto da capa
-    if cfg.art_glow && p > 0.0 {
+    // brilho com a cor da capa, vindo do canto da capa (só na aba de música)
+    if cfg.art_glow && p > 0.0 && f.tab == Tab::Media {
         if let Some(col) = art_col {
             let strength = cfg.art_glow_strength.clamp(0.0, 1.0) * p;
             let cx = isl.x + 18.0 * s + 48.0 * s;
@@ -212,28 +285,43 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         }
     }
 
-    // ---------- pop-up de volume / brilho ----------
+    // ---------- pop-up ----------
     if a_osd > 0.0 {
-        let h = isl.h;
-        let pad = 12.0 * s;
-        let glyph = match (f.osd_kind, f.osd_muted) {
-            (OsdKind::Volume, true) => G_MUTE,
-            (OsdKind::Volume, false) => G_VOLUME,
-            (OsdKind::Brightness, _) => G_BRIGHT,
-        };
         let fg = with_alpha(t.fg, a_osd);
-        r.icon(glyph, Rect::new(isl.x + pad, isl.y, 20.0 * s, h), 14.0 * s, fg);
-        let pct_w = 36.0 * s;
-        let val = if f.osd_muted { 0.0 } else { f.osd_value.clamp(0.0, 1.0) };
-        r.text(&format!("{:.0}", val * 100.0), Rect::new(isl.x + isl.w - pad - pct_w, isl.y, pct_w, h), 12.5 * s, fg, Align::Right, true);
-        let bx = isl.x + pad + 20.0 * s + 10.0 * s;
-        let bw = (isl.x + isl.w - pad - pct_w - 8.0 * s) - bx;
-        let bh = 5.0 * s;
-        let by = isl.y + (h - bh) / 2.0;
-        if bw > bh {
-            r.round_rect(Rect::new(bx, by, bw, bh), bh / 2.0, with_alpha(t.track, a_osd));
-            if val > 0.0 {
-                r.round_rect(Rect::new(bx, by, (bw * val).max(bh), bh), bh / 2.0, with_alpha(if f.osd_muted { t.dim } else { accent }, a_osd));
+        if notice {
+            // aviso: ícone redondo + título + linha de detalhe
+            let pad = 10.0 * s;
+            let ic = isl.h - pad * 2.0;
+            let icr = Rect::new(isl.x + pad, isl.y + pad, ic, ic);
+            r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0, with_alpha(accent, a_osd * 0.9));
+            r.icon(f.osd_glyph, icr, 14.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a_osd));
+            let tx = icr.x + ic + 10.0 * s;
+            let tw = isl.x + isl.w - 16.0 * s - tx;
+            let mid = isl.y + isl.h / 2.0;
+            r.text(f.osd_title, Rect::new(tx, mid - 17.0 * s, tw, 17.0 * s), 12.5 * s, fg, Align::Left, true);
+            r.text(f.osd_sub, Rect::new(tx, mid, tw, 16.0 * s), 11.5 * s, with_alpha(t.dim, a_osd), Align::Left, false);
+        } else {
+            let h = isl.h;
+            let pad = 12.0 * s;
+            let glyph = match (f.osd_kind, f.osd_muted) {
+                (OsdKind::Volume | OsdKind::AppVolume, true) => G_MUTE,
+                (OsdKind::AppVolume, false) => G_MUSIC,
+                (OsdKind::Brightness, _) => G_BRIGHT,
+                _ => G_VOLUME,
+            };
+            r.icon(glyph, Rect::new(isl.x + pad, isl.y, 20.0 * s, h), 14.0 * s, fg);
+            let pct_w = 36.0 * s;
+            let val = if f.osd_muted { 0.0 } else { f.osd_value.clamp(0.0, 1.0) };
+            r.text(&format!("{:.0}", val * 100.0), Rect::new(isl.x + isl.w - pad - pct_w, isl.y, pct_w, h), 12.5 * s, fg, Align::Right, true);
+            let bx = isl.x + pad + 20.0 * s + 10.0 * s;
+            let bw = (isl.x + isl.w - pad - pct_w - 8.0 * s) - bx;
+            let bh = 5.0 * s;
+            let by = isl.y + (h - bh) / 2.0;
+            if bw > bh {
+                r.round_rect(Rect::new(bx, by, bw, bh), bh / 2.0, with_alpha(t.track, a_osd));
+                if val > 0.0 {
+                    r.round_rect(Rect::new(bx, by, (bw * val).max(bh), bh), bh / 2.0, with_alpha(if f.osd_muted { t.dim } else { accent }, a_osd));
+                }
             }
         }
     }
@@ -241,110 +329,300 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     // ---------- aberta ----------
     if a_big > 0.0 {
         let pad = 18.0 * s;
+        let footer_h = 30.0 * s;
+        let body = Rect::new(isl.x + pad, isl.y + pad, isl.w - pad * 2.0, isl.h - pad * 2.0 - footer_h);
+        let ctx = Ctx { t, accent, a: a_big, hovered: f.hovered, live: a_big > 0.9 };
+
+        match f.tab {
+            Tab::Media => draw_media(r, f, &ctx, media, body, &mut hits),
+            Tab::Controls => draw_controls(r, f, &ctx, body, &mut hits),
+            Tab::Notifs => draw_notifs(r, f, &ctx, body, &mut hits),
+        }
+
+        // rodapé: CPU, RAM, bateria | hora | abas
+        let fy = isl.y + isl.h - pad - footer_h + 8.0 * s;
+        let fh = footer_h - 8.0 * s;
         let fg = with_alpha(t.fg, a_big);
         let dim = with_alpha(t.dim, a_big);
-        let footer_h = if cfg.modules.system || cfg.modules.battery || cfg.modules.clock { 30.0 * s } else { 0.0 };
-        let body = Rect::new(isl.x + pad, isl.y + pad, isl.w - pad * 2.0, isl.h - pad * 2.0 - footer_h);
-
-        match media {
-            Some(m) => {
-                let side = body.h.min(96.0 * s);
-                let art = Rect::new(body.x, body.y, side, side);
-                if let Some(bytes) = &m.art {
-                    r.image(m.art_id, bytes, art, 14.0 * s, a_big);
-                } else {
-                    r.round_rect(art, 14.0 * s, with_alpha(t.track, a_big));
-                    r.icon(G_MUSIC, art, 28.0 * s, fg);
-                }
-                let tx = art.x + side + 14.0 * s;
-                let tw = body.x + body.w - tx;
-                r.text(&m.title, Rect::new(tx, body.y, tw, 22.0 * s), 15.0 * s, fg, Align::Left, true);
-                r.text(&m.artist, Rect::new(tx, body.y + 22.0 * s, tw, 18.0 * s), 12.5 * s, dim, Align::Left, false);
-
-                // progresso: 1:23 ━━━━━━──── 3:45
-                if cfg.modules.progress && m.duration > 0.0 {
-                    let py = body.y + 46.0 * s;
-                    let ph = 14.0 * s;
-                    let lw = 34.0 * s;
-                    let pos = m.position_now();
-                    r.text(&mmss(pos), Rect::new(tx, py, lw, ph), 10.5 * s, dim, Align::Left, false);
-                    r.text(&mmss(m.duration), Rect::new(tx + tw - lw, py, lw, ph), 10.5 * s, dim, Align::Right, false);
-                    let bar = Rect::new(tx + lw + 4.0 * s, py, tw - lw * 2.0 - 8.0 * s, ph);
-                    let hot = f.hovered == Some(Action::Seek);
-                    let bh = if hot { 6.0 } else { 4.0 } * s;
-                    let by = bar.y + (bar.h - bh) / 2.0;
-                    r.round_rect(Rect::new(bar.x, by, bar.w, bh), bh / 2.0, with_alpha(t.track, a_big));
-                    let frac = (pos / m.duration).clamp(0.0, 1.0) as f32;
-                    r.round_rect(Rect::new(bar.x, by, (bar.w * frac).max(bh), bh), bh / 2.0, with_alpha(accent, a_big));
-                    if hot {
-                        r.circle(bar.x + bar.w * frac, by + bh / 2.0, 6.0 * s, fg);
-                    }
-                    if a_big > 0.9 {
-                        hits.push((bar.inflate(3.0 * s), Action::Seek));
-                    }
-                }
-
-                let bsz = 34.0 * s;
-                let by = body.y + side - bsz;
-                let center = tx + tw / 2.0;
-                let btns = [
-                    (Action::Prev, G_PREV, center - bsz * 1.6),
-                    (Action::TogglePlay, if m.playing { G_PAUSE } else { G_PLAY }, center),
-                    (Action::Next, G_NEXT, center + bsz * 1.6),
-                ];
-                for (act, glyph, cx) in btns {
-                    let br = Rect::new(cx - bsz / 2.0, by, bsz, bsz);
-                    if f.hovered == Some(act) {
-                        r.circle(cx, by + bsz / 2.0, bsz / 2.0, with_alpha(t.track, a_big));
-                    }
-                    let gs = if act == Action::TogglePlay { 20.0 } else { 15.0 } * s;
-                    r.icon(glyph, br, gs, fg);
-                    if a_big > 0.9 {
-                        hits.push((br, act));
-                    }
-                }
+        let mut x = body.x;
+        if cfg.modules.system {
+            for (label, val) in [("CPU", f.stats.cpu), ("RAM", f.stats.ram)] {
+                x = meter(r, t, accent, a_big, x, fy, fh, label, val);
+                x += 14.0 * s;
             }
-            None => {
-                let (hh, mm, d, mo, wd) = f.clock;
-                r.text(&format!("{hh:02}:{mm:02}"), Rect::new(body.x, body.y, body.w, body.h * 0.62), 40.0 * s, fg, Align::Center, true);
-                let date = format!("{}, {} de {}", WEEKDAYS[wd as usize % 7], d, MONTHS[(mo as usize + 11) % 12]);
-                r.text(&date, Rect::new(body.x, body.y + body.h * 0.62, body.w, body.h * 0.38), 13.0 * s, dim, Align::Center, false);
+        }
+        if cfg.modules.battery {
+            if let Some(b) = f.stats.battery {
+                if b.charging {
+                    r.icon(G_PLUG, Rect::new(x, fy, 14.0 * s, fh), 11.0 * s, with_alpha(accent, a_big));
+                    x += 16.0 * s;
+                } else {
+                    r.text("BAT", Rect::new(x, fy, 28.0 * s, fh), 11.0 * s, dim, Align::Left, true);
+                    x += 28.0 * s;
+                }
+                r.text(&format!("{}%", b.percent), Rect::new(x, fy, 40.0 * s, fh), 11.5 * s, fg, Align::Left, false);
+                x += 44.0 * s;
             }
         }
 
-        // rodapé: CPU, RAM, bateria, hora
-        if footer_h > 0.0 {
-            let fy = isl.y + isl.h - pad - footer_h + 8.0 * s;
-            let fh = footer_h - 8.0 * s;
-            let mut x = body.x;
-            if cfg.modules.system {
-                for (label, val) in [("CPU", f.stats.cpu), ("RAM", f.stats.ram)] {
-                    x = meter(r, t, accent, a_big, x, fy, fh, label, val);
-                    x += 14.0 * s;
+        let tabs: Vec<(Tab, char)> = [(Tab::Media, G_MUSIC, true), (Tab::Controls, G_SETTINGS, cfg.modules.bluetooth || cfg.modules.network), (Tab::Notifs, G_BELL, cfg.modules.notifications)]
+            .into_iter()
+            .filter(|(_, _, on)| *on)
+            .map(|(tb, g, _)| (tb, g))
+            .collect();
+        let tsz = 26.0 * s;
+        let gap = 4.0 * s;
+        let tabs_w = if tabs.len() > 1 { tabs.len() as f32 * tsz + (tabs.len() - 1) as f32 * gap } else { 0.0 };
+        let tx0 = body.x + body.w - tabs_w;
+        if tabs.len() > 1 {
+            for (i, (tb, g)) in tabs.iter().enumerate() {
+                let bx = tx0 + i as f32 * (tsz + gap);
+                let br = Rect::new(bx, fy + (fh - tsz) / 2.0, tsz, tsz);
+                let act = Action::Tab(*tb);
+                if f.tab == *tb {
+                    r.round_rect(br, tsz / 2.0, with_alpha(t.track, a_big * 1.6));
+                } else if f.hovered == Some(act) {
+                    r.round_rect(br, tsz / 2.0, with_alpha(t.track, a_big));
+                }
+                let col = if f.tab == *tb { fg } else { dim };
+                r.icon(*g, br, 12.0 * s, col);
+                if *tb == Tab::Notifs && !f.sys.notifs.is_empty() {
+                    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
+                }
+                if ctx.live {
+                    hits.push((br, act));
                 }
             }
-            if cfg.modules.battery {
-                if let Some(b) = f.stats.battery {
-                    let txt = format!("{}%", b.percent);
-                    if b.charging {
-                        r.icon(G_PLUG, Rect::new(x, fy, 14.0 * s, fh), 11.0 * s, with_alpha(accent, a_big));
-                        x += 16.0 * s;
-                    } else {
-                        r.text("BAT", Rect::new(x, fy, 28.0 * s, fh), 11.0 * s, dim, Align::Left, true);
-                        x += 28.0 * s;
-                    }
-                    r.text(&txt, Rect::new(x, fy, 40.0 * s, fh), 11.5 * s, fg, Align::Left, false);
-                }
-            }
-            if cfg.modules.clock && media.is_some() {
-                let (hh, mm, ..) = f.clock;
-                let w = 60.0 * s;
-                r.text(&format!("{hh:02}:{mm:02}"), Rect::new(body.x + body.w - w, fy, w, fh), 12.0 * s, fg, Align::Right, true);
+        }
+        if cfg.modules.clock && !(f.tab == Tab::Media && media.is_none()) {
+            let (hh, mm, ..) = f.clock;
+            let w = 50.0 * s;
+            let cx = tx0 - (if tabs_w > 0.0 { 10.0 * s } else { 0.0 }) - w;
+            if cx > x {
+                r.text(&format!("{hh:02}:{mm:02}"), Rect::new(cx, fy, w, fh), 12.0 * s, fg, Align::Right, true);
             }
         }
     }
 
     hits
+}
+
+struct Ctx<'a> {
+    t: &'a Theme,
+    accent: Color,
+    a: f32,
+    hovered: Option<Action>,
+    /// Totalmente aberta: as áreas já podem receber cliques.
+    live: bool,
+}
+
+fn draw_media(r: &mut Renderer, f: &Frame, c: &Ctx, media: Option<&NowPlaying>, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let Some(m) = media else {
+        let (hh, mm, d, mo, wd) = f.clock;
+        r.text(&format!("{hh:02}:{mm:02}"), Rect::new(body.x, body.y, body.w, body.h * 0.62), 40.0 * s, fg, Align::Center, true);
+        let date = format!("{}, {} de {}", WEEKDAYS[wd as usize % 7], d, MONTHS[(mo as usize + 11) % 12]);
+        r.text(&date, Rect::new(body.x, body.y + body.h * 0.62, body.w, body.h * 0.38), 13.0 * s, dim, Align::Center, false);
+        return;
+    };
+    let side = body.h.min(96.0 * s);
+    let art = Rect::new(body.x, body.y, side, side);
+    if let Some(bytes) = &m.art {
+        r.image(m.art_id, bytes, art, 14.0 * s, a);
+    } else {
+        r.round_rect(art, 14.0 * s, with_alpha(t.track, a));
+        r.icon(G_MUSIC, art, 28.0 * s, fg);
+    }
+    let tx = art.x + side + 14.0 * s;
+    let tw = body.x + body.w - tx;
+    r.text(&m.title, Rect::new(tx, body.y, tw, 22.0 * s), 15.0 * s, fg, Align::Left, true);
+    r.text(&m.artist, Rect::new(tx, body.y + 22.0 * s, tw, 18.0 * s), 12.5 * s, dim, Align::Left, false);
+
+    // progresso: 1:23 ━━━━━━──── 3:45
+    if f.cfg.modules.progress && m.duration > 0.0 {
+        let py = body.y + 46.0 * s;
+        let ph = 14.0 * s;
+        let lw = 34.0 * s;
+        let pos = m.position_now();
+        r.text(&mmss(pos), Rect::new(tx, py, lw, ph), 10.5 * s, dim, Align::Left, false);
+        r.text(&mmss(m.duration), Rect::new(tx + tw - lw, py, lw, ph), 10.5 * s, dim, Align::Right, false);
+        let bar = Rect::new(tx + lw + 4.0 * s, py, tw - lw * 2.0 - 8.0 * s, ph);
+        let hot = c.hovered == Some(Action::Seek);
+        let bh = if hot { 6.0 } else { 4.0 } * s;
+        let by = bar.y + (bar.h - bh) / 2.0;
+        r.round_rect(Rect::new(bar.x, by, bar.w, bh), bh / 2.0, with_alpha(t.track, a));
+        let frac = (pos / m.duration).clamp(0.0, 1.0) as f32;
+        r.round_rect(Rect::new(bar.x, by, (bar.w * frac).max(bh), bh), bh / 2.0, with_alpha(c.accent, a));
+        if hot {
+            r.circle(bar.x + bar.w * frac, by + bh / 2.0, 6.0 * s, fg);
+        }
+        if c.live {
+            hits.push((bar.inflate(3.0 * s), Action::Seek));
+        }
+    }
+
+    let bsz = 34.0 * s;
+    let by = body.y + side - bsz;
+    let center = tx + tw / 2.0;
+    let btns = [
+        (Action::Prev, G_PREV, center - bsz * 1.6),
+        (Action::TogglePlay, if m.playing { G_PAUSE } else { G_PLAY }, center),
+        (Action::Next, G_NEXT, center + bsz * 1.6),
+    ];
+    for (act, glyph, cx) in btns {
+        let br = Rect::new(cx - bsz / 2.0, by, bsz, bsz);
+        if c.hovered == Some(act) {
+            r.circle(cx, by + bsz / 2.0, bsz / 2.0, with_alpha(t.track, a));
+        }
+        let gs = if act == Action::TogglePlay { 20.0 } else { 15.0 } * s;
+        r.icon(glyph, br, gs, fg);
+        if c.live {
+            hits.push((br, act));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tile(r: &mut Renderer, c: &Ctx, rect: Rect, glyph: char, on: bool, title: &str, sub: &str, act: Action, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let hot = c.hovered == Some(act);
+    r.round_rect(rect, 16.0 * s, with_alpha(t.track, a * if hot { 1.8 } else { 1.0 }));
+    let ic = 34.0 * s;
+    let icx = rect.x + 12.0 * s + ic / 2.0;
+    let icy = rect.y + 12.0 * s + ic / 2.0;
+    r.circle(icx, icy, ic / 2.0, with_alpha(if on { c.accent } else { t.track }, a * if on { 1.0 } else { 2.0 }));
+    let gcol = if on { [0.0, 0.0, 0.0, a] } else { with_alpha(t.fg, a) };
+    r.icon(glyph, Rect::new(icx - ic / 2.0, icy - ic / 2.0, ic, ic), 14.0 * s, gcol);
+    let tx = rect.x + 12.0 * s;
+    let tw = rect.w - 24.0 * s;
+    let ty = rect.y + rect.h - 44.0 * s;
+    r.text(title, Rect::new(tx, ty, tw, 20.0 * s), 13.5 * s, with_alpha(t.fg, a), Align::Left, true);
+    r.text(sub, Rect::new(tx, ty + 19.0 * s, tw, 17.0 * s), 11.5 * s, with_alpha(t.dim, a), Align::Left, false);
+    if c.live {
+        hits.push((rect, act));
+    }
+}
+
+fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let gap = 10.0 * s;
+    let mut tiles: Vec<Box<dyn Fn(&mut Renderer, Rect, &mut Vec<(Rect, Action)>)>> = Vec::new();
+    let st = f.sys;
+
+    if f.cfg.modules.bluetooth {
+        let on = st.bt == Some(true);
+        let sub = match st.bt {
+            None => "Sem Bluetooth".to_string(),
+            Some(false) => "Desligado".to_string(),
+            Some(true) if st.bt_devices.is_empty() => "Ligado".to_string(),
+            Some(true) => st.bt_devices.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", "),
+        };
+        tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_BT, on, "Bluetooth", &sub, Action::ToggleBt, hits)));
+    }
+    if f.cfg.modules.network {
+        let n = &st.net;
+        let net_sub = if !n.connected {
+            "Desconectado"
+        } else if n.internet {
+            "Conectado"
+        } else {
+            "Sem internet"
+        };
+        match st.wifi {
+            Some(wifi_on) => {
+                let title = if n.wlan && wifi_on { n.name.clone() } else { "Wi-Fi".to_string() };
+                let sub = if !wifi_on { "Desligado".to_string() } else if n.wlan { net_sub.to_string() } else { "Ligado".to_string() };
+                tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_WIFI, wifi_on, &title, &sub, Action::ToggleWifi, hits)));
+            }
+            None => {
+                let title = if n.name.is_empty() { "Rede".to_string() } else { n.name.clone() };
+                let on = n.connected;
+                let glyph = if n.wlan { G_WIFI } else { G_ETH };
+                tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, glyph, on, &title, net_sub, Action::OpenNet, hits)));
+            }
+        }
+    }
+    if tiles.is_empty() {
+        return;
+    }
+    let n = tiles.len() as f32;
+    let w = (body.w - gap * (n - 1.0)) / n;
+    for (i, draw) in tiles.iter().enumerate() {
+        draw(r, Rect::new(body.x + i as f32 * (w + gap), body.y, w, body.h), hits);
+    }
+}
+
+fn draw_notifs(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let st = f.sys;
+
+    if !st.notif_access {
+        let rect = Rect::new(body.x, body.y, body.w, body.h);
+        r.text("Sem acesso às notificações", Rect::new(body.x, body.y + body.h * 0.25, body.w, 20.0 * s), 13.5 * s, fg, Align::Center, true);
+        r.text("Clique para permitir nas Configurações", Rect::new(body.x, body.y + body.h * 0.25 + 22.0 * s, body.w, 18.0 * s), 11.5 * s, dim, Align::Center, false);
+        if c.live {
+            hits.push((rect, Action::OpenNotifSettings));
+        }
+        return;
+    }
+
+    let head_h = 20.0 * s;
+    let count = st.notifs.len();
+    let label = match count {
+        0 => "Notificações".to_string(),
+        1 => "1 notificação".to_string(),
+        n => format!("{n} notificações"),
+    };
+    r.text(&label, Rect::new(body.x, body.y, body.w * 0.6, head_h), 12.0 * s, fg, Align::Left, true);
+    if count > 0 {
+        let cw = 56.0 * s;
+        let cr = Rect::new(body.x + body.w - cw, body.y, cw, head_h);
+        let hot = c.hovered == Some(Action::NotifClear);
+        if hot {
+            r.round_rect(cr, head_h / 2.0, with_alpha(t.track, a));
+        }
+        r.text("Limpar", cr, 11.5 * s, if hot { fg } else { dim }, Align::Center, true);
+        if c.live {
+            hits.push((cr, Action::NotifClear));
+        }
+    }
+
+    if count == 0 {
+        r.text("Nada por aqui", Rect::new(body.x, body.y + head_h, body.w, body.h - head_h), 12.5 * s, dim, Align::Center, false);
+        return;
+    }
+
+    let rows = notif_rows(f.cfg);
+    let start = f.notif_scroll.min(count.saturating_sub(1));
+    let mut y = body.y + head_h + 2.0 * s;
+    let rh = NOTIF_ROW_H * s;
+    for n in st.notifs.iter().skip(start).take(rows) {
+        let rect = Rect::new(body.x - 6.0 * s, y, body.w + 12.0 * s, rh - 2.0 * s);
+        let act = Action::NotifRemove(n.id);
+        if c.hovered == Some(act) {
+            r.round_rect(rect, 10.0 * s, with_alpha(t.track, a));
+        }
+        let when = ago(f.now_ft, n.time);
+        let meta = if when.is_empty() { n.app.clone() } else { format!("{} · {}", n.app, when) };
+        r.text(&meta, Rect::new(body.x, y + 1.0 * s, body.w, 13.0 * s), 10.5 * s, dim, Align::Left, false);
+        let line = if n.body.is_empty() { n.title.clone() } else { format!("{} — {}", n.title, n.body) };
+        r.text(&line, Rect::new(body.x, y + 13.0 * s, body.w, 17.0 * s), 12.0 * s, fg, Align::Left, false);
+        if c.live {
+            hits.push((rect, act));
+        }
+        y += rh;
+    }
+    let rest = count.saturating_sub(start + rows);
+    if rest > 0 {
+        r.text(&format!("+{rest}"), Rect::new(body.x + body.w * 0.6, body.y, body.w * 0.4 - 62.0 * s, head_h), 11.0 * s, dim, Align::Right, false);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,4 +640,18 @@ fn meter(r: &mut Renderer, t: &Theme, accent: Color, a: f32, x: f32, y: f32, h: 
     let tx = bx + bw + 6.0 * s;
     r.text(&format!("{:.0}%", val * 100.0), Rect::new(tx, y, 36.0 * s, h), 11.5 * s, with_alpha(t.fg, a), Align::Left, false);
     tx + 36.0 * s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ago;
+
+    #[test]
+    fn time_ago() {
+        let min = 600_000_000i64;
+        assert_eq!(ago(100 * min, 100 * min), "agora");
+        assert_eq!(ago(100 * min, 95 * min), "5 min");
+        assert_eq!(ago(200 * min, 80 * min), "2 h");
+        assert_eq!(ago(10, 0), "");
+    }
 }

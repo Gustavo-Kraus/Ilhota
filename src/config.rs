@@ -12,6 +12,15 @@ pub enum Mode {
     Island,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WheelTarget {
+    /// Volume do app que está tocando (Spotify, navegador...); cai no do Windows se não achar.
+    App,
+    /// Volume geral do Windows.
+    System,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Colors {
@@ -43,11 +52,14 @@ pub struct Modules {
     pub battery: bool,
     /// Barra de progresso da música.
     pub progress: bool,
+    pub bluetooth: bool,
+    pub network: bool,
+    pub notifications: bool,
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        Self { media: true, system: true, clock: true, battery: true, progress: true }
+        Self { media: true, system: true, clock: true, battery: true, progress: true, bluetooth: true, network: true, notifications: true }
     }
 }
 
@@ -87,8 +99,15 @@ pub struct Config {
     pub replace_volume_keys: bool,
     /// Roda do mouse em cima da ilha muda o volume.
     pub wheel_volume: bool,
+    pub wheel_target: WheelTarget,
     pub osd_ms: u32,
     pub osd_width: f32,
+    /// Aviso na ilha quando um aparelho Bluetooth conecta/desconecta.
+    pub notice_bluetooth: bool,
+    /// Aviso na ilha quando chega uma notificação.
+    pub notice_notifications: bool,
+    pub notice_ms: u32,
+    pub notice_width: f32,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
     pub hover_delay_ms: u32,
     /// Tempo depois que o ponteiro sai antes de fechar (ms).
@@ -128,8 +147,13 @@ impl Default for Config {
             osd_brightness: true,
             replace_volume_keys: true,
             wheel_volume: true,
+            wheel_target: WheelTarget::App,
             osd_ms: 1500,
             osd_width: 250.0,
+            notice_bluetooth: true,
+            notice_notifications: true,
+            notice_ms: 4000,
+            notice_width: 360.0,
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,

@@ -38,8 +38,16 @@ osd_brightness = true
 replace_volume_keys = true
 # Roda do mouse em cima da ilha muda o volume.
 wheel_volume = true
+# "app" = volume do app que está tocando (ex.: Spotify); "system" = volume do Windows.
+wheel_target = "app"
 osd_ms = 1500                 # quanto tempo o pop-up fica na tela
 osd_width = 250
+
+# Avisos rápidos na ilha.
+notice_bluetooth = true       # aparelho Bluetooth conectou / desconectou
+notice_notifications = true   # chegou uma notificação
+notice_ms = 4000
+notice_width = 360
 
 # Tempos em milissegundos.
 hover_delay_ms = 120
@@ -66,3 +74,6 @@ system  = true
 clock   = true
 battery = true
 progress = true   # barra de progresso da música
+bluetooth = true       # aba Controles
+network = true         # aba Controles
+notifications = true   # aba Notificações
