@@ -1,0 +1,61 @@
+//! Ícone na bandeja com menu: editar configuração, recarregar, sair.
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_TRAY: u32 = WM_APP + 2;
+pub const CMD_EDIT: usize = 10;
+pub const CMD_FOLDER: usize = 11;
+pub const CMD_RELOAD: usize = 12;
+pub const CMD_QUIT: usize = 13;
+
+fn data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        ..Default::default()
+    };
+    for (i, ch) in "Ilhota".encode_utf16().enumerate() {
+        nid.szTip[i] = ch;
+    }
+    nid
+}
+
+pub fn add(hwnd: HWND) {
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &data(hwnd));
+    }
+}
+
+pub fn remove(hwnd: HWND) {
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data(hwnd));
+    }
+}
+
+/// Mostra o menu e devolve o comando escolhido (0 = nenhum).
+pub fn menu(hwnd: HWND) -> usize {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return 0 };
+        let item = |id: usize, text: PCWSTR| {
+            let _ = AppendMenuW(m, MF_STRING, id, text);
+        };
+        item(CMD_EDIT, w!("Editar configuração"));
+        item(CMD_FOLDER, w!("Abrir pasta da configuração"));
+        item(CMD_RELOAD, w!("Recarregar"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        item(CMD_QUIT, w!("Sair"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, None);
+        let _ = DestroyMenu(m);
+        cmd.0 as usize
+    }
+}

@@ -1,0 +1,154 @@
+//! Configuração do usuário em `%APPDATA%\Ilhota\config.toml`.
+
+use serde::Deserialize;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Preso à borda superior, só os cantos de baixo arredondados.
+    Notch,
+    /// Flutua um pouco abaixo da borda, todos os cantos arredondados.
+    Island,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct Colors {
+    pub background: String,
+    pub foreground: String,
+    pub secondary: String,
+    pub accent: String,
+    pub track: String,
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Self {
+            background: "#000000F2".into(),
+            foreground: "#FFFFFF".into(),
+            secondary: "#9A9AA0".into(),
+            accent: "#5AC8FA".into(),
+            track: "#FFFFFF26".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct Modules {
+    pub media: bool,
+    pub system: bool,
+    pub clock: bool,
+    pub battery: bool,
+}
+
+impl Default for Modules {
+    fn default() -> Self {
+        Self { media: true, system: true, clock: true, battery: true }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub mode: Mode,
+    /// Distância da borda superior no modo ilha (px lógicos).
+    pub offset_y: f32,
+    pub collapsed_width: f32,
+    pub collapsed_height: f32,
+    pub expanded_width: f32,
+    pub expanded_height: f32,
+    pub corner_radius: f32,
+    pub expanded_corner_radius: f32,
+    /// Tempo com o ponteiro parado em cima antes de abrir (ms).
+    pub hover_delay_ms: u32,
+    /// Tempo depois que o ponteiro sai antes de fechar (ms).
+    pub leave_delay_ms: u32,
+    pub animation_ms: u32,
+    pub hide_in_fullscreen: bool,
+    /// Só aparece quando o ponteiro encosta na borda superior.
+    pub auto_hide: bool,
+    pub font_family: String,
+    pub colors: Colors,
+    pub modules: Modules,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Island,
+            offset_y: 8.0,
+            collapsed_width: 200.0,
+            collapsed_height: 34.0,
+            expanded_width: 440.0,
+            expanded_height: 168.0,
+            corner_radius: 17.0,
+            expanded_corner_radius: 30.0,
+            hover_delay_ms: 120,
+            leave_delay_ms: 250,
+            animation_ms: 260,
+            hide_in_fullscreen: true,
+            auto_hide: false,
+            font_family: "Segoe UI Variable Text".into(),
+            colors: Colors::default(),
+            modules: Modules::default(),
+        }
+    }
+}
+
+pub const DEFAULT_FILE: &str = include_str!("../config.default.toml");
+
+pub fn dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into());
+    base.join("Ilhota")
+}
+
+pub fn path() -> PathBuf {
+    dir().join("config.toml")
+}
+
+/// Carrega a config; cria o arquivo padrão na primeira execução.
+/// Erros de sintaxe caem no padrão (e são devolvidos para mostrar ao usuário).
+pub fn load() -> (Config, Option<String>) {
+    let p = path();
+    if !p.exists() {
+        let _ = std::fs::create_dir_all(dir());
+        let _ = std::fs::write(&p, DEFAULT_FILE);
+    }
+    match std::fs::read_to_string(&p) {
+        Ok(text) => match toml::from_str::<Config>(&text) {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e.to_string())),
+        },
+        Err(e) => (Config::default(), Some(e.to_string())),
+    }
+}
+
+/// `#RRGGBB` ou `#RRGGBBAA` → (r, g, b, a) em 0..1.
+pub fn parse_color(s: &str) -> [f32; 4] {
+    let h = s.trim().trim_start_matches('#');
+    let byte = |i: usize| u8::from_str_radix(h.get(i..i + 2).unwrap_or("ff"), 16).unwrap_or(255) as f32 / 255.0;
+    match h.len() {
+        6 => [byte(0), byte(2), byte(4), 1.0],
+        8 => [byte(0), byte(2), byte(4), byte(6)],
+        _ => [1.0, 0.0, 1.0, 1.0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_file_parses() {
+        let c: Config = toml::from_str(DEFAULT_FILE).expect("config padrão válida");
+        assert_eq!(c.mode, Mode::Island);
+    }
+
+    #[test]
+    fn colors() {
+        assert_eq!(parse_color("#FF0000"), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(parse_color("#00000000")[3], 0.0);
+    }
+}

@@ -1,0 +1,38 @@
+# Configuração da Ilhota. Salve o arquivo e a ilha recarrega sozinha.
+
+# "island" flutua abaixo da borda; "notch" fica preso ao topo.
+mode = "island"
+offset_y = 8
+
+# Tamanhos em pixels lógicos (escalam com o DPI do monitor).
+collapsed_width = 200
+collapsed_height = 34
+expanded_width = 440
+expanded_height = 168
+corner_radius = 17
+expanded_corner_radius = 30
+
+# Tempos em milissegundos.
+hover_delay_ms = 120
+leave_delay_ms = 250
+animation_ms = 260
+
+# Esconde quando um app/jogo está em tela cheia.
+hide_in_fullscreen = true
+# Fica escondida até o ponteiro encostar na borda superior.
+auto_hide = false
+
+font_family = "Segoe UI Variable Text"
+
+[colors]
+background = "#000000F2"
+foreground = "#FFFFFF"
+secondary  = "#9A9AA0"
+accent     = "#5AC8FA"
+track      = "#FFFFFF26"
+
+[modules]
+media   = true
+system  = true
+clock   = true
+battery = true
