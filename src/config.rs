@@ -130,6 +130,8 @@ pub struct Config {
     /// Endereço local para scripts mostrarem avisos (127.0.0.1).
     pub api_enabled: bool,
     pub api_port: u16,
+    /// Atalho do explorador de arquivos ("Alt+X", "Ctrl+Shift+E", "Win+E"...). Vazio = sem atalho.
+    pub explorer_hotkey: String,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
     pub hover_delay_ms: u32,
     /// Tempo depois que o ponteiro sai antes de fechar (ms).
@@ -187,6 +189,7 @@ impl Default for Config {
             calendar_reminder_repeat_min: 0,
             api_enabled: true,
             api_port: 47821,
+            explorer_hotkey: "Alt+X".into(),
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,

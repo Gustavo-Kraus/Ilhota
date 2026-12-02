@@ -73,6 +73,9 @@ calendar_reminder_repeat_min = 0  # repetir o aviso a cada N min até começar (
 api_enabled = true
 api_port = 47821
 
+# Explorador de arquivos: atalho para abrir/fechar ("Alt+X", "Ctrl+Shift+E"...).
+explorer_hotkey = "Alt+X"
+
 # Tempos em milissegundos.
 hover_delay_ms = 120
 leave_delay_ms = 250

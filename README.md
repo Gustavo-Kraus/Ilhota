@@ -17,6 +17,12 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   com aviso antes de cada evento.
 - Letras sincronizadas (LRCLIB): linha cantada na ilha fechada e aba Letra (clique pula).
 - Timer de foco (aba Controles): contagem na ilha fechada, aviso ao terminar.
+- Explorador de arquivos (Alt+X, configurável): Acesso rápido, contas do OneDrive
+  (pessoal e corporativa, com status nuvem/local), discos; lista com ícones do Windows,
+  ordenação, busca, barra de endereço; menu de contexto do próprio Windows; prévia ao
+  lado com os mesmos manipuladores do Explorer (PDF, Office, imagens, texto...).
+  Atalhos: Enter, Backspace, Alt+←/→, F2, F5, Del, Ctrl+C/X/V, Ctrl+Shift+N, Ctrl+L,
+  Ctrl+F, Ctrl+H (ocultos), Ctrl+P (prévia), Alt+Enter (propriedades).
 - API local para scripts: `POST http://127.0.0.1:47821/notify {"title","body","icon"}`
   ou `ilhota.exe --notify "título" "detalhe" check`.
 - CPU, RAM, bateria e relógio
@@ -29,7 +35,8 @@ Se a música do Spotify não aparecer: Spotify → Configurações → Exibiçã
 `ilhota.exe --media-test` mostra o que o Windows está informando;
 `ilhota.exe --volume [id-do-app]` mostra o volume atual e se o brilho é controlável;
 `ilhota.exe --sys-test` mostra Bluetooth, rede e notificações;
-`ilhota.exe --weather "Cidade"` testa o clima.
+`ilhota.exe --weather "Cidade"` testa o clima;
+`ilhota.exe --explorer-snapshot saida.png [pasta] [item]` desenha o explorador num PNG.
 
 ## Google Agenda
 

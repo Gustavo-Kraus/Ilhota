@@ -13,6 +13,7 @@ pub const CMD_QUIT: usize = 13;
 pub const CMD_CAL_CONNECT: usize = 14;
 pub const CMD_CAL_DISCONNECT: usize = 15;
 pub const CMD_SETTINGS: usize = 16;
+pub const CMD_EXPLORER: usize = 17;
 
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
@@ -49,6 +50,7 @@ pub fn menu(hwnd: HWND, calendar_connected: bool) -> usize {
         let item = |id: usize, text: PCWSTR| {
             let _ = AppendMenuW(m, MF_STRING, id, text);
         };
+        item(CMD_EXPLORER, w!("Explorador de arquivos"));
         item(CMD_SETTINGS, w!("Configurações…"));
         item(CMD_EDIT, w!("Editar arquivo de configuração"));
         item(CMD_FOLDER, w!("Abrir pasta da configuração"));

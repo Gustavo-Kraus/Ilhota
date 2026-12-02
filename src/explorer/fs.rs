@@ -1,0 +1,316 @@
+//! Sistema de arquivos para o explorador: listar pastas, pastas conhecidas
+//! (Área de Trabalho, Downloads...), OneDrive, discos e formatação.
+
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use windows::core::{HSTRING, PWSTR};
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Storage::FileSystem::{FileTimeToLocalFileTime, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::UI::Shell::*;
+
+const ATTR_HIDDEN: u32 = 0x2;
+const ATTR_SYSTEM: u32 = 0x4;
+const ATTR_DIRECTORY: u32 = 0x10;
+const ATTR_OFFLINE: u32 = 0x1000;
+const ATTR_PINNED: u32 = 0x80000;
+const ATTR_UNPINNED: u32 = 0x100000;
+const ATTR_RECALL_OPEN: u32 = 0x40000;
+const ATTR_RECALL_ACCESS: u32 = 0x400000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cloud {
+    /// Não está numa pasta do OneDrive.
+    None,
+    /// Só na nuvem: abrir baixa o arquivo.
+    Online,
+    /// Disponível neste PC.
+    Local,
+    /// "Sempre manter neste dispositivo".
+    Pinned,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    /// 100 ns desde 1601 (UTC).
+    pub modified: u64,
+    pub attrs: u32,
+    pub ext: String,
+    pub cloud: Cloud,
+}
+
+impl Entry {
+    pub fn hidden(&self) -> bool {
+        self.attrs & ATTR_HIDDEN != 0 || self.attrs & ATTR_SYSTEM != 0 && self.name.starts_with('$')
+    }
+}
+
+fn reg_string(subkey: &str, value: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut buf = [0u16; 520];
+    let mut len = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(subkey), &HSTRING::from(value), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)).ok().ok()?;
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    let s = String::from_utf16_lossy(&buf[..n]);
+    (!s.is_empty()).then_some(s)
+}
+
+/// Contas do OneDrive (pessoal e corporativas), lidas de onde o próprio OneDrive grava.
+pub fn onedrive_roots() -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    let mut add = |label: String, p: PathBuf| {
+        if p.is_dir() && !out.iter().any(|(_, q)| q == &p) {
+            out.push((label, p));
+        }
+    };
+    let base = "Software\\Microsoft\\OneDrive\\Accounts\\";
+    if let Some(f) = reg_string(&format!("{base}Personal"), "UserFolder") {
+        add("OneDrive - Pessoal".into(), PathBuf::from(f));
+    }
+    for i in 1..=9 {
+        let key = format!("{base}Business{i}");
+        if let Some(f) = reg_string(&key, "UserFolder") {
+            let name = reg_string(&key, "DisplayName").unwrap_or_else(|| "Trabalho".into());
+            add(format!("OneDrive - {name}"), PathBuf::from(f));
+        }
+    }
+    // reserva: variáveis de ambiente
+    for var in ["OneDriveConsumer", "OneDriveCommercial", "OneDrive"] {
+        if let Some(p) = std::env::var_os(var).map(PathBuf::from) {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "OneDrive".into());
+            add(if name.starts_with("OneDrive") { name } else { format!("OneDrive - {name}") }, p);
+        }
+    }
+    out
+}
+
+pub fn cloud_state(path: &Path, attrs: u32, roots: &[PathBuf]) -> Cloud {
+    if !roots.iter().any(|r| path.starts_with(r)) {
+        return Cloud::None;
+    }
+    if attrs & ATTR_PINNED != 0 {
+        Cloud::Pinned
+    } else if attrs & (ATTR_RECALL_ACCESS | ATTR_RECALL_OPEN | ATTR_OFFLINE) != 0 || attrs & ATTR_UNPINNED != 0 {
+        Cloud::Online
+    } else {
+        Cloud::Local
+    }
+}
+
+pub fn list(dir: &Path, onedrive: &[PathBuf]) -> Result<Vec<Entry>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "Sem permissão para abrir esta pasta".to_string(),
+        std::io::ErrorKind::NotFound => "Pasta não encontrada".to_string(),
+        _ => e.to_string(),
+    })?;
+    let mut out = Vec::new();
+    for de in rd.flatten() {
+        // metadata() do DirEntry no Windows vem da própria listagem: não abre o
+        // arquivo, então não baixa nada do OneDrive
+        let Ok(md) = de.metadata() else { continue };
+        let name = de.file_name().to_string_lossy().to_string();
+        let attrs = md.file_attributes();
+        let is_dir = attrs & ATTR_DIRECTORY != 0;
+        let path = de.path();
+        let ext = if is_dir { String::new() } else { path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() };
+        let cloud = cloud_state(&path, attrs, onedrive);
+        out.push(Entry { name, path, is_dir, size: md.file_size(), modified: md.last_write_time(), attrs, ext, cloud });
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Modified,
+    Type,
+    Size,
+}
+
+/// Pastas primeiro; nomes em ordem "natural" (arquivo2 antes de arquivo10).
+pub fn sort(items: &mut [Entry], key: SortKey, desc: bool, type_of: &dyn Fn(&Entry) -> String) {
+    items.sort_by(|a, b| {
+        let dirs = b.is_dir.cmp(&a.is_dir);
+        if dirs != std::cmp::Ordering::Equal {
+            return dirs;
+        }
+        let o = match key {
+            SortKey::Name => natural_cmp(&a.name, &b.name),
+            SortKey::Modified => a.modified.cmp(&b.modified),
+            SortKey::Type => type_of(a).to_lowercase().cmp(&type_of(b).to_lowercase()).then_with(|| natural_cmp(&a.name, &b.name)),
+            SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
+        };
+        if desc {
+            o.reverse()
+        } else {
+            o
+        }
+    });
+}
+
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut ia, mut ib) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (ia.peek().copied(), ib.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, _) => return std::cmp::Ordering::Less,
+            (_, None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(c) = ia.peek().copied().filter(|c| c.is_ascii_digit()) {
+                    na.push(c);
+                    ia.next();
+                }
+                let mut nb = String::new();
+                while let Some(c) = ib.peek().copied().filter(|c| c.is_ascii_digit()) {
+                    nb.push(c);
+                    ib.next();
+                }
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if o != std::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(&y);
+                }
+                ia.next();
+                ib.next();
+            }
+        }
+    }
+}
+
+pub fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let p: PWSTR = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+/// (rótulo, caminho, ícone) do "Acesso rápido".
+pub fn quick_access() -> Vec<(String, PathBuf, char)> {
+    let list: [(&str, windows::core::GUID, char); 6] = [
+        ("Área de Trabalho", FOLDERID_Desktop, '\u{E7F4}'),
+        ("Downloads", FOLDERID_Downloads, '\u{E896}'),
+        ("Documentos", FOLDERID_Documents, '\u{E8A5}'),
+        ("Imagens", FOLDERID_Pictures, '\u{EB9F}'),
+        ("Músicas", FOLDERID_Music, '\u{EC4F}'),
+        ("Vídeos", FOLDERID_Videos, '\u{E714}'),
+    ];
+    list.iter().filter_map(|(n, id, g)| known_folder(id).filter(|p| p.is_dir()).map(|p| (n.to_string(), p, *g))).collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct Drive {
+    pub root: PathBuf,
+    pub label: String,
+    pub free: u64,
+    pub total: u64,
+}
+
+pub fn drives() -> Vec<Drive> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let h = HSTRING::from(root.as_str());
+        let kind = unsafe { GetDriveTypeW(&h) };
+        // 2 removível, 3 fixo, 4 rede, 5 CD, 6 RAM
+        if !matches!(kind, 2..=6) {
+            continue;
+        }
+        let mut name = [0u16; 128];
+        let ok = unsafe { GetVolumeInformationW(&h, Some(&mut name), None, None, None, None).is_ok() };
+        let vol = if ok { String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]) } else { String::new() };
+        let (mut free, mut total) = (0u64, 0u64);
+        unsafe {
+            let _ = GetDiskFreeSpaceExW(&h, Some(&mut free), Some(&mut total), None);
+        }
+        let default = match kind {
+            2 => "Unidade removível",
+            4 => "Unidade de rede",
+            5 => "Unidade de CD",
+            _ => "Disco Local",
+        };
+        let label = format!("{} ({letter}:)", if vol.is_empty() { default } else { vol.as_str() });
+        out.push(Drive { root: PathBuf::from(root), label, free, total });
+    }
+    out
+}
+
+pub fn size_text(n: u64) -> String {
+    let units = ["bytes", "KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} bytes");
+    }
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < units.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    let s = if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") };
+    format!("{} {}", s.replace('.', ","), units[u])
+}
+
+/// FILETIME (UTC) → "02/12/2026 14:37" no fuso local.
+pub fn date_text(ft: u64) -> String {
+    if ft == 0 {
+        return String::new();
+    }
+    unsafe {
+        let utc = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+        let mut local = FILETIME::default();
+        let mut st = SYSTEMTIME::default();
+        if FileTimeToLocalFileTime(&utc, &mut local).is_err() || FileTimeToSystemTime(&local, &mut st).is_err() {
+            return String::new();
+        }
+        format!("{:02}/{:02}/{} {:02}:{:02}", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["arquivo10", "Arquivo2", "arquivo1", "b"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["arquivo1", "Arquivo2", "arquivo10", "b"]);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size_text(512), "512 bytes");
+        assert_eq!(size_text(1536), "1,5 KB");
+        assert_eq!(size_text(50 * 1024 * 1024), "50 MB");
+    }
+
+    #[test]
+    fn cloud() {
+        let roots = vec![PathBuf::from(r"C:\Users\x\OneDrive")];
+        assert_eq!(cloud_state(Path::new(r"C:\Users\x\OneDrive\a.pdf"), ATTR_RECALL_ACCESS, &roots), Cloud::Online);
+        assert_eq!(cloud_state(Path::new(r"C:\Users\x\OneDrive\a.pdf"), ATTR_PINNED, &roots), Cloud::Pinned);
+        assert_eq!(cloud_state(Path::new(r"C:\Users\x\OneDrive\a.pdf"), 0x20, &roots), Cloud::Local);
+        assert_eq!(cloud_state(Path::new(r"D:\a.pdf"), ATTR_RECALL_ACCESS, &roots), Cloud::None);
+    }
+}

@@ -7,6 +7,7 @@
 mod audio;
 mod compose;
 mod config;
+mod explorer;
 mod gcal;
 mod http;
 mod lyrics;
@@ -34,7 +35,7 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFil
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
 use windows::Win32::UI::Shell::{ShellExecuteW, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -49,6 +50,7 @@ const WM_FOREGROUND: u32 = WM_APP + 3;
 const WM_CONFIG_CHANGED: u32 = WM_APP + 4;
 /// wparam = tecla virtual de volume capturada pelo gancho.
 const WM_VOLKEY: u32 = WM_APP + 5;
+const HOTKEY_EXPLORER: i32 = 1;
 
 const T_ANIM: usize = 1;
 const T_HOVER: usize = 2;
@@ -159,6 +161,8 @@ struct App {
     dragging: Option<u16>,
     pending_save: Vec<&'static str>,
     compose: Option<ui::Compose>,
+    /// Atalho registrado agora (para saber quando a config mudou).
+    hotkey_text: String,
     // título rolando
     marquee_start: Option<Instant>,
     marquee_len: f32, // largura do texto + espaço (px)
@@ -1034,10 +1038,28 @@ impl App {
             self.request_lyrics();
         }
         self.update_lyrics_mix();
+        let hotkey_changed = self.hotkey_text != self.cfg.explorer_hotkey;
         self.layout();
         self.update_hook();
+        if hotkey_changed {
+            self.hotkey_text = self.cfg.explorer_hotkey.clone();
+            self.update_hotkey();
+        }
         self.check_fullscreen();
         self.paint();
+    }
+
+    /// Registra o atalho global do explorador (Alt+X por padrão).
+    fn update_hotkey(&mut self) {
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_EXPLORER);
+        }
+        let Some((mods, vk)) = parse_hotkey(&self.cfg.explorer_hotkey) else { return };
+        let ok = unsafe { RegisterHotKey(self.hwnd, HOTKEY_EXPLORER, mods | MOD_NOREPEAT, vk as u32).is_ok() };
+        if !ok {
+            let k = self.cfg.explorer_hotkey.clone();
+            self.show_notice(ui::G_WARN, format!("Atalho {k} já está em uso"), "Escolha outro em Configurações → Avançado".into(), self.tab);
+        }
     }
 
     /// Liga/desliga a captura das teclas de volume conforme a config.
@@ -1472,6 +1494,26 @@ fn xy(l: LPARAM) -> (f32, f32) {
     ((l.0 & 0xffff) as i16 as f32, ((l.0 >> 16) & 0xffff) as i16 as f32)
 }
 
+/// "Alt+X", "Ctrl+Shift+E", "Win+F1" → (modificadores, tecla virtual).
+fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u16)> {
+    let mut mods = HOT_KEY_MODIFIERS(0);
+    let mut key = None;
+    for part in s.split('+').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
+        match part.as_str() {
+            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "windows" => mods |= MOD_WIN,
+            k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) => key = Some(k.to_ascii_uppercase().as_bytes()[0] as u16),
+            k if k.starts_with('f') && k[1..].parse::<u16>().is_ok_and(|n| (1..=24).contains(&n)) => key = Some(0x70 + k[1..].parse::<u16>().unwrap() - 1),
+            "espaço" | "space" => key = Some(0x20),
+            _ => return None,
+        }
+    }
+    let key = key?;
+    (mods.0 != 0).then_some((mods, key))
+}
+
 /// Instantes dos avisos de um evento: `before` min antes e, se `every` > 0,
 /// de `every` em `every` min até o início (incluindo o início).
 fn reminder_times(start: i64, before: u32, every: u32) -> Vec<i64> {
@@ -1636,6 +1678,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             with_app(|a| a.mouse_leave());
         }
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_EXPLORER => {
+            let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
+            explorer::toggle(accent);
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
             with_app(|a| a.wheel(delta));
@@ -1786,6 +1832,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     tray::CMD_CAL_DISCONNECT => {
                         with_app(|a| a.cal.send(gcal::Cmd::Disconnect));
+                    }
+                    tray::CMD_EXPLORER => {
+                        let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
+                        explorer::toggle(accent);
                     }
                     tray::CMD_SETTINGS => {
                         with_app(|a| a.open_settings());
@@ -1965,6 +2015,16 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--explorer-snapshot") {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let out = args.get(2).cloned().unwrap_or_else(|| "explorador.png".into());
+        let folder = args.get(3).filter(|s| !s.is_empty() && *s != "-").map(std::path::PathBuf::from);
+        let sel = args.get(4).and_then(|s| s.parse().ok());
+        return explorer::snapshot(&out, folder, sel);
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--calendar-test") {
         let (cfg, _) = config::load();
         gcal::debug(&cfg.google_client_id, &cfg.google_client_secret);
@@ -2086,6 +2146,7 @@ fn main() -> Result<()> {
             dragging: None,
             pending_save: Vec::new(),
             compose: None,
+            hotkey_text: String::new(),
             marquee_start: None,
             marquee_len: 0.0,
             tracking: false,
@@ -2101,6 +2162,8 @@ fn main() -> Result<()> {
         with_app(|a| {
             a.layout();
             a.update_hook();
+            a.hotkey_text = a.cfg.explorer_hotkey.clone();
+            a.update_hotkey();
             a.paint();
             a.schedule_minute();
             a.check_fullscreen();
@@ -2129,6 +2192,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::reminder_times;
+
+    #[test]
+    fn hotkeys() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+        assert_eq!(super::parse_hotkey("Alt+X"), Some((MOD_ALT, b'X' as u16)));
+        assert_eq!(super::parse_hotkey("ctrl + shift + e"), Some((MOD_CONTROL | MOD_SHIFT, b'E' as u16)));
+        assert_eq!(super::parse_hotkey("Alt+F4").map(|(_, k)| k), Some(0x73));
+        assert_eq!(super::parse_hotkey("X"), None);
+        assert_eq!(super::parse_hotkey(""), None);
+    }
 
     #[test]
     fn reminders_every_five() {

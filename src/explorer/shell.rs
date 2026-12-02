@@ -1,0 +1,326 @@
+//! Integração com o shell do Windows: ícones e nomes de tipo, menu de contexto
+//! de verdade (o mesmo do Explorer), abrir arquivos, miniaturas e prévias.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+
+use windows::core::{w, Interface, GUID, HSTRING, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::HBITMAP;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitializeWithStream};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+// ---------- ícones e tipos ----------
+
+/// Ícone (precisa de DestroyIcon) e nome do tipo ("Documento PDF").
+/// Para extensões comuns não toca no disco (rápido e não baixa nada do OneDrive).
+pub fn icon_and_type(path: &Path, is_dir: bool, real: bool) -> (Option<HICON>, String) {
+    unsafe {
+        let mut fi = SHFILEINFOW::default();
+        let attrs = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+        let mut flags = SHGFI_ICON | SHGFI_LARGEICON | SHGFI_TYPENAME;
+        if !real {
+            flags |= SHGFI_USEFILEATTRIBUTES;
+        }
+        let p = HSTRING::from(path.as_os_str());
+        let r = SHGetFileInfoW(&p, attrs, Some(&mut fi), std::mem::size_of::<SHFILEINFOW>() as u32, flags);
+        if r == 0 {
+            return (None, String::new());
+        }
+        let n = fi.szTypeName.iter().position(|c| *c == 0).unwrap_or(0);
+        let ty = String::from_utf16_lossy(&fi.szTypeName[..n]);
+        ((!fi.hIcon.is_invalid()).then_some(fi.hIcon), ty)
+    }
+}
+
+/// Arquivos cujo ícone é do próprio arquivo (precisa ler o disco).
+pub fn has_own_icon(ext: &str) -> bool {
+    matches!(ext, "exe" | "lnk" | "ico" | "url" | "msc" | "appref-ms")
+}
+
+pub fn destroy_icon(h: HICON) {
+    unsafe {
+        let _ = DestroyIcon(h);
+    }
+}
+
+/// Miniatura do shell (imagens, vídeos, PDFs...). `cached_only` não gera nem baixa nada.
+pub fn thumbnail(path: &Path, size: i32, cached_only: bool) -> Option<HBITMAP> {
+    unsafe {
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let mut flags = SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT;
+        if cached_only {
+            flags |= SIIGBF_INCACHEONLY;
+        }
+        item.GetImage(SIZE { cx: size, cy: size }, flags).ok()
+    }
+}
+
+// ---------- abrir ----------
+
+pub fn open(path: &Path) {
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
+    }
+}
+
+pub fn show_properties(hwnd: HWND, path: &Path) {
+    unsafe {
+        let _ = SHObjectProperties(hwnd, SHOP_FILEPATH, &HSTRING::from(path.as_os_str()), None);
+    }
+}
+
+// ---------- menu de contexto ----------
+
+thread_local! {
+    /// Menu aberto agora: a janela repassa mensagens de submenus (Abrir com, Enviar para).
+    static ACTIVE_MENU: RefCell<Option<(Option<IContextMenu2>, Option<IContextMenu3>)>> = const { RefCell::new(None) };
+}
+
+/// Repassa WM_INITMENUPOPUP / WM_DRAWITEM / WM_MEASUREITEM / WM_MENUCHAR para o menu do shell.
+pub fn forward_menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if !matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR | WM_MENUSELECT) {
+        return None;
+    }
+    ACTIVE_MENU.with(|m| {
+        let g = m.borrow();
+        let (cm2, cm3) = g.as_ref()?;
+        unsafe {
+            if let Some(c3) = cm3 {
+                let mut res = LRESULT(0);
+                if c3.HandleMenuMsg2(msg, wp, lp, Some(&mut res)).is_ok() {
+                    return Some(res);
+                }
+            }
+            if let Some(c2) = cm2 {
+                if c2.HandleMenuMsg(msg, wp, lp).is_ok() {
+                    return Some(LRESULT(0));
+                }
+            }
+        }
+        None
+    })
+}
+
+fn parse(path: &Path) -> Option<*mut ITEMIDLIST> {
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut pidl, 0, None).ok()?;
+        Some(pidl)
+    }
+}
+
+pub enum MenuResult {
+    None,
+    /// O usuário escolheu "Renomear": a lista faz a edição no lugar.
+    Rename,
+    /// Algo pode ter mudado na pasta (excluir, colar, novo...).
+    Changed,
+}
+
+const CMIC_MASK_UNICODE: u32 = 0x4000;
+const CMIC_MASK_PTINVOKE: u32 = 0x2000_0000;
+const ID_FIRST: u32 = 1;
+const ID_LAST: u32 = 0x7FFF;
+
+/// Menu de contexto do Windows para estes itens (todos na mesma pasta), ou do
+/// fundo da pasta quando `items` está vazio (Novo, Colar, ...).
+fn make_menu(hwnd: HWND, folder: &Path, items: &[PathBuf]) -> Option<IContextMenu> {
+    unsafe {
+        Some(if items.is_empty() {
+            let pidl = parse(folder)?;
+            let desktop = match SHGetDesktopFolder() {
+                Ok(d) => d,
+                Err(_) => {
+                    CoTaskMemFree(Some(pidl as _));
+                    return None;
+                }
+            };
+            let sf: windows::core::Result<IShellFolder> = if (*pidl).mkid.cb == 0 { Ok(desktop.clone()) } else { desktop.BindToObject(pidl, None) };
+            CoTaskMemFree(Some(pidl as _));
+            sf.ok()?.CreateViewObject(hwnd).ok()?
+        } else {
+            let pidls: Vec<*mut ITEMIDLIST> = items.iter().filter_map(|p| parse(p)).collect();
+            if pidls.is_empty() {
+                return None;
+            }
+            let mut child = std::ptr::null_mut();
+            let parent: windows::core::Result<IShellFolder> = SHBindToParent(pidls[0], Some(&mut child));
+            let res = parent.and_then(|sf| {
+                let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| ILFindLastID(*p) as *const ITEMIDLIST).collect();
+                sf.GetUIObjectOf::<_, IContextMenu>(hwnd, &children, None)
+            });
+            for p in pidls {
+                CoTaskMemFree(Some(p as _));
+            }
+            res.ok()?
+        })
+    }
+}
+
+/// Executa um comando do shell pelo nome ("delete", "copy", "cut", "paste",
+/// "properties"), exatamente como o Explorer faria (lixeira, confirmação, desfazer).
+pub fn invoke_verb(hwnd: HWND, folder: &Path, items: &[PathBuf], verb: &str) -> bool {
+    let Some(cm) = make_menu(hwnd, folder, items) else { return false };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return false };
+        let _ = cm.QueryContextMenu(menu, 0, ID_FIRST, ID_LAST, CMF_NORMAL);
+        let va = std::ffi::CString::new(verb).unwrap_or_default();
+        let vw = HSTRING::from(verb);
+        let dir = HSTRING::from(folder.as_os_str());
+        let info = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: CMIC_MASK_UNICODE,
+            hwnd,
+            lpVerb: PCSTR(va.as_ptr() as *const u8),
+            lpVerbW: PCWSTR(vw.as_ptr()),
+            lpDirectoryW: PCWSTR(dir.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let ok = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO).is_ok();
+        let _ = DestroyMenu(menu);
+        ok
+    }
+}
+
+/// Renomeia pelo shell (aparece no Ctrl+Z do Explorer, avisa conflitos).
+pub fn rename(hwnd: HWND, path: &Path, new_name: &str) -> Result<(), String> {
+    if new_name.chars().any(|c| r#"\/:*?"<>|"#.contains(c)) {
+        return Err(r#"Um nome de arquivo não pode conter \ / : * ? " < > |"#.into());
+    }
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, windows::Win32::System::Com::CLSCTX_ALL).map_err(|e| e.to_string())?;
+        let _ = op.SetOwnerWindow(hwnd);
+        let _ = op.SetOperationFlags(FOF_ALLOWUNDO | FOFX_SHOWELEVATIONPROMPT);
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).map_err(|e| e.to_string())?;
+        op.RenameItem(&item, &HSTRING::from(new_name), None).map_err(|e| e.to_string())?;
+        op.PerformOperations().map_err(|_| "Não foi possível renomear".to_string())?;
+        if op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false) {
+            return Err("Renomear cancelado".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn context_menu(hwnd: HWND, folder: &Path, items: &[PathBuf], pt: POINT, extended: bool) -> MenuResult {
+    let Some(cm) = make_menu(hwnd, folder, items) else { return MenuResult::None };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return MenuResult::None };
+        let mut flags = CMF_NORMAL | CMF_CANRENAME;
+        if extended {
+            flags |= CMF_EXTENDEDVERBS;
+        }
+        if cm.QueryContextMenu(menu, 0, ID_FIRST, ID_LAST, flags).is_err() {
+            let _ = DestroyMenu(menu);
+            return MenuResult::None;
+        }
+        ACTIVE_MENU.with(|m| *m.borrow_mut() = Some((cm.cast().ok(), cm.cast().ok())));
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0 as u32;
+        ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
+        let mut result = MenuResult::None;
+        if cmd >= ID_FIRST {
+            let id = (cmd - ID_FIRST) as usize;
+            let mut verb = [0u8; 64];
+            let _ = cm.GetCommandString(id, GCS_VERBA, None, PSTR(verb.as_mut_ptr()), verb.len() as u32);
+            let verb = String::from_utf8_lossy(&verb[..verb.iter().position(|c| *c == 0).unwrap_or(0)]).to_lowercase();
+            if verb == "rename" {
+                result = MenuResult::Rename;
+            } else {
+                let dir = HSTRING::from(folder.as_os_str());
+                let info = CMINVOKECOMMANDINFOEX {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                    fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                    hwnd,
+                    lpVerb: PCSTR(id as *const u8),
+                    lpVerbW: PCWSTR(id as *const u16),
+                    lpDirectoryW: PCWSTR(dir.as_ptr()),
+                    nShow: SW_SHOWNORMAL.0,
+                    ptInvoke: pt,
+                    ..Default::default()
+                };
+                let _ = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+                result = MenuResult::Changed;
+            }
+        }
+        let _ = DestroyMenu(menu);
+        result
+    }
+}
+
+use windows::core::PSTR;
+
+// ---------- prévia (os mesmos manipuladores do painel de visualização do Explorer) ----------
+
+const PREVIEW_HANDLER_IID: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
+
+fn handler_clsid(ext: &str) -> Option<GUID> {
+    unsafe {
+        let mut buf = [0u16; 64];
+        let mut len = buf.len() as u32;
+        let assoc = HSTRING::from(format!(".{ext}"));
+        let hr = AssocQueryStringW(ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_SHELLEXTENSION, &assoc, &HSTRING::from(PREVIEW_HANDLER_IID), PWSTR(buf.as_mut_ptr()), &mut len);
+        if hr.is_err() {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]);
+        GUID::try_from(s.trim_matches(|c| c == '{' || c == '}')).ok()
+    }
+}
+
+pub struct Preview {
+    handler: IPreviewHandler,
+}
+
+impl Preview {
+    /// Cria a prévia do arquivo dentro da janela `hwnd`, na área `rect`.
+    pub fn open(hwnd: HWND, path: &Path, ext: &str, rect: RECT) -> Option<Preview> {
+        let clsid = handler_clsid(ext)?;
+        unsafe {
+            let handler: IPreviewHandler = CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER).ok()?;
+            let p = HSTRING::from(path.as_os_str());
+            let mut ok = false;
+            if let Ok(i) = handler.cast::<IInitializeWithFile>() {
+                ok = i.Initialize(&p, 0 /* STGM_READ */).is_ok();
+            }
+            if !ok {
+                if let Ok(i) = handler.cast::<IInitializeWithItem>() {
+                    if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&p, None) {
+                        ok = i.Initialize(&item, 0).is_ok();
+                    }
+                }
+            }
+            if !ok {
+                if let Ok(i) = handler.cast::<IInitializeWithStream>() {
+                    if let Ok(stream) = SHCreateStreamOnFileEx(&p, 0x40 /* STGM_READ | STGM_SHARE_DENY_NONE */, 0, false, None) {
+                        ok = i.Initialize(&stream, 0).is_ok();
+                    }
+                }
+            }
+            if !ok {
+                return None;
+            }
+            handler.SetWindow(hwnd, &rect).ok()?;
+            handler.DoPreview().ok()?;
+            Some(Preview { handler })
+        }
+    }
+
+    pub fn set_rect(&self, rect: RECT) {
+        unsafe {
+            let _ = self.handler.SetRect(&rect);
+        }
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.handler.Unload();
+        }
+    }
+}

@@ -118,6 +118,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "calendar_reminder_repeat_min", label: "Repetir o aviso a cada (min)", kind: sl(0.0, 15.0, 1.0) },
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
+    Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
     Item { cat: 7, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },
     Item { cat: 7, key: "", label: "Arquivo de configuração", kind: Kind::Button(Btn::OpenFile) },

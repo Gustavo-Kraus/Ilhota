@@ -96,6 +96,8 @@ pub struct Renderer {
     icon_font: String,
     formats: Vec<(u32, bool, u8, IDWriteTextFormat)>, // (tamanho*20+negrito, ícone?, alinhamento)
     art: Option<Art>,
+    /// Ícones e miniaturas do Windows já convertidos (explorador).
+    images: std::collections::HashMap<String, (IWICBitmap, Option<ID2D1Bitmap>)>,
 }
 
 impl Renderer {
@@ -134,6 +136,7 @@ impl Renderer {
                 icon_font: icon_font.to_string(),
                 formats: Vec::new(),
                 art: None,
+                images: std::collections::HashMap::new(),
             };
             r.resize(width, height)?;
             Ok(r)
@@ -488,6 +491,109 @@ impl Renderer {
 
     pub fn clear_image(&mut self) {
         self.art = None;
+    }
+
+    // ---------- imagens com chave (ícones e miniaturas do explorador) ----------
+
+    pub fn has_image(&self, key: &str) -> bool {
+        self.images.contains_key(key)
+    }
+
+    /// Guarda um ícone do Windows (o chamador continua dono do HICON).
+    pub fn add_hicon(&mut self, key: &str, icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> bool {
+        unsafe {
+            match self.wic.CreateBitmapFromHICON(icon) {
+                Ok(b) => {
+                    self.images.insert(key.to_string(), (b, None));
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    /// Guarda uma miniatura (HBITMAP de 32 bits com alfa) e libera o HBITMAP.
+    pub fn add_hbitmap(&mut self, key: &str, bmp: HBITMAP) -> bool {
+        unsafe {
+            let r = self.wic.CreateBitmapFromHBITMAP(bmp, None, WICBitmapUsePremultipliedAlpha);
+            let _ = DeleteObject(bmp);
+            match r {
+                Ok(b) => {
+                    self.images.insert(key.to_string(), (b, None));
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    pub fn remove_image(&mut self, key: &str) {
+        self.images.remove(key);
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    pub fn clear_images(&mut self) {
+        self.images.clear();
+    }
+
+    /// Desenha a imagem inteira dentro de `r`, mantendo a proporção.
+    pub fn draw_image(&mut self, key: &str, r: Rect, alpha: f32) {
+        let Some((wb, bmp)) = self.images.get_mut(key) else { return };
+        unsafe {
+            if bmp.is_none() {
+                let Ok(conv) = self.wic.CreateFormatConverter() else { return };
+                if conv.Initialize(&*wb, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).is_err() {
+                    return;
+                }
+                *bmp = self.target.CreateBitmapFromWicBitmap(&conv, None).ok();
+            }
+            let Some(b) = bmp.as_ref() else { return };
+            let sz = b.GetSize();
+            if sz.width <= 0.0 || sz.height <= 0.0 {
+                return;
+            }
+            let k = (r.w / sz.width).min(r.h / sz.height);
+            let (w, h) = (sz.width * k, sz.height * k);
+            let dst = D2D_RECT_F { left: r.x + (r.w - w) / 2.0, top: r.y + (r.h - h) / 2.0, right: r.x + (r.w + w) / 2.0, bottom: r.y + (r.h + h) / 2.0 };
+            self.target.DrawBitmap(b, Some(&dst), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+    }
+
+    /// Janela comum (não em camadas): termina o quadro e copia para o HDC do WM_PAINT.
+    pub fn present_dc(&mut self, hdc: HDC) -> Result<()> {
+        unsafe {
+            if let Err(e) = self.target.EndDraw(None, None) {
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    for (_, (_, b)) in self.images.iter_mut() {
+                        *b = None;
+                    }
+                }
+                return Err(e);
+            }
+            let _ = BitBlt(hdc, 0, 0, self.width, self.height, self.mem_dc, 0, 0, SRCCOPY);
+        }
+        Ok(())
+    }
+
+    /// Fundo opaco (janela comum).
+    pub fn fill(&self, col: Color) {
+        unsafe { self.target.Clear(Some(&c(col))) };
+    }
+
+    /// Linha de 1 px (separadores).
+    pub fn hline(&self, x: f32, y: f32, w: f32, col: Color) {
+        unsafe {
+            self.target.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 1.0 }, self.color(col));
+        }
+    }
+
+    pub fn vline(&self, x: f32, y: f32, h: f32, col: Color) {
+        unsafe {
+            self.target.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + 1.0, bottom: y + h }, self.color(col));
+        }
     }
 }
 
