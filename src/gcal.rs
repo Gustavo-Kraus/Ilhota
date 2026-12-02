@@ -20,7 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_AP
 use crate::http;
 
 pub const WM_CAL: u32 = WM_APP + 32;
-const SCOPE: &str = "https://www.googleapis.com/auth/calendar.readonly";
+/// Ver e editar eventos (criar evento / Meet). Quem conectou antes só com leitura
+/// precisa conectar de novo uma vez.
+const SCOPE: &str = "https://www.googleapis.com/auth/calendar.events";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
@@ -41,6 +43,19 @@ pub struct CalState {
     pub connecting: bool,
     pub events: Vec<Event>,
     pub error: Option<String>,
+    /// Resultado do último "criar evento": Ok((título, link do Meet)) ou Err(motivo).
+    pub created: Option<Result<(String, Option<String>), String>>,
+    /// Abrir o link do Meet no navegador quando ficar pronto.
+    pub open_link: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewEvent {
+    pub title: String,
+    pub start: i64,
+    pub end: i64,
+    pub meet: bool,
+    pub open_link: bool,
 }
 
 pub enum Cmd {
@@ -48,6 +63,7 @@ pub enum Cmd {
     Disconnect,
     Refresh,
     Configure(String, String),
+    Create(NewEvent),
 }
 
 #[derive(Clone)]
@@ -72,6 +88,7 @@ impl Calendar {
             let mut access: Option<(String, Instant)> = None;
             st.lock().unwrap().connected = refresh.is_some();
             let mut first = true;
+            let mut pending: Option<NewEvent> = None;
             loop {
                 let cmd = if first {
                     first = false;
@@ -114,6 +131,7 @@ impl Calendar {
                             st.lock().unwrap().connecting = false;
                         }
                     }
+                    Ok(Cmd::Create(ne)) => pending = Some(ne),
                     Ok(Cmd::Refresh) | Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -128,6 +146,15 @@ impl Calendar {
                             }
                         }
                     }
+                    if let Some(ne) = pending.take() {
+                        let res = match &access {
+                            Some((at, _)) => create(at, &ne),
+                            None => Err("Sem login no Google".into()),
+                        };
+                        let mut g = st.lock().unwrap();
+                        g.created = Some(res);
+                        g.open_link = ne.open_link;
+                    }
                     if let Some((at, _)) = &access {
                         match events(at) {
                             Ok(ev) => {
@@ -138,6 +165,9 @@ impl Calendar {
                             Err(e) => st.lock().unwrap().error = Some(e),
                         }
                     }
+                }
+                if let Some(_ne) = pending.take() {
+                    st.lock().unwrap().created = Some(Err("Conecte o Google Agenda primeiro".into()));
                 }
                 post();
             }
@@ -265,9 +295,61 @@ fn friendly(msg: &str) -> String {
     if msg.contains("has not been used") || msg.contains("is disabled") {
         "Ative a Google Calendar API no Google Cloud".into()
     } else if msg.contains("insufficient") || msg.contains("Insufficient") {
-        "Sem permissão: conecte de novo".into()
+        "Reconecte a agenda (Desconectar → Conectar) para criar eventos".into()
     } else {
         msg.chars().take(80).collect()
+    }
+}
+
+/// Cria o evento na agenda principal; com `meet`, pede um link do Google Meet.
+fn create(token: &str, ev: &NewEvent) -> Result<(String, Option<String>), String> {
+    let mut body = serde_json::json!({
+        "summary": ev.title,
+        "start": { "dateTime": rfc3339_utc(ev.start) },
+        "end": { "dateTime": rfc3339_utc(ev.end) },
+    });
+    if ev.meet {
+        body["conferenceData"] = serde_json::json!({
+            "createRequest": { "requestId": b64url(&random_bytes(12)), "conferenceSolutionKey": { "type": "hangoutsMeet" } }
+        });
+    }
+    let auth = format!("Bearer {token}");
+    let r = http::request(
+        "POST",
+        "https://www.googleapis.com/calendar/v3/calendars/primary/events?conferenceDataVersion=1",
+        &[("Authorization", &auth), ("Content-Type", "application/json; charset=utf-8")],
+        body.to_string().as_bytes(),
+    )?;
+    let j = r.json().ok_or("resposta inválida do Google")?;
+    if !r.ok() {
+        return Err(friendly(j.pointer("/error/message").and_then(|v| v.as_str()).unwrap_or("não deu para criar o evento")));
+    }
+    let link = j
+        .get("hangoutLink")
+        .and_then(|v| v.as_str())
+        .or_else(|| j.pointer("/conferenceData/entryPoints/0/uri").and_then(|v| v.as_str()))
+        .map(str::to_string);
+    Ok((ev.title.clone(), link))
+}
+
+/// Dia local (0 = hoje, 1 = amanhã) + minutos desde a meia-noite local → Unix.
+pub fn local_to_unix(day_offset: i64, minutes: u32) -> i64 {
+    let lt = unsafe { GetLocalTime() };
+    let wall_now = days_from_civil(lt.wYear as i64, lt.wMonth as u32, lt.wDay as u32) * 86_400 + lt.wHour as i64 * 3600 + lt.wMinute as i64 * 60 + lt.wSecond as i64;
+    // fuso local, arredondado a 15 min
+    let offset = ((wall_now - now_unix()) as f64 / 900.0).round() as i64 * 900;
+    let midnight = days_from_civil(lt.wYear as i64, lt.wMonth as u32, lt.wDay as u32) + day_offset;
+    midnight * 86_400 + minutes as i64 * 60 - offset
+}
+
+/// Próximo horário "redondo" (meia hora) a partir de agora: (dia, minutos).
+pub fn next_slot() -> (u8, u32) {
+    let lt = unsafe { GetLocalTime() };
+    let m = ((lt.wHour as u32 * 60 + lt.wMinute as u32) / 30 + 1) * 30;
+    if m >= 24 * 60 {
+        (1, 9 * 60)
+    } else {
+        (0, m)
     }
 }
 
@@ -420,6 +502,17 @@ mod tests {
         assert_eq!(parse_rfc3339("2026-12-02T10:20:00-03:00"), Some(1_796_217_600));
         assert_eq!(parse_rfc3339("2026-12-02T13:20:00Z"), Some(1_796_217_600));
         assert_eq!(parse_rfc3339("2026-12-02T13:20:00.000Z"), Some(1_796_217_600));
+    }
+
+    #[test]
+    fn local_time_roundtrip() {
+        let lt = unsafe { GetLocalTime() };
+        let mins = lt.wHour as u32 * 60 + lt.wMinute as u32;
+        let t = local_to_unix(0, mins);
+        let now = now_unix();
+        // mesmo minuto local de agora → no máximo 60 s de diferença
+        assert!((now - t).abs() <= 60, "diferença de {} s", now - t);
+        assert_eq!(local_to_unix(1, mins) - t, 86_400);
     }
 
     #[test]

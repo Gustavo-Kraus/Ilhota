@@ -154,6 +154,7 @@ struct App {
     set_big: bool,
     dragging: Option<u16>,
     pending_save: Vec<&'static str>,
+    compose: Option<ui::Compose>,
     // título rolando
     marquee_start: Option<Instant>,
     marquee_len: f32, // largura do texto + espaço (px)
@@ -299,6 +300,7 @@ impl App {
             focus: self.focus_view(),
             settings_mix: self.set_mix.value,
             settings: &self.set_view,
+            compose: self.compose.as_ref(),
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -423,7 +425,36 @@ impl App {
     // ---------- agenda ----------
 
     fn calendar_changed(&mut self) {
-        self.cal_state = self.cal.state.lock().unwrap().clone();
+        let (snapshot, created, open_link) = {
+            let mut g = self.cal.state.lock().unwrap();
+            let created = g.created.take();
+            (g.clone(), created, g.open_link)
+        };
+        self.cal_state = snapshot;
+        match created {
+            Some(Ok((title, link))) => {
+                self.compose = None;
+                self.end_keyboard();
+                let sub = match &link {
+                    Some(l) => {
+                        set_clipboard(l);
+                        if open_link {
+                            open_uri(l);
+                        }
+                        "Evento criado · link do Meet copiado".to_string()
+                    }
+                    None => "Evento criado".to_string(),
+                };
+                self.show_notice(ui::G_TODAY_PUB, title, sub, Tab::Today);
+            }
+            Some(Err(e)) => {
+                if let Some(cp) = self.compose.as_mut() {
+                    cp.busy = false;
+                }
+                self.show_notice(ui::G_WARN, "Não deu para criar".into(), e, Tab::Today);
+            }
+            None => {}
+        }
         self.refresh_calendar_label();
         self.check_reminders();
         if !self.animating() {
@@ -458,6 +489,96 @@ impl App {
             let ms = ((at - now) * 1000).clamp(1000, 30 * 60 * 1000) as u32;
             unsafe { SetTimer(self.hwnd, T_REMIND, ms, None) };
         }
+    }
+
+    // ---------- teclado (campos de texto) ----------
+
+    /// A ilha nunca rouba o foco, exceto enquanto um campo de texto está ativo.
+    fn begin_keyboard(&self) {
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
+        }
+    }
+
+    fn end_keyboard(&self) {
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+        }
+    }
+
+    fn typing(&self) -> bool {
+        self.set_view.editing.is_some() || self.compose.as_ref().is_some_and(|c| c.editing)
+    }
+
+    // ---------- novo evento / Meet ----------
+
+    fn compose_action(&mut self, a: Action) {
+        match a {
+            Action::CalNew => {
+                let (day, start_min) = gcal::next_slot();
+                self.compose = Some(ui::Compose { day, start_min, dur: 30, meet: true, ..Default::default() });
+                self.compose_focus();
+            }
+            Action::CalMeetNow => {
+                let now = gcal::now_unix();
+                self.cal.send(gcal::Cmd::Create(gcal::NewEvent { title: "Reunião rápida".into(), start: now, end: now + 30 * 60, meet: true, open_link: true }));
+                self.show_notice(ui::G_TODAY_PUB, "Criando Meet…".into(), "O link abre e vai para a área de transferência".into(), Tab::Today);
+            }
+            Action::ComposeTitle => self.compose_focus(),
+            Action::ComposeDay(d) => {
+                if let Some(c) = self.compose.as_mut() {
+                    c.day = d;
+                }
+            }
+            Action::ComposeTime(d) => {
+                if let Some(c) = self.compose.as_mut() {
+                    let step = 15i32 * d as i32;
+                    c.start_min = ((c.start_min as i32 + step).rem_euclid(24 * 60)) as u32;
+                }
+            }
+            Action::ComposeDur(i) => {
+                if let Some(c) = self.compose.as_mut() {
+                    c.dur = [30, 60, 90][i as usize % 3];
+                }
+            }
+            Action::ComposeMeet => {
+                if let Some(c) = self.compose.as_mut() {
+                    c.meet = !c.meet;
+                }
+            }
+            Action::ComposeCancel => {
+                self.compose = None;
+                self.end_keyboard();
+            }
+            Action::ComposeCreate => self.compose_submit(),
+            _ => {}
+        }
+        self.paint();
+    }
+
+    fn compose_focus(&mut self) {
+        if let Some(c) = self.compose.as_mut() {
+            c.editing = true;
+            c.caret = c.title.chars().count();
+        }
+        self.begin_keyboard();
+    }
+
+    fn compose_submit(&mut self) {
+        let Some(c) = self.compose.as_mut() else { return };
+        if c.title.trim().is_empty() || c.busy {
+            return;
+        }
+        c.busy = true;
+        c.editing = false;
+        let start = gcal::local_to_unix(c.day as i64, c.start_min);
+        let ev = gcal::NewEvent { title: c.title.trim().to_string(), start, end: start + c.dur as i64 * 60, meet: c.meet, open_link: false };
+        self.end_keyboard();
+        self.cal.send(gcal::Cmd::Create(ev));
     }
 
     // ---------- configurações na ilha ----------
@@ -608,21 +729,13 @@ impl App {
         let text = settings::display(&settings::get(&self.cfg, settings::ITEMS[idx].key));
         let caret = text.chars().count();
         self.set_view.editing = Some((idx, text, caret));
-        unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
-        }
+        self.begin_keyboard();
         self.paint();
     }
 
     fn end_edit(&mut self, commit: bool) {
         let Some((idx, text, _)) = self.set_view.editing.take() else { return };
-        unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
-        }
+        self.end_keyboard();
         if commit {
             let it = &settings::ITEMS[idx];
             if let Some(v) = settings::text_value(it, &text) {
@@ -636,6 +749,18 @@ impl App {
     }
 
     fn key_char(&mut self, ch: u32) {
+        if let Some(c) = self.compose.as_mut().filter(|c| c.editing) {
+            match ch {
+                0x0D => self.compose_submit(),
+                0x1B => {
+                    c.editing = false;
+                    self.end_keyboard();
+                }
+                _ => edit_char(&mut c.title, &mut c.caret, ch),
+            }
+            self.paint();
+            return;
+        }
         let Some((_, text, caret)) = self.set_view.editing.as_mut() else { return };
         match ch {
             0x08 => {
@@ -685,7 +810,11 @@ impl App {
 
     fn key_down(&mut self, vk: u16) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
-        let Some((_, text, caret)) = self.set_view.editing.as_mut() else { return false };
+        let target = match self.compose.as_mut().filter(|c| c.editing) {
+            Some(c) => Some((&mut c.title, &mut c.caret)),
+            None => self.set_view.editing.as_mut().map(|(_, t, c)| (t, c)),
+        };
+        let Some((text, caret)) = target else { return false };
         let n = text.chars().count();
         match vk {
             v if v == VK_LEFT.0 => *caret = caret.saturating_sub(1),
@@ -1066,8 +1195,8 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, T_HOVER);
         }
-        if self.settings_open() {
-            self.paint(); // painel fica aberto até fechar no X
+        if self.settings_open() || self.compose.is_some() {
+            self.paint(); // painel/formulário fica aberto até fechar
             return;
         }
         unsafe {
@@ -1105,6 +1234,12 @@ impl App {
         if self.set_view.editing.is_some() && !matches!(hit, Some((_, Action::SettingsText(_)))) {
             self.end_edit(true);
         }
+        if self.compose.as_ref().is_some_and(|c| c.editing) && !matches!(hit, Some((_, Action::ComposeTitle))) {
+            if let Some(c) = self.compose.as_mut() {
+                c.editing = false;
+            }
+            self.end_keyboard();
+        }
         let Some((rect, a)) = hit else {
             if self.open.value < 0.5 {
                 self.animate_to(1.0);
@@ -1116,6 +1251,13 @@ impl App {
             Action::SettingsClose | Action::SettingsCat(_) | Action::SettingsItem(_) | Action::SettingsSlider(_) | Action::SettingsChoice(..) | Action::SettingsText(_) | Action::SettingsPreset(..)
         ) {
             self.settings_click(a, rect, x);
+            return;
+        }
+        if matches!(
+            a,
+            Action::CalNew | Action::CalMeetNow | Action::ComposeTitle | Action::ComposeDay(_) | Action::ComposeTime(_) | Action::ComposeDur(_) | Action::ComposeMeet | Action::ComposeCancel | Action::ComposeCreate
+        ) {
+            self.compose_action(a);
             return;
         }
         match a {
@@ -1251,6 +1393,62 @@ fn xy(l: LPARAM) -> (f32, f32) {
     ((l.0 & 0xffff) as i16 as f32, ((l.0 >> 16) & 0xffff) as i16 as f32)
 }
 
+/// Digitação num campo simples: backspace, Ctrl+V e caracteres.
+fn edit_char(text: &mut String, caret: &mut usize, ch: u32) {
+    let mut v: Vec<char> = text.chars().collect();
+    match ch {
+        0x08 => {
+            if *caret > 0 {
+                v.remove(*caret - 1);
+                *caret -= 1;
+            }
+        }
+        0x16 => {
+            if let Some(p) = clipboard_text() {
+                for c in p.chars().filter(|c| !c.is_control()) {
+                    if v.len() >= 300 {
+                        break;
+                    }
+                    v.insert(*caret, c);
+                    *caret += 1;
+                }
+            }
+        }
+        c if c >= 0x20 => {
+            if let Some(c) = char::from_u32(c) {
+                if v.len() < 300 {
+                    v.insert(*caret, c);
+                    *caret += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    *text = v.into_iter().collect();
+}
+
+/// Coloca texto na área de transferência (link do Meet).
+fn set_clipboard(text: &str) {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                let _ = GlobalUnlock(h);
+                let _ = SetClipboardData(13 /* CF_UNICODETEXT */, HANDLE(h.0));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
 /// Texto da área de transferência (Ctrl+V nos campos de texto).
 fn clipboard_text() -> Option<String> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
@@ -1292,7 +1490,7 @@ fn open(path: &std::path::Path) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => {
-            let editing = with_app(|a| a.set_view.editing.is_some()).unwrap_or(false);
+            let editing = with_app(|a| a.typing()).unwrap_or(false);
             return LRESULT(if editing { MA_ACTIVATE } else { MA_NOACTIVATE } as isize);
         }
         WM_LBUTTONDOWN => {
@@ -1309,7 +1507,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_KILLFOCUS => {
-            with_app(|a| a.end_edit(true));
+            with_app(|a| {
+                a.end_edit(true);
+                if let Some(c) = a.compose.as_mut() {
+                    c.editing = false;
+                    a.end_keyboard();
+                    a.paint();
+                }
+            });
         }
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
@@ -1553,7 +1758,8 @@ fn snapshot(dir: &str) -> Result<()> {
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
     let set_a = settings::View { cat: 1, ..Default::default() };
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 17] = [
+    let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, day: 0, start_min: 15 * 60 + 30, dur: 30, meet: true, busy: false };
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 18] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -1571,6 +1777,7 @@ fn snapshot(dir: &str) -> Result<()> {
         ("15-letra", &island, 1.0, true, None),
         ("16-config-tamanho", &island, 1.0, true, None),
         ("17-config-aparencia", &island, 1.0, true, None),
+        ("18-novo-evento", &island, 1.0, true, None),
     ];
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
@@ -1587,7 +1794,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else { Tab::Media },
+            tab: if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -1607,6 +1814,7 @@ fn snapshot(dir: &str) -> Result<()> {
             focus: if name.starts_with("13-") { ui::Focus { left: 17 * 60 + 42, running: true, active: true } } else { ui::Focus { left: 25 * 60, running: false, active: false } },
             settings_mix: if big { 1.0 } else { 0.0 },
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
+            compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
@@ -1762,6 +1970,7 @@ fn main() -> Result<()> {
             set_big: false,
             dragging: None,
             pending_save: Vec::new(),
+            compose: None,
             marquee_start: None,
             marquee_len: 0.0,
             tracking: false,
