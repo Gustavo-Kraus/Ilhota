@@ -98,6 +98,8 @@ pub struct Renderer {
     art: Option<Art>,
     /// Ícones e miniaturas do Windows já convertidos (explorador).
     images: std::collections::HashMap<String, (IWICBitmap, Option<ID2D1Bitmap>)>,
+    /// Chaves "já tentei, não tem imagem" (ex.: arquivo sem miniatura).
+    markers: std::collections::HashSet<String>,
 }
 
 impl Renderer {
@@ -137,6 +139,7 @@ impl Renderer {
                 formats: Vec::new(),
                 art: None,
                 images: std::collections::HashMap::new(),
+                markers: std::collections::HashSet::new(),
             };
             r.resize(width, height)?;
             Ok(r)
@@ -496,7 +499,17 @@ impl Renderer {
     // ---------- imagens com chave (ícones e miniaturas do explorador) ----------
 
     pub fn has_image(&self, key: &str) -> bool {
-        self.images.contains_key(key)
+        self.images.contains_key(key) || self.markers.contains(key)
+    }
+
+    pub fn add_marker(&mut self, key: &str) {
+        self.markers.insert(key.to_string());
+    }
+
+    /// Solta todas as imagens cuja chave começa com `prefix` (ex.: miniaturas).
+    pub fn remove_prefix(&mut self, prefix: &str) {
+        self.images.retain(|k, _| !k.starts_with(prefix));
+        self.markers.retain(|k| !k.starts_with(prefix));
     }
 
     /// Guarda um ícone do Windows (o chamador continua dono do HICON).
@@ -537,6 +550,7 @@ impl Renderer {
 
     pub fn clear_images(&mut self) {
         self.images.clear();
+        self.markers.clear();
     }
 
     /// Desenha a imagem inteira dentro de `r`, mantendo a proporção.

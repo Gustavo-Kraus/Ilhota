@@ -272,16 +272,69 @@ fn handler_clsid(ext: &str) -> Option<GUID> {
     }
 }
 
+/// A prévia vive numa janela-caixa própria, filha do explorador. O manipulador
+/// do Windows (às vezes em outro processo, com outra configuração de DPI) só
+/// enxerga essa caixa: não sai do lugar ao redimensionar, não se espalha pela
+/// janela toda e some junto com a caixa.
 pub struct Preview {
     handler: IPreviewHandler,
+    host: HWND,
+}
+
+unsafe extern "system" fn host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    DefWindowProcW(h, m, w, l)
+}
+
+fn host_class() -> PCWSTR {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    let name = w!("IlhotaPreviewHost");
+    ONCE.call_once(|| unsafe {
+        let hinst: windows::Win32::Foundation::HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default().into();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(host_proc),
+            hInstance: hinst,
+            lpszClassName: name,
+            hbrBackground: windows::Win32::Graphics::Gdi::CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x001B1818)),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+    });
+    name
+}
+
+fn inner(rect: &RECT) -> RECT {
+    RECT { left: 0, top: 0, right: (rect.right - rect.left).max(1), bottom: (rect.bottom - rect.top).max(1) }
 }
 
 impl Preview {
-    /// Cria a prévia do arquivo dentro da janela `hwnd`, na área `rect`.
-    pub fn open(hwnd: HWND, path: &Path, ext: &str, rect: RECT) -> Option<Preview> {
+    /// Cria a prévia do arquivo dentro da janela `parent`, na área `rect` (coordenadas do cliente).
+    pub fn open(parent: HWND, path: &Path, ext: &str, rect: RECT) -> Option<Preview> {
         let clsid = handler_clsid(ext)?;
         unsafe {
-            let handler: IPreviewHandler = CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER).ok()?;
+            // permite filhos de outro processo com DPI diferente (prevhost.exe)
+            let old = windows::Win32::UI::HiDpi::SetThreadDpiHostingBehavior(windows::Win32::UI::HiDpi::DPI_HOSTING_BEHAVIOR_MIXED);
+            let host = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                host_class(),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                rect.left,
+                rect.top,
+                (rect.right - rect.left).max(1),
+                (rect.bottom - rect.top).max(1),
+                parent,
+                None,
+                None,
+                None,
+            );
+            windows::Win32::UI::HiDpi::SetThreadDpiHostingBehavior(old);
+            let host = host.ok()?;
+            let fail = |h: HWND| {
+                let _ = DestroyWindow(h);
+                None
+            };
+            let Ok(handler) = CoCreateInstance::<_, IPreviewHandler>(&clsid, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER) else { return fail(host) };
             let p = HSTRING::from(path.as_os_str());
             let mut ok = false;
             if let Ok(i) = handler.cast::<IInitializeWithFile>() {
@@ -301,18 +354,18 @@ impl Preview {
                     }
                 }
             }
-            if !ok {
-                return None;
+            if !ok || handler.SetWindow(host, &inner(&rect)).is_err() || handler.DoPreview().is_err() {
+                let _ = handler.Unload();
+                return fail(host);
             }
-            handler.SetWindow(hwnd, &rect).ok()?;
-            handler.DoPreview().ok()?;
-            Some(Preview { handler })
+            Some(Preview { handler, host })
         }
     }
 
     pub fn set_rect(&self, rect: RECT) {
         unsafe {
-            let _ = self.handler.SetRect(&rect);
+            let _ = SetWindowPos(self.host, None, rect.left, rect.top, (rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = self.handler.SetRect(&inner(&rect));
         }
     }
 }
@@ -321,6 +374,8 @@ impl Drop for Preview {
     fn drop(&mut self) {
         unsafe {
             let _ = self.handler.Unload();
+            // leva junto qualquer janela que o manipulador tenha deixado
+            let _ = DestroyWindow(self.host);
         }
     }
 }

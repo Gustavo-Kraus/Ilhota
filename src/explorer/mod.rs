@@ -2,11 +2,12 @@
 //! Alt+Tab), desenhada com o mesmo renderizador da ilha. Só existe enquanto
 //! está aberta: fechar devolve toda a memória.
 
+pub mod dnd;
 pub mod fs;
 pub mod shell;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use windows::core::{w, HSTRING};
@@ -15,6 +16,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, 
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -26,15 +28,22 @@ use fs::{Cloud, Entry, SortKey};
 const WM_DIRCHANGED: u32 = WM_APP + 50;
 const T_REFRESH: usize = 1;
 const T_PREVIEW: usize = 2;
+const T_THUMBS: usize = 3;
 
 // medidas em px lógicos
-const TOOL_H: f32 = 54.0;
+const TABS_H: f32 = 38.0;
+const TOOL_H: f32 = 50.0;
 const SIDE_W: f32 = 232.0;
 const PREV_W: f32 = 380.0;
+const PREV_HEAD: f32 = 40.0;
 const HEAD_H: f32 = 32.0;
 const ROW_H: f32 = 30.0;
 const STATUS_H: f32 = 28.0;
 const SIDE_ROW: f32 = 30.0;
+const TILE_W: f32 = 124.0;
+const TILE_H: f32 = 138.0;
+const THUMB: f32 = 92.0;
+const DRAG_START: f32 = 6.0;
 
 const G_BACK: char = '\u{E72B}';
 const G_FWD: char = '\u{E72A}';
@@ -47,6 +56,11 @@ const G_PC: char = '\u{E7F8}';
 const G_DRIVE: char = '\u{EDA2}';
 const G_SORT_UP: char = '\u{E70E}';
 const G_SORT_DOWN: char = '\u{E70D}';
+const G_CLOSE: char = '\u{E711}';
+const G_ADD: char = '\u{E710}';
+const G_LIST: char = '\u{E8FD}';
+const G_GRID: char = '\u{E80A}';
+const G_EYE: char = '\u{E7B3}';
 
 struct Pal {
     bg: Color,
@@ -92,6 +106,11 @@ enum Hit {
     Search,
     TogglePreview,
     ToggleHidden,
+    ToggleView,
+    ClosePreview,
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
     Side(usize),
     Header(SortKey),
     Row(usize),
@@ -108,6 +127,12 @@ enum Edit {
     Rename(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ViewMode {
+    List,
+    Grid,
+}
+
 enum PreviewKind {
     Nothing,
     Handler,
@@ -116,6 +141,7 @@ enum PreviewKind {
     /// Arquivo só na nuvem: precisa de um clique para baixar.
     Cloud,
     Folder,
+    Many,
     None,
 }
 
@@ -125,25 +151,44 @@ enum Side {
     Item { label: String, path: Option<PathBuf>, glyph: char },
 }
 
+/// O que cada aba lembra.
+#[derive(Clone, Default)]
+struct TabState {
+    path: Option<PathBuf>,
+    back: Vec<Option<PathBuf>>,
+    fwd: Vec<Option<PathBuf>>,
+    scroll: f32,
+    focus: Option<PathBuf>,
+}
+
 struct Explorer {
     hwnd: HWND,
     r: Renderer,
     pal: Pal,
     s: f32,
+    // aba atual
     path: Option<PathBuf>,
     back: Vec<Option<PathBuf>>,
     fwd: Vec<Option<PathBuf>>,
+    tabs: Vec<TabState>,
+    active: usize,
+    // conteúdo
     all: Vec<Entry>,
     view: Vec<usize>,
     drives: Vec<fs::Drive>,
     sort: SortKey,
     desc: bool,
     show_hidden: bool,
+    mode: ViewMode,
     types: HashMap<String, String>,
+    // seleção: `sel` é o item com foco; `multi` todos os selecionados
     sel: Option<usize>,
+    multi: BTreeSet<usize>,
+    anchor: Option<usize>,
     scroll: f32,
     hover: Option<Hit>,
     hits: Vec<(Rect, Hit)>,
+    press: Option<(f32, f32, usize)>,
     edit: Option<Edit>,
     text: String,
     caret: usize,
@@ -157,12 +202,13 @@ struct Explorer {
     side: Vec<Side>,
     watch_stop: isize,
     watch_gen: u64,
+    thumbs_pending: bool,
 }
 
 thread_local! {
     static EXP: RefCell<Option<Explorer>> = const { RefCell::new(None) };
     static LAST_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    static ACCENT: RefCell<Color> = const { RefCell::new([0.35, 0.78, 0.98, 1.0]) };
+    static LAST_MODE: RefCell<Option<ViewMode>> = const { RefCell::new(None) };
 }
 
 fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
@@ -172,25 +218,36 @@ fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
     })
 }
 
-/// `ilhota --explorer-snapshot <png> [pasta] [nº do item]`: desenha o explorador num PNG.
-pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>) -> windows::core::Result<()> {
+/// `ilhota --explorer-snapshot <png> [pasta] [nº do item] [grid]`: desenha o explorador num PNG.
+pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, grid: bool) -> windows::core::Result<()> {
     create([0.35, 0.78, 0.98, 1.0])?;
     with_exp(|e| {
         unsafe {
             let _ = ShowWindow(e.hwnd, SW_HIDE);
         }
         let _ = e.r.resize((1240.0 * e.s) as i32, (780.0 * e.s) as i32);
+        if grid {
+            e.mode = ViewMode::Grid;
+        }
         if folder.is_some() {
             e.navigate(folder.clone(), true);
         }
+        e.new_tab(None);
+        e.switch_tab(0);
         if let Some(i) = select {
-            e.sel = Some(i.min(e.item_count().saturating_sub(1)));
+            let i = i.min(e.item_count().saturating_sub(1));
+            e.click_item(i, false, false);
+            if e.item_count() > i + 2 {
+                e.click_item(i + 2, true, false); // mostra seleção múltipla
+            }
             e.update_preview(false);
             e.preview = None; // a prévia do Windows é outra janela: fica fora do PNG
         }
         e.hover = None;
-        e.draw();
-        let _ = e.r.save_png(out); // primeiro quadro carrega os ícones
+        for _ in 0..6 {
+            e.draw();
+            let _ = e.r.save_png(out); // os primeiros quadros carregam ícones/miniaturas
+        }
         e.draw();
         if let Err(err) = e.r.save_png(out) {
             eprintln!("snapshot: {err:?}");
@@ -202,7 +259,6 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>) -> wi
 
 /// Alt+X: abre; se já está na frente, fecha; se está atrás, traz para a frente.
 pub fn toggle(accent: Color) {
-    ACCENT.with(|a| *a.borrow_mut() = accent);
     let existing = EXP.with(|e| e.try_borrow().ok().and_then(|g| g.as_ref().map(|x| x.hwnd.0 as isize)));
     if let Some(h) = existing {
         let hwnd = HWND(h as _);
@@ -250,6 +306,7 @@ fn create(accent: Color) -> windows::core::Result<()> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
         let cap = Pal::rgb(pal.side);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &cap as *const _ as _, 4);
+        let _ = RegisterDragDrop(hwnd, &dnd::Target::new(hwnd));
 
         let s = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let mut rc = RECT::default();
@@ -264,17 +321,23 @@ fn create(accent: Color) -> windows::core::Result<()> {
             path: None,
             back: Vec::new(),
             fwd: Vec::new(),
+            tabs: vec![TabState::default()],
+            active: 0,
             all: Vec::new(),
             view: Vec::new(),
             drives: Vec::new(),
             sort: SortKey::Name,
             desc: false,
             show_hidden: false,
+            mode: LAST_MODE.with(|m| m.borrow().unwrap_or(ViewMode::List)),
             types: HashMap::new(),
             sel: None,
+            multi: BTreeSet::new(),
+            anchor: None,
             scroll: 0.0,
             hover: None,
             hits: Vec::new(),
+            press: None,
             edit: None,
             text: String::new(),
             caret: 0,
@@ -288,6 +351,7 @@ fn create(accent: Color) -> windows::core::Result<()> {
             side: Vec::new(),
             watch_stop: 0,
             watch_gen: 0,
+            thumbs_pending: false,
         };
         e.build_side(&onedrive);
         let start = LAST_PATH.with(|l| l.borrow().clone());
@@ -325,6 +389,68 @@ impl Explorer {
         }
     }
 
+    // ---------- abas ----------
+
+    fn save_tab(&mut self) {
+        let focus = self.focused().map(|e| e.path.clone());
+        self.tabs[self.active] = TabState { path: self.path.clone(), back: self.back.clone(), fwd: self.fwd.clone(), scroll: self.scroll, focus };
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.save_tab();
+        self.active = i;
+        let t = self.tabs[i].clone();
+        self.back = t.back;
+        self.fwd = t.fwd;
+        self.navigate(t.path, false);
+        if let Some(f) = t.focus {
+            if let Some(i) = self.view.iter().position(|&k| self.all[k].path == f) {
+                self.set_single(i);
+            }
+        }
+        self.scroll = t.scroll.min(self.max_scroll());
+        self.invalidate();
+    }
+
+    fn new_tab(&mut self, path: Option<PathBuf>) {
+        self.save_tab();
+        self.tabs.push(TabState { path, ..Default::default() });
+        let n = self.tabs.len() - 1;
+        self.active = n; // sem salvar de novo: a aba nova ainda está vazia
+        self.back.clear();
+        self.fwd.clear();
+        let p = self.tabs[n].path.clone();
+        self.navigate(p, false);
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if self.tabs.len() <= 1 {
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        self.save_tab();
+        self.tabs.remove(i);
+        let next = if i < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
+        self.active = next.min(self.tabs.len() - 1);
+        let t = self.tabs[self.active].clone();
+        self.back = t.back;
+        self.fwd = t.fwd;
+        self.navigate(t.path, false);
+        self.scroll = t.scroll.min(self.max_scroll());
+    }
+
+    fn tab_title(t: &Option<PathBuf>) -> String {
+        match t {
+            Some(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().trim_end_matches('\\').to_string()),
+            None => "Este Computador".into(),
+        }
+    }
+
     // ---------- navegação ----------
 
     fn navigate(&mut self, to: Option<PathBuf>, push: bool) {
@@ -356,21 +482,20 @@ impl Explorer {
         if matches!(self.edit, Some(Edit::Search) | Some(Edit::Rename(_))) {
             self.edit = None;
         }
-        self.sel = None;
+        self.clear_sel();
         self.scroll = 0.0;
+        self.r_clear_thumbs();
         self.resort();
         self.watch();
         self.close_preview();
         LAST_PATH.with(|l| *l.borrow_mut() = self.path.clone());
+        self.tabs[self.active].path = self.path.clone();
         self.set_title();
         self.invalidate();
     }
 
     fn set_title(&self) {
-        let name = match &self.path {
-            Some(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().to_string()),
-            None => "Este Computador".into(),
-        };
+        let name = Self::tab_title(&self.path);
         unsafe {
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{name} · Explorador")));
         }
@@ -393,14 +518,22 @@ impl Explorer {
     fn go_up(&mut self) {
         let parent = self.path.as_ref().map(|p| p.parent().map(|q| q.to_path_buf()));
         match parent {
-            Some(Some(p)) => self.navigate(Some(p), true),
+            Some(Some(p)) => {
+                let from = self.path.clone();
+                self.navigate(Some(p), true);
+                // seleciona a pasta de onde viemos, como o Explorer
+                if let Some(i) = from.and_then(|f| self.view.iter().position(|&k| self.all[k].path == f)) {
+                    self.set_single(i);
+                }
+            }
             Some(None) => self.navigate(None, true), // raiz do disco → Este Computador
             None => {}
         }
     }
 
     fn refresh(&mut self) {
-        let keep = self.sel.and_then(|i| self.view.get(i)).map(|&k| self.all[k].name.clone());
+        let keep: Vec<PathBuf> = self.selected_paths();
+        let focus = self.focused().map(|e| e.path.clone());
         if let Some(p) = self.path.clone() {
             match fs::list(&p, &self.onedrive_roots) {
                 Ok(l) => {
@@ -413,7 +546,11 @@ impl Explorer {
             self.drives = fs::drives();
         }
         self.resort();
-        self.sel = keep.and_then(|n| self.view.iter().position(|&k| self.all[k].name == n));
+        self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
+        self.sel = focus.and_then(|f| self.view.iter().position(|&k| self.all[k].path == f));
+        if self.sel.is_none() {
+            self.sel = self.multi.iter().next().copied();
+        }
         self.invalidate();
     }
 
@@ -449,10 +586,10 @@ impl Explorer {
         fs::sort(&mut self.all, self.sort, self.desc, &ty);
         let q = self.search.to_lowercase();
         self.view = (0..self.all.len()).filter(|&k| (self.show_hidden || !self.all[k].hidden()) && (q.is_empty() || self.all[k].name.to_lowercase().contains(&q))).collect();
-        if let Some(s) = self.sel {
-            if s >= self.view.len() {
-                self.sel = None;
-            }
+        let n = self.view.len();
+        self.multi.retain(|&i| i < n);
+        if self.sel.is_some_and(|s| s >= n) {
+            self.sel = None;
         }
     }
 
@@ -492,18 +629,78 @@ impl Explorer {
         });
     }
 
-    // ---------- seleção e abrir ----------
+    // ---------- seleção ----------
 
-    fn selected(&self) -> Option<&Entry> {
+    fn focused(&self) -> Option<&Entry> {
         self.sel.and_then(|i| self.view.get(i)).map(|&k| &self.all[k])
     }
 
-    fn select(&mut self, i: Option<usize>) {
-        if self.sel == i {
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.multi.iter().filter_map(|&i| self.view.get(i)).map(|&k| self.all[k].path.clone()).collect()
+    }
+
+    fn clear_sel(&mut self) {
+        self.sel = None;
+        self.multi.clear();
+        self.anchor = None;
+    }
+
+    fn set_single(&mut self, i: usize) {
+        self.multi.clear();
+        self.multi.insert(i);
+        self.sel = Some(i);
+        self.anchor = Some(i);
+        self.ensure_visible();
+        unsafe { SetTimer(self.hwnd, T_PREVIEW, 140, None) };
+        self.invalidate();
+    }
+
+    /// Clique num item: sozinho, Ctrl (alterna) ou Shift (intervalo).
+    fn click_item(&mut self, i: usize, ctrl: bool, shift: bool) {
+        if self.path.is_none() {
+            self.set_single(i);
             return;
         }
-        self.sel = i;
+        if shift {
+            let a = self.anchor.unwrap_or(i);
+            let (lo, hi) = (a.min(i), a.max(i));
+            if !ctrl {
+                self.multi.clear();
+            }
+            self.multi.extend(lo..=hi);
+            self.sel = Some(i);
+        } else if ctrl {
+            if !self.multi.remove(&i) {
+                self.multi.insert(i);
+            }
+            self.sel = Some(i);
+            self.anchor = Some(i);
+        } else {
+            self.set_single(i);
+            return;
+        }
         self.ensure_visible();
+        unsafe { SetTimer(self.hwnd, T_PREVIEW, 140, None) };
+        self.invalidate();
+    }
+
+    /// Setas: move o foco; com Shift estende a seleção.
+    fn move_focus(&mut self, to: usize, shift: bool) {
+        if shift && self.path.is_some() {
+            self.click_item(to, false, true);
+        } else {
+            self.set_single(to);
+        }
+    }
+
+    fn select_all(&mut self) {
+        if self.path.is_none() {
+            return;
+        }
+        self.multi = (0..self.view.len()).collect();
+        if self.sel.is_none() && !self.view.is_empty() {
+            self.sel = Some(0);
+        }
         unsafe { SetTimer(self.hwnd, T_PREVIEW, 140, None) };
         self.invalidate();
     }
@@ -516,13 +713,19 @@ impl Explorer {
             }
             return;
         }
-        let Some(e) = self.selected().cloned() else { return };
+        let Some(e) = self.focused().cloned() else { return };
         if e.is_dir {
             self.navigate(Some(e.path), true);
-        } else if e.ext == "lnk" {
-            shell::open(&e.path);
         } else {
-            shell::open(&e.path);
+            // vários selecionados: abre todos os arquivos (como o Explorer)
+            let files: Vec<PathBuf> = self.multi.iter().filter_map(|&i| self.view.get(i)).map(|&k| &self.all[k]).filter(|x| !x.is_dir).map(|x| x.path.clone()).collect();
+            if files.len() > 1 && files.len() <= 15 {
+                for f in files {
+                    shell::open(&f);
+                }
+            } else {
+                shell::open(&e.path);
+            }
         }
     }
 
@@ -534,11 +737,28 @@ impl Explorer {
         }
     }
 
+    fn grid(&self) -> bool {
+        self.mode == ViewMode::Grid && self.path.is_some()
+    }
+
+    fn grid_cols(&self, l: &Layout) -> usize {
+        ((l.list.w - 12.0 * self.s) / (TILE_W * self.s)).floor().max(1.0) as usize
+    }
+
+    /// Altura de uma "linha" da rolagem e quantos itens cabem nela.
+    fn row_metrics(&self, l: &Layout) -> (f32, usize) {
+        if self.grid() {
+            (TILE_H * self.s, self.grid_cols(l))
+        } else {
+            (ROW_H * self.s, 1)
+        }
+    }
+
     fn ensure_visible(&mut self) {
         let Some(i) = self.sel else { return };
         let l = self.layout();
-        let rh = ROW_H * self.s;
-        let top = i as f32 * rh;
+        let (rh, per) = self.row_metrics(&l);
+        let top = (i / per) as f32 * rh;
         if top < self.scroll {
             self.scroll = top;
         } else if top + rh > self.scroll + l.list.h {
@@ -548,7 +768,9 @@ impl Explorer {
 
     fn max_scroll(&self) -> f32 {
         let l = self.layout();
-        (self.item_count() as f32 * ROW_H * self.s - l.list.h).max(0.0)
+        let (rh, per) = self.row_metrics(&l);
+        let rows = self.item_count().div_ceil(per);
+        (rows as f32 * rh + 8.0 * self.s - l.list.h).max(0.0)
     }
 
     // ---------- prévia ----------
@@ -564,11 +786,17 @@ impl Explorer {
     }
 
     fn update_preview(&mut self, allow_download: bool) {
-        if !self.show_preview {
+        if !self.show_preview || self.layout().preview.w <= 0.0 {
             self.close_preview();
             return;
         }
-        let Some(e) = self.selected().cloned() else {
+        if self.multi.len() > 1 {
+            self.close_preview();
+            self.preview_kind = PreviewKind::Many;
+            self.invalidate();
+            return;
+        }
+        let Some(e) = self.focused().cloned() else {
             self.close_preview();
             self.invalidate();
             return;
@@ -596,40 +824,39 @@ impl Explorer {
         self.invalidate();
     }
 
-    /// Área (em px) onde o manipulador de prévia do Windows desenha.
+    /// Área (em px do cliente) onde o manipulador de prévia do Windows desenha.
     fn preview_host_rect(&self) -> RECT {
-        let l = self.layout();
-        let p = l.preview;
-        let pad = 14.0 * self.s;
-        RECT { left: (p.x + pad) as i32, top: (p.y + pad) as i32, right: (p.x + p.w - pad) as i32, bottom: (p.y + p.h - 120.0 * self.s) as i32 }
+        let p = self.layout().preview;
+        let pad = 12.0 * self.s;
+        RECT {
+            left: (p.x + pad) as i32,
+            top: (p.y + PREV_HEAD * self.s) as i32,
+            right: (p.x + p.w - pad) as i32,
+            bottom: (p.y + p.h - 120.0 * self.s).max(p.y + PREV_HEAD * self.s + 10.0) as i32,
+        }
+    }
+
+    fn set_preview_visible(&mut self, on: bool) {
+        self.show_preview = on;
+        if on {
+            self.preview_path = None;
+            self.update_preview(false);
+        } else {
+            self.close_preview();
+        }
+        self.invalidate();
     }
 
     // ---------- comandos do shell ----------
 
-    fn menu(&mut self, item: bool, x: i32, y: i32) {
-        let Some(folder) = self.path.clone() else { return };
-        let items: Vec<PathBuf> = if item { self.selected().map(|e| vec![e.path.clone()]).unwrap_or_default() } else { Vec::new() };
-        let mut pt = POINT { x, y };
-        unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut pt);
-        }
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-        match shell::context_menu(self.hwnd, &folder, &items, pt, shift) {
-            shell::MenuResult::Rename => self.begin_rename(),
-            shell::MenuResult::Changed => unsafe {
-                SetTimer(self.hwnd, T_REFRESH, 300, None);
-            },
-            shell::MenuResult::None => {}
-        }
-    }
-
     fn verb(&mut self, verb: &str, on_selection: bool) {
         let Some(folder) = self.path.clone() else { return };
         let items: Vec<PathBuf> = if on_selection {
-            match self.selected() {
-                Some(e) => vec![e.path.clone()],
-                None => return,
+            let v = self.selected_paths();
+            if v.is_empty() {
+                return;
             }
+            v
         } else {
             Vec::new()
         };
@@ -640,10 +867,11 @@ impl Explorer {
 
     fn begin_rename(&mut self) {
         let Some(i) = self.sel else { return };
-        let Some(e) = self.selected().cloned() else { return };
+        let Some(e) = self.focused().cloned() else { return };
+        self.set_single(i);
         self.text = e.name.clone();
-        // seleciona só o nome, sem a extensão (como o Windows)
-        self.caret = if e.is_dir { self.text.chars().count() } else { e.name.rfind('.').map(|p| e.name[..p].chars().count()).unwrap_or(self.text.chars().count()) };
+        // cursor antes da extensão (como o Windows)
+        self.caret = if e.is_dir { self.text.chars().count() } else { e.name.rfind('.').filter(|p| *p > 0).map(|p| e.name[..p].chars().count()).unwrap_or(self.text.chars().count()) };
         self.edit = Some(Edit::Rename(i));
         self.invalidate();
     }
@@ -660,7 +888,9 @@ impl Explorer {
         match shell::rename(self.hwnd, &e.path, &new) {
             Ok(()) => {
                 self.refresh();
-                self.sel = self.view.iter().position(|&k| self.all[k].name == new);
+                if let Some(i) = self.view.iter().position(|&k| self.all[k].name == new) {
+                    self.set_single(i);
+                }
             }
             Err(msg) => self.error = Some(msg),
         }
@@ -677,9 +907,10 @@ impl Explorer {
         }
         if std::fs::create_dir(dir.join(&name)).is_ok() {
             self.refresh();
-            self.sel = self.view.iter().position(|&k| self.all[k].name == name);
-            self.ensure_visible();
-            self.begin_rename();
+            if let Some(i) = self.view.iter().position(|&k| self.all[k].name == name) {
+                self.set_single(i);
+                self.begin_rename();
+            }
         }
     }
 
@@ -688,28 +919,36 @@ impl Explorer {
     fn layout(&self) -> Layout {
         let s = self.s;
         let (w, h) = (self.r.width as f32, self.r.height as f32);
-        let tool = Rect::new(0.0, 0.0, w, TOOL_H * s);
-        let side = Rect::new(0.0, tool.h, SIDE_W * s, h - tool.h);
+        let tabs = Rect::new(0.0, 0.0, w, TABS_H * s);
+        let tool = Rect::new(0.0, tabs.h, w, TOOL_H * s);
+        let top = tabs.h + tool.h;
+        let side = Rect::new(0.0, top, SIDE_W * s, h - top);
         let status = Rect::new(side.w, h - STATUS_H * s, w - side.w, STATUS_H * s);
-        let prev_w = if self.show_preview && w > 900.0 * s { PREV_W * s } else { 0.0 };
-        let preview = Rect::new(w - prev_w, tool.h, prev_w, h - tool.h - status.h);
-        let content = Rect::new(side.w, tool.h, w - side.w - prev_w, h - tool.h - status.h);
-        let header = Rect::new(content.x, content.y, content.w, HEAD_H * s);
-        let list = Rect::new(content.x, content.y + header.h, content.w, content.h - header.h);
-        Layout { tool, side, content, header, list, preview, status }
+        let prev_w = if self.show_preview && w > 860.0 * s { PREV_W * s } else { 0.0 };
+        let preview = Rect::new(w - prev_w, top, prev_w, h - top - status.h);
+        let content = Rect::new(side.w, top, w - side.w - prev_w, h - top - status.h);
+        let head_h = if self.grid() { 0.0 } else { HEAD_H * s };
+        let header = Rect::new(content.x, content.y, content.w, head_h);
+        let list = Rect::new(content.x, content.y + head_h, content.w, content.h - head_h);
+        Layout { tabs, tool, side, content, header, list, preview, status }
     }
 
     fn columns(&self, l: &Layout) -> Cols {
         let s = self.s;
         let x0 = l.content.x + 12.0 * s;
         let right = l.content.x + l.content.w - 12.0 * s;
-        let size_w = 96.0 * s;
-        let type_w = if l.content.w > 760.0 * s { 170.0 * s } else { 0.0 };
-        let date_w = if l.content.w > 520.0 * s { 150.0 * s } else { 0.0 };
+        let wide = l.content.w > 760.0 * s;
+        let size_w = 90.0 * s;
+        let type_w = if wide { 170.0 * s } else if l.content.w > 560.0 * s { 120.0 * s } else { 0.0 };
+        let date_w = if wide { 150.0 * s } else if l.content.w > 440.0 * s { 128.0 * s } else { 0.0 };
         let size_x = right - size_w;
         let type_x = size_x - type_w;
         let date_x = type_x - date_w;
         Cols { name_x: x0, name_w: date_x - x0 - 12.0 * s, date_x, date_w, type_x, type_w, size_x, size_w }
+    }
+
+    fn r_clear_thumbs(&mut self) {
+        self.r.remove_prefix("g:");
     }
 
     // ---------- desenho ----------
@@ -727,8 +966,10 @@ impl Explorer {
         let p = &self.pal;
         let (bg, side_c, panel_c, fg, dim, line, hover_c, sel_c, accent, field) = (p.bg, p.side, p.panel, p.fg, p.dim, p.line, p.hover, p.sel, p.accent, p.field);
         let mut hits: Vec<(Rect, Hit)> = Vec::new();
+        let mut drop_map: Vec<(Rect, PathBuf)> = Vec::new();
+        let drop_hover = dnd::DROP_HOVER.with(|h| h.borrow().clone());
         // pastas com milhares de tipos: limita o cache de ícones
-        if self.r.image_count() > 800 {
+        if self.r.image_count() > 900 {
             self.r.clear_images();
             self.preview_kind = match std::mem::replace(&mut self.preview_kind, PreviewKind::Nothing) {
                 PreviewKind::Thumb(_) => PreviewKind::None,
@@ -738,10 +979,44 @@ impl Explorer {
         self.r.begin();
         self.r.fill(bg);
 
-        // ----- barra de cima -----
-        self.r.round_rect(l.tool, 0.0, side_c);
+        // ----- abas -----
+        self.r.round_rect(l.tabs, 0.0, side_c);
+        let n = self.tabs.len();
+        let plus_w = 34.0 * s;
+        let tab_w = ((l.tabs.w - 16.0 * s - plus_w) / n as f32).min(220.0 * s);
+        for i in 0..n {
+            let tr = Rect::new(8.0 * s + i as f32 * tab_w, 6.0 * s, tab_w - 4.0 * s, l.tabs.h - 6.0 * s);
+            let active = i == self.active;
+            let title = if active { Self::tab_title(&self.path) } else { Self::tab_title(&self.tabs[i].path) };
+            if active {
+                self.r.round_rect(tr, 8.0 * s, bg);
+                self.r.round_rect(Rect::new(tr.x, tr.y + tr.h - 8.0 * s, tr.w, 8.0 * s), 0.0, bg);
+            } else if self.hover == Some(Hit::Tab(i)) {
+                self.r.round_rect(tr, 8.0 * s, hover_c);
+            }
+            let close_w = if n > 1 { 22.0 * s } else { 0.0 };
+            self.r.text(&title, Rect::new(tr.x + 12.0 * s, tr.y, tr.w - 20.0 * s - close_w, tr.h), 12.0 * s, if active { fg } else { dim }, Align::Left, active);
+            hits.push((tr, Hit::Tab(i)));
+            if n > 1 {
+                let cr = Rect::new(tr.x + tr.w - close_w - 4.0 * s, tr.y + (tr.h - 22.0 * s) / 2.0, 22.0 * s, 22.0 * s);
+                if self.hover == Some(Hit::TabClose(i)) {
+                    self.r.round_rect(cr, 6.0 * s, hover_c);
+                }
+                self.r.icon(G_CLOSE, cr, 8.0 * s, dim);
+                hits.push((cr, Hit::TabClose(i)));
+            }
+        }
+        let pr = Rect::new(8.0 * s + n as f32 * tab_w, 8.0 * s, plus_w - 6.0 * s, l.tabs.h - 12.0 * s);
+        if self.hover == Some(Hit::NewTab) {
+            self.r.round_rect(pr, 8.0 * s, hover_c);
+        }
+        self.r.icon(G_ADD, pr, 10.0 * s, dim);
+        hits.push((pr, Hit::NewTab));
+
+        // ----- barra de ferramentas -----
+        self.r.round_rect(l.tool, 0.0, bg);
         let bsz = 34.0 * s;
-        let by = (l.tool.h - bsz) / 2.0;
+        let by = l.tool.y + (l.tool.h - bsz) / 2.0;
         let mut x = 10.0 * s;
         let buttons = [(Hit::Back, G_BACK, !self.back.is_empty()), (Hit::Fwd, G_FWD, !self.fwd.is_empty()), (Hit::Up, G_UP, self.path.is_some()), (Hit::Refresh, G_REFRESH, true)];
         for (hit, g, enabled) in buttons {
@@ -756,11 +1031,10 @@ impl Explorer {
             x += bsz + 2.0 * s;
         }
         x += 8.0 * s;
-        let right_w = 110.0 * s + 8.0 * s + 34.0 * s;
-        let search_w = (260.0 * s).min((l.tool.w - x) * 0.35);
+        let right_w = 34.0 * 3.0 * s + 8.0 * 3.0 * s;
+        let search_w = (260.0 * s).min((l.tool.w - x) * 0.32);
         let addr = Rect::new(x, by, l.tool.w - x - search_w - right_w - 24.0 * s, bsz);
         let search = Rect::new(addr.x + addr.w + 8.0 * s, by, search_w, bsz);
-        // endereço
         let editing_addr = self.edit == Some(Edit::Address);
         self.r.round_rect(addr, 8.0 * s, if editing_addr { with_alpha(accent, 0.35) } else { field });
         let ai = Rect::new(addr.x + 12.0 * s, addr.y, addr.w - 24.0 * s, addr.h);
@@ -774,7 +1048,6 @@ impl Explorer {
             self.r.text(&crumbs, ai, 12.5 * s, fg, Align::Left, false);
         }
         hits.push((addr, Hit::Address));
-        // busca
         let editing_search = self.edit == Some(Edit::Search);
         self.r.round_rect(search, 8.0 * s, if editing_search { with_alpha(accent, 0.35) } else { field });
         self.r.icon(G_SEARCH, Rect::new(search.x + 6.0 * s, search.y, 24.0 * s, search.h), 11.0 * s, dim);
@@ -790,17 +1063,25 @@ impl Explorer {
         if self.path.is_some() {
             hits.push((search, Hit::Search));
         }
-        // botões da direita: ocultos | prévia
-        let hb = Rect::new(search.x + search.w + 8.0 * s, by, 34.0 * s, bsz);
-        if self.hover == Some(Hit::ToggleHidden) || self.show_hidden {
-            self.r.round_rect(hb, 8.0 * s, if self.show_hidden { with_alpha(accent, 0.3) } else { hover_c });
+        // lista/grade | ocultos | prévia
+        let mut bx = search.x + search.w + 8.0 * s;
+        let toggles = [
+            (Hit::ToggleView, if self.mode == ViewMode::Grid { G_LIST } else { G_GRID }, false),
+            (Hit::ToggleHidden, G_EYE, self.show_hidden),
+            (Hit::TogglePreview, '\u{E8A1}', self.show_preview),
+        ];
+        for (hit, g, on) in toggles {
+            let rr = Rect::new(bx, by, 34.0 * s, bsz);
+            if on {
+                self.r.round_rect(rr, 8.0 * s, with_alpha(accent, 0.3));
+            } else if self.hover == Some(hit) {
+                self.r.round_rect(rr, 8.0 * s, hover_c);
+            }
+            self.r.icon(g, rr, 12.0 * s, if on { fg } else { dim });
+            hits.push((rr, hit));
+            bx += 34.0 * s + 8.0 * s;
         }
-        self.r.icon('\u{E7B3}', hb, 13.0 * s, if self.show_hidden { fg } else { dim });
-        hits.push((hb, Hit::ToggleHidden));
-        let pb = Rect::new(hb.x + hb.w + 8.0 * s, by, 110.0 * s - 8.0 * s, bsz);
-        self.r.round_rect(pb, 8.0 * s, if self.show_preview { with_alpha(accent, 0.3) } else if self.hover == Some(Hit::TogglePreview) { hover_c } else { field });
-        self.r.text("Painel de prévia", pb, 11.5 * s, fg, Align::Center, false);
-        hits.push((pb, Hit::TogglePreview));
+        self.r.hline(0.0, l.tool.y + l.tool.h - 1.0, l.tool.w, line);
 
         // ----- barra lateral -----
         self.r.round_rect(l.side, 0.0, side_c);
@@ -816,70 +1097,79 @@ impl Explorer {
                 Side::Item { label, path, glyph } => {
                     let rr = Rect::new(l.side.x + 8.0 * s, y, l.side.w - 16.0 * s, SIDE_ROW * s - 2.0 * s);
                     let active = &self.path == path;
-                    if active {
+                    let dropping = drop_hover.is_some() && path.as_ref() == drop_hover.as_ref();
+                    if active || dropping {
                         self.r.round_rect(rr, 8.0 * s, sel_c);
-                        self.r.round_rect(Rect::new(rr.x, rr.y + 8.0 * s, 3.0 * s, rr.h - 16.0 * s), 1.5 * s, accent);
+                        if active {
+                            self.r.round_rect(Rect::new(rr.x, rr.y + 8.0 * s, 3.0 * s, rr.h - 16.0 * s), 1.5 * s, accent);
+                        }
                     } else if self.hover == Some(Hit::Side(i)) {
                         self.r.round_rect(rr, 8.0 * s, hover_c);
                     }
                     self.r.icon(*glyph, Rect::new(rr.x + 8.0 * s, rr.y, 22.0 * s, rr.h), 12.0 * s, if active { accent } else { dim });
                     self.r.text(label, Rect::new(rr.x + 36.0 * s, rr.y, rr.w - 40.0 * s, rr.h), 12.5 * s, fg, Align::Left, active);
                     hits.push((rr, Hit::Side(i)));
+                    if let Some(pth) = path {
+                        drop_map.push((rr, pth.clone()));
+                    }
                     y += SIDE_ROW * s;
                 }
             }
         }
 
         // ----- conteúdo -----
-        let cols = self.columns(&l);
         hits.push((l.content, Hit::Content));
         let computer = self.path.is_none();
-        // cabeçalho
-        let heads: Vec<(SortKey, &str, f32, f32, Align)> = if computer {
-            vec![(SortKey::Name, "Nome", cols.name_x, cols.name_w, Align::Left)]
-        } else {
-            vec![
-                (SortKey::Name, "Nome", cols.name_x, cols.name_w, Align::Left),
-                (SortKey::Modified, "Data de modificação", cols.date_x, cols.date_w, Align::Left),
-                (SortKey::Type, "Tipo", cols.type_x, cols.type_w, Align::Left),
-                (SortKey::Size, "Tamanho", cols.size_x, cols.size_w, Align::Right),
-            ]
-        };
-        for (key, label, hx, hw, al) in heads {
-            if hw <= 0.0 {
-                continue;
+        let cols = self.columns(&l);
+        if !self.grid() {
+            let heads: Vec<(SortKey, &str, f32, f32, Align)> = if computer {
+                vec![(SortKey::Name, "Nome", cols.name_x, cols.name_w, Align::Left)]
+            } else {
+                vec![
+                    (SortKey::Name, "Nome", cols.name_x, cols.name_w, Align::Left),
+                    (SortKey::Modified, "Data de modificação", cols.date_x, cols.date_w, Align::Left),
+                    (SortKey::Type, "Tipo", cols.type_x, cols.type_w, Align::Left),
+                    (SortKey::Size, "Tamanho", cols.size_x, cols.size_w, Align::Right),
+                ]
+            };
+            for (key, label, hx, hw, al) in heads {
+                if hw <= 0.0 {
+                    continue;
+                }
+                let hr = Rect::new(hx - 6.0 * s, l.header.y, hw + 12.0 * s, l.header.h);
+                if !computer && self.hover == Some(Hit::Header(key)) {
+                    self.r.round_rect(hr, 6.0 * s, hover_c);
+                }
+                self.r.text(label, Rect::new(hx, l.header.y, hw - 14.0 * s, l.header.h), 11.5 * s, dim, al, true);
+                if !computer && self.sort == key {
+                    let gx = if matches!(al, Align::Right) { hx - 2.0 * s } else { hx + hw - 14.0 * s };
+                    self.r.icon(if self.desc { G_SORT_DOWN } else { G_SORT_UP }, Rect::new(gx, l.header.y, 14.0 * s, l.header.h), 8.0 * s, dim);
+                }
+                if !computer {
+                    hits.push((hr, Hit::Header(key)));
+                }
             }
-            let hr = Rect::new(hx - 6.0 * s, l.header.y, hw + 12.0 * s, l.header.h);
-            if !computer && self.hover == Some(Hit::Header(key)) {
-                self.r.round_rect(hr, 6.0 * s, hover_c);
-            }
-            self.r.text(label, Rect::new(hx, l.header.y, hw - 14.0 * s, l.header.h), 11.5 * s, dim, al, true);
-            if !computer && self.sort == key {
-                let gx = if matches!(al, Align::Right) { hx - 2.0 * s } else { hx + hw - 14.0 * s };
-                self.r.icon(if self.desc { G_SORT_DOWN } else { G_SORT_UP }, Rect::new(gx, l.header.y, 14.0 * s, l.header.h), 8.0 * s, dim);
-            }
-            if !computer {
-                hits.push((hr, Hit::Header(key)));
-            }
+            self.r.hline(l.content.x, l.header.y + l.header.h - 1.0, l.content.w, line);
         }
-        self.r.hline(l.content.x, l.header.y + l.header.h - 1.0, l.content.w, line);
 
-        // linhas
-        let rh = ROW_H * s;
-        self.r.push_clip(l.list);
-        let first = (self.scroll / rh).floor().max(0.0) as usize;
+        let (rh, per) = self.row_metrics(&l);
         let count = self.item_count();
-        let visible = ((l.list.h / rh).ceil() as usize + 1).min(count.saturating_sub(first));
-        for i in first..first + visible {
-            let ry = l.list.y + i as f32 * rh - self.scroll;
-            let row = Rect::new(l.content.x + 6.0 * s, ry + 1.0 * s, l.content.w - 12.0 * s, rh - 2.0 * s);
-            let selected = self.sel == Some(i);
-            if selected {
-                self.r.round_rect(row, 6.0 * s, sel_c);
-            } else if self.hover == Some(Hit::Row(i)) || self.hover == Some(Hit::Drive(i)) {
-                self.r.round_rect(row, 6.0 * s, hover_c);
-            }
+        let first_row = (self.scroll / rh).floor().max(0.0) as usize;
+        let rows_vis = (l.list.h / rh).ceil() as usize + 1;
+        let first = first_row * per;
+        let last = ((first_row + rows_vis) * per).min(count);
+        let mut thumbs_made = 0;
+        self.thumbs_pending = false;
+        self.r.push_clip(l.list);
+        for i in first..last {
             if computer {
+                let ry = l.list.y + i as f32 * rh - self.scroll;
+                let row = Rect::new(l.content.x + 6.0 * s, ry + 1.0 * s, l.content.w - 12.0 * s, rh - 2.0 * s);
+                if self.sel == Some(i) {
+                    self.r.round_rect(row, 6.0 * s, sel_c);
+                } else if self.hover == Some(Hit::Drive(i)) {
+                    self.r.round_rect(row, 6.0 * s, hover_c);
+                }
                 let d = self.drives[i].clone();
                 let key = format!("d:{}", d.root.display());
                 if !self.r.has_image(&key) {
@@ -904,6 +1194,7 @@ impl Explorer {
                     self.r.text(&txt, Rect::new(bx + bw + 10.0 * s, ry, 190.0 * s, rh), 11.5 * s, dim, Align::Left, false);
                 }
                 hits.push((row, Hit::Drive(i)));
+                drop_map.push((row, d.root.clone()));
                 continue;
             }
             let k = self.view[i];
@@ -922,6 +1213,84 @@ impl Explorer {
                 }
             }
             let e = self.all[k].clone();
+            let selected = self.multi.contains(&i);
+            let dropping = e.is_dir && drop_hover.as_ref() == Some(&e.path);
+            let cloud = match e.cloud {
+                Cloud::Online => Some((G_CLOUD, dim)),
+                Cloud::Local => Some((G_CHECK, [0.4, 0.8, 0.5, 1.0])),
+                Cloud::Pinned => Some((G_CHECK, accent)),
+                Cloud::None => None,
+            };
+            if self.grid() {
+                // ---- grade ----
+                let gi = i / per;
+                let gj = i % per;
+                let tx = l.list.x + 8.0 * s + gj as f32 * TILE_W * s;
+                let ty = l.list.y + 6.0 * s + gi as f32 * rh - self.scroll;
+                let tile = Rect::new(tx + 2.0 * s, ty + 2.0 * s, TILE_W * s - 4.0 * s, rh - 6.0 * s);
+                if selected || dropping {
+                    self.r.round_rect(tile, 10.0 * s, sel_c);
+                } else if self.hover == Some(Hit::Row(i)) {
+                    self.r.round_rect(tile, 10.0 * s, hover_c);
+                }
+                if self.sel == Some(i) && self.multi.len() > 1 {
+                    self.r.round_rect(Rect::new(tile.x, tile.y + tile.h - 3.0 * s, tile.w, 3.0 * s), 1.5 * s, accent);
+                }
+                let thumb_r = Rect::new(tile.x + (tile.w - THUMB * s) / 2.0, tile.y + 8.0 * s, THUMB * s, THUMB * s);
+                let gkey = format!("g:{}", e.path.display());
+                let mut drawn = false;
+                if !e.is_dir {
+                    if self.r.has_image(&gkey) {
+                        self.r.draw_image(&gkey, thumb_r, 1.0);
+                        drawn = true;
+                    } else if wants_thumb(&e.ext) {
+                        if thumbs_made < 6 {
+                            thumbs_made += 1;
+                            // só na nuvem: usa só a miniatura que já existe, sem baixar
+                            if let Some(bmp) = shell::thumbnail(&e.path, (THUMB * s) as i32, e.cloud == Cloud::Online) {
+                                if self.r.add_hbitmap(&gkey, bmp) {
+                                    self.r.draw_image(&gkey, thumb_r, 1.0);
+                                    drawn = true;
+                                }
+                            } else {
+                                self.r.add_marker(&gkey); // não tem miniatura: não tenta de novo
+                            }
+                        } else {
+                            self.thumbs_pending = true;
+                        }
+                    }
+                }
+                if !drawn {
+                    let icon_r = Rect::new(tile.x + (tile.w - 56.0 * s) / 2.0, tile.y + 8.0 * s + (THUMB - 56.0) * s / 2.0, 56.0 * s, 56.0 * s);
+                    self.r.draw_image(&key, icon_r, if e.hidden() { 0.5 } else { 1.0 });
+                }
+                if let Some((g, c)) = cloud {
+                    self.r.icon(g, Rect::new(tile.x + tile.w - 22.0 * s, tile.y + 6.0 * s, 16.0 * s, 16.0 * s), 9.0 * s, c);
+                }
+                let name_r = Rect::new(tile.x + 6.0 * s, tile.y + 8.0 * s + THUMB * s + 4.0 * s, tile.w - 12.0 * s, 20.0 * s);
+                if self.edit == Some(Edit::Rename(i)) {
+                    self.r.round_rect(name_r, 5.0 * s, [0.0, 0.0, 0.0, 0.7]);
+                    draw_edit(&mut self.r, &self.text, self.caret, name_r, 12.0 * s, fg, accent);
+                } else {
+                    self.r.text(&e.name, name_r, 12.0 * s, if e.hidden() { dim } else { fg }, Align::Center, false);
+                }
+                hits.push((tile, Hit::Row(i)));
+                if e.is_dir {
+                    drop_map.push((tile, e.path.clone()));
+                }
+                continue;
+            }
+            // ---- lista ----
+            let ry = l.list.y + i as f32 * rh - self.scroll;
+            let row = Rect::new(l.content.x + 6.0 * s, ry + 1.0 * s, l.content.w - 12.0 * s, rh - 2.0 * s);
+            if selected || dropping {
+                self.r.round_rect(row, 6.0 * s, sel_c);
+            } else if self.hover == Some(Hit::Row(i)) {
+                self.r.round_rect(row, 6.0 * s, hover_c);
+            }
+            if self.sel == Some(i) && self.multi.len() > 1 {
+                self.r.round_rect(Rect::new(row.x, row.y + 6.0 * s, 3.0 * s, row.h - 12.0 * s), 1.5 * s, accent);
+            }
             self.r.draw_image(&key, Rect::new(cols.name_x, ry + (rh - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s), if e.hidden() { 0.5 } else { 1.0 });
             let name_rect = Rect::new(cols.name_x + 30.0 * s, ry, cols.name_w - 52.0 * s, rh);
             if self.edit == Some(Edit::Rename(i)) {
@@ -932,14 +1301,7 @@ impl Explorer {
             } else {
                 self.r.text(&e.name, name_rect, 12.5 * s, if e.hidden() { dim } else { fg }, Align::Left, false);
             }
-            // status do OneDrive
-            let cg = match e.cloud {
-                Cloud::Online => Some((G_CLOUD, dim)),
-                Cloud::Local => Some((G_CHECK, [0.4, 0.8, 0.5, 1.0])),
-                Cloud::Pinned => Some((G_CHECK, accent)),
-                Cloud::None => None,
-            };
-            if let Some((g, c)) = cg {
+            if let Some((g, c)) = cloud {
                 self.r.icon(g, Rect::new(cols.name_x + cols.name_w - 18.0 * s, ry, 18.0 * s, rh), 10.0 * s, c);
             }
             if cols.date_w > 0.0 {
@@ -953,6 +1315,9 @@ impl Explorer {
                 self.r.text(&fs::size_text(e.size), Rect::new(cols.size_x, ry, cols.size_w, rh), 12.0 * s, dim, Align::Right, false);
             }
             hits.push((row, Hit::Row(i)));
+            if e.is_dir {
+                drop_map.push((row, e.path.clone()));
+            }
         }
         if count == 0 {
             let msg = match &self.error {
@@ -963,22 +1328,26 @@ impl Explorer {
             self.r.text(&msg, Rect::new(l.list.x, l.list.y + 40.0 * s, l.list.w, 30.0 * s), 13.0 * s, dim, Align::Center, false);
         }
         self.r.pop_clip();
+        if self.thumbs_pending {
+            unsafe { SetTimer(self.hwnd, T_THUMBS, 15, None) };
+        }
         // barra de rolagem
-        let total = count as f32 * rh;
+        let total = count.div_ceil(per) as f32 * rh;
         if total > l.list.h {
             let bh = (l.list.h * l.list.h / total).max(30.0 * s);
-            let byy = l.list.y + (l.list.h - bh) * (self.scroll / (total - l.list.h)).clamp(0.0, 1.0);
+            let byy = l.list.y + (l.list.h - bh) * (self.scroll / self.max_scroll().max(1.0)).clamp(0.0, 1.0);
             self.r.round_rect(Rect::new(l.content.x + l.content.w - 6.0 * s, byy, 3.0 * s, bh), 1.5 * s, with_alpha(fg, 0.25));
         }
 
         // ----- barra de status -----
         self.r.hline(l.status.x, l.status.y, l.status.w + l.preview.w, line);
-        let n = count;
-        let mut st = format!("{n} {}", if n == 1 { "item" } else { "itens" });
-        if let Some(e) = self.selected() {
-            st.push_str("   ·   1 item selecionado");
-            if !e.is_dir {
-                st.push_str(&format!("   ·   {}", fs::size_text(e.size)));
+        let mut st = format!("{count} {}", if count == 1 { "item" } else { "itens" });
+        let ns = self.multi.len();
+        if ns > 0 && !computer {
+            let size: u64 = self.multi.iter().filter_map(|&i| self.view.get(i)).map(|&k| &self.all[k]).filter(|e| !e.is_dir).map(|e| e.size).sum();
+            st.push_str(&format!("   ·   {ns} {}", if ns == 1 { "item selecionado" } else { "itens selecionados" }));
+            if size > 0 {
+                st.push_str(&format!("   ·   {}", fs::size_text(size)));
             }
         }
         if let (Some(err), true) = (&self.error, count > 0) {
@@ -991,13 +1360,22 @@ impl Explorer {
             self.r.round_rect(l.preview, 0.0, panel_c);
             self.r.vline(l.preview.x, l.preview.y, l.preview.h, line);
             let pad = 14.0 * s;
-            let area = Rect::new(l.preview.x + pad, l.preview.y + pad, l.preview.w - pad * 2.0, l.preview.h - pad - 120.0 * s);
+            // cabeçalho com X (sempre visível, acima da área do Windows)
+            self.r.text("Prévia", Rect::new(l.preview.x + pad, l.preview.y, 120.0 * s, PREV_HEAD * s), 11.5 * s, dim, Align::Left, true);
+            let xr = Rect::new(l.preview.x + l.preview.w - pad - 26.0 * s, l.preview.y + (PREV_HEAD * s - 26.0 * s) / 2.0, 26.0 * s, 26.0 * s);
+            if self.hover == Some(Hit::ClosePreview) {
+                self.r.round_rect(xr, 6.0 * s, hover_c);
+            }
+            self.r.icon(G_CLOSE, xr, 9.0 * s, dim);
+            hits.push((xr, Hit::ClosePreview));
+            let hr = self.preview_host_rect();
+            let area = Rect::new(hr.left as f32, hr.top as f32, (hr.right - hr.left) as f32, (hr.bottom - hr.top) as f32);
             let info_y = l.preview.y + l.preview.h - 110.0 * s;
             match &self.preview_kind {
                 PreviewKind::Nothing => {
                     self.r.text("Selecione um arquivo para ver a prévia", area, 12.5 * s, dim, Align::Center, false);
                 }
-                PreviewKind::Handler => {} // o Windows desenha numa janela filha
+                PreviewKind::Handler => {} // o Windows desenha na caixa da prévia
                 PreviewKind::Thumb(k) => {
                     let k = k.clone();
                     self.r.draw_image(&k, area, 1.0);
@@ -1022,54 +1400,63 @@ impl Explorer {
                     self.r.text("Baixar e mostrar", br, 12.0 * s, [0.0, 0.0, 0.0, 1.0], Align::Center, true);
                     hits.push((br, Hit::DownloadPreview));
                 }
-                PreviewKind::Folder => {
-                    if let Some(e) = self.selected() {
+                PreviewKind::Folder | PreviewKind::None => {
+                    if let Some(e) = self.focused() {
                         let key = icon_key(e);
                         self.r.draw_image(&key, Rect::new(area.x + area.w / 2.0 - 32.0 * s, area.y + area.h * 0.3, 64.0 * s, 64.0 * s), 1.0);
+                    }
+                    if matches!(self.preview_kind, PreviewKind::None) {
+                        self.r.text("Sem prévia para este tipo de arquivo", Rect::new(area.x, area.y + area.h * 0.3 + 76.0 * s, area.w, 20.0 * s), 12.0 * s, dim, Align::Center, false);
                     }
                 }
-                PreviewKind::None => {
-                    if let Some(e) = self.selected() {
-                        let key = icon_key(e);
-                        self.r.draw_image(&key, Rect::new(area.x + area.w / 2.0 - 32.0 * s, area.y + area.h * 0.3, 64.0 * s, 64.0 * s), 1.0);
-                    }
-                    self.r.text("Sem prévia para este tipo de arquivo", Rect::new(area.x, area.y + area.h * 0.3 + 76.0 * s, area.w, 20.0 * s), 12.0 * s, dim, Align::Center, false);
+                PreviewKind::Many => {
+                    self.r.text(&format!("{} itens selecionados", self.multi.len()), Rect::new(area.x, area.y + area.h * 0.35, area.w, 24.0 * s), 14.0 * s, fg, Align::Center, true);
                 }
             }
-            if let Some(e) = self.selected().cloned() {
-                let ix = l.preview.x + pad;
-                let iw = l.preview.w - pad * 2.0;
-                self.r.hline(ix, info_y - 8.0 * s, iw, line);
-                self.r.text(&e.name, Rect::new(ix, info_y, iw, 22.0 * s), 13.5 * s, fg, Align::Left, true);
-                let ty = if e.is_dir { "Pasta de arquivos".to_string() } else { self.types.get(&e.ext).cloned().unwrap_or_default() };
-                let mut lines = vec![ty];
-                if !e.is_dir {
-                    lines.push(format!("Tamanho: {}", fs::size_text(e.size)));
-                }
-                lines.push(format!("Modificado em {}", fs::date_text(e.modified)));
-                match e.cloud {
-                    Cloud::Online => lines.push("OneDrive: disponível quando estiver online".into()),
-                    Cloud::Local => lines.push("OneDrive: disponível neste dispositivo".into()),
-                    Cloud::Pinned => lines.push("OneDrive: sempre neste dispositivo".into()),
-                    Cloud::None => {}
-                }
-                for (j, t) in lines.iter().enumerate() {
-                    self.r.text(t, Rect::new(ix, info_y + 24.0 * s + j as f32 * 18.0 * s, iw, 18.0 * s), 11.5 * s, dim, Align::Left, false);
+            if self.multi.len() <= 1 {
+                if let Some(e) = self.focused().cloned() {
+                    let ix = l.preview.x + pad;
+                    let iw = l.preview.w - pad * 2.0;
+                    self.r.hline(ix, info_y - 8.0 * s, iw, line);
+                    self.r.text(&e.name, Rect::new(ix, info_y, iw, 22.0 * s), 13.5 * s, fg, Align::Left, true);
+                    let ty = if e.is_dir { "Pasta de arquivos".to_string() } else { self.types.get(&e.ext).cloned().unwrap_or_default() };
+                    let mut lines = vec![ty];
+                    if !e.is_dir {
+                        lines.push(format!("Tamanho: {}", fs::size_text(e.size)));
+                    }
+                    lines.push(format!("Modificado em {}", fs::date_text(e.modified)));
+                    match e.cloud {
+                        Cloud::Online => lines.push("OneDrive: disponível quando estiver online".into()),
+                        Cloud::Local => lines.push("OneDrive: disponível neste dispositivo".into()),
+                        Cloud::Pinned => lines.push("OneDrive: sempre neste dispositivo".into()),
+                        Cloud::None => {}
+                    }
+                    for (j, t) in lines.iter().enumerate() {
+                        self.r.text(t, Rect::new(ix, info_y + 24.0 * s + j as f32 * 18.0 * s, iw, 18.0 * s), 11.5 * s, dim, Align::Left, false);
+                    }
                 }
             }
         }
 
+        dnd::publish(drop_map, self.path.clone().map(|p| (l.content, p)));
         self.hits = hits;
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         // o último que cabe ganha: os itens específicos vêm depois de "Content"
-        self.hits.iter().rev().find(|(r, h)| r.contains(x, y) && *h != Hit::Content).map(|(_, h)| *h).or_else(|| self.hits.iter().find(|(r, h)| r.contains(x, y) && *h == Hit::Content).map(|(_, h)| *h))
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, h)| r.contains(x, y) && *h != Hit::Content)
+            .map(|(_, h)| *h)
+            .or_else(|| self.hits.iter().find(|(r, h)| r.contains(x, y) && *h == Hit::Content).map(|(_, h)| *h))
     }
 
     // ---------- entrada ----------
 
-    fn click(&mut self, x: f32, y: f32) {
+    fn mouse_down(&mut self, x: f32, y: f32) {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let hit = self.hit(x, y);
         if let Some(Edit::Rename(_)) = self.edit {
             if !matches!(hit, Some(Hit::Row(i)) if Some(Edit::Rename(i)) == self.edit) {
@@ -1084,6 +1471,7 @@ impl Explorer {
             Some(Hit::Up) => self.go_up(),
             Some(Hit::Refresh) => {
                 self.refresh();
+                self.preview_path = None;
                 self.update_preview(false);
             }
             Some(Hit::Address) => {
@@ -1103,10 +1491,16 @@ impl Explorer {
                 self.show_hidden = !self.show_hidden;
                 self.resort();
             }
-            Some(Hit::TogglePreview) => {
-                self.show_preview = !self.show_preview;
-                self.update_preview(false);
+            Some(Hit::ToggleView) => self.toggle_view(),
+            Some(Hit::TogglePreview) => self.set_preview_visible(!self.show_preview),
+            Some(Hit::ClosePreview) => self.set_preview_visible(false),
+            Some(Hit::Tab(i)) => {
+                if i != self.active {
+                    self.switch_tab(i);
+                }
             }
+            Some(Hit::TabClose(i)) => self.close_tab(i),
+            Some(Hit::NewTab) => self.new_tab(self.path.clone()),
             Some(Hit::Side(i)) => {
                 if let Some(Side::Item { path, .. }) = self.side.get(i).cloned() {
                     self.navigate(path, true);
@@ -1119,31 +1513,104 @@ impl Explorer {
                     self.sort = k;
                     self.desc = matches!(k, SortKey::Modified | SortKey::Size);
                 }
-                let keep = self.selected().map(|e| e.path.clone());
+                let keep = self.selected_paths();
+                let focus = self.focused().map(|e| e.path.clone());
                 self.resort();
-                self.sel = keep.and_then(|p| self.view.iter().position(|&k| self.all[k].path == p));
+                self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
+                self.sel = focus.and_then(|p| self.view.iter().position(|&k| self.all[k].path == p));
             }
-            Some(Hit::Row(i)) | Some(Hit::Drive(i)) => self.select(Some(i)),
-            Some(Hit::Content) => self.select(None),
+            Some(Hit::Row(i)) => {
+                // clicar num item já selecionado (sem Ctrl/Shift) pode ser o começo de um arrasto
+                if self.multi.contains(&i) && !ctrl && !shift {
+                    self.sel = Some(i);
+                } else {
+                    self.click_item(i, ctrl, shift);
+                }
+                self.press = Some((x, y, i));
+            }
+            Some(Hit::Drive(i)) => self.set_single(i),
+            Some(Hit::Content) => {
+                if !ctrl {
+                    self.clear_sel();
+                    unsafe { SetTimer(self.hwnd, T_PREVIEW, 60, None) };
+                }
+            }
             Some(Hit::DownloadPreview) => self.update_preview(true),
             None => {}
         }
         self.invalidate();
     }
 
-    fn double_click(&mut self, x: f32, y: f32) {
-        match self.hit(x, y) {
-            Some(Hit::Row(i)) | Some(Hit::Drive(i)) => {
-                self.sel = Some(i);
-                self.open_selected();
+    fn mouse_up(&mut self, x: f32, y: f32) {
+        // clique simples num item que já fazia parte da seleção: fica só ele
+        if let Some((px, py, i)) = self.press.take() {
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            if !ctrl && !shift && (x - px).abs() < DRAG_START * self.s && (y - py).abs() < DRAG_START * self.s && self.multi.len() > 1 && self.multi.contains(&i) {
+                self.set_single(i);
             }
-            Some(Hit::Address) => {}
+        }
+    }
+
+    /// Devolve os arquivos a arrastar quando o mouse andou o bastante com o botão apertado.
+    fn drag_check(&mut self, x: f32, y: f32) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let (px, py, _) = self.press?;
+        if (x - px).abs() < DRAG_START * self.s && (y - py).abs() < DRAG_START * self.s {
+            return None;
+        }
+        self.press = None;
+        let folder = self.path.clone()?;
+        let items = self.selected_paths();
+        (!items.is_empty()).then_some((folder, items))
+    }
+
+    fn toggle_view(&mut self) {
+        self.mode = if self.mode == ViewMode::List { ViewMode::Grid } else { ViewMode::List };
+        LAST_MODE.with(|m| *m.borrow_mut() = Some(self.mode));
+        self.scroll = 0.0;
+        self.ensure_visible();
+        self.invalidate();
+    }
+
+    fn double_click(&mut self, x: f32, y: f32) {
+        if let Some(Hit::Row(i)) | Some(Hit::Drive(i)) = self.hit(x, y) {
+            self.set_single(i);
+            self.open_selected();
+        } else if self.hit(x, y).is_none() || matches!(self.hit(x, y), Some(Hit::Tab(_))) {
+            // duplo clique no vazio da barra de abas: nova aba
+            if y < TABS_H * self.s {
+                self.new_tab(self.path.clone());
+            }
+        }
+    }
+
+    fn middle_click(&mut self, x: f32, y: f32) {
+        match self.hit(x, y) {
+            Some(Hit::Row(i)) => {
+                if let Some(e) = self.view.get(i).map(|&k| self.all[k].clone()) {
+                    if e.is_dir {
+                        let keep = self.active;
+                        self.new_tab(Some(e.path));
+                        self.switch_tab(keep); // abre em segundo plano
+                    }
+                }
+            }
+            Some(Hit::Side(i)) => {
+                if let Some(Side::Item { path, .. }) = self.side.get(i).cloned() {
+                    let keep = self.active;
+                    self.new_tab(path);
+                    self.switch_tab(keep);
+                }
+            }
+            Some(Hit::Tab(i)) => self.close_tab(i),
             _ => {}
         }
     }
 
     fn wheel(&mut self, delta: i16) {
-        let step = ROW_H * self.s * 3.0 * (delta as f32 / 120.0);
+        let l = self.layout();
+        let (rh, _) = self.row_metrics(&l);
+        let step = rh * if self.grid() { 1.0 } else { 3.0 } * (delta as f32 / 120.0);
         self.scroll = (self.scroll - step).clamp(0.0, self.max_scroll());
         self.invalidate();
     }
@@ -1161,11 +1628,11 @@ impl Explorer {
             // digitar com a lista em foco pula para o primeiro nome que começa assim
             if let Some(c) = char::from_u32(ch).filter(|c| !c.is_control()) {
                 let c = c.to_lowercase().next().unwrap_or(c);
-                if self.path.is_some() {
+                if self.path.is_some() && !self.view.is_empty() {
                     let start = self.sel.map(|i| i + 1).unwrap_or(0);
                     let n = self.view.len();
                     if let Some(i) = (0..n).map(|j| (start + j) % n).find(|&i| self.all[self.view[i]].name.to_lowercase().starts_with(c)) {
-                        self.select(Some(i));
+                        self.set_single(i);
                     }
                 }
             }
@@ -1200,7 +1667,7 @@ impl Explorer {
             _ => {
                 if edit == Edit::Search {
                     crate::edit_char(&mut self.search, &mut self.caret, ch);
-                    self.sel = None;
+                    self.clear_sel();
                     self.scroll = 0.0;
                     self.resort();
                 } else {
@@ -1221,10 +1688,11 @@ impl Explorer {
                 v if v == VK_RIGHT.0 => self.go_fwd(),
                 v if v == VK_UP.0 => self.go_up(),
                 v if v == VK_RETURN.0 => {
-                    if let Some(e) = self.selected() {
+                    if let Some(e) = self.focused() {
                         shell::show_properties(self.hwnd, &e.path.clone());
                     }
                 }
+                v if v == 0x50 => self.set_preview_visible(!self.show_preview), // Alt+P (como o Explorer)
                 _ => return false,
             }
             return true;
@@ -1250,39 +1718,51 @@ impl Explorer {
                         }
                     }
                 }
+                0x41 if ctrl => self.caret = n, // Ctrl+A no campo: vai para o fim
                 _ => return false,
             }
             self.invalidate();
             return true;
         }
         let n = self.item_count();
-        let page = (self.layout().list.h / (ROW_H * self.s)).floor().max(1.0) as usize;
+        let l = self.layout();
+        let (rh, per) = self.row_metrics(&l);
+        let page = ((l.list.h / rh).floor().max(1.0) as usize) * per;
+        let cur = self.sel;
+        let last = n.saturating_sub(1);
         match vk {
-            v if v == VK_DOWN.0 => self.select(Some(self.sel.map(|i| (i + 1).min(n.saturating_sub(1))).unwrap_or(0))),
-            v if v == VK_UP.0 => self.select(Some(self.sel.map(|i| i.saturating_sub(1)).unwrap_or(0))),
-            v if v == VK_NEXT.0 => self.select(Some(self.sel.map(|i| (i + page).min(n.saturating_sub(1))).unwrap_or(0))),
-            v if v == VK_PRIOR.0 => self.select(Some(self.sel.map(|i| i.saturating_sub(page)).unwrap_or(0))),
-            v if v == VK_HOME.0 && n > 0 => self.select(Some(0)),
-            v if v == VK_END.0 && n > 0 => self.select(Some(n - 1)),
+            v if v == VK_DOWN.0 && n > 0 => self.move_focus(cur.map(|i| (i + per).min(last)).unwrap_or(0), shift),
+            v if v == VK_UP.0 && n > 0 => self.move_focus(cur.map(|i| i.saturating_sub(per)).unwrap_or(0), shift),
+            v if v == VK_RIGHT.0 && n > 0 && self.grid() => self.move_focus(cur.map(|i| (i + 1).min(last)).unwrap_or(0), shift),
+            v if v == VK_LEFT.0 && n > 0 && self.grid() => self.move_focus(cur.map(|i| i.saturating_sub(1)).unwrap_or(0), shift),
+            v if v == VK_NEXT.0 && n > 0 => self.move_focus(cur.map(|i| (i + page).min(last)).unwrap_or(0), shift),
+            v if v == VK_PRIOR.0 && n > 0 => self.move_focus(cur.map(|i| i.saturating_sub(page)).unwrap_or(0), shift),
+            v if v == VK_HOME.0 && n > 0 => self.move_focus(0, shift),
+            v if v == VK_END.0 && n > 0 => self.move_focus(last, shift),
             v if v == VK_RETURN.0 => self.open_selected(),
             v if v == VK_BACK.0 => self.go_up(),
             v if v == VK_F5.0 => self.refresh(),
             v if v == VK_F2.0 => self.begin_rename(),
             v if v == VK_DELETE.0 => self.verb("delete", true),
-            v if v == VK_ESCAPE.0 => self.select(None),
-            v if v == VK_APPS.0 => {
-                let l = self.layout();
-                let y = self.sel.map(|i| l.list.y + i as f32 * ROW_H * self.s - self.scroll + ROW_H * self.s).unwrap_or(l.list.y);
-                self.menu(self.sel.is_some(), (l.content.x + 40.0 * self.s) as i32, y as i32);
+            v if v == VK_ESCAPE.0 => {
+                if self.preview.is_some() {
+                    self.close_preview(); // tira uma prévia que travou
+                } else {
+                    self.clear_sel();
+                }
             }
+            v if v == VK_TAB.0 && ctrl => {
+                let n = self.tabs.len();
+                let next = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                self.switch_tab(next);
+            }
+            0x41 if ctrl => self.select_all(),
             0x4C if ctrl => {
-                // Ctrl+L: endereço
                 self.text = self.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
                 self.caret = self.text.chars().count();
                 self.edit = Some(Edit::Address);
             }
             0x45 | 0x46 if ctrl => {
-                // Ctrl+E / Ctrl+F: pesquisar
                 if self.path.is_some() {
                     self.caret = self.search.chars().count();
                     self.edit = Some(Edit::Search);
@@ -1296,13 +1776,19 @@ impl Explorer {
                 self.show_hidden = !self.show_hidden;
                 self.resort();
             }
-            0x50 if ctrl => {
-                self.show_preview = !self.show_preview;
-                self.update_preview(false);
+            0x50 if ctrl => self.set_preview_visible(!self.show_preview),
+            0x54 if ctrl => self.new_tab(self.path.clone()),
+            0x57 if ctrl => self.close_tab(self.active),
+            0x31 if ctrl && shift => {
+                if self.mode != ViewMode::Grid {
+                    self.toggle_view();
+                }
             }
-            0x57 if ctrl => unsafe {
-                let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            },
+            0x36 if ctrl && shift => {
+                if self.mode != ViewMode::List {
+                    self.toggle_view();
+                }
+            }
             _ => return false,
         }
         self.invalidate();
@@ -1316,11 +1802,12 @@ impl Explorer {
         }
         let _ = self.r.resize((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
         self.scroll = self.scroll.min(self.max_scroll());
-        if let Some(p) = &self.preview {
+        if self.layout().preview.w <= 0.0 {
+            if self.preview.is_some() {
+                self.close_preview();
+            }
+        } else if let Some(p) = &self.preview {
             p.set_rect(self.preview_host_rect());
-        }
-        if self.layout().preview.w <= 0.0 && self.preview.is_some() {
-            self.close_preview();
         }
         self.invalidate();
     }
@@ -1338,6 +1825,7 @@ impl Drop for Explorer {
 }
 
 struct Layout {
+    tabs: Rect,
     tool: Rect,
     side: Rect,
     content: Rect,
@@ -1370,6 +1858,14 @@ fn icon_key(e: &Entry) -> String {
     }
 }
 
+/// Tipos que costumam ter miniatura de verdade (os outros ficam com o ícone).
+fn wants_thumb(ext: &str) -> bool {
+    matches!(
+        ext,
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic" | "heif" | "tif" | "tiff" | "ico" | "svg" | "avif" | "jfif" | "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "pdf" | "psd" | "docx" | "xlsx" | "pptx" | "mp3" | "flac" | "m4a"
+    )
+}
+
 fn normalize(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if s.len() == 2 && s.ends_with(':') {
@@ -1397,7 +1893,7 @@ fn expand_env(s: &str) -> String {
     out
 }
 
-/// "OneDrive › Documentos › Faturas" (ou caminho com ›).
+/// "OneDrive - Pessoal › Documentos › Faturas" (ou caminho com ›).
 fn breadcrumb(p: &Path, onedrive: &[PathBuf]) -> String {
     let labels = fs::onedrive_roots();
     for root in onedrive {
@@ -1434,7 +1930,8 @@ const TEXT_EXT: &[&str] = &[
 ];
 
 fn text_preview(e: &Entry) -> Option<Vec<String>> {
-    if !TEXT_EXT.contains(&e.ext.as_str()) || e.size > 4 * 1024 * 1024 {
+    let ext = if e.ext.is_empty() { e.name.trim_start_matches('.').to_lowercase() } else { e.ext.clone() };
+    if !TEXT_EXT.contains(&ext.as_str()) || e.size > 4 * 1024 * 1024 {
         return None;
     }
     use std::io::Read;
@@ -1482,30 +1979,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = xy();
-            with_exp(|e| e.click(x, y));
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+            let _ = SetFocus(hwnd);
+            SetCapture(hwnd);
+            with_exp(|e| e.mouse_down(x, y));
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = xy();
+            let _ = ReleaseCapture();
+            with_exp(|e| e.mouse_up(x, y));
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = xy();
             with_exp(|e| e.double_click(x, y));
+        }
+        WM_MBUTTONUP => {
+            let (x, y) = xy();
+            with_exp(|e| e.middle_click(x, y));
         }
         WM_RBUTTONUP => {
             let (x, y) = xy();
             // o menu do Windows pode chamar a janela de volta: não segura o estado durante o menu
             let target = with_exp(|e| {
                 let h = e.hit(x, y);
-                if let Some(Hit::Row(i)) = h {
-                    e.sel = Some(i);
-                } else if h == Some(Hit::Content) {
-                    e.sel = None;
+                match h {
+                    Some(Hit::Row(i)) if !e.multi.contains(&i) => e.set_single(i),
+                    Some(Hit::Row(i)) => e.sel = Some(i),
+                    Some(Hit::Content) => e.clear_sel(),
+                    _ => {}
                 }
                 e.invalidate();
-                (e.path.clone(), e.selected().map(|x| x.path.clone()), h)
+                (e.path.clone(), e.selected_paths(), h)
             });
             let _ = UpdateWindow(hwnd);
             if let Some((Some(folder), sel, h)) = target {
                 let items = match h {
-                    Some(Hit::Row(_)) => sel.into_iter().collect::<Vec<_>>(),
+                    Some(Hit::Row(_)) => sel,
                     Some(Hit::Content) => Vec::new(),
                     _ => return LRESULT(0),
                 };
@@ -1525,7 +2033,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             let (x, y) = xy();
-            with_exp(|e| e.mouse_move(x, y));
+            let left_down = wp.0 & 0x0001 != 0;
+            let drag = if left_down { with_exp(|e| e.drag_check(x, y)).flatten() } else { None };
+            if let Some((folder, items)) = drag {
+                // fora do empréstimo: o Windows roda o laço do arrasto e chama a gente de volta
+                let _ = ReleaseCapture();
+                dnd::drag_out(hwnd, &folder, &items);
+                SetTimer(hwnd, T_REFRESH, 400, None);
+            } else {
+                with_exp(|e| e.mouse_move(x, y));
+            }
         }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xffff) as u16 as i16;
@@ -1558,6 +2075,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_PREVIEW => {
                     with_exp(|e| e.update_preview(false));
                 }
+                T_THUMBS => {
+                    with_exp(|e| e.invalidate());
+                }
                 _ => {}
             }
         }
@@ -1572,6 +2092,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLOSE => {
             // solta a prévia antes da janela sumir
             with_exp(|e| e.close_preview());
+            let _ = RevokeDragDrop(hwnd);
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }

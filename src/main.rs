@@ -2023,7 +2023,8 @@ fn main() -> Result<()> {
         let out = args.get(2).cloned().unwrap_or_else(|| "explorador.png".into());
         let folder = args.get(3).filter(|s| !s.is_empty() && *s != "-").map(std::path::PathBuf::from);
         let sel = args.get(4).and_then(|s| s.parse().ok());
-        return explorer::snapshot(&out, folder, sel);
+        let grid = args.get(5).is_some_and(|s| s == "grid");
+        return explorer::snapshot(&out, folder, sel, grid);
     }
     if args.get(1).map(|s| s.as_str()) == Some("--calendar-test") {
         let (cfg, _) = config::load();
@@ -2077,7 +2078,8 @@ fn main() -> Result<()> {
             return Ok(()); // já está rodando
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // OLE (STA): arrastar e soltar e a área de transferência do explorador precisam
+        windows::Win32::System::Ole::OleInitialize(None)?;
 
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         register(w!("IlhotaWindow"), Some(wndproc), hinst)?;

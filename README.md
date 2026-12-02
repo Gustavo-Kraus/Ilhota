@@ -21,8 +21,12 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   (pessoal e corporativa, com status nuvem/local), discos; lista com ícones do Windows,
   ordenação, busca, barra de endereço; menu de contexto do próprio Windows; prévia ao
   lado com os mesmos manipuladores do Explorer (PDF, Office, imagens, texto...).
-  Atalhos: Enter, Backspace, Alt+←/→, F2, F5, Del, Ctrl+C/X/V, Ctrl+Shift+N, Ctrl+L,
-  Ctrl+F, Ctrl+H (ocultos), Ctrl+P (prévia), Alt+Enter (propriedades).
+  Seleção múltipla (Ctrl/Shift+clique, Ctrl+A, Shift+setas), arrastar e soltar (para
+  fora, para pastas e para dentro), lista ou grade com miniaturas, abas.
+  Atalhos: Enter, Backspace, Alt+←/→, F2, F5, Del, Ctrl+C/X/V, Ctrl+A, Ctrl+Shift+N,
+  Ctrl+L, Ctrl+F, Ctrl+H (ocultos), Ctrl+P/Alt+P (prévia), Esc (fecha a prévia),
+  Ctrl+T/Ctrl+W/Ctrl+Tab (abas), clique do meio abre pasta em aba nova,
+  Alt+Enter (propriedades).
 - API local para scripts: `POST http://127.0.0.1:47821/notify {"title","body","icon"}`
   ou `ilhota.exe --notify "título" "detalhe" check`.
 - CPU, RAM, bateria e relógio
