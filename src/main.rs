@@ -477,6 +477,9 @@ fn snapshot(dir: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
+        return media::debug();
+    }
     if args.len() >= 3 && args[1] == "--snapshot" {
         return snapshot(&args[2]);
     }

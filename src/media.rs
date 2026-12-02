@@ -200,3 +200,30 @@ fn read_thumb(props: &windows::Media::Control::GlobalSystemMediaTransportControl
     reader.ReadBytes(&mut buf)?;
     Ok(Some(Arc::new(buf)))
 }
+
+/// `ilhota --media-test`: mostra no console o que o Windows informa sobre a mídia.
+pub fn debug() -> Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mgr = Manager::RequestAsync()?.get()?;
+    let sessions = mgr.GetSessions()?;
+    println!("sessões: {}", sessions.Size()?);
+    for s in &sessions {
+        println!("  - {}", s.SourceAppUserModelId()?);
+    }
+    match mgr.GetCurrentSession() {
+        Ok(s) => {
+            println!("atual: {}", s.SourceAppUserModelId()?);
+            let mut key = String::new();
+            let mut id = 0;
+            let st = Arc::new(Mutex::new(None));
+            match read(&s, &mut key, &mut id, &st) {
+                Ok(n) => println!("lido: título={:?} artista={:?} tocando={} capa={:?} bytes", n.title, n.artist, n.playing, n.art.as_ref().map(|a| a.len())),
+                Err(e) => println!("erro ao ler: {e:?}"),
+            }
+        }
+        Err(e) => println!("sem sessão atual: {e:?}"),
+    }
+    Ok(())
+}

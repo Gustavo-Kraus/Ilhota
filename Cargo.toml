@@ -13,6 +13,7 @@ version = "0.58"
 features = [
     "implement",
     "Foundation",
+    "Foundation_Collections",
     "Foundation_Numerics",
     "Media_Control",
     "Storage_Streams",
