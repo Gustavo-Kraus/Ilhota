@@ -6,6 +6,9 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   barra de progresso clicável e título rolando na ilha fechada
 - Cores da capa: brilho no fundo e cor de destaque
 - Sombra suave (janela separada, transparente ao mouse)
+- Pop-ups de volume e brilho na ilha. As teclas de volume são capturadas, então o
+  pop-up do Windows não aparece (`replace_volume_keys = false` para desligar).
+  Roda do mouse em cima da ilha muda o volume.
 - CPU, RAM, bateria e relógio
 - Modo `island` (flutuante) ou `notch` (preso ao topo, com curvas), tamanhos, cantos, cores e fonte configuráveis
 - Esconde em tela cheia; modo auto-ocultar
@@ -13,7 +16,8 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
 
 Se a música do Spotify não aparecer: Spotify → Configurações → Exibição → ligar
 "Mostrar sobreposição na área de trabalho ao usar as teclas de mídia".
-`ilhota.exe --media-test` mostra o que o Windows está informando.
+`ilhota.exe --media-test` mostra o que o Windows está informando;
+`ilhota.exe --volume` mostra o volume atual e se o brilho é controlável.
 
 ## Rodar
 

@@ -79,6 +79,16 @@ pub struct Config {
     pub marquee: bool,
     pub marquee_speed: f32,
     pub marquee_loops: u32,
+    /// Pop-up de volume na ilha.
+    pub osd_volume: bool,
+    /// Pop-up de brilho na ilha (monitores com brilho controlado pelo Windows).
+    pub osd_brightness: bool,
+    /// Captura as teclas de volume para o pop-up do Windows não aparecer.
+    pub replace_volume_keys: bool,
+    /// Roda do mouse em cima da ilha muda o volume.
+    pub wheel_volume: bool,
+    pub osd_ms: u32,
+    pub osd_width: f32,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
     pub hover_delay_ms: u32,
     /// Tempo depois que o ponteiro sai antes de fechar (ms).
@@ -114,6 +124,12 @@ impl Default for Config {
             marquee: true,
             marquee_speed: 30.0,
             marquee_loops: 2,
+            osd_volume: true,
+            osd_brightness: true,
+            replace_volume_keys: true,
+            wheel_volume: true,
+            osd_ms: 1500,
+            osd_width: 250.0,
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,

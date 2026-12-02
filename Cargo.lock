@@ -21,6 +21,7 @@ dependencies = [
  "serde",
  "toml",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

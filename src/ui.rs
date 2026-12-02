@@ -34,6 +34,12 @@ impl Theme {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsdKind {
+    Volume,
+    Brightness,
+}
+
 pub struct Frame<'a> {
     pub cfg: &'a Config,
     pub theme: &'a Theme,
@@ -49,6 +55,11 @@ pub struct Frame<'a> {
     pub hovered: Option<Action>,
     /// Deslocamento do título rolando (px); `None` = parado com reticências.
     pub marquee: Option<f32>,
+    /// Pop-up de volume/brilho: 0 = oculto, 1 = visível (animado).
+    pub osd: f32,
+    pub osd_kind: OsdKind,
+    pub osd_value: f32,
+    pub osd_muted: bool,
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -60,8 +71,9 @@ pub fn has_media(cfg: &Config, m: Option<&NowPlaying>) -> bool {
 }
 
 /// Forma da ilha dentro da janela, para o progresso dado.
-pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32) -> Shape {
+pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, osd: f32) -> Shape {
     let cw = lerp(cfg.collapsed_width, cfg.collapsed_media_width, media_mix);
+    let cw = lerp(cw, cfg.osd_width.max(cw), osd.clamp(0.0, 1.0));
     let w = lerp(cw, cfg.expanded_width, p) * s;
     let h = lerp(cfg.collapsed_height, cfg.expanded_height, p) * s;
     let r = lerp(cfg.corner_radius, cfg.expanded_corner_radius, p.clamp(0.0, 1.0)) * s;
@@ -95,6 +107,9 @@ const G_PLAY: char = '\u{E768}';
 const G_PAUSE: char = '\u{E769}';
 const G_MUSIC: char = '\u{EC4F}';
 const G_PLUG: char = '\u{E83E}';
+const G_VOLUME: char = '\u{E767}';
+const G_MUTE: char = '\u{E74F}';
+const G_BRIGHT: char = '\u{E706}';
 
 fn mmss(secs: f64) -> String {
     let t = secs.max(0.0) as u64;
@@ -126,12 +141,15 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         _ => t.accent,
     };
 
-    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix);
+    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.osd);
     let isl = shape.rect;
     r.fill_shape(&shape, &Fill::Solid(t.bg));
 
     let p = f.progress.clamp(0.0, 1.0);
-    let a_small = (1.0 - p * 2.5).clamp(0.0, 1.0);
+    let a_closed = (1.0 - p * 2.5).clamp(0.0, 1.0);
+    let osd = f.osd.clamp(0.0, 1.0);
+    let a_small = a_closed * (1.0 - osd);
+    let a_osd = a_closed * osd;
     let a_big = ((p - 0.55) / 0.45).clamp(0.0, 1.0);
 
     // brilho com a cor da capa, vindo do canto da capa
@@ -191,6 +209,32 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 r.text(&format!("{hh:02}:{mm:02}"), isl, 13.0 * s, with_alpha(t.fg, a_small), Align::Center, true);
             }
             None => {}
+        }
+    }
+
+    // ---------- pop-up de volume / brilho ----------
+    if a_osd > 0.0 {
+        let h = isl.h;
+        let pad = 12.0 * s;
+        let glyph = match (f.osd_kind, f.osd_muted) {
+            (OsdKind::Volume, true) => G_MUTE,
+            (OsdKind::Volume, false) => G_VOLUME,
+            (OsdKind::Brightness, _) => G_BRIGHT,
+        };
+        let fg = with_alpha(t.fg, a_osd);
+        r.icon(glyph, Rect::new(isl.x + pad, isl.y, 20.0 * s, h), 14.0 * s, fg);
+        let pct_w = 36.0 * s;
+        let val = if f.osd_muted { 0.0 } else { f.osd_value.clamp(0.0, 1.0) };
+        r.text(&format!("{:.0}", val * 100.0), Rect::new(isl.x + isl.w - pad - pct_w, isl.y, pct_w, h), 12.5 * s, fg, Align::Right, true);
+        let bx = isl.x + pad + 20.0 * s + 10.0 * s;
+        let bw = (isl.x + isl.w - pad - pct_w - 8.0 * s) - bx;
+        let bh = 5.0 * s;
+        let by = isl.y + (h - bh) / 2.0;
+        if bw > bh {
+            r.round_rect(Rect::new(bx, by, bw, bh), bh / 2.0, with_alpha(t.track, a_osd));
+            if val > 0.0 {
+                r.round_rect(Rect::new(bx, by, (bw * val).max(bh), bh), bh / 2.0, with_alpha(if f.osd_muted { t.dim } else { accent }, a_osd));
+            }
         }
     }
 

@@ -4,6 +4,7 @@
 //! Regra de ouro do consumo: nada de loop de render. A janela só redesenha quando
 //! um evento muda o estado; os timers de animação existem só enquanto algo se move.
 
+mod audio;
 mod config;
 mod media;
 mod render;
@@ -12,6 +13,7 @@ mod tray;
 mod ui;
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 
 use windows::core::{w, Result, HSTRING, PCWSTR};
@@ -24,7 +26,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
 use windows::Win32::UI::Shell::{ShellExecuteW, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -32,11 +34,13 @@ use config::Config;
 use media::{Cmd, Media, NowPlaying};
 use render::Renderer;
 use stats::Sampler;
-use ui::{Action, Theme};
+use ui::{Action, OsdKind, Theme};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_FOREGROUND: u32 = WM_APP + 3;
 const WM_CONFIG_CHANGED: u32 = WM_APP + 4;
+/// wparam = tecla virtual de volume capturada pelo gancho.
+const WM_VOLKEY: u32 = WM_APP + 5;
 
 const T_ANIM: usize = 1;
 const T_HOVER: usize = 2;
@@ -46,6 +50,7 @@ const T_CONFIG: usize = 5;
 const T_MINUTE: usize = 6;
 const T_FG_RECHECK: usize = 7;
 const T_MARQUEE: usize = 8;
+const T_OSD: usize = 9;
 
 /// Valor animado de `from` para `to`.
 #[derive(Clone, Copy)]
@@ -99,6 +104,13 @@ struct App {
     sampler: Sampler,
     open: Tween,
     mix: Tween,
+    // pop-up de volume / brilho
+    audio: Option<audio::Audio>,
+    osd: Tween,
+    osd_kind: OsdKind,
+    osd_value: f32,
+    osd_muted: bool,
+    kb_hook: HHOOK,
     // título rolando
     marquee_start: Option<Instant>,
     marquee_len: f32, // largura do texto + espaço (px)
@@ -117,6 +129,27 @@ struct App {
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static HWND_MAIN: RefCell<isize> = const { RefCell::new(0) };
+}
+
+// O gancho de teclado roda na thread da UI, mas guardamos o alvo em atômicos para
+// ele não precisar tocar no estado do App (tem que responder em microssegundos).
+static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+static HOOK_ON: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && HOOK_ON.load(Ordering::Relaxed) {
+        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        let vk = k.vkCode as u16;
+        if vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0 {
+            let m = wp.0 as u32;
+            if m == WM_KEYDOWN || m == WM_SYSKEYDOWN {
+                let h = HOOK_HWND.load(Ordering::Relaxed);
+                let _ = PostMessageW(HWND(h as _), WM_VOLKEY, WPARAM(vk as usize), LPARAM(0));
+            }
+            return LRESULT(1); // engole a tecla: o Windows não mostra o pop-up dele
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
 }
 
 fn ease_out_back(t: f32) -> f32 {
@@ -183,7 +216,7 @@ impl App {
     fn paint(&mut self) {
         let now = self.now.clone();
         let stats = self.sampler.current;
-        let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active;
+        let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active && self.osd.value <= 0.001 && !self.osd.active;
         let frame = ui::Frame {
             cfg: &self.cfg,
             theme: &self.theme,
@@ -195,6 +228,10 @@ impl App {
             clock: clock(),
             hovered: self.hovered,
             marquee: self.marquee_offset(),
+            osd: self.osd.value,
+            osd_kind: self.osd_kind,
+            osd_value: self.osd_value,
+            osd_muted: self.osd_muted,
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -206,7 +243,7 @@ impl App {
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
             let s = self.sr.scale;
-            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value);
+            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value, self.osd.value);
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
         }
@@ -214,7 +251,7 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.open.active || self.mix.active
+        self.open.active || self.mix.active || self.osd.active
     }
 
     fn start_anim(&self) {
@@ -236,6 +273,7 @@ impl App {
         let dur = self.cfg.animation_ms.max(1) as f32 / 1000.0;
         self.open.step(dur);
         self.mix.step(dur);
+        self.osd.step(dur * 0.8);
         if !self.animating() {
             unsafe {
                 let _ = KillTimer(self.hwnd, T_ANIM);
@@ -257,7 +295,7 @@ impl App {
         }
         let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
         let s = self.r.scale;
-        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0);
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, 0.0);
         let boxw = ui::collapsed_title_box(shape.rect, s).w;
         let text = label(m);
         let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
@@ -301,8 +339,72 @@ impl App {
         self.r.set_font(&cfg.font_family);
         self.cfg = cfg;
         self.layout();
+        self.update_hook();
         self.check_fullscreen();
         self.paint();
+    }
+
+    /// Liga/desliga a captura das teclas de volume conforme a config.
+    fn update_hook(&mut self) {
+        let want = self.cfg.replace_volume_keys && self.audio.is_some();
+        HOOK_ON.store(want, Ordering::Relaxed);
+        unsafe {
+            if want && self.kb_hook.is_invalid() {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                self.kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).unwrap_or_default();
+            } else if !want && !self.kb_hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(self.kb_hook);
+                self.kb_hook = HHOOK::default();
+            }
+        }
+    }
+
+    fn show_osd(&mut self, kind: OsdKind, value: f32, muted: bool) {
+        let enabled = match kind {
+            OsdKind::Volume => self.cfg.osd_volume,
+            OsdKind::Brightness => self.cfg.osd_brightness,
+        };
+        if !enabled || self.hidden {
+            return;
+        }
+        let changed = self.osd_kind != kind || (self.osd_value - value).abs() > 0.001 || self.osd_muted != muted;
+        self.osd_kind = kind;
+        self.osd_value = value;
+        self.osd_muted = muted;
+        if self.osd.go(1.0) {
+            self.start_anim();
+        }
+        unsafe { SetTimer(self.hwnd, T_OSD, self.cfg.osd_ms.max(200), None) };
+        if changed && !self.animating() {
+            self.paint();
+        }
+    }
+
+    fn volume_key(&mut self, vk: u16) {
+        let Some(a) = self.audio.as_ref() else { return };
+        if vk == VK_VOLUME_UP.0 {
+            a.change(0.02);
+        } else if vk == VK_VOLUME_DOWN.0 {
+            a.change(-0.02);
+        } else if vk == VK_VOLUME_MUTE.0 {
+            a.toggle_mute();
+        }
+        // mostra já (no 100% o Windows não manda evento, nada mudou)
+        if let Some((v, m)) = a.get() {
+            self.show_osd(OsdKind::Volume, v, m);
+        }
+    }
+
+    fn wheel(&mut self, delta: i16) {
+        if !self.cfg.wheel_volume {
+            return;
+        }
+        if let Some(a) = self.audio.as_ref() {
+            a.change(0.02 * (delta as f32 / 120.0));
+            if let Some((v, m)) = a.get() {
+                self.show_osd(OsdKind::Volume, v, m);
+            }
+        }
     }
 
     fn schedule_minute(&self) {
@@ -502,6 +604,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             with_app(|a| a.mouse_leave());
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
+            with_app(|a| a.wheel(delta));
+        }
+        WM_VOLKEY => {
+            with_app(|a| a.volume_key(wp.0 as u16));
+        }
+        audio::WM_VOLUME => {
+            let v = wp.0 as f32 / 1000.0;
+            let m = lp.0 != 0;
+            with_app(|a| a.show_osd(OsdKind::Volume, v, m));
+        }
+        audio::WM_AUDIO_DEVICE => {
+            with_app(|a| {
+                if let Some(au) = a.audio.as_mut() {
+                    au.rebind();
+                }
+            });
+        }
+        audio::WM_BRIGHTNESS => {
+            let b = wp.0 as f32 / 100.0;
+            with_app(|a| a.show_osd(OsdKind::Brightness, b, false));
+        }
         WM_LBUTTONUP => {
             let (x, y) = xy(lp);
             with_app(|a| a.click(x, y));
@@ -544,6 +669,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.check_fullscreen();
                 }
                 T_MARQUEE => a.marquee_tick(),
+                T_OSD => {
+                    let _ = KillTimer(hwnd, T_OSD);
+                    if a.osd.go(0.0) {
+                        a.start_anim();
+                    }
+                }
                 _ => {}
             });
         }
@@ -583,6 +714,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_DESTROY => {
+            HOOK_ON.store(false, Ordering::Relaxed);
+            with_app(|a| {
+                if !a.kb_hook.is_invalid() {
+                    let _ = UnhookWindowsHookEx(a.kb_hook);
+                }
+            });
             tray::remove(hwnd);
             PostQuitMessage(0);
         }
@@ -626,7 +763,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let island = Config::default();
     let mut notch = Config::default();
     notch.mode = config::Mode::Notch;
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 7] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 8] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -634,6 +771,7 @@ fn snapshot(dir: &str) -> Result<()> {
         ("5-aberta-musica", &island, 1.0, true, None),
         ("6-aberta-relogio", &island, 1.0, false, None),
         ("7-notch-aberto", &notch, 1.0, true, None),
+        ("8-volume", &island, 0.0, true, None),
     ];
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
@@ -651,12 +789,16 @@ fn snapshot(dir: &str) -> Result<()> {
             clock: (14, 37, 2, 12, 3),
             hovered: if p == 1.0 { Some(Action::TogglePlay) } else { None },
             marquee,
+            osd: if name.starts_with('8') { 1.0 } else { 0.0 },
+            osd_kind: OsdKind::Volume,
+            osd_value: 0.64,
+            osd_muted: false,
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
         sr.round_rect(render::Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);
         if cfg.shadow {
-            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix);
+            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.osd);
             sr.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
         }
         ui::draw(&mut sr, &frame);
@@ -678,6 +820,16 @@ fn main() -> Result<()> {
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
         return media::debug(args.get(2).map(|s| s.as_str()));
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--volume") {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        let a = audio::Audio::new(HWND::default())?;
+        match a.get() {
+            Some((v, m)) => println!("volume={:.0}% mudo={m}", v * 100.0),
+            None => println!("sem dispositivo de áudio"),
+        }
+        println!("brilho via Windows: {}", audio::brightness_supported());
+        return Ok(());
+    }
     if args.len() >= 3 && args[1] == "--snapshot" {
         return snapshot(&args[2]);
     }
@@ -697,6 +849,7 @@ fn main() -> Result<()> {
         let shadow_hwnd = CreateWindowExW(ex | WS_EX_TRANSPARENT, w!("IlhotaShadow"), w!("Ilhota sombra"), WS_POPUP, 0, 0, 1, 1, None, None, hinst, None)?;
         let hwnd = CreateWindowExW(ex, w!("IlhotaWindow"), w!("Ilhota"), WS_POPUP, 0, 0, 1, 1, None, None, hinst, None)?;
         HWND_MAIN.with(|h| *h.borrow_mut() = hwnd.0 as isize);
+        HOOK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
         let (cfg, err) = config::load();
         if let Some(e) = err {
@@ -718,6 +871,12 @@ fn main() -> Result<()> {
             sampler: Sampler::default(),
             open: Tween::new(0.0, true),
             mix: Tween::new(0.0, false),
+            audio: audio::Audio::new(hwnd).ok(),
+            osd: Tween::new(0.0, false),
+            osd_kind: OsdKind::Volume,
+            osd_value: 0.0,
+            osd_muted: false,
+            kb_hook: HHOOK::default(),
             marquee_start: None,
             marquee_len: 0.0,
             tracking: false,
@@ -732,9 +891,13 @@ fn main() -> Result<()> {
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| {
             a.layout();
+            a.update_hook();
             a.paint();
             a.schedule_minute();
             a.check_fullscreen();
+            if a.cfg.osd_brightness {
+                audio::watch_brightness(a.hwnd);
+            }
         });
         if !with_app(|a| a.hidden).unwrap_or(false) {
             show_windows(hwnd, shadow_hwnd);

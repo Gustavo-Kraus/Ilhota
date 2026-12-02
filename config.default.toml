@@ -30,6 +30,17 @@ marquee = true
 marquee_speed = 30            # px por segundo
 marquee_loops = 2
 
+# Pop-ups de volume e brilho na ilha.
+osd_volume = true
+osd_brightness = true
+# Captura as teclas de volume do teclado: o volume muda e o pop-up do Windows
+# não aparece (só o da ilha). Desligue se preferir o do Windows.
+replace_volume_keys = true
+# Roda do mouse em cima da ilha muda o volume.
+wheel_volume = true
+osd_ms = 1500                 # quanto tempo o pop-up fica na tela
+osd_width = 250
+
 # Tempos em milissegundos.
 hover_delay_ms = 120
 leave_delay_ms = 250

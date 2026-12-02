@@ -111,9 +111,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
     let mut last_art_key = String::new();
     let mut art_id = 0u64;
     let mut pending = Some(Cmd::Rebind);
+    let mut deferred: std::collections::VecDeque<Cmd> = std::collections::VecDeque::new();
 
     loop {
-        let cmd = match pending.take() {
+        let cmd = match pending.take().or_else(|| deferred.pop_front()) {
             Some(c) => c,
             None => match rx.recv() {
                 Ok(c) => c,
@@ -149,8 +150,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
             Cmd::Refresh => {
                 // Junta rajadas de eventos (é comum chegarem vários de uma vez).
                 while let Ok(c) = rx.try_recv() {
-                    if matches!(c, Cmd::Rebind) {
-                        pending = Some(Cmd::Rebind);
+                    match c {
+                        Cmd::Rebind => pending = Some(Cmd::Rebind),
+                        Cmd::Refresh => {}
+                        other => deferred.push_back(other), // play/pause, seek... não se perdem
                     }
                 }
                 if pending.is_some() {
@@ -162,8 +165,12 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
                 };
                 let changed = {
                     let mut g = state.lock().unwrap();
-                    let changed = *g != np;
-                    *g = np;
+                    // O Spotify avisa a posição a cada segundo; se ela só confirma o
+                    // que a UI já estima, não acorda a janela (CPU parada em 0%).
+                    let changed = !same_visible(&g, &np);
+                    if changed {
+                        *g = np;
+                    }
                     changed
                 };
                 if changed {
@@ -196,6 +203,22 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
                 }
             }
         }
+    }
+}
+
+fn same_visible(a: &Option<NowPlaying>, b: &Option<NowPlaying>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.title == b.title
+                && a.artist == b.artist
+                && a.app == b.app
+                && a.playing == b.playing
+                && a.art_id == b.art_id
+                && (a.duration - b.duration).abs() < 0.5
+                && (a.position_now() - b.position).abs() < 2.0
+        }
+        _ => false,
     }
 }
 
@@ -288,4 +311,25 @@ pub fn debug(dump_art: Option<&str>) -> Result<()> {
         Err(e) => println!("sem sessão atual: {e:?}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn np(pos: f64, playing: bool) -> NowPlaying {
+        NowPlaying { title: "a".into(), artist: "b".into(), app: "c".into(), playing, position: pos, duration: 200.0, anchor: Some(std::time::Instant::now()), ..Default::default() }
+    }
+
+    #[test]
+    fn timeline_tick_is_not_a_change() {
+        assert!(same_visible(&Some(np(10.0, true)), &Some(np(10.5, true))));
+    }
+
+    #[test]
+    fn seek_and_pause_are_changes() {
+        assert!(!same_visible(&Some(np(10.0, true)), &Some(np(60.0, true))));
+        assert!(!same_visible(&Some(np(10.0, true)), &Some(np(10.0, false))));
+        assert!(!same_visible(&None, &Some(np(0.0, true))));
+    }
 }
