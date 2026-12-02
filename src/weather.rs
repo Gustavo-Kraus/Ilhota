@@ -1,0 +1,149 @@
+//! Clima pelo Open-Meteo (grátis, sem conta). Só o nome da cidade (ou as
+//! coordenadas) sai do PC. Atualiza a cada 30 min numa thread que dorme.
+
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+use crate::http;
+
+pub const WM_WEATHER: u32 = WM_APP + 30;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Weather {
+    pub place: String,
+    pub temp: f32,
+    pub code: i32,
+    pub is_day: bool,
+    pub max: f32,
+    pub min: f32,
+}
+
+impl Weather {
+    pub fn describe(&self) -> &'static str {
+        describe(self.code)
+    }
+}
+
+pub fn describe(code: i32) -> &'static str {
+    match code {
+        0 => "Céu limpo",
+        1 => "Quase limpo",
+        2 => "Parcialmente nublado",
+        3 => "Nublado",
+        45 | 48 => "Neblina",
+        51..=57 => "Garoa",
+        61..=67 => "Chuva",
+        71..=77 | 85 | 86 => "Neve",
+        80..=82 => "Pancadas de chuva",
+        95..=99 => "Tempestade",
+        _ => "",
+    }
+}
+
+#[derive(Clone)]
+pub struct WeatherHandle {
+    tx: Sender<String>,
+    pub state: Arc<Mutex<Option<Weather>>>,
+}
+
+impl WeatherHandle {
+    pub fn start(hwnd: HWND, place: String) -> WeatherHandle {
+        let (tx, rx) = channel::<String>();
+        let state = Arc::new(Mutex::new(None));
+        let st = state.clone();
+        let raw = hwnd.0 as isize;
+        let _ = std::thread::Builder::new().name("weather".into()).spawn(move || {
+            let mut place = place;
+            let mut coords: Option<(f64, f64, String)> = None;
+            loop {
+                if !place.trim().is_empty() {
+                    if coords.is_none() {
+                        coords = locate(&place);
+                    }
+                    if let Some((lat, lon, name)) = &coords {
+                        if let Some(w) = forecast(*lat, *lon, name) {
+                            *st.lock().unwrap() = Some(w);
+                            unsafe {
+                                let _ = PostMessageW(HWND(raw as _), WM_WEATHER, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    }
+                }
+                // sem cidade não há o que buscar: espera só por uma config nova
+                let wait = if place.trim().is_empty() { Duration::from_secs(u32::MAX as u64) } else if coords.is_none() { Duration::from_secs(300) } else { Duration::from_secs(1800) };
+                match rx.recv_timeout(wait) {
+                    Ok(new) => {
+                        if new != place {
+                            place = new;
+                            coords = None;
+                            if place.trim().is_empty() {
+                                *st.lock().unwrap() = None;
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        WeatherHandle { tx, state }
+    }
+
+    /// Cidade nova na config (ou a mesma: força atualizar).
+    pub fn set_place(&self, place: &str) {
+        let _ = self.tx.send(place.to_string());
+    }
+}
+
+/// "Curitiba" → geocodificação; "-25.43,-49.27" → coordenadas direto.
+fn locate(place: &str) -> Option<(f64, f64, String)> {
+    if let Some((a, b)) = place.split_once(',') {
+        if let (Ok(lat), Ok(lon)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+            return Some((lat, lon, String::new()));
+        }
+    }
+    let url = format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=pt&format=json", http::encode(place.trim()));
+    let r = http::get(&url, &[]).ok()?;
+    let j = r.json()?;
+    let first = j.get("results")?.get(0)?;
+    Some((first.get("latitude")?.as_f64()?, first.get("longitude")?.as_f64()?, first.get("name")?.as_str().unwrap_or("").to_string()))
+}
+
+fn forecast(lat: f64, lon: f64, name: &str) -> Option<Weather> {
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1"
+    );
+    let r = http::get(&url, &[]).ok()?;
+    if !r.ok() {
+        return None;
+    }
+    let j = r.json()?;
+    let cur = j.get("current")?;
+    let daily = j.get("daily")?;
+    Some(Weather {
+        place: name.to_string(),
+        temp: cur.get("temperature_2m")?.as_f64()? as f32,
+        code: cur.get("weather_code")?.as_i64()? as i32,
+        is_day: cur.get("is_day").and_then(|v| v.as_i64()).unwrap_or(1) == 1,
+        max: daily.get("temperature_2m_max")?.get(0)?.as_f64()? as f32,
+        min: daily.get("temperature_2m_min")?.get(0)?.as_f64()? as f32,
+    })
+}
+
+/// Teste de linha de comando: `ilhota --weather Curitiba`.
+pub fn debug(place: &str) {
+    match locate(place) {
+        Some((lat, lon, name)) => {
+            println!("local: {name} ({lat:.3}, {lon:.3})");
+            match forecast(lat, lon, &name) {
+                Some(w) => println!("agora {:.0}° {} (máx {:.0}° mín {:.0}°) dia={}", w.temp, w.describe(), w.max, w.min, w.is_day),
+                None => println!("previsão falhou"),
+            }
+        }
+        None => println!("não achei a cidade"),
+    }
+}

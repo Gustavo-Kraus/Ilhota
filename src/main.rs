@@ -6,12 +6,17 @@
 
 mod audio;
 mod config;
+mod gcal;
+mod http;
+mod lyrics;
 mod media;
 mod render;
 mod stats;
 mod sys;
 mod tray;
+mod api;
 mod ui;
+mod weather;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -52,6 +57,9 @@ const T_MINUTE: usize = 6;
 const T_FG_RECHECK: usize = 7;
 const T_MARQUEE: usize = 8;
 const T_OSD: usize = 9;
+const T_LYRIC: usize = 10;
+const T_FOCUS: usize = 11;
+const T_REMIND: usize = 12;
 
 /// Valor animado de `from` para `to`.
 #[derive(Clone, Copy)]
@@ -122,6 +130,21 @@ struct App {
     /// Aba sugerida pelo último aviso (abrir a ilha logo depois vai direto para ela).
     tab_hint: Option<(Tab, Instant)>,
     notif_scroll: usize,
+    // etapa 3
+    weather: weather::WeatherHandle,
+    weather_now: Option<weather::Weather>,
+    lyr: lyrics::LyricsHandle,
+    lyrics_now: Option<lyrics::Lyrics>,
+    lyrics_mix: Tween,
+    cal: gcal::Calendar,
+    cal_state: gcal::CalState,
+    reminded: std::collections::HashSet<String>,
+    api_q: Option<api::Queue>,
+    focus_total: u32,
+    /// Termina neste instante (rodando).
+    focus_end: Option<Instant>,
+    /// Segundos restantes quando pausado.
+    focus_paused: Option<u32>,
     // título rolando
     marquee_start: Option<Instant>,
     marquee_len: f32, // largura do texto + espaço (px)
@@ -254,6 +277,11 @@ impl App {
             osd_glyph: self.osd_glyph,
             osd_title: &self.osd_title,
             osd_sub: &self.osd_sub,
+            weather: self.weather_now.as_ref(),
+            cal: &self.cal_state,
+            lyrics: self.lyrics_now.as_ref(),
+            lyrics_mix: self.lyrics_mix.value,
+            focus: self.focus_view(),
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -265,15 +293,168 @@ impl App {
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
             let s = self.sr.scale;
-            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value, self.osd.value, self.osd_kind == OsdKind::Notice);
+            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value);
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
         }
         let _ = self.sr.present(self.shadow_hwnd, self.win_x, self.win_y);
+        self.schedule_lyric();
+    }
+
+    // ---------- foco ----------
+
+    fn focus_left(&self) -> Option<u32> {
+        match (self.focus_end, self.focus_paused) {
+            (Some(end), _) => Some(end.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32),
+            (None, Some(left)) => Some(left),
+            _ => None,
+        }
+    }
+
+    fn focus_view(&self) -> ui::Focus {
+        match self.focus_left() {
+            Some(left) => ui::Focus { left, running: self.focus_end.is_some(), active: true },
+            None => ui::Focus { left: self.cfg.focus_minutes * 60, running: false, active: false },
+        }
+    }
+
+    fn toggle_focus(&mut self) {
+        let now = Instant::now();
+        if let Some(end) = self.focus_end.take() {
+            self.focus_paused = Some(end.saturating_duration_since(now).as_secs_f32().ceil() as u32);
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_FOCUS);
+            }
+        } else {
+            let left = self.focus_paused.take().unwrap_or(self.cfg.focus_minutes.max(1) * 60);
+            self.focus_total = self.focus_total.max(left);
+            self.focus_end = Some(now + std::time::Duration::from_secs(left as u64));
+            unsafe { SetTimer(self.hwnd, T_FOCUS, 1000, None) };
+        }
+        self.paint();
+    }
+
+    fn reset_focus(&mut self) {
+        self.focus_end = None;
+        self.focus_paused = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, T_FOCUS);
+        }
+        self.paint();
+    }
+
+    fn focus_tick(&mut self) {
+        if self.focus_left() == Some(0) {
+            self.focus_end = None;
+            self.focus_paused = None;
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_FOCUS);
+                let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+            }
+            let mins = self.cfg.focus_minutes;
+            self.show_notice(ui::G_TIMER, "Foco concluído".into(), format!("{mins} minutos. Hora de uma pausa."), Tab::Controls);
+            return;
+        }
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    // ---------- letras ----------
+
+    fn lyrics_visible(&self) -> bool {
+        let playing = self.now.as_ref().is_some_and(|m| m.playing);
+        playing && self.lyrics_now.is_some() && ((self.cfg.lyrics_in_island && self.open.value < 0.5) || (self.tab == Tab::Lyrics && self.open.value > 0.5))
+    }
+
+    /// Acorda só quando a próxima linha começa (nada de redesenhar à toa).
+    fn schedule_lyric(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, T_LYRIC);
+        }
+        if !self.lyrics_visible() {
+            return;
+        }
+        let (Some(l), Some(m)) = (&self.lyrics_now, &self.now) else { return };
+        if let Some(secs) = l.until_next(m.position_now()) {
+            let ms = (secs * 1000.0).ceil().clamp(30.0, 60_000.0) as u32;
+            unsafe { SetTimer(self.hwnd, T_LYRIC, ms, None) };
+        }
+    }
+
+    fn update_lyrics_mix(&mut self) {
+        let playing = self.now.as_ref().is_some_and(|m| m.playing);
+        let want = if self.cfg.lyrics_in_island && playing && self.lyrics_now.is_some() { 1.0 } else { 0.0 };
+        if self.lyrics_mix.go(want) {
+            self.start_anim();
+        }
+        if want > 0.5 {
+            self.stop_marquee();
+        }
+    }
+
+    fn lyrics_arrived(&mut self) {
+        let l = self.lyr.state.lock().unwrap().clone();
+        let current = self.now.as_ref().map(|m| lyrics::key(&m.title, &m.artist));
+        self.lyrics_now = l.filter(|l| Some(&l.key) == current.as_ref());
+        self.update_lyrics_mix();
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    // ---------- agenda ----------
+
+    fn calendar_changed(&mut self) {
+        self.cal_state = self.cal.state.lock().unwrap().clone();
+        self.check_reminders();
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    fn check_reminders(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, T_REMIND);
+        }
+        let mins = self.cfg.calendar_reminder_min as i64;
+        if mins == 0 {
+            return;
+        }
+        let now = gcal::now_unix();
+        let mut next: Option<i64> = None;
+        let events = self.cal_state.events.clone();
+        for e in events.iter().filter(|e| e.start > 0) {
+            let at = e.start - mins * 60;
+            if now >= at && now < e.start + 60 {
+                if self.reminded.insert(e.id.clone()) {
+                    let left = ((e.start - now) as f32 / 60.0).ceil().max(0.0) as i64;
+                    let sub = if left <= 0 { format!("Agora · {}", e.time) } else { format!("Em {left} min · {}", e.time) };
+                    self.show_notice(ui::G_TODAY_PUB, e.title.clone(), sub, Tab::Today);
+                }
+            } else if at > now {
+                next = Some(next.map_or(at, |n: i64| n.min(at)));
+            }
+        }
+        if let Some(at) = next {
+            let ms = ((at - now) * 1000).clamp(1000, 30 * 60 * 1000) as u32;
+            unsafe { SetTimer(self.hwnd, T_REMIND, ms, None) };
+        }
+    }
+
+    // ---------- API local ----------
+
+    fn api_notices(&mut self) {
+        let Some(q) = &self.api_q else { return };
+        let items: Vec<api::Notice> = q.lock().unwrap().drain(..).collect();
+        if let Some(n) = items.into_iter().last() {
+            let tab = self.tab;
+            self.show_notice(ui::glyph_for(&n.icon), n.title, n.body, tab);
+        }
     }
 
     fn animating(&self) -> bool {
-        self.open.active || self.mix.active || self.osd.active
+        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active
     }
 
     fn start_anim(&self) {
@@ -301,6 +482,7 @@ impl App {
         self.open.step(dur);
         self.mix.step(dur);
         self.osd.step(dur * 0.8);
+        self.lyrics_mix.step(dur);
         if !self.animating() {
             unsafe {
                 let _ = KillTimer(self.hwnd, T_ANIM);
@@ -317,13 +499,13 @@ impl App {
 
     /// Começa o letreiro se o título não cabe. Para sozinho depois de N voltas.
     fn start_marquee(&mut self) {
-        if !self.cfg.marquee || self.open.value > 0.01 {
+        if !self.cfg.marquee || self.open.value > 0.01 || self.lyrics_mix.to > 0.5 {
             return;
         }
         let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
         let s = self.r.scale;
-        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, 0.0, false);
-        let boxw = ui::collapsed_title_box(shape.rect, s).w;
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, 0.0, false, 0.0);
+        let boxw = ui::collapsed_title_box(shape.rect, s, self.focus_view().active).w;
         let text = label(m);
         let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
         if tw <= boxw {
@@ -364,7 +546,28 @@ impl App {
         }
         self.theme = Theme::from(&cfg);
         self.r.set_font(&cfg.font_family);
+        if cfg.weather_city != self.cfg.weather_city {
+            self.weather.set_place(&cfg.weather_city);
+            if cfg.weather_city.trim().is_empty() {
+                self.weather_now = None;
+            }
+        }
+        if cfg.google_client_id != self.cfg.google_client_id || cfg.google_client_secret != self.cfg.google_client_secret {
+            self.cal.send(gcal::Cmd::Configure(cfg.google_client_id.clone(), cfg.google_client_secret.clone()));
+        }
+        let lyrics_turned_on = cfg.lyrics && !self.cfg.lyrics;
+        if !cfg.lyrics {
+            self.lyrics_now = None;
+            self.lyr.clear();
+        }
+        if !ui::visible_tabs(&cfg).iter().any(|(t, _)| *t == self.tab) {
+            self.tab = Tab::Media;
+        }
         self.cfg = cfg;
+        if lyrics_turned_on {
+            self.request_lyrics();
+        }
+        self.update_lyrics_mix();
         self.layout();
         self.update_hook();
         self.check_fullscreen();
@@ -518,14 +721,27 @@ impl App {
         if self.mix.go(target) {
             self.start_anim();
         }
-        if self.now.as_ref().map(label) != old_label {
+        let song_changed = self.now.as_ref().map(label) != old_label;
+        if song_changed {
             self.stop_marquee();
+            self.lyrics_now = None;
+            self.request_lyrics();
             if target > 0.5 {
                 self.start_marquee();
             }
         }
+        self.update_lyrics_mix();
         if !self.animating() {
             self.paint();
+        }
+    }
+
+    fn request_lyrics(&mut self) {
+        if !self.cfg.lyrics {
+            return;
+        }
+        if let Some(m) = self.now.as_ref().filter(|m| !m.title.is_empty()) {
+            self.lyr.request(lyrics::Query { title: m.title.clone(), artist: m.artist.clone(), album: m.album.clone(), duration: m.duration });
         }
     }
 
@@ -606,13 +822,23 @@ impl App {
                 self.notif_scroll = 0;
                 self.sys.send(sys::Cmd::ClearNotifs);
             }
+            Action::ToggleFocus => self.toggle_focus(),
+            Action::ConnectCalendar => self.cal.send(gcal::Cmd::Connect),
+            Action::OpenConfig => open(&config::path()),
+            Action::LyricSeek(i) => {
+                if let Some(t) = self.lyrics_now.as_ref().and_then(|l| l.lines.get(i as usize)).map(|(t, _)| *t) {
+                    self.media.send(Cmd::Seek(t.max(0.0)));
+                }
+            }
         }
     }
 
     /// Botão direito: abre a página do Windows correspondente.
     fn right_click(&mut self, x: f32, y: f32) {
-        if let Some((_, a)) = self.hits.iter().find(|(r, _)| r.contains(x, y)) {
-            if let Some(page) = a.settings_page() {
+        if let Some((_, a)) = self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() {
+            if a == Action::ToggleFocus {
+                self.reset_focus();
+            } else if let Some(page) = a.settings_page() {
                 open_uri(page);
             }
         }
@@ -787,6 +1013,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.check_fullscreen();
                 }
                 T_MARQUEE => a.marquee_tick(),
+                T_LYRIC => {
+                    if !a.animating() {
+                        a.paint(); // paint reagenda para a próxima linha
+                    } else {
+                        a.schedule_lyric();
+                    }
+                }
+                T_FOCUS => a.focus_tick(),
+                T_REMIND => a.check_reminders(),
                 T_OSD => {
                     let _ = KillTimer(hwnd, T_OSD);
                     if a.osd.go(0.0) {
@@ -798,6 +1033,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         media::WM_MEDIA => {
             with_app(|a| a.media_changed());
+        }
+        weather::WM_WEATHER => {
+            with_app(|a| {
+                a.weather_now = a.weather.state.lock().unwrap().clone();
+                if !a.animating() {
+                    a.paint();
+                }
+            });
+        }
+        lyrics::WM_LYRICS => {
+            with_app(|a| a.lyrics_arrived());
+        }
+        gcal::WM_CAL => {
+            with_app(|a| a.calendar_changed());
+        }
+        api::WM_API => {
+            with_app(|a| a.api_notices());
         }
         WM_FOREGROUND => {
             with_app(|a| {
@@ -818,7 +1070,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         tray::WM_TRAY => {
             let ev = (lp.0 & 0xffff) as u32;
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
-                match tray::menu(hwnd) {
+                let connected = with_app(|a| a.cal_state.connected).unwrap_or(false);
+                match tray::menu(hwnd, connected) {
+                    tray::CMD_CAL_CONNECT => {
+                        with_app(|a| {
+                            if a.cfg.google_client_id.is_empty() {
+                                open(&config::path());
+                            } else {
+                                a.cal.send(gcal::Cmd::Connect);
+                            }
+                        });
+                    }
+                    tray::CMD_CAL_DISCONNECT => {
+                        with_app(|a| a.cal.send(gcal::Cmd::Disconnect));
+                    }
                     tray::CMD_EDIT => open(&config::path()),
                     tray::CMD_FOLDER => open(&config::dir()),
                     tray::CMD_RELOAD => {
@@ -867,6 +1132,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let song = NowPlaying {
         title: "Uma música com um nome bem comprido para testar o corte".into(),
         artist: "Artista Exemplo".into(),
+        album: "Álbum".into(),
         app: "Spotify.exe".into(),
         playing: true,
         art_id: art.is_some() as u64,
@@ -891,7 +1157,13 @@ fn snapshot(dir: &str) -> Result<()> {
     for (i, (app, title, body)) in [("WhatsApp", "Maria", "Chego em 10 minutos, pode descer"), ("Segurança do Windows", "Resumo do Microsoft Defender", "Nenhuma ameaça encontrada"), ("Outlook", "Reunião às 15h", "Sala 3 · Planejamento")].iter().enumerate() {
         sys_st.notifs.push(sys::Notif { id: i as u32, app: app.to_string(), title: title.to_string(), body: body.to_string(), time: now_ft - (i as i64 * 7 + 2) * 600_000_000 });
     }
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 11] = [
+    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0 };
+    let mut cal_st = gcal::CalState { configured: true, connected: true, ..Default::default() };
+    for (t, title, day) in [("15:00", "Reunião de planejamento", ""), ("18:30", "Academia", ""), ("09:00", "Dentista", "amanhã")] {
+        cal_st.events.push(gcal::Event { id: title.into(), title: title.into(), time: t.into(), day: day.into(), start: 0 });
+    }
+    let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 15] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -903,6 +1175,10 @@ fn snapshot(dir: &str) -> Result<()> {
         ("9-controles", &island, 1.0, true, None),
         ("10-notificacoes", &island, 1.0, true, None),
         ("11-aviso", &island, 0.0, true, None),
+        ("12-fechada-letra", &island, 0.0, true, None),
+        ("13-fechada-foco", &island, 0.0, true, None),
+        ("14-hoje", &island, 1.0, true, None),
+        ("15-letra", &island, 1.0, true, None),
     ];
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
@@ -918,7 +1194,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else { Tab::Media },
+            tab: if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -931,12 +1207,17 @@ fn snapshot(dir: &str) -> Result<()> {
             osd_glyph: ui::G_BT,
             osd_title: "MX Master 3S",
             osd_sub: "Conectado",
+            weather: Some(&wx),
+            cal: &cal_st,
+            lyrics: Some(&ly),
+            lyrics_mix: if name.starts_with("12-") { 1.0 } else { 0.0 },
+            focus: if name.starts_with("13-") { ui::Focus { left: 17 * 60 + 42, running: true, active: true } } else { ui::Focus { left: 25 * 60, running: false, active: false } },
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
         sr.round_rect(render::Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);
         if cfg.shadow {
-            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.osd, frame.osd_kind == OsdKind::Notice);
+            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.osd, frame.osd_kind == OsdKind::Notice, frame.lyrics_mix);
             sr.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
         }
         ui::draw(&mut sr, &frame);
@@ -957,6 +1238,19 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
         return media::debug(args.get(2).map(|s| s.as_str()));
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--notify") {
+        let (cfg, _) = config::load();
+        let arg = |i: usize| args.get(i).map(|s| s.as_str()).unwrap_or("");
+        if let Err(e) = api::send_cli(cfg.api_port, arg(2), arg(3), arg(4)) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--weather") {
+        weather::debug(args.get(2).map(|s| s.as_str()).unwrap_or("São Paulo"));
+        return Ok(());
     }
     if args.get(1).map(|s| s.as_str()) == Some("--sys-test") {
         let sys = sys::Sys::start(HWND::default(), true);
@@ -1022,6 +1316,9 @@ fn main() -> Result<()> {
         let sr = Renderer::new(1, 1, scale, &cfg.font_family)?;
         let media = Media::start(hwnd);
         let sys_handle = sys::Sys::start(hwnd, cfg.modules.notifications);
+        let weather_handle = weather::WeatherHandle::start(hwnd, cfg.weather_city.clone());
+        let cal_handle = gcal::Calendar::start(hwnd, cfg.google_client_id.clone(), cfg.google_client_secret.clone());
+        let api_queue = cfg.api_enabled.then(|| api::start(hwnd, cfg.api_port));
         let app = App {
             hwnd,
             shadow_hwnd,
@@ -1048,6 +1345,18 @@ fn main() -> Result<()> {
             tab: Tab::Media,
             tab_hint: None,
             notif_scroll: 0,
+            weather: weather_handle,
+            weather_now: None,
+            lyr: lyrics::LyricsHandle::start(hwnd),
+            lyrics_now: None,
+            lyrics_mix: Tween::new(0.0, false),
+            cal: cal_handle,
+            cal_state: gcal::CalState::default(),
+            reminded: Default::default(),
+            api_q: api_queue,
+            focus_total: 0,
+            focus_end: None,
+            focus_paused: None,
             marquee_start: None,
             marquee_len: 0.0,
             tracking: false,

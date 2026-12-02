@@ -24,6 +24,7 @@ pub const WM_MEDIA: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 pub struct NowPlaying {
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub app: String,
     pub playing: bool,
     /// Bytes da capa (PNG/JPEG), decodificados na thread da UI.
@@ -212,6 +213,7 @@ fn same_visible(a: &Option<NowPlaying>, b: &Option<NowPlaying>) -> bool {
         (Some(a), Some(b)) => {
             a.title == b.title
                 && a.artist == b.artist
+                && a.album == b.album
                 && a.app == b.app
                 && a.playing == b.playing
                 && a.art_id == b.art_id
@@ -226,6 +228,7 @@ fn read(s: &Session, last_key: &mut String, art_id: &mut u64, state: &Arc<Mutex<
     let props = s.TryGetMediaPropertiesAsync()?.get()?;
     let title = props.Title()?.to_string();
     let artist = props.Artist()?.to_string();
+    let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
     let app = s.SourceAppUserModelId()?.to_string();
     let playing = s.GetPlaybackInfo()?.PlaybackStatus()? == Status::Playing;
 
@@ -239,7 +242,7 @@ fn read(s: &Session, last_key: &mut String, art_id: &mut u64, state: &Arc<Mutex<
     };
 
     let (position, duration) = timeline(s, playing).unwrap_or((0.0, 0.0));
-    Ok(NowPlaying { title, artist, app, playing, art, art_id: *art_id, position, duration, anchor: Some(std::time::Instant::now()) })
+    Ok(NowPlaying { title, artist, album, app, playing, art, art_id: *art_id, position, duration, anchor: Some(std::time::Instant::now()) })
 }
 
 /// (posição atual, duração) em segundos. A posição que o Windows informa é a da
@@ -300,6 +303,21 @@ pub fn debug(dump_art: Option<&str>) -> Result<()> {
                         n.position,
                         n.duration
                     );
+                    if std::env::var_os("ILHOTA_LYRICS").is_some() {
+                        let h = crate::lyrics::LyricsHandle::start(windows::Win32::Foundation::HWND::default());
+                        h.request(crate::lyrics::Query { title: n.title.clone(), artist: n.artist.clone(), album: n.album.clone(), duration: n.duration });
+                        for _ in 0..40 {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            if h.state.lock().unwrap().is_some() {
+                                break;
+                            }
+                        }
+                        let found = h.state.lock().unwrap().clone();
+                        match found {
+                            Some(l) => println!("letra: {} linhas sincronizadas; agora: {:?}", l.lines.len(), l.current(n.position).map(|i| l.lines[i].1.chars().take(30).collect::<String>())),
+                            None => println!("letra: não encontrada"),
+                        }
+                    }
                     if let (Some(path), Some(art)) = (dump_art, n.art.as_ref()) {
                         let _ = std::fs::write(path, art.as_slice());
                         println!("capa salva em {path}");

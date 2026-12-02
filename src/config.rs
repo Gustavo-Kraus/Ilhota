@@ -55,11 +55,15 @@ pub struct Modules {
     pub bluetooth: bool,
     pub network: bool,
     pub notifications: bool,
+    /// Aba Hoje: clima e agenda.
+    pub today: bool,
+    /// Timer de foco (bloco na aba Controles).
+    pub focus: bool,
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        Self { media: true, system: true, clock: true, battery: true, progress: true, bluetooth: true, network: true, notifications: true }
+        Self { media: true, system: true, clock: true, battery: true, progress: true, bluetooth: true, network: true, notifications: true, today: true, focus: true }
     }
 }
 
@@ -108,6 +112,21 @@ pub struct Config {
     pub notice_notifications: bool,
     pub notice_ms: u32,
     pub notice_width: f32,
+    /// Cidade do clima ("Curitiba") ou coordenadas ("-25.43,-49.27"). Vazio = sem clima.
+    pub weather_city: String,
+    /// Letras sincronizadas (manda título/artista/álbum/duração para o LRCLIB).
+    pub lyrics: bool,
+    /// Mostra a linha cantada na ilha fechada.
+    pub lyrics_in_island: bool,
+    pub collapsed_lyrics_width: f32,
+    pub focus_minutes: u32,
+    pub google_client_id: String,
+    pub google_client_secret: String,
+    /// Aviso na ilha N minutos antes de um evento (0 = sem aviso).
+    pub calendar_reminder_min: u32,
+    /// Endereço local para scripts mostrarem avisos (127.0.0.1).
+    pub api_enabled: bool,
+    pub api_port: u16,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
     pub hover_delay_ms: u32,
     /// Tempo depois que o ponteiro sai antes de fechar (ms).
@@ -154,6 +173,16 @@ impl Default for Config {
             notice_notifications: true,
             notice_ms: 4000,
             notice_width: 360.0,
+            weather_city: String::new(),
+            lyrics: true,
+            lyrics_in_island: true,
+            collapsed_lyrics_width: 380.0,
+            focus_minutes: 25,
+            google_client_id: String::new(),
+            google_client_secret: String::new(),
+            calendar_reminder_min: 10,
+            api_enabled: true,
+            api_port: 47821,
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,

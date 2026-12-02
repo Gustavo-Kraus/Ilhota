@@ -3,14 +3,28 @@
 use crate::config::{parse_color, Config, Mode};
 use crate::media::NowPlaying;
 use crate::render::{with_alpha, Align, Color, Fill, Rect, Renderer, Shape};
+use crate::gcal::CalState;
+use crate::lyrics::Lyrics;
 use crate::stats::Snapshot;
 use crate::sys;
+use crate::weather::Weather;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Media,
+    Lyrics,
+    Today,
     Controls,
     Notifs,
+}
+
+/// Estado do timer de foco para desenhar.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Focus {
+    pub left: u32,
+    pub running: bool,
+    /// Começou (rodando ou pausado).
+    pub active: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +42,11 @@ pub enum Action {
     NotifRemove(u32),
     NotifClear,
     OpenNotifSettings,
+    ToggleFocus,
+    ConnectCalendar,
+    OpenConfig,
+    /// Clique numa linha da letra: pula para ela.
+    LyricSeek(u32),
 }
 
 impl Action {
@@ -100,6 +119,23 @@ pub struct Frame<'a> {
     pub osd_glyph: char,
     pub osd_title: &'a str,
     pub osd_sub: &'a str,
+    pub weather: Option<&'a Weather>,
+    pub cal: &'a CalState,
+    pub lyrics: Option<&'a Lyrics>,
+    /// 0..1: ilha fechada mostrando a linha da letra (mais larga).
+    pub lyrics_mix: f32,
+    pub focus: Focus,
+}
+
+impl Frame<'_> {
+    /// Linha da letra que está sendo cantada agora.
+    pub fn lyric_line(&self) -> Option<(usize, &str)> {
+        let l = self.lyrics?;
+        let m = self.media?;
+        let i = l.current(m.position_now())?;
+        let text = l.lines[i].1.trim();
+        (!text.is_empty()).then_some((i, text))
+    }
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -114,9 +150,10 @@ pub const NOTICE_HEIGHT: f32 = 52.0;
 
 /// Forma da ilha dentro da janela, para o progresso dado.
 #[allow(clippy::too_many_arguments)]
-pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, osd: f32, notice: bool) -> Shape {
+pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, osd: f32, notice: bool, lyrics_mix: f32) -> Shape {
     let osd = osd.clamp(0.0, 1.0);
     let cw = lerp(cfg.collapsed_width, cfg.collapsed_media_width, media_mix);
+    let cw = lerp(cw, cfg.collapsed_lyrics_width.max(cw), lyrics_mix.clamp(0.0, 1.0));
     let (ow, oh) = if notice { (cfg.notice_width, NOTICE_HEIGHT) } else { (cfg.osd_width, cfg.collapsed_height) };
     let cw = lerp(cw, ow.max(cw), osd);
     let ch = lerp(cfg.collapsed_height, oh.max(cfg.collapsed_height), osd);
@@ -134,11 +171,12 @@ pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, os
     }
 }
 
-/// Área do título na ilha fechada com música.
-pub fn collapsed_title_box(isl: Rect, s: f32) -> Rect {
+/// Área do título na ilha fechada com música. `timer`: o lado direito mostra o
+/// tempo do foco em vez das barrinhas (precisa de mais espaço).
+pub fn collapsed_title_box(isl: Rect, s: f32, timer: bool) -> Rect {
     let pad = (isl.h - 22.0 * s) / 2.0;
     let left = isl.x + pad + 22.0 * s + 10.0 * s;
-    let right = isl.x + isl.w - pad - 15.0 * s - 12.0 * s;
+    let right = isl.x + isl.w - pad - if timer { 46.0 } else { 15.0 } * s - 12.0 * s;
     Rect::new(left, isl.y, (right - left).max(0.0), isl.h)
 }
 
@@ -163,6 +201,34 @@ pub const G_BELL: char = '\u{EA8F}';
 pub const G_BT: char = '\u{E702}';
 const G_WIFI: char = '\u{E701}';
 const G_ETH: char = '\u{E839}';
+const G_LYRICS: char = '\u{E8D2}';
+const G_TODAY: char = '\u{E787}';
+pub const G_TODAY_PUB: char = G_TODAY;
+pub const G_TIMER: char = '\u{E916}';
+const G_SUN: char = '\u{E706}';
+const G_MOON: char = '\u{E708}';
+const G_CLOUD: char = '\u{E753}';
+pub const G_CHECK: char = '\u{E73E}';
+pub const G_INFO: char = '\u{E946}';
+pub const G_WARN: char = '\u{E7BA}';
+pub const G_ERROR: char = '\u{E783}';
+
+/// Ícone para o `icon` que um script mandou.
+pub fn glyph_for(name: &str) -> char {
+    match name.to_lowercase().as_str() {
+        "check" | "ok" | "success" => G_CHECK,
+        "warn" | "warning" => G_WARN,
+        "error" | "fail" | "erro" => G_ERROR,
+        "music" => G_MUSIC,
+        "timer" => G_TIMER,
+        "bell" => G_BELL,
+        _ => G_INFO,
+    }
+}
+
+fn mmss_u(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
 
 fn mmss(secs: f64) -> String {
     let t = secs.max(0.0) as u64;
@@ -214,7 +280,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     };
 
     let notice = f.osd_kind == OsdKind::Notice;
-    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.osd, notice);
+    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.osd, notice, f.lyrics_mix);
     let isl = shape.rect;
     r.fill_shape(&shape, &Fill::Solid(t.bg));
 
@@ -226,7 +292,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     let a_big = ((p - 0.55) / 0.45).clamp(0.0, 1.0);
 
     // brilho com a cor da capa, vindo do canto da capa (só na aba de música)
-    if cfg.art_glow && p > 0.0 && f.tab == Tab::Media {
+    if cfg.art_glow && p > 0.0 && matches!(f.tab, Tab::Media | Tab::Lyrics) {
         if let Some(col) = art_col {
             let strength = cfg.art_glow_strength.clamp(0.0, 1.0) * p;
             let cx = isl.x + 18.0 * s + 48.0 * s;
@@ -248,12 +314,16 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     r.icon(G_MUSIC, art, 13.0 * s, with_alpha(t.fg, a_small));
                 }
 
-                // título: rolando (com clip) ou parado com reticências
-                let tb = collapsed_title_box(isl, s);
+                // título: rolando (com clip) ou parado com reticências; ou a linha da letra
+                let timer = f.focus.active;
+                let tb = collapsed_title_box(isl, s, timer);
                 let fg = with_alpha(t.fg, a_small * f.media_mix.clamp(0.0, 1.0));
                 let size = COLLAPSED_TITLE_SIZE * s;
+                let lyric = if f.lyrics_mix > 0.0 { f.lyric_line() } else { None };
                 let label = if m.artist.is_empty() { m.title.clone() } else { format!("{} · {}", m.title, m.artist) };
-                if tb.w > 8.0 * s {
+                if let Some((_, line)) = lyric.filter(|_| tb.w > 8.0 * s) {
+                    r.text(line, tb, size, fg, Align::Left, true);
+                } else if tb.w > 8.0 * s {
                     match f.marquee {
                         Some(off) => {
                             let tw = r.text_width(&label, size, true);
@@ -266,16 +336,29 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     }
                 }
 
-                // três barrinhas estáticas: altas tocando, baixas pausado
-                let heights: [f32; 3] = if m.playing { [10.0, 16.0, 7.0] } else { [4.0, 4.0, 4.0] };
-                let bw = 3.0 * s;
-                let gap = 3.0 * s;
-                let x0 = isl.x + isl.w - pad - (bw * 3.0 + gap * 2.0) - 2.0 * s;
-                for (i, bh) in heights.iter().enumerate() {
-                    let bh = bh * s;
-                    let x = x0 + i as f32 * (bw + gap);
-                    r.round_rect(Rect::new(x, isl.y + (h - bh) / 2.0, bw, bh), bw / 2.0, with_alpha(accent, a_small));
+                if timer {
+                    let tr = Rect::new(isl.x + isl.w - pad - 46.0 * s, isl.y, 46.0 * s, h);
+                    let col = if f.focus.running { accent } else { t.dim };
+                    r.text(&mmss_u(f.focus.left), tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
+                } else {
+                    // três barrinhas estáticas: altas tocando, baixas pausado
+                    let heights: [f32; 3] = if m.playing { [10.0, 16.0, 7.0] } else { [4.0, 4.0, 4.0] };
+                    let bw = 3.0 * s;
+                    let gap = 3.0 * s;
+                    let x0 = isl.x + isl.w - pad - (bw * 3.0 + gap * 2.0) - 2.0 * s;
+                    for (i, bh) in heights.iter().enumerate() {
+                        let bh = bh * s;
+                        let x = x0 + i as f32 * (bw + gap);
+                        r.round_rect(Rect::new(x, isl.y + (h - bh) / 2.0, bw, bh), bw / 2.0, with_alpha(accent, a_small));
+                    }
                 }
+            }
+            None if f.focus.active => {
+                let col = if f.focus.running { accent } else { t.dim };
+                let tw = 70.0 * s;
+                let x0 = isl.x + (isl.w - tw) / 2.0;
+                r.icon(G_TIMER, Rect::new(x0, isl.y, 18.0 * s, isl.h), 12.0 * s, with_alpha(col, a_small));
+                r.text(&mmss_u(f.focus.left), Rect::new(x0 + 20.0 * s, isl.y, tw - 20.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
             }
             None if cfg.modules.clock => {
                 let (hh, mm, ..) = f.clock;
@@ -335,6 +418,8 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
 
         match f.tab {
             Tab::Media => draw_media(r, f, &ctx, media, body, &mut hits),
+            Tab::Lyrics => draw_lyrics(r, f, &ctx, media, body, &mut hits),
+            Tab::Today => draw_today(r, f, &ctx, body, &mut hits),
             Tab::Controls => draw_controls(r, f, &ctx, body, &mut hits),
             Tab::Notifs => draw_notifs(r, f, &ctx, body, &mut hits),
         }
@@ -351,7 +436,9 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 x += 14.0 * s;
             }
         }
-        if cfg.modules.battery {
+        let n_tabs = visible_tabs(cfg).len() as f32;
+        let tabs_room = if n_tabs > 1.0 { n_tabs * 27.0 * s + 8.0 * s } else { 0.0 };
+        if cfg.modules.battery && x + 76.0 * s < body.x + body.w - tabs_room {
             if let Some(b) = f.stats.battery {
                 if b.charging {
                     r.icon(G_PLUG, Rect::new(x, fy, 14.0 * s, fh), 11.0 * s, with_alpha(accent, a_big));
@@ -365,13 +452,9 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             }
         }
 
-        let tabs: Vec<(Tab, char)> = [(Tab::Media, G_MUSIC, true), (Tab::Controls, G_SETTINGS, cfg.modules.bluetooth || cfg.modules.network), (Tab::Notifs, G_BELL, cfg.modules.notifications)]
-            .into_iter()
-            .filter(|(_, _, on)| *on)
-            .map(|(tb, g, _)| (tb, g))
-            .collect();
-        let tsz = 26.0 * s;
-        let gap = 4.0 * s;
+        let tabs = visible_tabs(cfg);
+        let tsz = 24.0 * s;
+        let gap = 3.0 * s;
         let tabs_w = if tabs.len() > 1 { tabs.len() as f32 * tsz + (tabs.len() - 1) as f32 * gap } else { 0.0 };
         let tx0 = body.x + body.w - tabs_w;
         if tabs.len() > 1 {
@@ -546,6 +629,17 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
             }
         }
     }
+    if f.cfg.modules.focus {
+        let fo = f.focus;
+        let sub = if fo.running {
+            format!("{} restando", mmss_u(fo.left))
+        } else if fo.active {
+            format!("Pausado · {}", mmss_u(fo.left))
+        } else {
+            format!("{} min", f.cfg.focus_minutes)
+        };
+        tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_TIMER, fo.running, "Foco", &sub, Action::ToggleFocus, hits)));
+    }
     if tiles.is_empty() {
         return;
     }
@@ -622,6 +716,151 @@ fn draw_notifs(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<
     let rest = count.saturating_sub(start + rows);
     if rest > 0 {
         r.text(&format!("+{rest}"), Rect::new(body.x + body.w * 0.6, body.y, body.w * 0.4 - 62.0 * s, head_h), 11.0 * s, dim, Align::Right, false);
+    }
+}
+
+/// Abas que aparecem no rodapé, na ordem.
+pub fn visible_tabs(cfg: &Config) -> Vec<(Tab, char)> {
+    [
+        (Tab::Media, G_MUSIC, true),
+        (Tab::Lyrics, G_LYRICS, cfg.lyrics && cfg.modules.media),
+        (Tab::Today, G_TODAY, cfg.modules.today),
+        (Tab::Controls, G_SETTINGS, cfg.modules.bluetooth || cfg.modules.network || cfg.modules.focus),
+        (Tab::Notifs, G_BELL, cfg.modules.notifications),
+    ]
+    .into_iter()
+    .filter(|(_, _, on)| *on)
+    .map(|(tb, g, _)| (tb, g))
+    .collect()
+}
+
+fn draw_lyrics(r: &mut Renderer, f: &Frame, c: &Ctx, media: Option<&NowPlaying>, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let dim = with_alpha(t.dim, a);
+    let msg = |r: &mut Renderer, text: &str| r.text(text, body, 12.5 * s, dim, Align::Center, false);
+    if !f.cfg.lyrics {
+        return msg(r, "Letras desligadas (lyrics = false no config)");
+    }
+    let Some(m) = media else { return msg(r, "Nada tocando") };
+    let Some(l) = f.lyrics else { return msg(r, "Sem letra sincronizada para esta música") };
+    let cur = l.current(m.position_now());
+    // linha atual no meio; anteriores e próximas em volta, mais apagadas
+    let line_h = 24.0 * s;
+    let mid = body.y + body.h / 2.0;
+    let center = cur.unwrap_or(0) as i64;
+    for d in -2i64..=2 {
+        let i = center + d;
+        if i < 0 || i as usize >= l.lines.len() {
+            continue;
+        }
+        let (_, text) = &l.lines[i as usize];
+        let text = if text.trim().is_empty() { "♪" } else { text.trim() };
+        let is_cur = cur.is_some() && d == 0;
+        let y = mid + d as f32 * line_h - line_h / 2.0 + if d > 0 { 4.0 * s } else if d < 0 { -4.0 * s } else { 0.0 };
+        let rect = Rect::new(body.x, y, body.w, line_h);
+        let act = Action::LyricSeek(i as u32);
+        let hot = c.hovered == Some(act);
+        let (size, col) = if is_cur {
+            (17.0 * s, with_alpha(c.accent, a))
+        } else {
+            (13.0 * s, with_alpha(t.fg, a * if hot { 0.85 } else if d.abs() == 1 { 0.5 } else { 0.25 }))
+        };
+        r.text(text, rect, size, col, Align::Center, is_cur);
+        if c.live && !is_cur {
+            hits.push((rect, act));
+        }
+    }
+}
+
+fn weather_glyph(w: &Weather) -> char {
+    match w.code {
+        0 | 1 => {
+            if w.is_day {
+                G_SUN
+            } else {
+                G_MOON
+            }
+        }
+        _ => G_CLOUD,
+    }
+}
+
+fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let left_w = (body.w * 0.40).floor();
+    let left = Rect::new(body.x, body.y, left_w, body.h);
+    let right = Rect::new(body.x + left_w + 16.0 * s, body.y, body.w - left_w - 16.0 * s, body.h);
+
+    // separador
+    r.round_rect(Rect::new(body.x + left_w + 7.0 * s, body.y + 6.0 * s, 1.0 * s, body.h - 12.0 * s), 0.0, with_alpha(t.track, a));
+
+    // ---- esquerda: clima (ou hora/data) ----
+    match f.weather {
+        Some(w) => {
+            r.icon(weather_glyph(w), Rect::new(left.x, left.y + 4.0 * s, 30.0 * s, 40.0 * s), 22.0 * s, with_alpha(c.accent, a));
+            r.text(&format!("{:.0}°", w.temp), Rect::new(left.x + 36.0 * s, left.y, left.w - 36.0 * s, 48.0 * s), 30.0 * s, fg, Align::Left, true);
+            r.text(w.describe(), Rect::new(left.x, left.y + 52.0 * s, left.w, 18.0 * s), 12.0 * s, fg, Align::Left, false);
+            let place = if w.place.is_empty() { String::new() } else { format!("{} · ", w.place) };
+            r.text(&format!("{place}máx {:.0}° mín {:.0}°", w.max, w.min), Rect::new(left.x, left.y + 72.0 * s, left.w, 16.0 * s), 11.0 * s, dim, Align::Left, false);
+        }
+        None => {
+            let (hh, mm, d, mo, wd) = f.clock;
+            r.text(&format!("{hh:02}:{mm:02}"), Rect::new(left.x, left.y, left.w, 48.0 * s), 30.0 * s, fg, Align::Left, true);
+            let date = format!("{}, {} de {}", WEEKDAYS[wd as usize % 7], d, MONTHS[(mo as usize + 11) % 12]);
+            r.text(&date, Rect::new(left.x, left.y + 52.0 * s, left.w, 18.0 * s), 12.0 * s, fg, Align::Left, false);
+            if f.cfg.weather_city.trim().is_empty() {
+                let hint = Rect::new(left.x, left.y + 72.0 * s, left.w, 16.0 * s);
+                let hot = c.hovered == Some(Action::OpenConfig);
+                r.text("Clima: defina a cidade", hint, 11.0 * s, if hot { fg } else { dim }, Align::Left, false);
+                if c.live {
+                    hits.push((hint, Action::OpenConfig));
+                }
+            }
+        }
+    }
+
+    // ---- direita: agenda ----
+    r.text("Agenda", Rect::new(right.x, right.y, right.w, 16.0 * s), 11.0 * s, dim, Align::Left, true);
+    let cal = f.cal;
+    let area = Rect::new(right.x, right.y + 20.0 * s, right.w, right.h - 20.0 * s);
+    let button = |r: &mut Renderer, hits: &mut Vec<(Rect, Action)>, label: &str, act: Action| {
+        let br = Rect::new(area.x, area.y + 6.0 * s, area.w.min(190.0 * s), 30.0 * s);
+        let hot = c.hovered == Some(act);
+        r.round_rect(br, 15.0 * s, with_alpha(t.track, a * if hot { 2.0 } else { 1.3 }));
+        r.text(label, br, 12.0 * s, fg, Align::Center, true);
+        if c.live {
+            hits.push((br, act));
+        }
+    };
+    if !cal.configured {
+        button(r, hits, "Configurar Google Agenda", Action::OpenConfig);
+        r.text("Cole o ID do cliente no config", Rect::new(area.x, area.y + 42.0 * s, area.w, 16.0 * s), 11.0 * s, dim, Align::Left, false);
+    } else if cal.connecting {
+        r.text("Aguardando o login no navegador…", Rect::new(area.x, area.y, area.w, 24.0 * s), 12.0 * s, fg, Align::Left, false);
+    } else if !cal.connected {
+        button(r, hits, "Conectar Google Agenda", Action::ConnectCalendar);
+        if let Some(e) = &cal.error {
+            r.text(e, Rect::new(area.x, area.y + 42.0 * s, area.w, 16.0 * s), 11.0 * s, dim, Align::Left, false);
+        }
+    } else if cal.events.is_empty() {
+        let msg = cal.error.as_deref().unwrap_or("Nada nos próximos dias");
+        r.text(msg, Rect::new(area.x, area.y, area.w, 24.0 * s), 12.0 * s, dim, Align::Left, false);
+    } else {
+        let row_h = 30.0 * s;
+        let rows = ((area.h / row_h).floor() as usize).max(1);
+        for (i, e) in cal.events.iter().take(rows).enumerate() {
+            let y = area.y + i as f32 * row_h;
+            let tw = 52.0 * s;
+            r.text(&e.time, Rect::new(area.x, y, tw, 17.0 * s), 12.0 * s, with_alpha(c.accent, a), Align::Left, true);
+            r.text(&e.title, Rect::new(area.x + tw, y, area.w - tw, 17.0 * s), 12.5 * s, fg, Align::Left, false);
+            if !e.day.is_empty() {
+                r.text(&e.day, Rect::new(area.x + tw, y + 15.0 * s, area.w - tw, 14.0 * s), 10.5 * s, dim, Align::Left, false);
+            }
+        }
     }
 }
 

@@ -13,6 +13,12 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
 - Abas na ilha aberta: Música, Controles (Bluetooth e rede/Wi-Fi; botão direito abre
   as Configurações) e Notificações (central de notificações; clique remove, "Limpar").
 - Avisos rápidos: aparelho Bluetooth conectou/desconectou, notificação nova.
+- Aba Hoje: clima (Open-Meteo, `weather_city`) e próximos eventos do Google Agenda,
+  com aviso antes de cada evento.
+- Letras sincronizadas (LRCLIB): linha cantada na ilha fechada e aba Letra (clique pula).
+- Timer de foco (aba Controles): contagem na ilha fechada, aviso ao terminar.
+- API local para scripts: `POST http://127.0.0.1:47821/notify {"title","body","icon"}`
+  ou `ilhota.exe --notify "título" "detalhe" check`.
 - CPU, RAM, bateria e relógio
 - Modo `island` (flutuante) ou `notch` (preso ao topo, com curvas), tamanhos, cantos, cores e fonte configuráveis
 - Esconde em tela cheia; modo auto-ocultar
@@ -22,7 +28,18 @@ Se a música do Spotify não aparecer: Spotify → Configurações → Exibiçã
 "Mostrar sobreposição na área de trabalho ao usar as teclas de mídia".
 `ilhota.exe --media-test` mostra o que o Windows está informando;
 `ilhota.exe --volume [id-do-app]` mostra o volume atual e se o brilho é controlável;
-`ilhota.exe --sys-test` mostra Bluetooth, rede e notificações.
+`ilhota.exe --sys-test` mostra Bluetooth, rede e notificações;
+`ilhota.exe --weather "Cidade"` testa o clima.
+
+## Google Agenda
+
+1. https://console.cloud.google.com → crie um projeto.
+2. APIs e serviços → Biblioteca → ative a **Google Calendar API**.
+3. Tela de consentimento OAuth → tipo Externo; adicione seu e-mail como usuário de
+   teste. (Para o login não expirar em 7 dias, publique o app: "Publicar app".)
+4. Credenciais → Criar credenciais → ID do cliente OAuth → **App para computador**.
+5. Copie o ID e a chave secreta para `google_client_id` / `google_client_secret`.
+6. Ícone da bandeja → Conectar Google Agenda (abre o navegador).
 
 Notificações: se a aba ficar vazia, confira se as notificações estão ligadas em
 Configurações → Sistema → Notificações.

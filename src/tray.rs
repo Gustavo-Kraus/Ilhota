@@ -10,6 +10,8 @@ pub const CMD_EDIT: usize = 10;
 pub const CMD_FOLDER: usize = 11;
 pub const CMD_RELOAD: usize = 12;
 pub const CMD_QUIT: usize = 13;
+pub const CMD_CAL_CONNECT: usize = 14;
+pub const CMD_CAL_DISCONNECT: usize = 15;
 
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
@@ -40,7 +42,7 @@ pub fn remove(hwnd: HWND) {
 }
 
 /// Mostra o menu e devolve o comando escolhido (0 = nenhum).
-pub fn menu(hwnd: HWND) -> usize {
+pub fn menu(hwnd: HWND, calendar_connected: bool) -> usize {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
         let item = |id: usize, text: PCWSTR| {
@@ -49,6 +51,12 @@ pub fn menu(hwnd: HWND) -> usize {
         item(CMD_EDIT, w!("Editar configuração"));
         item(CMD_FOLDER, w!("Abrir pasta da configuração"));
         item(CMD_RELOAD, w!("Recarregar"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        if calendar_connected {
+            item(CMD_CAL_DISCONNECT, w!("Desconectar Google Agenda"));
+        } else {
+            item(CMD_CAL_CONNECT, w!("Conectar Google Agenda"));
+        }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         item(CMD_QUIT, w!("Sair"));
         let mut pt = POINT::default();

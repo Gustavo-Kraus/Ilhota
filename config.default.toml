@@ -49,6 +49,29 @@ notice_notifications = true   # chegou uma notificação
 notice_ms = 4000
 notice_width = 360
 
+# Clima (Open-Meteo, grátis): cidade ou "latitude,longitude". Vazio = sem clima.
+weather_city = ""
+
+# Letras sincronizadas (LRCLIB). Manda título, artista, álbum e duração da música,
+# uma vez por música. Desligue para nada sobre a sua música sair do PC.
+lyrics = true
+lyrics_in_island = true       # linha cantada na ilha fechada
+collapsed_lyrics_width = 380
+
+# Timer de foco (aba Controles): clique começa/pausa, botão direito zera.
+focus_minutes = 25
+
+# Google Agenda: crie um "ID do cliente OAuth" (app para computador) no Google Cloud
+# e cole aqui. Depois: ícone da bandeja → Conectar Google Agenda.
+google_client_id = ""
+google_client_secret = ""
+calendar_reminder_min = 10    # aviso antes do evento (0 = sem aviso)
+
+# Endereço local para scripts: POST http://127.0.0.1:47821/notify {"title": "...", "body": "..."}
+# ou: ilhota.exe --notify "título" "detalhe"
+api_enabled = true
+api_port = 47821
+
 # Tempos em milissegundos.
 hover_delay_ms = 120
 leave_delay_ms = 250
@@ -77,3 +100,5 @@ progress = true   # barra de progresso da música
 bluetooth = true       # aba Controles
 network = true         # aba Controles
 notifications = true   # aba Notificações
+today = true           # aba Hoje (clima e agenda)
+focus = true           # timer de foco
