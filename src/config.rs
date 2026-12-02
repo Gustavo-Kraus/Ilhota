@@ -1,9 +1,9 @@
 //! Configuração do usuário em `%APPDATA%\Ilhota\config.toml`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// Preso à borda superior, só os cantos de baixo arredondados.
@@ -12,7 +12,7 @@ pub enum Mode {
     Island,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum WheelTarget {
     /// Volume do app que está tocando (Spotify, navegador...); cai no do Windows se não achar.
@@ -21,7 +21,7 @@ pub enum WheelTarget {
     System,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Colors {
     pub background: String,
@@ -43,7 +43,7 @@ impl Default for Colors {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Modules {
     pub media: bool,
@@ -67,7 +67,7 @@ impl Default for Modules {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub mode: Mode,

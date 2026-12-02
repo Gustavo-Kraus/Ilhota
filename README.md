@@ -51,6 +51,9 @@ cargo build --release
 target\release\ilhota.exe
 ```
 
-Configuração: `%APPDATA%\Ilhota\config.toml` (ícone na bandeja → *Editar configuração*). Salvou, recarregou.
+Configuração: dentro da própria ilha (engrenagem no rodapé, botão direito no fundo da
+ilha, ou bandeja → *Configurações…*). Tudo vale na hora e é salvo em
+`%APPDATA%\Ilhota\config.toml` (os comentários do arquivo ficam). Editar o arquivo à
+mão também funciona: salvou, recarregou.
 
 `ilhota.exe --snapshot <pasta>` salva alguns estados da ilha em PNG (para testar o visual).

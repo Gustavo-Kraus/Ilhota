@@ -12,6 +12,7 @@ mod lyrics;
 mod media;
 mod render;
 mod stats;
+mod settings;
 mod sys;
 mod tray;
 mod api;
@@ -32,7 +33,7 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFil
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
 use windows::Win32::UI::Shell::{ShellExecuteW, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -60,6 +61,7 @@ const T_OSD: usize = 9;
 const T_LYRIC: usize = 10;
 const T_FOCUS: usize = 11;
 const T_REMIND: usize = 12;
+const T_SAVE: usize = 13;
 
 /// Valor animado de `from` para `to`.
 #[derive(Clone, Copy)]
@@ -145,6 +147,13 @@ struct App {
     focus_end: Option<Instant>,
     /// Segundos restantes quando pausado.
     focus_paused: Option<u32>,
+    // painel de configurações
+    set_view: settings::View,
+    set_mix: Tween,
+    /// Janela no tamanho grande (painel aberto ou animando).
+    set_big: bool,
+    dragging: Option<u16>,
+    pending_save: Vec<&'static str>,
     // título rolando
     marquee_start: Option<Instant>,
     marquee_len: f32, // largura do texto + espaço (px)
@@ -210,12 +219,18 @@ fn label(m: &NowPlaying) -> String {
 }
 
 /// Tamanho da janela: cabe a ilha aberta (com folga para a mola) e a sombra.
-fn window_size(cfg: &Config, s: f32) -> (i32, i32) {
+fn window_size(cfg: &Config, s: f32, big: bool) -> (i32, i32) {
     let over = 1.08;
     let pad = if cfg.shadow { cfg.shadow_size * 1.3 } else { 0.0 } + cfg.notch_ear_radius + 4.0;
-    let w = (cfg.expanded_width.max(cfg.collapsed_media_width).max(cfg.collapsed_width) * over + pad * 2.0) * s;
+    let mut wl = cfg.expanded_width.max(cfg.collapsed_media_width).max(cfg.collapsed_width).max(cfg.collapsed_lyrics_width).max(cfg.notice_width);
+    let mut hl = cfg.expanded_height.max(cfg.collapsed_height);
+    if big {
+        wl = wl.max(settings::PANEL_W);
+        hl = hl.max(settings::PANEL_H);
+    }
+    let w = (wl * over + pad * 2.0) * s;
     let top = if cfg.mode == config::Mode::Island { cfg.offset_y } else { 0.0 };
-    let h = (cfg.expanded_height.max(cfg.collapsed_height) * over + top + pad) * s;
+    let h = (hl * over + top + pad) * s;
     (w.ceil() as i32, h.ceil() as i32)
 }
 
@@ -228,7 +243,7 @@ impl App {
         let s = self.scale();
         self.r.set_scale(s);
         self.sr.set_scale(s);
-        let (w, h) = window_size(&self.cfg, s);
+        let (w, h) = window_size(&self.cfg, s, self.set_big);
         let _ = self.r.resize(w, h);
         let _ = self.sr.resize(w, h);
         unsafe {
@@ -282,6 +297,8 @@ impl App {
             lyrics: self.lyrics_now.as_ref(),
             lyrics_mix: self.lyrics_mix.value,
             focus: self.focus_view(),
+            settings_mix: self.set_mix.value,
+            settings: &self.set_view,
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -293,7 +310,7 @@ impl App {
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
             let s = self.sr.scale;
-            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value);
+            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value);
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
         }
@@ -407,6 +424,7 @@ impl App {
 
     fn calendar_changed(&mut self) {
         self.cal_state = self.cal.state.lock().unwrap().clone();
+        self.refresh_calendar_label();
         self.check_reminders();
         if !self.animating() {
             self.paint();
@@ -442,6 +460,251 @@ impl App {
         }
     }
 
+    // ---------- configurações na ilha ----------
+
+    fn open_settings(&mut self) {
+        if !self.set_big {
+            self.set_big = true;
+            self.layout();
+        }
+        self.tab = Tab::Settings;
+        self.refresh_calendar_label();
+        if self.set_mix.go(1.0) {
+            self.start_anim();
+        }
+        self.animate_to(1.0);
+    }
+
+    fn close_settings(&mut self) {
+        self.end_edit(true);
+        self.dragging = None;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if self.tab == Tab::Settings {
+            self.tab = Tab::Media;
+        }
+        if self.set_mix.go(0.0) {
+            self.start_anim();
+        }
+        if !self.hovering {
+            self.animate_to(0.0);
+        }
+    }
+
+    fn settings_open(&self) -> bool {
+        self.set_mix.to > 0.5
+    }
+
+    fn refresh_calendar_label(&mut self) {
+        let c = &self.cal_state;
+        self.set_view.calendar_label = if !c.configured {
+            "Preencha o ID acima".into()
+        } else if c.connecting {
+            "Aguardando…".into()
+        } else if c.connected {
+            "Desconectar".into()
+        } else {
+            "Conectar".into()
+        };
+    }
+
+    /// Troca uma chave: aplica já e agenda salvar no arquivo.
+    fn apply_setting(&mut self, key: &'static str, val: serde_json::Value) {
+        let Some(new) = settings::set(&self.cfg, key, val) else { return };
+        if !self.pending_save.contains(&key) {
+            self.pending_save.push(key);
+        }
+        self.apply_config(new);
+        unsafe { SetTimer(self.hwnd, T_SAVE, 600, None) };
+    }
+
+    fn save_settings(&mut self) {
+        if self.pending_save.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.pending_save);
+        if let Err(e) = settings::save(&self.cfg, &keys) {
+            eprintln!("salvar config: {e}");
+        }
+    }
+
+    fn settings_click(&mut self, a: Action, rect: render::Rect, x: f32) {
+        match a {
+            Action::SettingsClose => self.close_settings(),
+            Action::SettingsCat(c) => {
+                self.end_edit(true);
+                self.set_view.cat = c as usize;
+                self.set_view.scroll = 0.0;
+                self.paint();
+            }
+            Action::SettingsItem(i) => {
+                let it = &settings::ITEMS[i as usize];
+                match it.kind {
+                    settings::Kind::Toggle => {
+                        let cur = settings::get(&self.cfg, it.key).as_bool().unwrap_or(false);
+                        self.apply_setting(it.key, serde_json::Value::from(!cur));
+                    }
+                    settings::Kind::Button(settings::Btn::OpenFile) => {
+                        self.save_settings();
+                        open(&config::path());
+                    }
+                    settings::Kind::Button(settings::Btn::Defaults) => {
+                        let _ = std::fs::write(config::path(), config::DEFAULT_FILE);
+                        self.pending_save.clear();
+                        self.reload_config();
+                    }
+                    settings::Kind::Button(settings::Btn::Calendar) => {
+                        if self.cal_state.connected {
+                            self.cal.send(gcal::Cmd::Disconnect);
+                        } else if self.cal_state.configured {
+                            self.save_settings();
+                            self.cal.send(gcal::Cmd::Connect);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Action::SettingsChoice(i, j) => {
+                let it = &settings::ITEMS[i as usize];
+                if let settings::Kind::Choice(opts) = it.kind {
+                    if let Some((v, _)) = opts.get(j as usize) {
+                        self.apply_setting(it.key, serde_json::Value::from(*v));
+                    }
+                }
+            }
+            Action::SettingsPreset(i, j) => {
+                let key = settings::ITEMS[i as usize].key;
+                let presets = ["#5AC8FA", "#FF6B6B", "#FFD166", "#06D6A0", "#B388FF", "#FF8FAB", "#FFFFFF"];
+                if let Some(p) = presets.get(j as usize) {
+                    self.apply_setting(key, serde_json::Value::from(*p));
+                }
+            }
+            Action::SettingsSlider(i) => self.slider_to(i, rect, x),
+            Action::SettingsText(i) => self.begin_edit(i as usize),
+            _ => {}
+        }
+    }
+
+    fn slider_to(&mut self, i: u16, rect: render::Rect, x: f32) {
+        let it = &settings::ITEMS[i as usize];
+        if let settings::Kind::Slider { min, max, step } = it.kind {
+            let inner = rect.inflate(-4.0 * self.r.scale);
+            let frac = ((x - inner.x) / inner.w.max(1.0)).clamp(0.0, 1.0);
+            let v = settings::slider_value(it.key, min + frac * (max - min), min, max, step);
+            if settings::get(&self.cfg, it.key) != v {
+                self.apply_setting(it.key, v);
+            }
+        }
+    }
+
+    // ---- campo de texto: precisa do teclado, então a ilha vira janela ativa ----
+
+    fn begin_edit(&mut self, idx: usize) {
+        if self.set_view.editing.as_ref().is_some_and(|(i, _, _)| *i == idx) {
+            return;
+        }
+        self.end_edit(true);
+        let text = settings::display(&settings::get(&self.cfg, settings::ITEMS[idx].key));
+        let caret = text.chars().count();
+        self.set_view.editing = Some((idx, text, caret));
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
+        }
+        self.paint();
+    }
+
+    fn end_edit(&mut self, commit: bool) {
+        let Some((idx, text, _)) = self.set_view.editing.take() else { return };
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+        }
+        if commit {
+            let it = &settings::ITEMS[idx];
+            if let Some(v) = settings::text_value(it, &text) {
+                if settings::get(&self.cfg, it.key) != v {
+                    self.apply_setting(it.key, v);
+                    self.save_settings();
+                }
+            }
+        }
+        self.paint();
+    }
+
+    fn key_char(&mut self, ch: u32) {
+        let Some((_, text, caret)) = self.set_view.editing.as_mut() else { return };
+        match ch {
+            0x08 => {
+                // backspace
+                if *caret > 0 {
+                    let mut v: Vec<char> = text.chars().collect();
+                    v.remove(*caret - 1);
+                    *text = v.into_iter().collect();
+                    *caret -= 1;
+                }
+            }
+            0x16 => {
+                // Ctrl+V
+                if let Some(p) = clipboard_text() {
+                    let p: String = p.chars().filter(|c| !c.is_control()).collect();
+                    let mut v: Vec<char> = text.chars().collect();
+                    let n = p.chars().count();
+                    for (k, c) in p.chars().enumerate() {
+                        v.insert(*caret + k, c);
+                    }
+                    *text = v.into_iter().collect();
+                    *caret += n;
+                }
+            }
+            0x0D => {
+                self.end_edit(true);
+                return;
+            }
+            0x1B => {
+                self.end_edit(false);
+                return;
+            }
+            c if c >= 0x20 => {
+                if let Some(c) = char::from_u32(c) {
+                    let mut v: Vec<char> = text.chars().collect();
+                    if v.len() < 300 {
+                        v.insert(*caret, c);
+                        *text = v.into_iter().collect();
+                        *caret += 1;
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.paint();
+    }
+
+    fn key_down(&mut self, vk: u16) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
+        let Some((_, text, caret)) = self.set_view.editing.as_mut() else { return false };
+        let n = text.chars().count();
+        match vk {
+            v if v == VK_LEFT.0 => *caret = caret.saturating_sub(1),
+            v if v == VK_RIGHT.0 => *caret = (*caret + 1).min(n),
+            v if v == VK_HOME.0 => *caret = 0,
+            v if v == VK_END.0 => *caret = n,
+            v if v == VK_DELETE.0 => {
+                if *caret < n {
+                    let mut c: Vec<char> = text.chars().collect();
+                    c.remove(*caret);
+                    *text = c.into_iter().collect();
+                }
+            }
+            _ => return false,
+        }
+        self.paint();
+        true
+    }
+
     // ---------- API local ----------
 
     fn api_notices(&mut self) {
@@ -454,7 +717,7 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active
+        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active || self.set_mix.active
     }
 
     fn start_anim(&self) {
@@ -483,12 +746,17 @@ impl App {
         self.mix.step(dur);
         self.osd.step(dur * 0.8);
         self.lyrics_mix.step(dur);
+        self.set_mix.step(dur);
         if !self.animating() {
             unsafe {
                 let _ = KillTimer(self.hwnd, T_ANIM);
                 if self.open.to < 0.5 {
                     let _ = KillTimer(self.hwnd, T_TICK);
                 }
+            }
+            if self.set_big && self.set_mix.value <= 0.0 {
+                self.set_big = false; // devolve a memória da janela grande
+                self.layout();
             }
             if self.open.value < 0.01 && self.hovering {
                 self.start_marquee(); // terminou de fechar com o ponteiro em cima
@@ -504,7 +772,7 @@ impl App {
         }
         let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
         let s = self.r.scale;
-        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, 0.0, false, 0.0);
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, 0.0, false, 0.0, 0.0);
         let boxw = ui::collapsed_title_box(shape.rect, s, self.focus_view().active).w;
         let text = label(m);
         let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
@@ -544,6 +812,10 @@ impl App {
         if let Some(e) = err {
             eprintln!("config: {e}");
         }
+        self.apply_config(cfg);
+    }
+
+    fn apply_config(&mut self, cfg: Config) {
         self.theme = Theme::from(&cfg);
         self.r.set_font(&cfg.font_family);
         if cfg.weather_city != self.cfg.weather_city {
@@ -560,7 +832,7 @@ impl App {
             self.lyrics_now = None;
             self.lyr.clear();
         }
-        if !ui::visible_tabs(&cfg).iter().any(|(t, _)| *t == self.tab) {
+        if self.tab != Tab::Settings && !ui::visible_tabs(&cfg).iter().any(|(t, _)| *t == self.tab) {
             self.tab = Tab::Media;
         }
         self.cfg = cfg;
@@ -664,6 +936,13 @@ impl App {
     }
 
     fn wheel(&mut self, delta: i16) {
+        if self.settings_open() {
+            let s = self.r.scale;
+            let max = settings::max_scroll(self.set_view.cat, s);
+            self.set_view.scroll = (self.set_view.scroll - delta as f32 / 120.0 * 40.0 * s).clamp(0.0, max);
+            self.paint();
+            return;
+        }
         if self.open.value > 0.5 && self.tab == Tab::Notifs {
             let max = self.sys_state.notifs.len().saturating_sub(ui::notif_rows(&self.cfg));
             self.notif_scroll = if delta < 0 { (self.notif_scroll + 1).min(max) } else { self.notif_scroll.saturating_sub(1) };
@@ -746,6 +1025,9 @@ impl App {
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {
+        if self.drag(x) {
+            return;
+        }
         if !self.tracking {
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
             unsafe {
@@ -783,17 +1065,59 @@ impl App {
         self.hovered = None;
         unsafe {
             let _ = KillTimer(self.hwnd, T_HOVER);
+        }
+        if self.settings_open() {
+            self.paint(); // painel fica aberto até fechar no X
+            return;
+        }
+        unsafe {
             SetTimer(self.hwnd, T_LEAVE, self.cfg.leave_delay_ms.max(1), None);
         }
     }
 
+    fn mouse_down(&mut self, x: f32, y: f32) {
+        if let Some((rect, Action::SettingsSlider(i))) = self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() {
+            self.dragging = Some(i);
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            self.slider_to(i, rect, x);
+        }
+    }
+
+    fn drag(&mut self, x: f32) -> bool {
+        let Some(i) = self.dragging else { return false };
+        if let Some((rect, _)) = self.hits.iter().find(|(_, a)| *a == Action::SettingsSlider(i)).copied() {
+            self.slider_to(i, rect, x);
+        }
+        true
+    }
+
     fn click(&mut self, x: f32, y: f32) {
-        let Some((rect, a)) = self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() else {
+        if self.dragging.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.save_settings();
+            return;
+        }
+        let hit = self.hits.iter().find(|(r, _)| r.contains(x, y)).copied();
+        if self.set_view.editing.is_some() && !matches!(hit, Some((_, Action::SettingsText(_)))) {
+            self.end_edit(true);
+        }
+        let Some((rect, a)) = hit else {
             if self.open.value < 0.5 {
                 self.animate_to(1.0);
             }
             return;
         };
+        if matches!(
+            a,
+            Action::SettingsClose | Action::SettingsCat(_) | Action::SettingsItem(_) | Action::SettingsSlider(_) | Action::SettingsChoice(..) | Action::SettingsText(_) | Action::SettingsPreset(..)
+        ) {
+            self.settings_click(a, rect, x);
+            return;
+        }
         match a {
             Action::Prev => self.media.send(Cmd::Prev),
             Action::TogglePlay => self.media.send(Cmd::TogglePlay),
@@ -805,6 +1129,7 @@ impl App {
                     self.media.send(Cmd::Seek(frac * m.duration));
                 }
             }
+            Action::Tab(Tab::Settings) => self.open_settings(),
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.hovered = None;
@@ -830,17 +1155,21 @@ impl App {
                     self.media.send(Cmd::Seek(t.max(0.0)));
                 }
             }
+            _ => {}
         }
     }
 
     /// Botão direito: abre a página do Windows correspondente.
     fn right_click(&mut self, x: f32, y: f32) {
-        if let Some((_, a)) = self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() {
-            if a == Action::ToggleFocus {
-                self.reset_focus();
-            } else if let Some(page) = a.settings_page() {
-                open_uri(page);
+        match self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() {
+            Some((_, Action::ToggleFocus)) => self.reset_focus(),
+            Some((_, a)) => {
+                if let Some(page) = a.settings_page() {
+                    open_uri(page);
+                }
             }
+            None if !self.settings_open() => self.open_settings(),
+            None => {}
         }
     }
 }
@@ -919,6 +1248,32 @@ fn xy(l: LPARAM) -> (f32, f32) {
     ((l.0 & 0xffff) as i16 as f32, ((l.0 >> 16) & 0xffff) as i16 as f32)
 }
 
+/// Texto da área de transferência (Ctrl+V nos campos de texto).
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let out = (|| {
+            let h = GetClipboardData(13 /* CF_UNICODETEXT */).ok()?;
+            let g = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while *p.add(n) != 0 && n < 4096 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(g);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        out
+    }
+}
+
 fn open_uri(uri: &str) {
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL);
@@ -933,7 +1288,26 @@ fn open(path: &std::path::Path) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            let editing = with_app(|a| a.set_view.editing.is_some()).unwrap_or(false);
+            return LRESULT(if editing { MA_ACTIVATE } else { MA_NOACTIVATE } as isize);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = xy(lp);
+            with_app(|a| a.mouse_down(x, y));
+        }
+        WM_CHAR => {
+            with_app(|a| a.key_char(wp.0 as u32));
+        }
+        WM_KEYDOWN => {
+            let handled = with_app(|a| a.key_down(wp.0 as u16)).unwrap_or(false);
+            if !handled {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+        }
+        WM_KILLFOCUS => {
+            with_app(|a| a.end_edit(true));
+        }
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
             with_app(|a| a.mouse_move(x, y));
@@ -1022,6 +1396,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 T_FOCUS => a.focus_tick(),
                 T_REMIND => a.check_reminders(),
+                T_SAVE => {
+                    let _ = KillTimer(hwnd, T_SAVE);
+                    if a.dragging.is_none() {
+                        a.save_settings();
+                    } else {
+                        SetTimer(hwnd, T_SAVE, 600, None);
+                    }
+                }
                 T_OSD => {
                     let _ = KillTimer(hwnd, T_OSD);
                     if a.osd.go(0.0) {
@@ -1083,6 +1465,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     tray::CMD_CAL_DISCONNECT => {
                         with_app(|a| a.cal.send(gcal::Cmd::Disconnect));
+                    }
+                    tray::CMD_SETTINGS => {
+                        with_app(|a| a.open_settings());
                     }
                     tray::CMD_EDIT => open(&config::path()),
                     tray::CMD_FOLDER => open(&config::dir()),
@@ -1163,7 +1548,9 @@ fn snapshot(dir: &str) -> Result<()> {
         cal_st.events.push(gcal::Event { id: title.into(), title: title.into(), time: t.into(), day: day.into(), start: 0 });
     }
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 15] = [
+    let set_a = settings::View { cat: 1, ..Default::default() };
+    let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 17] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -1179,10 +1566,13 @@ fn snapshot(dir: &str) -> Result<()> {
         ("13-fechada-foco", &island, 0.0, true, None),
         ("14-hoje", &island, 1.0, true, None),
         ("15-letra", &island, 1.0, true, None),
+        ("16-config-tamanho", &island, 1.0, true, None),
+        ("17-config-aparencia", &island, 1.0, true, None),
     ];
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
-        let (w, h) = window_size(cfg, s);
+        let big = name.starts_with("16-") || name.starts_with("17-");
+        let (w, h) = window_size(cfg, s, big);
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
         let frame = ui::Frame {
@@ -1212,12 +1602,14 @@ fn snapshot(dir: &str) -> Result<()> {
             lyrics: Some(&ly),
             lyrics_mix: if name.starts_with("12-") { 1.0 } else { 0.0 },
             focus: if name.starts_with("13-") { ui::Focus { left: 17 * 60 + 42, running: true, active: true } } else { ui::Focus { left: 25 * 60, running: false, active: false } },
+            settings_mix: if big { 1.0 } else { 0.0 },
+            settings: if name.starts_with("17-") { &set_b } else { &set_a },
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
         sr.round_rect(render::Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);
         if cfg.shadow {
-            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.osd, frame.osd_kind == OsdKind::Notice, frame.lyrics_mix);
+            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.osd, frame.osd_kind == OsdKind::Notice, frame.lyrics_mix, frame.settings_mix);
             sr.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
         }
         ui::draw(&mut sr, &frame);
@@ -1357,6 +1749,11 @@ fn main() -> Result<()> {
             focus_total: 0,
             focus_end: None,
             focus_paused: None,
+            set_view: settings::View::default(),
+            set_mix: Tween::new(0.0, false),
+            set_big: false,
+            dragging: None,
+            pending_save: Vec::new(),
             marquee_start: None,
             marquee_len: 0.0,
             tracking: false,

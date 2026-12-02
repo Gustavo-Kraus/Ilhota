@@ -16,6 +16,7 @@ pub enum Tab {
     Today,
     Controls,
     Notifs,
+    Settings,
 }
 
 /// Estado do timer de foco para desenhar.
@@ -47,6 +48,14 @@ pub enum Action {
     OpenConfig,
     /// Clique numa linha da letra: pula para ela.
     LyricSeek(u32),
+    SettingsClose,
+    SettingsCat(u8),
+    /// Liga/desliga ou botão.
+    SettingsItem(u16),
+    SettingsSlider(u16),
+    SettingsChoice(u16, u8),
+    SettingsText(u16),
+    SettingsPreset(u16, u8),
 }
 
 impl Action {
@@ -125,6 +134,9 @@ pub struct Frame<'a> {
     /// 0..1: ilha fechada mostrando a linha da letra (mais larga).
     pub lyrics_mix: f32,
     pub focus: Focus,
+    /// 0..1: a ilha virou o painel de configurações.
+    pub settings_mix: f32,
+    pub settings: &'a crate::settings::View,
 }
 
 impl Frame<'_> {
@@ -150,17 +162,18 @@ pub const NOTICE_HEIGHT: f32 = 52.0;
 
 /// Forma da ilha dentro da janela, para o progresso dado.
 #[allow(clippy::too_many_arguments)]
-pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, osd: f32, notice: bool, lyrics_mix: f32) -> Shape {
+pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, osd: f32, notice: bool, lyrics_mix: f32, settings_mix: f32) -> Shape {
     let osd = osd.clamp(0.0, 1.0);
     let cw = lerp(cfg.collapsed_width, cfg.collapsed_media_width, media_mix);
     let cw = lerp(cw, cfg.collapsed_lyrics_width.max(cw), lyrics_mix.clamp(0.0, 1.0));
     let (ow, oh) = if notice { (cfg.notice_width, NOTICE_HEIGHT) } else { (cfg.osd_width, cfg.collapsed_height) };
     let cw = lerp(cw, ow.max(cw), osd);
     let ch = lerp(cfg.collapsed_height, oh.max(cfg.collapsed_height), osd);
-    let w = lerp(cw, cfg.expanded_width, p) * s;
-    let h = lerp(ch, cfg.expanded_height, p) * s;
+    let sm = settings_mix.clamp(0.0, 1.0);
+    let w = lerp(lerp(cw, cfg.expanded_width, p), crate::settings::PANEL_W, sm) * s;
+    let h = lerp(lerp(ch, cfg.expanded_height, p), crate::settings::PANEL_H, sm) * s;
     let cr = lerp(cfg.corner_radius, if notice { 22.0 } else { cfg.corner_radius }, osd);
-    let r = lerp(cr, cfg.expanded_corner_radius, p.clamp(0.0, 1.0)) * s;
+    let r = lerp(lerp(cr, cfg.expanded_corner_radius, p.clamp(0.0, 1.0)), 26.0, sm) * s;
     let notch = cfg.mode == Mode::Notch;
     let y = if notch { 0.0 } else { cfg.offset_y * s };
     Shape {
@@ -197,6 +210,7 @@ const G_VOLUME: char = '\u{E767}';
 const G_MUTE: char = '\u{E74F}';
 const G_BRIGHT: char = '\u{E706}';
 const G_SETTINGS: char = '\u{E713}';
+const G_CONTROLS: char = '\u{E8A9}';
 pub const G_BELL: char = '\u{EA8F}';
 pub const G_BT: char = '\u{E702}';
 const G_WIFI: char = '\u{E701}';
@@ -280,7 +294,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     };
 
     let notice = f.osd_kind == OsdKind::Notice;
-    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.osd, notice, f.lyrics_mix);
+    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.osd, notice, f.lyrics_mix, f.settings_mix);
     let isl = shape.rect;
     r.fill_shape(&shape, &Fill::Solid(t.bg));
 
@@ -409,6 +423,16 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         }
     }
 
+    // ---------- configurações ----------
+    if f.settings_mix > 0.0 {
+        let a = ((f.settings_mix - 0.5) / 0.5).clamp(0.0, 1.0) * ((p - 0.55) / 0.45).clamp(0.0, 1.0);
+        if a > 0.0 {
+            let mut h = crate::settings::draw(r, cfg, t, isl, a, f.settings, f.hovered, a > 0.9);
+            hits.append(&mut h);
+        }
+        return hits;
+    }
+
     // ---------- aberta ----------
     if a_big > 0.0 {
         let pad = 18.0 * s;
@@ -422,6 +446,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Today => draw_today(r, f, &ctx, body, &mut hits),
             Tab::Controls => draw_controls(r, f, &ctx, body, &mut hits),
             Tab::Notifs => draw_notifs(r, f, &ctx, body, &mut hits),
+            Tab::Settings => {}
         }
 
         // rodapé: CPU, RAM, bateria | hora | abas
@@ -433,7 +458,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         if cfg.modules.system {
             for (label, val) in [("CPU", f.stats.cpu), ("RAM", f.stats.ram)] {
                 x = meter(r, t, accent, a_big, x, fy, fh, label, val);
-                x += 14.0 * s;
+                x += 10.0 * s;
             }
         }
         let n_tabs = visible_tabs(cfg).len() as f32;
@@ -725,8 +750,9 @@ pub fn visible_tabs(cfg: &Config) -> Vec<(Tab, char)> {
         (Tab::Media, G_MUSIC, true),
         (Tab::Lyrics, G_LYRICS, cfg.lyrics && cfg.modules.media),
         (Tab::Today, G_TODAY, cfg.modules.today),
-        (Tab::Controls, G_SETTINGS, cfg.modules.bluetooth || cfg.modules.network || cfg.modules.focus),
+        (Tab::Controls, G_CONTROLS, cfg.modules.bluetooth || cfg.modules.network || cfg.modules.focus),
         (Tab::Notifs, G_BELL, cfg.modules.notifications),
+        (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()
     .filter(|(_, _, on)| *on)
@@ -869,7 +895,7 @@ fn meter(r: &mut Renderer, t: &Theme, accent: Color, a: f32, x: f32, y: f32, h: 
     let s = r.scale;
     r.text(label, Rect::new(x, y, 30.0 * s, h), 11.0 * s, with_alpha(t.dim, a), Align::Left, true);
     let bx = x + 30.0 * s;
-    let bw = 44.0 * s;
+    let bw = 32.0 * s;
     let bh = 5.0 * s;
     let by = y + (h - bh) / 2.0;
     r.round_rect(Rect::new(bx, by, bw, bh), bh / 2.0, with_alpha(t.track, a));
