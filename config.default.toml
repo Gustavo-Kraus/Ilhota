@@ -6,11 +6,29 @@ offset_y = 8
 
 # Tamanhos em pixels lógicos (escalam com o DPI do monitor).
 collapsed_width = 200
+collapsed_media_width = 300   # fechada com música
 collapsed_height = 34
 expanded_width = 440
-expanded_height = 168
+expanded_height = 184
 corner_radius = 17
 expanded_corner_radius = 30
+notch_ear_radius = 10         # curvas do topo no modo notch
+
+# Sombra suave embaixo da ilha.
+shadow = true
+shadow_size = 22
+shadow_opacity = 0.55
+
+# Cores da capa: brilho no fundo e cor de destaque.
+art_glow = true
+art_glow_strength = 0.5
+accent_from_art = true
+
+# Título rolando na ilha fechada: roda algumas voltas quando a música muda
+# ou quando o ponteiro passa por cima, e depois para (CPU em 0%).
+marquee = true
+marquee_speed = 30            # px por segundo
+marquee_loops = 2
 
 # Tempos em milissegundos.
 hover_delay_ms = 120
@@ -36,3 +54,4 @@ media   = true
 system  = true
 clock   = true
 battery = true
+progress = true   # barra de progresso da música

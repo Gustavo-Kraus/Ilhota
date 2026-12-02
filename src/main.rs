@@ -2,7 +2,7 @@
 //! Ilhota — notch / ilha dinâmica leve para Windows.
 //!
 //! Regra de ouro do consumo: nada de loop de render. A janela só redesenha quando
-//! um evento muda o estado; o timer de animação existe só enquanto algo se move.
+//! um evento muda o estado; os timers de animação existem só enquanto algo se move.
 
 mod config;
 mod media;
@@ -14,7 +14,7 @@ mod ui;
 use std::cell::RefCell;
 use std::time::Instant;
 
-use windows::core::{w, Result, HSTRING};
+use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_LAST_WRITE};
@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFIN
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows::Win32::UI::Shell::{ShellExecuteW, SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::Shell::{ShellExecuteW, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use config::Config;
@@ -41,25 +41,67 @@ const WM_CONFIG_CHANGED: u32 = WM_APP + 4;
 const T_ANIM: usize = 1;
 const T_HOVER: usize = 2;
 const T_LEAVE: usize = 3;
-const T_STATS: usize = 4;
+const T_TICK: usize = 4; // 1 s enquanto aberta: recursos + progresso da música
 const T_CONFIG: usize = 5;
 const T_MINUTE: usize = 6;
 const T_FG_RECHECK: usize = 7;
+const T_MARQUEE: usize = 8;
+
+/// Valor animado de `from` para `to`.
+#[derive(Clone, Copy)]
+struct Tween {
+    value: f32,
+    from: f32,
+    to: f32,
+    start: Instant,
+    active: bool,
+    spring: bool,
+}
+
+impl Tween {
+    fn new(v: f32, spring: bool) -> Self {
+        Tween { value: v, from: v, to: v, start: Instant::now(), active: false, spring }
+    }
+    /// Devolve true se começou a animar.
+    fn go(&mut self, to: f32) -> bool {
+        if (self.to - to).abs() < f32::EPSILON && (self.active || (self.value - to).abs() < 0.001) {
+            return false;
+        }
+        self.from = self.value;
+        self.to = to;
+        self.start = Instant::now();
+        self.active = true;
+        true
+    }
+    fn step(&mut self, dur: f32) {
+        if !self.active {
+            return;
+        }
+        let t = (self.start.elapsed().as_secs_f32() / dur.max(0.001)).min(1.0);
+        let e = if self.spring && self.to > self.from { ease_out_back(t) } else { ease_out_cubic(t) };
+        self.value = self.from + (self.to - self.from) * e;
+        if t >= 1.0 {
+            self.value = self.to;
+            self.active = false;
+        }
+    }
+}
 
 struct App {
     hwnd: HWND,
+    shadow_hwnd: HWND,
     cfg: Config,
     theme: Theme,
     r: Renderer,
+    sr: Renderer,
     media: Media,
     now: Option<NowPlaying>,
     sampler: Sampler,
-    // animação
-    progress: f32,
-    anim_from: f32,
-    target: f32,
-    anim_start: Instant,
-    animating: bool,
+    open: Tween,
+    mix: Tween,
+    // título rolando
+    marquee_start: Option<Instant>,
+    marquee_len: f32, // largura do texto + espaço (px)
     // ponteiro
     tracking: bool,
     hovering: bool,
@@ -92,20 +134,36 @@ fn clock() -> (u16, u16, u16, u16, u16) {
     (t.wHour, t.wMinute, t.wDay, t.wMonth, t.wDayOfWeek)
 }
 
+fn label(m: &NowPlaying) -> String {
+    if m.artist.is_empty() {
+        m.title.clone()
+    } else {
+        format!("{} · {}", m.title, m.artist)
+    }
+}
+
+/// Tamanho da janela: cabe a ilha aberta (com folga para a mola) e a sombra.
+fn window_size(cfg: &Config, s: f32) -> (i32, i32) {
+    let over = 1.08;
+    let pad = if cfg.shadow { cfg.shadow_size * 1.3 } else { 0.0 } + cfg.notch_ear_radius + 4.0;
+    let w = (cfg.expanded_width.max(cfg.collapsed_media_width).max(cfg.collapsed_width) * over + pad * 2.0) * s;
+    let top = if cfg.mode == config::Mode::Island { cfg.offset_y } else { 0.0 };
+    let h = (cfg.expanded_height.max(cfg.collapsed_height) * over + top + pad) * s;
+    (w.ceil() as i32, h.ceil() as i32)
+}
+
 impl App {
     fn scale(&self) -> f32 {
         unsafe { GetDpiForWindow(self.hwnd) as f32 / 96.0 }.max(1.0)
     }
 
-    /// Calcula tamanho/posição da janela (cabe a ilha totalmente aberta) e aplica.
     fn layout(&mut self) {
         let s = self.scale();
         self.r.set_scale(s);
-        let over = 1.08; // folga para o efeito de mola
-        let w = (self.cfg.expanded_width.max(self.cfg.collapsed_width) * s * over).ceil() as i32 + 4;
-        let top = if self.cfg.mode == config::Mode::Island { self.cfg.offset_y } else { 0.0 };
-        let h = ((self.cfg.expanded_height.max(self.cfg.collapsed_height) * over + top) * s).ceil() as i32 + 4;
+        self.sr.set_scale(s);
+        let (w, h) = window_size(&self.cfg, s);
         let _ = self.r.resize(w, h);
+        let _ = self.sr.resize(w, h);
         unsafe {
             let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -116,59 +174,122 @@ impl App {
         }
     }
 
+    fn marquee_offset(&self) -> Option<f32> {
+        let st = self.marquee_start?;
+        let speed = self.cfg.marquee_speed.max(1.0) * self.r.scale;
+        Some((st.elapsed().as_secs_f32() * speed) % self.marquee_len.max(1.0))
+    }
+
     fn paint(&mut self) {
         let now = self.now.clone();
         let stats = self.sampler.current;
+        let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active;
         let frame = ui::Frame {
             cfg: &self.cfg,
             theme: &self.theme,
-            progress: self.progress,
-            peek_only: self.cfg.auto_hide && !self.hovering && self.progress <= 0.001 && !self.animating,
+            progress: self.open.value,
+            media_mix: self.mix.value,
+            peek_only,
             media: now.as_ref(),
             stats: &stats,
             clock: clock(),
             hovered: self.hovered,
+            marquee: self.marquee_offset(),
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
         if let Err(e) = self.r.present(self.hwnd, self.win_x, self.win_y) {
             eprintln!("present: {e:?}");
         }
+
+        // sombra numa janela separada que ignora o mouse
+        self.sr.begin();
+        if self.cfg.shadow && !peek_only {
+            let s = self.sr.scale;
+            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value);
+            let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
+            self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
+        }
+        let _ = self.sr.present(self.shadow_hwnd, self.win_x, self.win_y);
+    }
+
+    fn animating(&self) -> bool {
+        self.open.active || self.mix.active
+    }
+
+    fn start_anim(&self) {
+        unsafe { SetTimer(self.hwnd, T_ANIM, 10, None) };
     }
 
     fn animate_to(&mut self, target: f32) {
-        if (self.target - target).abs() < f32::EPSILON && (self.animating || (self.progress - target).abs() < 0.001) {
-            return;
+        if self.open.go(target) {
+            self.start_anim();
         }
-        self.anim_from = self.progress;
-        self.target = target;
-        self.anim_start = Instant::now();
-        if !self.animating {
-            self.animating = true;
-            unsafe { SetTimer(self.hwnd, T_ANIM, 10, None) };
-        }
-        if target > 0.5 && self.cfg.modules.system {
+        if target > 0.5 {
+            self.stop_marquee();
             self.sampler.sample();
-            unsafe { SetTimer(self.hwnd, T_STATS, 1000, None) };
+            unsafe { SetTimer(self.hwnd, T_TICK, 1000, None) };
         }
     }
 
     fn tick(&mut self) {
         let dur = self.cfg.animation_ms.max(1) as f32 / 1000.0;
-        let t = (self.anim_start.elapsed().as_secs_f32() / dur).min(1.0);
-        let e = if self.target > self.anim_from { ease_out_back(t) } else { ease_out_cubic(t) };
-        self.progress = self.anim_from + (self.target - self.anim_from) * e;
-        if t >= 1.0 {
-            self.progress = self.target;
-            self.animating = false;
+        self.open.step(dur);
+        self.mix.step(dur);
+        if !self.animating() {
             unsafe {
                 let _ = KillTimer(self.hwnd, T_ANIM);
-                if self.target < 0.5 {
-                    let _ = KillTimer(self.hwnd, T_STATS);
+                if self.open.to < 0.5 {
+                    let _ = KillTimer(self.hwnd, T_TICK);
                 }
+            }
+            if self.open.value < 0.01 && self.hovering {
+                self.start_marquee(); // terminou de fechar com o ponteiro em cima
             }
         }
         self.paint();
+    }
+
+    /// Começa o letreiro se o título não cabe. Para sozinho depois de N voltas.
+    fn start_marquee(&mut self) {
+        if !self.cfg.marquee || self.open.value > 0.01 {
+            return;
+        }
+        let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
+        let s = self.r.scale;
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0);
+        let boxw = ui::collapsed_title_box(shape.rect, s).w;
+        let text = label(m);
+        let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
+        if tw <= boxw {
+            self.stop_marquee();
+            return;
+        }
+        self.marquee_len = tw + ui::MARQUEE_GAP * s;
+        if self.marquee_start.is_none() {
+            self.marquee_start = Some(Instant::now());
+            unsafe { SetTimer(self.hwnd, T_MARQUEE, 33, None) };
+        }
+    }
+
+    fn stop_marquee(&mut self) {
+        if self.marquee_start.take().is_some() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_MARQUEE);
+            }
+        }
+    }
+
+    fn marquee_tick(&mut self) {
+        let Some(st) = self.marquee_start else { return };
+        let speed = self.cfg.marquee_speed.max(1.0) * self.r.scale;
+        let total = self.marquee_len * self.cfg.marquee_loops.max(1) as f32 / speed;
+        if st.elapsed().as_secs_f32() >= total {
+            self.stop_marquee();
+        }
+        if !self.animating() {
+            self.paint();
+        }
     }
 
     fn reload_config(&mut self) {
@@ -191,12 +312,39 @@ impl App {
     }
 
     fn check_fullscreen(&mut self) {
-        let hide = self.cfg.hide_in_fullscreen && is_fullscreen(self.hwnd);
+        let hide = self.cfg.hide_in_fullscreen && is_fullscreen(self.hwnd, self.shadow_hwnd);
         if hide != self.hidden {
             self.hidden = hide;
-            unsafe {
-                let _ = ShowWindow(self.hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            if hide {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    let _ = ShowWindow(self.shadow_hwnd, SW_HIDE);
+                }
+            } else {
+                show_windows(self.hwnd, self.shadow_hwnd);
             }
+        }
+    }
+
+    fn media_changed(&mut self) {
+        let n = self.media.state.lock().unwrap().clone();
+        let old_label = self.now.as_ref().map(label);
+        if n.as_ref().map(|m| m.art_id) != self.now.as_ref().map(|m| m.art_id) && n.as_ref().and_then(|m| m.art.as_ref()).is_none() {
+            self.r.clear_image();
+        }
+        self.now = n;
+        let target = if ui::has_media(&self.cfg, self.now.as_ref()) { 1.0 } else { 0.0 };
+        if self.mix.go(target) {
+            self.start_anim();
+        }
+        if self.now.as_ref().map(label) != old_label {
+            self.stop_marquee();
+            if target > 0.5 {
+                self.start_marquee();
+            }
+        }
+        if !self.animating() {
+            self.paint();
         }
     }
 
@@ -214,7 +362,8 @@ impl App {
                 let _ = KillTimer(self.hwnd, T_LEAVE);
                 SetTimer(self.hwnd, T_HOVER, self.cfg.hover_delay_ms.max(1), None);
             }
-            if self.cfg.auto_hide && self.progress < 0.01 {
+            self.start_marquee();
+            if self.cfg.auto_hide && self.open.value < 0.01 {
                 self.paint(); // sai do modo invisível e mostra a pílula
             }
         } else {
@@ -225,7 +374,7 @@ impl App {
         let h = self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a);
         if h != self.hovered {
             self.hovered = h;
-            if !self.animating {
+            if !self.animating() {
                 self.paint();
             }
         }
@@ -242,28 +391,46 @@ impl App {
     }
 
     fn click(&mut self, x: f32, y: f32) {
-        if let Some((_, a)) = self.hits.iter().find(|(r, _)| r.contains(x, y)) {
-            self.media.send(match a {
-                Action::Prev => Cmd::Prev,
-                Action::TogglePlay => Cmd::TogglePlay,
-                Action::Next => Cmd::Next,
-            });
-        } else if self.progress < 0.5 {
-            self.animate_to(1.0);
+        let Some((rect, a)) = self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() else {
+            if self.open.value < 0.5 {
+                self.animate_to(1.0);
+            }
+            return;
+        };
+        match a {
+            Action::Prev => self.media.send(Cmd::Prev),
+            Action::TogglePlay => self.media.send(Cmd::TogglePlay),
+            Action::Next => self.media.send(Cmd::Next),
+            Action::Seek => {
+                if let Some(m) = &self.now {
+                    let inner = rect.inflate(-3.0 * self.r.scale);
+                    let frac = ((x - inner.x) / inner.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                    self.media.send(Cmd::Seek(frac * m.duration));
+                }
+            }
         }
     }
 }
 
-fn is_fullscreen(own: HWND) -> bool {
+fn show_windows(main: HWND, shadow: HWND) {
+    unsafe {
+        let _ = ShowWindow(shadow, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(main, SW_SHOWNOACTIVATE);
+        let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = SetWindowPos(main, HWND_TOPMOST, 0, 0, 0, 0, f);
+        let _ = SetWindowPos(shadow, main, 0, 0, 0, 0, f); // sombra logo abaixo da ilha
+    }
+}
+
+fn is_fullscreen(own: HWND, shadow: HWND) -> bool {
     unsafe {
         if let Ok(st) = SHQueryUserNotificationState() {
             if st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE {
                 return true;
             }
-            let _ = QUNS_BUSY;
         }
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || fg == own {
+        if fg.0.is_null() || fg == own || fg == shadow {
             return false;
         }
         let mut cls = [0u16; 64];
@@ -354,9 +521,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.paint();
                     }
                 }
-                T_STATS => {
-                    a.sampler.sample();
-                    if !a.animating {
+                T_TICK => {
+                    if a.cfg.modules.system || a.cfg.modules.battery {
+                        a.sampler.sample();
+                    }
+                    if !a.animating() {
                         a.paint();
                     }
                 }
@@ -366,7 +535,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 T_MINUTE => {
                     a.schedule_minute();
-                    if !a.animating {
+                    if !a.animating() {
                         a.paint();
                     }
                 }
@@ -374,20 +543,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = KillTimer(hwnd, T_FG_RECHECK);
                     a.check_fullscreen();
                 }
+                T_MARQUEE => a.marquee_tick(),
                 _ => {}
             });
         }
         media::WM_MEDIA => {
-            with_app(|a| {
-                let n = a.media.state.lock().unwrap().clone();
-                if n.as_ref().map(|m| m.art_id) != a.now.as_ref().map(|m| m.art_id) && n.as_ref().and_then(|m| m.art.as_ref()).is_none() {
-                    a.r.clear_image();
-                }
-                a.now = n;
-                if !a.animating {
-                    a.paint();
-                }
-            });
+            with_app(|a| a.media_changed());
         }
         WM_FOREGROUND => {
             with_app(|a| {
@@ -436,41 +597,78 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     LRESULT(0)
 }
 
+unsafe extern "system" fn shadow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
 /// `ilhota --snapshot <pasta>`: desenha alguns estados em PNG, sem janela.
 fn snapshot(dir: &str) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    let cfg = Config::default();
-    let theme = Theme::from(&cfg);
     let s = 1.5;
-    let w = (cfg.expanded_width * s * 1.08) as i32 + 40;
-    let h = ((cfg.expanded_height * 1.08 + cfg.offset_y) * s) as i32 + 40;
-    let mut r = Renderer::new(w, h, s, &cfg.font_family)?;
+    let art = std::fs::read(format!("{dir}/capa.jpg")).ok().map(std::sync::Arc::new);
     let song = NowPlaying {
         title: "Uma música com um nome bem comprido para testar o corte".into(),
         artist: "Artista Exemplo".into(),
         app: "Spotify.exe".into(),
         playing: true,
-        art: None,
-        art_id: 0,
+        art_id: art.is_some() as u64,
+        art,
+        position: 83.0,
+        duration: 225.0,
+        anchor: None,
     };
     let mut st = stats::Snapshot { cpu: 0.23, ram: 0.61, ..Default::default() };
     st.battery = Some(stats::Battery { percent: 82, charging: false });
-    let cases: [(&str, f32, bool); 5] = [("1-fechada-relogio", 0.0, false), ("2-fechada-musica", 0.0, true), ("3-meio", 0.5, true), ("4-aberta-musica", 1.0, true), ("5-aberta-relogio", 1.0, false)];
-    for (name, p, with_song) in cases {
+
+    let island = Config::default();
+    let mut notch = Config::default();
+    notch.mode = config::Mode::Notch;
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 7] = [
+        ("1-fechada-relogio", &island, 0.0, false, None),
+        ("2-fechada-musica", &island, 0.0, true, None),
+        ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
+        ("4-meio", &island, 0.5, true, None),
+        ("5-aberta-musica", &island, 1.0, true, None),
+        ("6-aberta-relogio", &island, 1.0, false, None),
+        ("7-notch-aberto", &notch, 1.0, true, None),
+    ];
+    for (name, cfg, p, with_song, marquee) in cases {
+        let theme = Theme::from(cfg);
+        let (w, h) = window_size(cfg, s);
+        let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
+        let media = if with_song { Some(&song) } else { None };
         let frame = ui::Frame {
-            cfg: &cfg,
+            cfg,
             theme: &theme,
             progress: p,
+            media_mix: if with_song { 1.0 } else { 0.0 },
             peek_only: false,
-            media: if with_song { Some(&song) } else { None },
+            media,
             stats: &st,
             clock: (14, 37, 2, 12, 3),
             hovered: if p == 1.0 { Some(Action::TogglePlay) } else { None },
+            marquee,
         };
-        r.begin();
-        r.round_rect(render::Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, 0.0, [0.32, 0.38, 0.48, 1.0]);
-        ui::draw(&mut r, &frame);
-        r.save_png(&format!("{dir}/{name}.png"))?;
+        // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
+        sr.begin();
+        sr.round_rect(render::Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);
+        if cfg.shadow {
+            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix);
+            sr.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
+        }
+        ui::draw(&mut sr, &frame);
+        sr.save_png(&format!("{dir}/{name}.png"))?;
+    }
+    Ok(())
+}
+
+fn register(class: PCWSTR, proc_: WNDPROC, hinst: HINSTANCE) -> Result<()> {
+    unsafe {
+        let wc = WNDCLASSW { lpfnWndProc: proc_, hInstance: hinst, lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
+        RegisterClassW(&wc);
     }
     Ok(())
 }
@@ -478,7 +676,7 @@ fn snapshot(dir: &str) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
-        return media::debug();
+        return media::debug(args.get(2).map(|s| s.as_str()));
     }
     if args.len() >= 3 && args[1] == "--snapshot" {
         return snapshot(&args[2]);
@@ -492,28 +690,12 @@ fn main() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
 
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst,
-            lpszClassName: w!("IlhotaWindow"),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("IlhotaWindow"),
-            w!("Ilhota"),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            hinst,
-            None,
-        )?;
+        register(w!("IlhotaWindow"), Some(wndproc), hinst)?;
+        register(w!("IlhotaShadow"), Some(shadow_proc), hinst)?;
+        let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        // a sombra é transparente ao mouse: cliques nela vão para o que está embaixo
+        let shadow_hwnd = CreateWindowExW(ex | WS_EX_TRANSPARENT, w!("IlhotaShadow"), w!("Ilhota sombra"), WS_POPUP, 0, 0, 1, 1, None, None, hinst, None)?;
+        let hwnd = CreateWindowExW(ex, w!("IlhotaWindow"), w!("Ilhota"), WS_POPUP, 0, 0, 1, 1, None, None, hinst, None)?;
         HWND_MAIN.with(|h| *h.borrow_mut() = hwnd.0 as isize);
 
         let (cfg, err) = config::load();
@@ -522,20 +704,22 @@ fn main() -> Result<()> {
         }
         let scale = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let r = Renderer::new(1, 1, scale, &cfg.font_family)?;
+        let sr = Renderer::new(1, 1, scale, &cfg.font_family)?;
         let media = Media::start(hwnd);
         let app = App {
             hwnd,
+            shadow_hwnd,
             theme: Theme::from(&cfg),
             cfg,
             r,
+            sr,
             media,
             now: None,
             sampler: Sampler::default(),
-            progress: 0.0,
-            anim_from: 0.0,
-            target: 0.0,
-            anim_start: Instant::now(),
-            animating: false,
+            open: Tween::new(0.0, true),
+            mix: Tween::new(0.0, false),
+            marquee_start: None,
+            marquee_len: 0.0,
             tracking: false,
             hovering: false,
             hovered: None,
@@ -553,7 +737,7 @@ fn main() -> Result<()> {
             a.check_fullscreen();
         });
         if !with_app(|a| a.hidden).unwrap_or(false) {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            show_windows(hwnd, shadow_hwnd);
         }
 
         tray::add(hwnd);

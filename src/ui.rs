@@ -2,7 +2,7 @@
 
 use crate::config::{parse_color, Config, Mode};
 use crate::media::NowPlaying;
-use crate::render::{with_alpha, Align, Color, Rect, Renderer};
+use crate::render::{with_alpha, Align, Color, Fill, Rect, Renderer, Shape};
 use crate::stats::Snapshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +10,8 @@ pub enum Action {
     Prev,
     TogglePlay,
     Next,
+    /// Clique na barra de progresso; a posição vem do x do clique.
+    Seek,
 }
 
 pub struct Theme {
@@ -37,26 +39,52 @@ pub struct Frame<'a> {
     pub theme: &'a Theme,
     /// 0 = fechada, 1 = aberta (pode passar um pouco de 1 no efeito de mola).
     pub progress: f32,
+    /// 0 = largura sem música, 1 = largura com música (animado).
+    pub media_mix: f32,
     /// Modo auto-ocultar e ponteiro longe: desenha só a faixa invisível de toque.
     pub peek_only: bool,
     pub media: Option<&'a NowPlaying>,
     pub stats: &'a Snapshot,
     pub clock: (u16, u16, u16, u16, u16), // hora, minuto, dia, mês, dia da semana
     pub hovered: Option<Action>,
+    /// Deslocamento do título rolando (px); `None` = parado com reticências.
+    pub marquee: Option<f32>,
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Retângulo da ilha dentro da janela, para o progresso dado.
-pub fn island_rect(cfg: &Config, s: f32, win_w: f32, p: f32) -> (Rect, f32) {
-    let w = lerp(cfg.collapsed_width, cfg.expanded_width, p) * s;
+pub fn has_media(cfg: &Config, m: Option<&NowPlaying>) -> bool {
+    cfg.modules.media && m.is_some_and(|m| !m.title.is_empty() || m.art.is_some())
+}
+
+/// Forma da ilha dentro da janela, para o progresso dado.
+pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32) -> Shape {
+    let cw = lerp(cfg.collapsed_width, cfg.collapsed_media_width, media_mix);
+    let w = lerp(cw, cfg.expanded_width, p) * s;
     let h = lerp(cfg.collapsed_height, cfg.expanded_height, p) * s;
     let r = lerp(cfg.corner_radius, cfg.expanded_corner_radius, p.clamp(0.0, 1.0)) * s;
-    let y = if cfg.mode == Mode::Island { cfg.offset_y * s } else { 0.0 };
-    (Rect::new(((win_w - w) / 2.0).round(), y, w.round(), h.round()), r)
+    let notch = cfg.mode == Mode::Notch;
+    let y = if notch { 0.0 } else { cfg.offset_y * s };
+    Shape {
+        rect: Rect::new(((win_w - w) / 2.0).round(), y, w.round(), h.round()),
+        top_r: if notch { 0.0 } else { r },
+        bottom_r: r,
+        ear_r: if notch { cfg.notch_ear_radius * s } else { 0.0 },
+    }
 }
+
+/// Área do título na ilha fechada com música.
+pub fn collapsed_title_box(isl: Rect, s: f32) -> Rect {
+    let pad = (isl.h - 22.0 * s) / 2.0;
+    let left = isl.x + pad + 22.0 * s + 10.0 * s;
+    let right = isl.x + isl.w - pad - 15.0 * s - 12.0 * s;
+    Rect::new(left, isl.y, (right - left).max(0.0), isl.h)
+}
+
+pub const COLLAPSED_TITLE_SIZE: f32 = 12.5;
+pub const MARQUEE_GAP: f32 = 36.0;
 
 const WEEKDAYS: [&str; 7] = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
 const MONTHS: [&str; 12] = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
@@ -68,6 +96,15 @@ const G_PAUSE: char = '\u{E769}';
 const G_MUSIC: char = '\u{EC4F}';
 const G_PLUG: char = '\u{E83E}';
 
+fn mmss(secs: f64) -> String {
+    let t = secs.max(0.0) as u64;
+    if t >= 3600 {
+        format!("{}:{:02}:{:02}", t / 3600, (t / 60) % 60, t % 60)
+    } else {
+        format!("{}:{:02}", t / 60, t % 60)
+    }
+}
+
 /// Desenha um quadro e devolve as áreas clicáveis.
 pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     let s = r.scale;
@@ -78,18 +115,34 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     if f.peek_only {
         // alfa mínimo: invisível, mas ainda recebe o ponteiro
         let w = cfg.collapsed_width * s;
-        r.round_rect(Rect::new((r.width as f32 - w) / 2.0, 0.0, w, 4.0 * s), 0.0, 0.0, [0.0, 0.0, 0.0, 1.0 / 255.0]);
+        r.round_rect(Rect::new((r.width as f32 - w) / 2.0, 0.0, w, 4.0 * s), 0.0, [0.0, 0.0, 0.0, 1.0 / 255.0]);
         return hits;
     }
 
-    let (isl, rad) = island_rect(cfg, s, r.width as f32, f.progress);
-    let top_r = if cfg.mode == Mode::Notch { 0.0 } else { rad };
-    r.round_rect(isl, top_r, rad, t.bg);
+    let media = f.media.filter(|m| has_media(cfg, Some(m)));
+    let art_col = media.and_then(|m| m.art.as_ref().and_then(|b| r.art_color(m.art_id, b)));
+    let accent = match art_col {
+        Some(c) if cfg.accent_from_art => c,
+        _ => t.accent,
+    };
+
+    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix);
+    let isl = shape.rect;
+    r.fill_shape(&shape, &Fill::Solid(t.bg));
 
     let p = f.progress.clamp(0.0, 1.0);
     let a_small = (1.0 - p * 2.5).clamp(0.0, 1.0);
     let a_big = ((p - 0.55) / 0.45).clamp(0.0, 1.0);
-    let media = f.media.filter(|_| cfg.modules.media).filter(|m| !m.title.is_empty() || m.art.is_some());
+
+    // brilho com a cor da capa, vindo do canto da capa
+    if cfg.art_glow && p > 0.0 {
+        if let Some(col) = art_col {
+            let strength = cfg.art_glow_strength.clamp(0.0, 1.0) * p;
+            let cx = isl.x + 18.0 * s + 48.0 * s;
+            let cy = isl.y + 18.0 * s + 48.0 * s;
+            r.fill_shape(&shape, &Fill::Radial { cx, cy, rx: isl.w * 0.8, ry: isl.h * 1.2, inner: with_alpha(col, strength), outer: with_alpha(col, 0.0) });
+        }
+    }
 
     // ---------- fechada ----------
     if a_small > 0.0 {
@@ -103,6 +156,25 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 } else {
                     r.icon(G_MUSIC, art, 13.0 * s, with_alpha(t.fg, a_small));
                 }
+
+                // título: rolando (com clip) ou parado com reticências
+                let tb = collapsed_title_box(isl, s);
+                let fg = with_alpha(t.fg, a_small * f.media_mix.clamp(0.0, 1.0));
+                let size = COLLAPSED_TITLE_SIZE * s;
+                let label = if m.artist.is_empty() { m.title.clone() } else { format!("{} · {}", m.title, m.artist) };
+                if tb.w > 8.0 * s {
+                    match f.marquee {
+                        Some(off) => {
+                            let tw = r.text_width(&label, size, true);
+                            r.push_clip(tb);
+                            r.text_raw(&label, tb.x - off, tb.y, tb.h, size, fg, true);
+                            r.text_raw(&label, tb.x - off + tw + MARQUEE_GAP * s, tb.y, tb.h, size, fg, true);
+                            r.pop_clip();
+                        }
+                        None => r.text(&label, tb, size, fg, Align::Left, true),
+                    }
+                }
+
                 // três barrinhas estáticas: altas tocando, baixas pausado
                 let heights: [f32; 3] = if m.playing { [10.0, 16.0, 7.0] } else { [4.0, 4.0, 4.0] };
                 let bw = 3.0 * s;
@@ -111,7 +183,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 for (i, bh) in heights.iter().enumerate() {
                     let bh = bh * s;
                     let x = x0 + i as f32 * (bw + gap);
-                    r.round_rect(Rect::new(x, isl.y + (h - bh) / 2.0, bw, bh), bw / 2.0, bw / 2.0, with_alpha(t.accent, a_small));
+                    r.round_rect(Rect::new(x, isl.y + (h - bh) / 2.0, bw, bh), bw / 2.0, with_alpha(accent, a_small));
                 }
             }
             None if cfg.modules.clock => {
@@ -132,12 +204,12 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
 
         match media {
             Some(m) => {
-                let side = body.h.min(84.0 * s);
+                let side = body.h.min(96.0 * s);
                 let art = Rect::new(body.x, body.y, side, side);
                 if let Some(bytes) = &m.art {
                     r.image(m.art_id, bytes, art, 14.0 * s, a_big);
                 } else {
-                    r.round_rect(art, 14.0 * s, 14.0 * s, with_alpha(t.track, a_big));
+                    r.round_rect(art, 14.0 * s, with_alpha(t.track, a_big));
                     r.icon(G_MUSIC, art, 28.0 * s, fg);
                 }
                 let tx = art.x + side + 14.0 * s;
@@ -145,8 +217,31 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 r.text(&m.title, Rect::new(tx, body.y, tw, 22.0 * s), 15.0 * s, fg, Align::Left, true);
                 r.text(&m.artist, Rect::new(tx, body.y + 22.0 * s, tw, 18.0 * s), 12.5 * s, dim, Align::Left, false);
 
-                let by = body.y + side - 34.0 * s;
+                // progresso: 1:23 ━━━━━━──── 3:45
+                if cfg.modules.progress && m.duration > 0.0 {
+                    let py = body.y + 46.0 * s;
+                    let ph = 14.0 * s;
+                    let lw = 34.0 * s;
+                    let pos = m.position_now();
+                    r.text(&mmss(pos), Rect::new(tx, py, lw, ph), 10.5 * s, dim, Align::Left, false);
+                    r.text(&mmss(m.duration), Rect::new(tx + tw - lw, py, lw, ph), 10.5 * s, dim, Align::Right, false);
+                    let bar = Rect::new(tx + lw + 4.0 * s, py, tw - lw * 2.0 - 8.0 * s, ph);
+                    let hot = f.hovered == Some(Action::Seek);
+                    let bh = if hot { 6.0 } else { 4.0 } * s;
+                    let by = bar.y + (bar.h - bh) / 2.0;
+                    r.round_rect(Rect::new(bar.x, by, bar.w, bh), bh / 2.0, with_alpha(t.track, a_big));
+                    let frac = (pos / m.duration).clamp(0.0, 1.0) as f32;
+                    r.round_rect(Rect::new(bar.x, by, (bar.w * frac).max(bh), bh), bh / 2.0, with_alpha(accent, a_big));
+                    if hot {
+                        r.circle(bar.x + bar.w * frac, by + bh / 2.0, 6.0 * s, fg);
+                    }
+                    if a_big > 0.9 {
+                        hits.push((bar.inflate(3.0 * s), Action::Seek));
+                    }
+                }
+
                 let bsz = 34.0 * s;
+                let by = body.y + side - bsz;
                 let center = tx + tw / 2.0;
                 let btns = [
                     (Action::Prev, G_PREV, center - bsz * 1.6),
@@ -180,22 +275,21 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             let mut x = body.x;
             if cfg.modules.system {
                 for (label, val) in [("CPU", f.stats.cpu), ("RAM", f.stats.ram)] {
-                    x = meter(r, t, a_big, x, fy, fh, label, val);
+                    x = meter(r, t, accent, a_big, x, fy, fh, label, val);
                     x += 14.0 * s;
                 }
             }
             if cfg.modules.battery {
                 if let Some(b) = f.stats.battery {
                     let txt = format!("{}%", b.percent);
-                    let w = 40.0 * s;
                     if b.charging {
-                        r.icon(G_PLUG, Rect::new(x, fy, 14.0 * s, fh), 11.0 * s, with_alpha(t.accent, a_big));
+                        r.icon(G_PLUG, Rect::new(x, fy, 14.0 * s, fh), 11.0 * s, with_alpha(accent, a_big));
                         x += 16.0 * s;
                     } else {
                         r.text("BAT", Rect::new(x, fy, 28.0 * s, fh), 11.0 * s, dim, Align::Left, true);
                         x += 28.0 * s;
                     }
-                    r.text(&txt, Rect::new(x, fy, w, fh), 11.5 * s, fg, Align::Left, false);
+                    r.text(&txt, Rect::new(x, fy, 40.0 * s, fh), 11.5 * s, fg, Align::Left, false);
                 }
             }
             if cfg.modules.clock && media.is_some() {
@@ -209,17 +303,18 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     hits
 }
 
-fn meter(r: &mut Renderer, t: &Theme, a: f32, x: f32, y: f32, h: f32, label: &str, val: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn meter(r: &mut Renderer, t: &Theme, accent: Color, a: f32, x: f32, y: f32, h: f32, label: &str, val: f32) -> f32 {
     let s = r.scale;
     r.text(label, Rect::new(x, y, 30.0 * s, h), 11.0 * s, with_alpha(t.dim, a), Align::Left, true);
     let bx = x + 30.0 * s;
     let bw = 44.0 * s;
     let bh = 5.0 * s;
     let by = y + (h - bh) / 2.0;
-    r.round_rect(Rect::new(bx, by, bw, bh), bh / 2.0, bh / 2.0, with_alpha(t.track, a));
+    r.round_rect(Rect::new(bx, by, bw, bh), bh / 2.0, with_alpha(t.track, a));
     let fill = (bw * val.clamp(0.0, 1.0)).max(bh);
-    let col = if val > 0.85 { [1.0, 0.36, 0.33, 1.0] } else { t.accent };
-    r.round_rect(Rect::new(bx, by, fill, bh), bh / 2.0, bh / 2.0, with_alpha(col, a));
+    let col = if val > 0.85 { [1.0, 0.36, 0.33, 1.0] } else { accent };
+    r.round_rect(Rect::new(bx, by, fill, bh), bh / 2.0, with_alpha(col, a));
     let tx = bx + bw + 6.0 * s;
     r.text(&format!("{:.0}%", val * 100.0), Rect::new(tx, y, 36.0 * s, h), 11.5 * s, with_alpha(t.fg, a), Align::Left, false);
     tx + 36.0 * s

@@ -1,9 +1,9 @@
 //! Desenho com Direct2D (modo software) num DIB de 32 bits, enviado à janela em
 //! camadas com `UpdateLayeredWindow`. Pixels com alfa 0 deixam o clique passar.
 
-use windows::core::{Interface, Result, HSTRING, PCWSTR};
+use windows::core::{Result, HSTRING};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -12,6 +12,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+use windows::core::Interface;
 
 pub type Color = [f32; 4];
 
@@ -39,9 +41,28 @@ impl Rect {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h
     }
+    pub fn inflate(&self, d: f32) -> Rect {
+        Rect::new(self.x - d, self.y - d, self.w + d * 2.0, self.h + d * 2.0)
+    }
     fn d2d(&self) -> D2D_RECT_F {
         D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h }
     }
+}
+
+/// Forma da ilha: retângulo com raios de cima/baixo e, no modo notch,
+/// "orelhas" côncavas que ligam o topo à borda da tela.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub rect: Rect,
+    pub top_r: f32,
+    pub bottom_r: f32,
+    pub ear_r: f32,
+}
+
+pub enum Fill {
+    Solid(Color),
+    /// Gradiente radial: cor no centro desbotando até `outer` na borda.
+    Radial { cx: f32, cy: f32, rx: f32, ry: f32, inner: Color, outer: Color },
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +70,13 @@ pub enum Align {
     Left,
     Center,
     Right,
+}
+
+struct Art {
+    id: u64,
+    conv: IWICFormatConverter,
+    bmp: Option<ID2D1Bitmap>,
+    color: Option<Color>,
 }
 
 pub struct Renderer {
@@ -66,8 +94,8 @@ pub struct Renderer {
     pub scale: f32,
     font: String,
     icon_font: String,
-    formats: Vec<(u32, bool, Align, IDWriteTextFormat)>, // (tamanho*10, ícone?, alinhamento)
-    art: Option<(u64, IWICFormatConverter, Option<ID2D1Bitmap>)>,
+    formats: Vec<(u32, bool, u8, IDWriteTextFormat)>, // (tamanho*20+negrito, ícone?, alinhamento)
+    art: Option<Art>,
 }
 
 impl Renderer {
@@ -182,7 +210,9 @@ impl Renderer {
         unsafe {
             if let Err(e) = self.target.EndDraw(None, None) {
                 if e.code() == D2DERR_RECREATE_TARGET {
-                    self.art = self.art.take().map(|(id, conv, _)| (id, conv, None));
+                    if let Some(a) = self.art.as_mut() {
+                        a.bmp = None;
+                    }
                 }
                 return Err(e);
             }
@@ -190,7 +220,7 @@ impl Renderer {
             let pos = POINT { x, y };
             let size = SIZE { cx: self.width, cy: self.height };
             let src = POINT { x: 0, y: 0 };
-            UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&size), self.mem_dc, Some(&src), windows::Win32::Foundation::COLORREF(0), Some(&blend), ULW_ALPHA)?;
+            UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&size), self.mem_dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA)?;
         }
         Ok(())
     }
@@ -226,49 +256,107 @@ impl Renderer {
         &self.brush
     }
 
-    /// Retângulo arredondado com raios separados para cima e para baixo.
-    pub fn round_rect(&self, r: Rect, top_radius: f32, bottom_radius: f32, col: Color) {
+    fn shape_geometry(&self, sh: &Shape) -> Option<ID2D1PathGeometry> {
         unsafe {
-            if (top_radius - bottom_radius).abs() < 0.01 {
-                let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: top_radius, radiusY: top_radius };
-                self.target.FillRoundedRectangle(&rr, self.color(col));
-                return;
-            }
-            if let Ok(g) = self.factory.CreatePathGeometry() {
-                if let Ok(sink) = g.Open() {
-                    let (l, t, rt, b) = (r.x, r.y, r.x + r.w, r.y + r.h);
-                    let tr = top_radius.min(r.w / 2.0).min(r.h / 2.0);
-                    let br = bottom_radius.min(r.w / 2.0).min(r.h / 2.0);
-                    let p = |x: f32, y: f32| D2D_POINT_2F { x, y };
-                    let arc = |x: f32, y: f32, rad: f32| D2D1_ARC_SEGMENT {
-                        point: p(x, y),
-                        size: D2D_SIZE_F { width: rad, height: rad },
-                        rotationAngle: 0.0,
-                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                        arcSize: D2D1_ARC_SIZE_SMALL,
-                    };
-                    sink.BeginFigure(p(l + tr, t), D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddLine(p(rt - tr, t));
-                    if tr > 0.0 {
-                        sink.AddArc(&arc(rt, t + tr, tr));
-                    }
-                    sink.AddLine(p(rt, b - br));
-                    if br > 0.0 {
-                        sink.AddArc(&arc(rt - br, b, br));
-                    }
-                    sink.AddLine(p(l + br, b));
-                    if br > 0.0 {
-                        sink.AddArc(&arc(l, b - br, br));
-                    }
-                    sink.AddLine(p(l, t + tr));
-                    if tr > 0.0 {
-                        sink.AddArc(&arc(l + tr, t, tr));
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    let _ = sink.Close();
-                    self.target.FillGeometry(&g, self.color(col), None);
+            let g = self.factory.CreatePathGeometry().ok()?;
+            let sink = g.Open().ok()?;
+            let r = sh.rect;
+            let (l, t, rt, b) = (r.x, r.y, r.x + r.w, r.y + r.h);
+            let half = (r.w / 2.0).min(r.h / 2.0);
+            let tr = sh.top_r.min(half);
+            let br = sh.bottom_r.min(half);
+            let er = sh.ear_r.min(r.h / 2.0);
+            let p = |x: f32, y: f32| D2D_POINT_2F { x, y };
+            let arc = |x: f32, y: f32, rad: f32, cw: bool| D2D1_ARC_SEGMENT {
+                point: p(x, y),
+                size: D2D_SIZE_F { width: rad, height: rad },
+                rotationAngle: 0.0,
+                sweepDirection: if cw { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE },
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            };
+            if er > 0.0 {
+                // topo mais largo, descendo em curva côncava até as laterais
+                sink.BeginFigure(p(l - er, t), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(p(rt + er, t));
+                sink.AddArc(&arc(rt, t + er, er, false));
+            } else {
+                sink.BeginFigure(p(l + tr, t), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(p(rt - tr, t));
+                if tr > 0.0 {
+                    sink.AddArc(&arc(rt, t + tr, tr, true));
                 }
             }
+            sink.AddLine(p(rt, b - br));
+            if br > 0.0 {
+                sink.AddArc(&arc(rt - br, b, br, true));
+            }
+            sink.AddLine(p(l + br, b));
+            if br > 0.0 {
+                sink.AddArc(&arc(l, b - br, br, true));
+            }
+            if er > 0.0 {
+                sink.AddLine(p(l, t + er));
+                sink.AddArc(&arc(l - er, t, er, false));
+            } else {
+                sink.AddLine(p(l, t + tr));
+                if tr > 0.0 {
+                    sink.AddArc(&arc(l + tr, t, tr, true));
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            Some(g)
+        }
+    }
+
+    pub fn fill_shape(&self, sh: &Shape, fill: &Fill) {
+        let Some(g) = self.shape_geometry(sh) else { return };
+        unsafe {
+            match fill {
+                Fill::Solid(col) => self.target.FillGeometry(&g, self.color(*col), None),
+                Fill::Radial { cx, cy, rx, ry, inner, outer } => {
+                    let stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: c(*inner) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: c(*outer) },
+                    ];
+                    let Ok(coll) = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+                    let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: D2D_POINT_2F { x: *cx, y: *cy },
+                        gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                        radiusX: *rx,
+                        radiusY: *ry,
+                    };
+                    if let Ok(b) = self.target.CreateRadialGradientBrush(&props, None, &coll) {
+                        self.target.FillGeometry(&g, &b, None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sombra suave: camadas sobrepostas, cada uma um pouco maior e mais fraca.
+    pub fn shadow(&self, sh: &Shape, size: f32, opacity: f32) {
+        const N: usize = 12;
+        for i in 0..N {
+            let k = (i + 1) as f32 / N as f32;
+            let d = size * k;
+            let mut s = *sh;
+            s.rect = sh.rect.inflate(d * 0.6);
+            s.rect.y += size * 0.25;
+            s.rect.h += d * 0.4;
+            s.top_r += d * 0.6;
+            s.bottom_r += d * 0.6;
+            s.ear_r = 0.0;
+            let a = opacity * (1.0 - k).powf(1.6) / N as f32 * 2.2;
+            self.fill_shape(&s, &Fill::Solid([0.0, 0.0, 0.0, a]));
+        }
+    }
+
+    /// Retângulo arredondado simples.
+    pub fn round_rect(&self, r: Rect, radius: f32, col: Color) {
+        unsafe {
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            self.target.FillRoundedRectangle(&rr, self.color(col));
         }
     }
 
@@ -279,10 +367,18 @@ impl Renderer {
         }
     }
 
+    pub fn push_clip(&self, r: Rect) {
+        unsafe { self.target.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED) };
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe { self.target.PopAxisAlignedClip() };
+    }
+
     fn format(&mut self, size: f32, icon: bool, align: Align, bold: bool) -> Option<IDWriteTextFormat> {
         let key = (size * 10.0) as u32 * 2 + bold as u32;
         let al = align as u8;
-        if let Some((_, _, _, f)) = self.formats.iter().find(|(k, i, a, _)| *k == key && *i == icon && *a as u8 == al) {
+        if let Some((_, _, _, f)) = self.formats.iter().find(|(k, i, a, _)| *k == key && *i == icon && *a == al) {
             return Some(f.clone());
         }
         unsafe {
@@ -299,11 +395,13 @@ impl Renderer {
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
-            let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
-            if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&f) {
-                let _ = f.SetTrimming(&trimming, &sign);
+            if !icon {
+                let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&f) {
+                    let _ = f.SetTrimming(&trimming, &sign);
+                }
             }
-            self.formats.push((key, icon, align, f.clone()));
+            self.formats.push((key, icon, al, f.clone()));
             Some(f)
         }
     }
@@ -319,6 +417,32 @@ impl Renderer {
         }
     }
 
+    /// Texto sem corte por reticências (para o letreiro rolando, que usa clip).
+    pub fn text_raw(&mut self, s: &str, x: f32, y: f32, h: f32, size: f32, col: Color, bold: bool) {
+        let Some(f) = self.format(size, false, Align::Left, bold) else { return };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            if let Ok(layout) = self.dwrite.CreateTextLayout(&w, &f, 100_000.0, h) {
+                let _ = layout.SetTrimming(&DWRITE_TRIMMING::default(), None);
+                self.target.DrawTextLayout(D2D_POINT_2F { x, y }, &layout, self.color(col), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+    }
+
+    pub fn text_width(&mut self, s: &str, size: f32, bold: bool) -> f32 {
+        let Some(f) = self.format(size, false, Align::Left, bold) else { return 0.0 };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&w, &f, 100_000.0, 100.0) else { return 0.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace
+            } else {
+                0.0
+            }
+        }
+    }
+
     pub fn icon(&mut self, glyph: char, r: Rect, size: f32, col: Color) {
         let Some(f) = self.format(size, true, Align::Center, false) else { return };
         let mut buf = [0u16; 2];
@@ -328,17 +452,27 @@ impl Renderer {
         }
     }
 
-    /// Decodifica a capa (uma vez por música) e desenha com cantos arredondados.
-    pub fn image(&mut self, id: u64, bytes: &[u8], r: Rect, radius: f32, alpha: f32) {
-        if self.art.as_ref().map(|a| a.0) != Some(id) {
-            self.art = decode(&self.wic, bytes).ok().map(|conv| (id, conv, None));
+    fn ensure_art(&mut self, id: u64, bytes: &[u8]) {
+        if self.art.as_ref().map(|a| a.id) != Some(id) {
+            self.art = decode(&self.wic, bytes).ok().map(|(conv, color)| Art { id, conv, bmp: None, color });
         }
-        let Some((_, conv, bmp)) = self.art.as_mut() else { return };
+    }
+
+    /// Cor predominante (viva) da capa.
+    pub fn art_color(&mut self, id: u64, bytes: &[u8]) -> Option<Color> {
+        self.ensure_art(id, bytes);
+        self.art.as_ref().and_then(|a| a.color)
+    }
+
+    /// Desenha a capa com cantos arredondados (decodifica uma vez por música).
+    pub fn image(&mut self, id: u64, bytes: &[u8], r: Rect, radius: f32, alpha: f32) {
+        self.ensure_art(id, bytes);
+        let Some(art) = self.art.as_mut() else { return };
         unsafe {
-            if bmp.is_none() {
-                *bmp = self.target.CreateBitmapFromWicBitmap(&*conv, None).ok();
+            if art.bmp.is_none() {
+                art.bmp = self.target.CreateBitmapFromWicBitmap(&art.conv, None).ok();
             }
-            let Some(b) = bmp.as_ref() else { return };
+            let Some(b) = art.bmp.as_ref() else { return };
             let sz = b.GetSize();
             let Ok(brush) = self.target.CreateBitmapBrush(b, None, None) else { return };
             // cobre o retângulo mantendo a proporção (corte central)
@@ -376,7 +510,7 @@ fn font_exists(dw: &IDWriteFactory, name: &str) -> bool {
     }
 }
 
-fn decode(wic: &IWICImagingFactory, bytes: &[u8]) -> Result<IWICFormatConverter> {
+fn decode(wic: &IWICImagingFactory, bytes: &[u8]) -> Result<(IWICFormatConverter, Option<Color>)> {
     unsafe {
         let stream = wic.CreateStream()?;
         stream.InitializeFromMemory(bytes)?;
@@ -397,11 +531,91 @@ fn decode(wic: &IWICImagingFactory, bytes: &[u8]) -> Result<IWICFormatConverter>
         conv.Initialize(&source, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
         // Copia para um bitmap em memória para soltar o stream/decodificador.
         let bmp = wic.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad)?;
+        let color = dominant(&bmp);
         let conv2 = wic.CreateFormatConverter()?;
         conv2.Initialize(&bmp, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
-        Ok(conv2)
+        Ok((conv2, color))
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: PCWSTR) {}
+/// Média ponderada pela saturação: puxa a cor "viva" da capa, ignorando
+/// pretos, brancos e cinzas. Depois clareia para servir de destaque no fundo escuro.
+fn dominant(bmp: &IWICBitmap) -> Option<Color> {
+    unsafe {
+        let (mut w, mut h) = (0u32, 0u32);
+        bmp.GetSize(&mut w, &mut h).ok()?;
+        let stride = w * 4;
+        let mut px = vec![0u8; (stride * h) as usize];
+        bmp.CopyPixels(std::ptr::null(), stride, &mut px).ok()?;
+        let (mut r, mut g, mut b, mut wt) = (0f32, 0f32, 0f32, 0f32);
+        let (mut ar, mut ag, mut ab, mut n) = (0f32, 0f32, 0f32, 0f32);
+        for p in px.chunks_exact(4 * 3) {
+            let (pb, pg, pr) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
+            let mx = pr.max(pg).max(pb);
+            let mn = pr.min(pg).min(pb);
+            let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+            ar += pr;
+            ag += pg;
+            ab += pb;
+            n += 1.0;
+            if mx < 0.15 || sat < 0.2 {
+                continue;
+            }
+            let k = sat * sat * mx;
+            r += pr * k;
+            g += pg * k;
+            b += pb * k;
+            wt += k;
+        }
+        let base = if wt > 0.5 { [r / wt, g / wt, b / wt] } else if n > 0.0 { [ar / n, ag / n, ab / n] } else { return None };
+        Some(vivid(base))
+    }
+}
+
+fn vivid([r, g, b]: [f32; 3]) -> Color {
+    // HSV: garante saturação e brilho mínimos para ler bem sobre preto
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let mut hue = if d == 0.0 {
+        0.0
+    } else if mx == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    hue *= 60.0;
+    let sat = if mx > 0.0 { d / mx } else { 0.0 };
+    let (s, v) = if sat < 0.12 { (sat, 0.9) } else { (sat.max(0.45), mx.max(0.88)) };
+    let cc = v * s;
+    let x = cc * (1.0 - ((hue / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - cc;
+    let (r1, g1, b1) = match (hue / 60.0) as i32 {
+        0 => (cc, x, 0.0),
+        1 => (x, cc, 0.0),
+        2 => (0.0, cc, x),
+        3 => (0.0, x, cc),
+        4 => (x, 0.0, cc),
+        _ => (cc, 0.0, x),
+    };
+    [r1 + m, g1 + m, b1 + m, 1.0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vivid;
+
+    #[test]
+    fn vivid_brightens_dark_red() {
+        let c = vivid([0.4, 0.05, 0.05]);
+        assert!(c[0] > 0.85 && c[1] < 0.6 && c[2] < 0.6, "{c:?}");
+    }
+
+    #[test]
+    fn vivid_keeps_gray_neutral() {
+        let c = vivid([0.3, 0.3, 0.3]);
+        assert!((c[0] - c[1]).abs() < 0.01 && (c[1] - c[2]).abs() < 0.01);
+    }
+}

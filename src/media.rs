@@ -30,6 +30,22 @@ pub struct NowPlaying {
     pub art: Option<Arc<Vec<u8>>>,
     /// Muda quando a capa muda, para a UI saber quando redecodificar.
     pub art_id: u64,
+    /// Posição (s) no instante `anchor`, e duração total (s). 0 = desconhecida.
+    pub position: f64,
+    pub duration: f64,
+    pub anchor: Option<std::time::Instant>,
+}
+
+impl NowPlaying {
+    /// Posição estimada agora (avança sozinha enquanto toca).
+    pub fn position_now(&self) -> f64 {
+        let extra = match (self.playing, self.anchor) {
+            (true, Some(a)) => a.elapsed().as_secs_f64(),
+            _ => 0.0,
+        };
+        let p = self.position + extra;
+        if self.duration > 0.0 { p.min(self.duration) } else { p }
+    }
 }
 
 pub enum Cmd {
@@ -38,6 +54,8 @@ pub enum Cmd {
     TogglePlay,
     Next,
     Prev,
+    /// Vai para a posição, em segundos.
+    Seek(f64),
 }
 
 #[derive(Clone)]
@@ -118,6 +136,11 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
                             let _ = t2.send(Cmd::Refresh);
                             Ok(())
                         }));
+                        let t3 = tx.clone();
+                        let _ = s.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                            let _ = t3.send(Cmd::Refresh);
+                            Ok(())
+                        }));
                     }
                 }
                 pending = Some(Cmd::Refresh);
@@ -164,6 +187,14 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
                     let _ = s.TrySkipPreviousAsync().and_then(|a| a.get());
                 }
             }
+            Cmd::Seek(secs) => {
+                if let Some(s) = &session {
+                    let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|d| d.Duration).unwrap_or(0);
+                    let ticks = start + (secs * 10_000_000.0) as i64;
+                    let _ = s.TryChangePlaybackPositionAsync(ticks).and_then(|a| a.get());
+                    pending = Some(Cmd::Refresh);
+                }
+            }
         }
     }
 }
@@ -184,7 +215,24 @@ fn read(s: &Session, last_key: &mut String, art_id: &mut u64, state: &Arc<Mutex<
         read_thumb(&props).ok().flatten()
     };
 
-    Ok(NowPlaying { title, artist, app, playing, art, art_id: *art_id })
+    let (position, duration) = timeline(s, playing).unwrap_or((0.0, 0.0));
+    Ok(NowPlaying { title, artist, app, playing, art, art_id: *art_id, position, duration, anchor: Some(std::time::Instant::now()) })
+}
+
+/// (posição atual, duração) em segundos. A posição que o Windows informa é a da
+/// última atualização do app; somamos o tempo desde então se estiver tocando.
+fn timeline(s: &Session, playing: bool) -> Result<(f64, f64)> {
+    let t = s.GetTimelineProperties()?;
+    let start = t.StartTime()?.Duration;
+    let end = t.EndTime()?.Duration;
+    let pos = t.Position()?.Duration;
+    let updated = t.LastUpdatedTime()?.UniversalTime;
+    let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+    let extra = if playing && updated > 0 { (now - updated).clamp(0, 24 * 3600 * 10_000_000) } else { 0 };
+    let dur = (end - start).max(0) as f64 / 1e7;
+    let p = ((pos - start + extra).max(0)) as f64 / 1e7;
+    Ok((if dur > 0.0 { p.min(dur) } else { p }, dur))
 }
 
 fn read_thumb(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Result<Option<Arc<Vec<u8>>>> {
@@ -202,7 +250,7 @@ fn read_thumb(props: &windows::Media::Control::GlobalSystemMediaTransportControl
 }
 
 /// `ilhota --media-test`: mostra no console o que o Windows informa sobre a mídia.
-pub fn debug() -> Result<()> {
+pub fn debug(dump_art: Option<&str>) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -219,7 +267,21 @@ pub fn debug() -> Result<()> {
             let mut id = 0;
             let st = Arc::new(Mutex::new(None));
             match read(&s, &mut key, &mut id, &st) {
-                Ok(n) => println!("lido: título={:?} artista={:?} tocando={} capa={:?} bytes", n.title, n.artist, n.playing, n.art.as_ref().map(|a| a.len())),
+                Ok(n) => {
+                    println!(
+                        "lido: título={:?} artista={:?} tocando={} capa={:?} bytes posição={:.1}s duração={:.1}s",
+                        n.title,
+                        n.artist,
+                        n.playing,
+                        n.art.as_ref().map(|a| a.len()),
+                        n.position,
+                        n.duration
+                    );
+                    if let (Some(path), Some(art)) = (dump_art, n.art.as_ref()) {
+                        let _ = std::fs::write(path, art.as_slice());
+                        println!("capa salva em {path}");
+                    }
+                }
                 Err(e) => println!("erro ao ler: {e:?}"),
             }
         }

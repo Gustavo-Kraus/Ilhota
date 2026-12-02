@@ -41,11 +41,13 @@ pub struct Modules {
     pub system: bool,
     pub clock: bool,
     pub battery: bool,
+    /// Barra de progresso da música.
+    pub progress: bool,
 }
 
 impl Default for Modules {
     fn default() -> Self {
-        Self { media: true, system: true, clock: true, battery: true }
+        Self { media: true, system: true, clock: true, battery: true, progress: true }
     }
 }
 
@@ -56,11 +58,27 @@ pub struct Config {
     /// Distância da borda superior no modo ilha (px lógicos).
     pub offset_y: f32,
     pub collapsed_width: f32,
+    /// Largura fechada quando há música (capa + título + barrinhas).
+    pub collapsed_media_width: f32,
     pub collapsed_height: f32,
     pub expanded_width: f32,
     pub expanded_height: f32,
     pub corner_radius: f32,
     pub expanded_corner_radius: f32,
+    /// Raio das curvas "para fora" no topo, no modo notch.
+    pub notch_ear_radius: f32,
+    pub shadow: bool,
+    pub shadow_size: f32,
+    pub shadow_opacity: f32,
+    /// Brilho com a cor da capa no fundo da ilha aberta.
+    pub art_glow: bool,
+    pub art_glow_strength: f32,
+    /// Usa a cor da capa como cor de destaque (barrinhas, progresso).
+    pub accent_from_art: bool,
+    /// Título rolando na ilha fechada (algumas voltas quando a música muda).
+    pub marquee: bool,
+    pub marquee_speed: f32,
+    pub marquee_loops: u32,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
     pub hover_delay_ms: u32,
     /// Tempo depois que o ponteiro sai antes de fechar (ms).
@@ -80,11 +98,22 @@ impl Default for Config {
             mode: Mode::Island,
             offset_y: 8.0,
             collapsed_width: 200.0,
+            collapsed_media_width: 300.0,
             collapsed_height: 34.0,
             expanded_width: 440.0,
-            expanded_height: 168.0,
+            expanded_height: 184.0,
             corner_radius: 17.0,
             expanded_corner_radius: 30.0,
+            notch_ear_radius: 10.0,
+            shadow: true,
+            shadow_size: 22.0,
+            shadow_opacity: 0.55,
+            art_glow: true,
+            art_glow_strength: 0.5,
+            accent_from_art: true,
+            marquee: true,
+            marquee_speed: 30.0,
+            marquee_loops: 2,
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,
