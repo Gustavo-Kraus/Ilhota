@@ -54,6 +54,7 @@ notice_ms = 4000
 # Claude Code: aviso quando ele termina ou precisa de você (clique abre o Claude).
 claude_notices = true
 claude_when_focused = false   # avisar "terminou" mesmo com o Claude na frente
+claude_activity = true        # ilha fechada mostra o que o Claude está fazendo
 notice_width = 360
 
 # Clima (Open-Meteo, grátis): cidade ou "latitude,longitude". Vazio = sem clima.

@@ -17,12 +17,94 @@ pub fn is_claude(icon: &str) -> bool {
     icon == ICON_DONE || icon == ICON_WAIT
 }
 
-/// Lê o evento da entrada padrão e manda para a ilha.
+/// Lê o evento da entrada padrão e manda para a ilha: o que o Claude está fazendo
+/// (para a ilha fechada) e, quando é o caso, um aviso.
 pub fn hook(port: u16) {
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+    if let Some(a) = activity_for(&input) {
+        let json = serde_json::json!({ "session": a.session, "state": a.state, "project": a.project, "text": a.text }).to_string();
+        let _ = crate::api::post(port, "/claude", &json);
+    }
     if let Some((title, body, icon)) = notice_for(&input) {
         let _ = crate::api::send_cli(port, &title, &body, icon);
+    }
+}
+
+/// Estado de uma conversa do Claude, para mostrar na ilha fechada.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub session: String,
+    /// "working", "waiting" (pede permissão) ou "done" (terminou / fechou).
+    pub state: String,
+    pub project: String,
+    pub text: String,
+}
+
+pub fn activity_for(input: &str) -> Option<Activity> {
+    let j: Value = serde_json::from_str(input).ok()?;
+    let s = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mk = |state: &str, text: String| Activity { session: s("session_id"), state: state.into(), project: project_name(&s("cwd")), text };
+    match s("hook_event_name").as_str() {
+        "UserPromptSubmit" => Some(mk("working", "Pensando…".into())),
+        "PreToolUse" => Some(mk("working", tool_text(&s("tool_name"), j.get("tool_input").unwrap_or(&Value::Null)))),
+        "Notification" => {
+            let kind = s("notification_type");
+            let low = s("message").to_lowercase();
+            if kind == "permission_prompt" || low.contains("permission") {
+                let (_, detail) = translate(&s("message"), &kind);
+                Some(mk("waiting", detail))
+            } else {
+                None // "esperando sua resposta" depois de terminar: só o aviso
+            }
+        }
+        "Stop" if j.get("stop_hook_active").and_then(|v| v.as_bool()) != Some(true) => Some(mk("done", String::new())),
+        "SessionEnd" => Some(mk("done", String::new())),
+        _ => None,
+    }
+}
+
+fn base(p: &str) -> String {
+    p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(p).to_string()
+}
+
+fn cut(t: &str, n: usize) -> String {
+    let t = t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+    if t.chars().count() > n {
+        format!("{}…", t.chars().take(n - 1).collect::<String>().trim_end())
+    } else {
+        t
+    }
+}
+
+/// O que a ferramenta está fazendo, em português curto.
+pub fn tool_text(tool: &str, input: &Value) -> String {
+    let f = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    match tool {
+        "Bash" | "PowerShell" => {
+            let d = f("description");
+            if !d.is_empty() { cut(d, 60) } else { format!("Rodando {}", cut(f("command"), 50)) }
+        }
+        "Edit" | "MultiEdit" | "Write" => format!("Editando {}", base(f("file_path"))),
+        "NotebookEdit" => format!("Editando {}", base(f("notebook_path"))),
+        "Read" => format!("Lendo {}", base(f("file_path"))),
+        "Grep" => format!("Procurando “{}”", cut(f("pattern"), 30)),
+        "Glob" => "Procurando arquivos".into(),
+        "WebFetch" => "Lendo uma página".into(),
+        "WebSearch" => format!("Pesquisando: {}", cut(f("query"), 40)),
+        "Task" | "Agent" => {
+            let d = f("description");
+            if d.is_empty() { "Subagente trabalhando".into() } else { format!("Subagente: {}", cut(d, 40)) }
+        }
+        "TodoWrite" => "Organizando tarefas".into(),
+        "Skill" => format!("Usando {}", f("skill")),
+        t if t.ends_with("update_plan") || t.ends_with("wrap_up") => "Organizando tarefas".into(),
+        t if t.starts_with("mcp__") => {
+            let name = t.rsplit("__").next().unwrap_or(t);
+            format!("Usando {}", name.replace('_', " "))
+        }
+        "" => "Trabalhando".into(),
+        t => format!("Usando {t}"),
     }
 }
 
@@ -182,6 +264,22 @@ mod tests {
         assert_eq!(t, "Claude terminou · b");
         assert_eq!(b, "Pronto");
         assert_eq!(i, ICON_DONE);
+    }
+
+    #[test]
+    fn activities() {
+        let a = activity_for(r#"{"hook_event_name":"PreToolUse","session_id":"s1","cwd":"C:\\p\\ilhota","tool_name":"Edit","tool_input":{"file_path":"C:\\p\\ilhota\\src\\main.rs"}}"#).unwrap();
+        assert_eq!((a.session.as_str(), a.state.as_str(), a.project.as_str(), a.text.as_str()), ("s1", "working", "ilhota", "Editando main.rs"));
+        let a = activity_for(r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cargo build --release\necho x"}}"#).unwrap();
+        assert_eq!(a.text, "Rodando cargo build --release");
+        let a = activity_for(r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"x","description":"Build release"}}"#).unwrap();
+        assert_eq!(a.text, "Build release");
+        assert_eq!(activity_for(r#"{"hook_event_name":"UserPromptSubmit"}"#).unwrap().text, "Pensando…");
+        assert_eq!(activity_for(r#"{"hook_event_name":"Stop"}"#).unwrap().state, "done");
+        assert_eq!(activity_for(r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#).unwrap().state, "waiting");
+        assert!(activity_for(r#"{"hook_event_name":"Notification","message":"Claude is waiting for your input"}"#).is_none());
+        assert_eq!(tool_text("mcp__ccd_turn__update_plan", &Value::Null), "Organizando tarefas");
+        assert_eq!(tool_text("mcp__x__read_page", &Value::Null), "Usando read page");
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub struct Notice {
     pub title: String,
     pub body: String,
     pub icon: String,
+    /// Atividade do Claude Code (POST /claude), em vez de um aviso.
+    pub claude: Option<crate::claude::Activity>,
 }
 
 pub type Queue = Arc<Mutex<VecDeque<Notice>>>;
@@ -89,12 +91,20 @@ fn handle(mut s: TcpStream) -> Option<Notice> {
     let method = first.next().unwrap_or("");
     let target = first.next().unwrap_or("");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path == "/claude" && method == "POST" {
+        let body = &buf[head_end..(head_end + len).min(buf.len())];
+        let j: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let get = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").chars().take(200).collect::<String>();
+        respond(&mut s, "200 OK", r#"{"ok":true}"#);
+        let act = crate::claude::Activity { session: get("session"), state: get("state"), project: get("project"), text: get("text") };
+        return Some(Notice { title: String::new(), body: String::new(), icon: String::new(), claude: Some(act) });
+    }
     if path != "/notify" {
         respond(&mut s, "404 Not Found", r#"{"ok":false,"error":"use /notify"}"#);
         return None;
     }
     let param = |k: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|(a, _)| *a == k).map(|(_, v)| http::decode(v)));
-    let mut n = Notice { title: param("title").unwrap_or_default(), body: param("body").unwrap_or_default(), icon: param("icon").unwrap_or_default() };
+    let mut n = Notice { title: param("title").unwrap_or_default(), body: param("body").unwrap_or_default(), icon: param("icon").unwrap_or_default(), claude: None };
     if method == "POST" {
         let body = &buf[head_end..(head_end + len).min(buf.len())];
         if let Ok(j) = serde_json::from_slice::<serde_json::Value>(body) {
@@ -119,8 +129,13 @@ fn handle(mut s: TcpStream) -> Option<Notice> {
 /// `ilhota.exe --notify "título" ["detalhe"] [ícone]`: manda para a ilha que está rodando.
 pub fn send_cli(port: u16, title: &str, body: &str, icon: &str) -> Result<(), String> {
     let json = serde_json::json!({ "title": title, "body": body, "icon": icon }).to_string();
+    post(port, "/notify", &json)
+}
+
+/// POST com JSON para a ilha que está rodando.
+pub fn post(port: u16, path: &str, json: &str) -> Result<(), String> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "a Ilhota não está rodando (ou a API está desligada)".to_string())?;
-    s.write_all(format!("POST /notify HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}", json.len()).as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}", json.len()).as_bytes()).map_err(|e| e.to_string())?;
     let mut resp = String::new();
     let _ = s.read_to_string(&mut resp);
     if resp.starts_with("HTTP/1.1 200") {

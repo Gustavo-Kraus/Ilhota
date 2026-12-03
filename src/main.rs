@@ -70,6 +70,10 @@ const T_FOCUS: usize = 11;
 const T_REMIND: usize = 12;
 const T_SAVE: usize = 13;
 const T_GAME: usize = 14;
+const T_CLAUDE: usize = 15;
+/// Rodízio da ilha fechada: tempo da música e tempo do Claude.
+const CLAUDE_MUSIC_MS: u32 = 7000;
+const CLAUDE_SHOW_MS: u32 = 4500;
 
 /// Valor animado de `from` para `to`.
 #[derive(Clone, Copy)]
@@ -146,6 +150,12 @@ struct App {
     lyr: lyrics::LyricsHandle,
     lyrics_now: Option<lyrics::Lyrics>,
     lyrics_mix: Tween,
+    /// Ilha fechada mostrando o Claude (alterna com a música).
+    claude_mix: Tween,
+    /// Conversas do Claude Code trabalhando agora.
+    claude_sess: Vec<ClaudeSess>,
+    /// Vez do Claude no rodízio com a música.
+    claude_turn: bool,
     cal: gcal::Calendar,
     cal_state: gcal::CalState,
     /// Avisos já mostrados: "id@instante".
@@ -307,11 +317,13 @@ impl App {
             ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
         };
         let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active && self.osd.value <= 0.001 && !self.osd.active;
+        let claude_view = self.claude_top().map(|(c, others)| (c.project.clone(), c.text.clone(), c.waiting, others));
         let frame = ui::Frame {
             cfg: &self.cfg,
             theme: &self.theme,
             progress: self.open.value,
-            media_mix: self.mix.value,
+            // largura: o Claude precisa do espaço da ilha com música
+            media_mix: self.mix.value.max(self.claude_mix.value),
             peek_only,
             media: now.as_ref(),
             stats: &stats,
@@ -337,6 +349,8 @@ impl App {
             settings_mix: self.set_mix.value,
             settings: &self.set_view,
             compose: self.compose.as_ref(),
+            claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
+            claude_mix: self.claude_mix.value,
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -348,7 +362,7 @@ impl App {
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
             let s = self.sr.scale;
-            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value);
+            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value);
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
         }
@@ -940,7 +954,14 @@ impl App {
     fn api_notices(&mut self) {
         let Some(q) = &self.api_q else { return };
         let items: Vec<api::Notice> = q.lock().unwrap().drain(..).collect();
-        if let Some(n) = items.into_iter().last() {
+        let (acts, notices): (Vec<api::Notice>, Vec<api::Notice>) = items.into_iter().partition(|n| n.claude.is_some());
+        if !acts.is_empty() {
+            for a in acts.into_iter().filter_map(|n| n.claude) {
+                self.claude_event(a);
+            }
+            self.update_claude();
+        }
+        if let Some(n) = notices.into_iter().last() {
             let from_claude = claude::is_claude(&n.icon);
             if from_claude {
                 log(&format!("claude: {} | {}", n.title, n.body));
@@ -965,8 +986,75 @@ impl App {
         }
     }
 
+    // ---------- Claude trabalhando ----------
+
+    fn claude_event(&mut self, a: claude::Activity) {
+        let key = if a.session.is_empty() { a.project.clone() } else { a.session.clone() };
+        if a.state == "done" {
+            self.claude_sess.retain(|c| c.key != key);
+            return;
+        }
+        let waiting = a.state == "waiting";
+        match self.claude_sess.iter_mut().find(|c| c.key == key) {
+            Some(c) => {
+                c.text = a.text;
+                c.waiting = waiting;
+                c.updated = Instant::now();
+                if !a.project.is_empty() {
+                    c.project = a.project;
+                }
+            }
+            None => self.claude_sess.push(ClaudeSess { key, project: a.project, text: a.text, waiting, updated: Instant::now() }),
+        }
+    }
+
+    /// Conversa mostrada (pedindo permissão primeiro, senão a mais recente) e quantas outras.
+    fn claude_top(&self) -> Option<(&ClaudeSess, usize)> {
+        let best = self.claude_sess.iter().max_by_key(|c| (c.waiting, c.updated))?;
+        Some((best, self.claude_sess.len() - 1))
+    }
+
+    /// Decide se a ilha fechada mostra o Claude: sempre sem música; com música, em rodízio.
+    fn update_claude(&mut self) {
+        // conversa sem notícia há 20 min: o Claude foi fechado sem avisar
+        self.claude_sess.retain(|c| c.updated.elapsed().as_secs() < 20 * 60);
+        let active = self.cfg.claude_activity && !self.claude_sess.is_empty();
+        let has_music = self.now.as_ref().is_some_and(|m| ui::has_media(&self.cfg, Some(m)));
+        let waiting = self.claude_sess.iter().any(|c| c.waiting);
+        let target = if !active {
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_CLAUDE);
+            }
+            self.claude_turn = false;
+            0.0
+        } else if !has_music || waiting {
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_CLAUDE);
+            }
+            self.claude_turn = false;
+            1.0
+        } else {
+            if self.claude_mix.to < 0.5 && !self.claude_turn {
+                // começa o rodízio pela música
+                unsafe { SetTimer(self.hwnd, T_CLAUDE, CLAUDE_MUSIC_MS, None) };
+            }
+            if self.claude_turn { 1.0 } else { 0.0 }
+        };
+        if self.claude_mix.go(target) {
+            self.start_anim();
+        } else if !self.animating() {
+            self.paint();
+        }
+    }
+
+    fn claude_rotate(&mut self) {
+        self.claude_turn = !self.claude_turn;
+        unsafe { SetTimer(self.hwnd, T_CLAUDE, if self.claude_turn { CLAUDE_SHOW_MS } else { CLAUDE_MUSIC_MS }, None) };
+        self.update_claude();
+    }
+
     fn animating(&self) -> bool {
-        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active || self.set_mix.active
+        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active || self.claude_mix.active || self.set_mix.active
     }
 
     fn start_anim(&self) {
@@ -995,6 +1083,7 @@ impl App {
         self.mix.step(dur);
         self.osd.step(dur * 0.8);
         self.lyrics_mix.step(dur);
+        self.claude_mix.step(dur);
         self.set_mix.step(dur);
         if !self.animating() {
             unsafe {
@@ -1351,6 +1440,9 @@ impl App {
         if !self.animating() {
             self.paint();
         }
+        if !self.claude_sess.is_empty() {
+            self.update_claude(); // música começou/parou: muda o rodízio
+        }
     }
 
     fn request_lyrics(&mut self) {
@@ -1657,6 +1749,14 @@ fn foreground_app_hidden(list: &str) -> bool {
         let Some(exe) = foreground_exe(pid) else { return false };
         names.iter().any(|n| *n == exe)
     }
+}
+
+struct ClaudeSess {
+    key: String,
+    project: String,
+    text: String,
+    waiting: bool,
+    updated: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -2040,8 +2140,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = KillTimer(hwnd, T_CONFIG);
                     a.reload_config();
                 }
+                T_CLAUDE => a.claude_rotate(),
                 T_MINUTE => {
                     a.schedule_minute();
+                    if !a.claude_sess.is_empty() {
+                        a.update_claude(); // limpa conversas esquecidas
+                    }
                     if !a.animating() {
                         a.paint();
                     }
@@ -2221,7 +2325,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 18] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 20] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -2240,6 +2344,8 @@ fn snapshot(dir: &str) -> Result<()> {
         ("16-config-tamanho", &island, 1.0, true, None),
         ("17-config-aparencia", &island, 1.0, true, None),
         ("18-novo-evento", &island, 1.0, true, None),
+        ("19-claude", &island, 0.0, true, None),
+        ("20-claude-sem-musica", &island, 0.0, false, None),
     ];
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
@@ -2251,7 +2357,7 @@ fn snapshot(dir: &str) -> Result<()> {
             cfg,
             theme: &theme,
             progress: p,
-            media_mix: if with_song { 1.0 } else { 0.0 },
+            media_mix: if with_song || name.starts_with("20-") { 1.0 } else { 0.0 },
             peek_only: false,
             media,
             stats: &st,
@@ -2277,6 +2383,8 @@ fn snapshot(dir: &str) -> Result<()> {
             settings_mix: if big { 1.0 } else { 0.0 },
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
+            claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
+            claude_mix: if name.starts_with("19-") || name.starts_with("20-") { 1.0 } else { 0.0 },
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
@@ -2519,6 +2627,9 @@ fn main() -> Result<()> {
             lyr: lyrics::LyricsHandle::start(hwnd),
             lyrics_now: None,
             lyrics_mix: Tween::new(0.0, false),
+            claude_mix: Tween::new(0.0, false),
+            claude_sess: Vec::new(),
+            claude_turn: false,
             cal: cal_handle,
             cal_state: gcal::CalState::default(),
             reminded: Default::default(),

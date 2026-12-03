@@ -177,7 +177,24 @@ pub struct Frame<'a> {
     pub settings_mix: f32,
     pub settings: &'a crate::settings::View,
     pub compose: Option<&'a Compose>,
+    /// Claude trabalhando (conversa mais recente).
+    pub claude: Option<ClaudeView<'a>>,
+    /// 0..1: a ilha fechada mostra o Claude em vez da música / relógio.
+    pub claude_mix: f32,
 }
+
+#[derive(Clone, Copy)]
+pub struct ClaudeView<'a> {
+    pub project: &'a str,
+    pub text: &'a str,
+    /// Pedindo permissão.
+    pub waiting: bool,
+    /// Outras conversas trabalhando ao mesmo tempo.
+    pub others: usize,
+}
+
+/// Cor do selo do Claude na ilha.
+pub const CLAUDE_COLOR: Color = [0.85, 0.47, 0.34, 1.0];
 
 impl Frame<'_> {
     /// Linha da letra que está sendo cantada agora.
@@ -231,6 +248,42 @@ pub fn collapsed_title_box(isl: Rect, s: f32, timer: bool) -> Rect {
     let left = isl.x + pad + 22.0 * s + 10.0 * s;
     let right = isl.x + isl.w - pad - if timer { 46.0 } else { 15.0 } * s - 12.0 * s;
     Rect::new(left, isl.y, (right - left).max(0.0), isl.h)
+}
+
+/// Ilha fechada mostrando o Claude: selo, projeto, o que está fazendo.
+fn draw_claude_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, c: &ClaudeView) {
+    let h = isl.h;
+    let pad = (h - 22.0 * s) / 2.0;
+    let ic = 22.0 * s;
+    let icr = Rect::new(isl.x + pad, isl.y + pad, ic, ic);
+    let col = if c.waiting { t.accent } else { CLAUDE_COLOR };
+    r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0, with_alpha(col, a));
+    r.icon(if c.waiting { G_BELL } else { G_STAR }, icr, 11.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a));
+    // direita: "+N" com outras conversas, senão três pontinhos
+    let right_w = if c.others > 0 { 26.0 * s } else { 22.0 * s };
+    let rr = Rect::new(isl.x + isl.w - pad - right_w, isl.y, right_w, h);
+    if c.others > 0 {
+        r.text(&format!("+{}", c.others), rr, 11.5 * s, with_alpha(t.dim, a), Align::Right, true);
+    } else {
+        for i in 0..3 {
+            let d = 3.0 * s;
+            r.circle(rr.x + rr.w - (i as f32) * (d * 2.4) - d, isl.y + h / 2.0, d / 2.0 + 0.4 * s, with_alpha(col, a * (0.45 + 0.25 * i as f32)));
+        }
+    }
+    let x = icr.x + ic + 10.0 * s;
+    let tw = (rr.x - 8.0 * s - x).max(0.0);
+    let size = COLLAPSED_TITLE_SIZE * s;
+    let mut tx = x;
+    if !c.project.is_empty() {
+        let pw = (r.text_width(c.project, size, true) + 2.0 * s).min(tw * 0.45);
+        r.text(c.project, Rect::new(tx, isl.y, pw, h), size, with_alpha(t.dim, a), Align::Left, true);
+        tx += pw + 6.0 * s;
+    }
+    let rest = (x + tw - tx).max(0.0);
+    if rest > 8.0 * s {
+        let text = if c.text.is_empty() { "Trabalhando" } else { c.text };
+        r.text(text, Rect::new(tx, isl.y, rest, h), size, with_alpha(t.fg, a), Align::Left, true);
+    }
 }
 
 pub const COLLAPSED_TITLE_SIZE: f32 = 12.5;
@@ -358,6 +411,13 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     }
 
     // ---------- fechada ----------
+    let cm = if f.claude.is_some() { f.claude_mix.clamp(0.0, 1.0) } else { 0.0 };
+    if a_small * cm > 0.0 {
+        if let Some(c) = f.claude {
+            draw_claude_pill(r, t, isl, s, a_small * cm, &c);
+        }
+    }
+    let a_small = a_small * (1.0 - cm);
     if a_small > 0.0 {
         let h = isl.h;
         let pad = (h - 22.0 * s) / 2.0;

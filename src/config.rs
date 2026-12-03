@@ -128,6 +128,8 @@ pub struct Config {
     pub claude_notices: bool,
     /// Avisar que o Claude terminou mesmo com a janela dele na frente.
     pub claude_when_focused: bool,
+    /// Ilha fechada mostra o que o Claude está fazendo (alternando com a música).
+    pub claude_activity: bool,
     pub notice_width: f32,
     /// Cidade do clima ("Curitiba") ou coordenadas ("-25.43,-49.27"). Vazio = sem clima.
     pub weather_city: String,
@@ -204,6 +206,7 @@ impl Default for Config {
             notice_ms: 4000,
             claude_notices: true,
             claude_when_focused: false,
+            claude_activity: true,
             notice_width: 360.0,
             weather_city: String::new(),
             lyrics: true,

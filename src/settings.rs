@@ -109,6 +109,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 4, key: "notice_ms", label: "Tempo do aviso (ms)", kind: sl(1000.0, 10000.0, 250.0) },
     Item { cat: 4, key: "claude_notices", label: "Avisos do Claude Code", kind: Kind::Toggle },
     Item { cat: 4, key: "claude_when_focused", label: "Claude: avisar mesmo na frente", kind: Kind::Toggle },
+    Item { cat: 4, key: "claude_activity", label: "Mostrar o que o Claude faz", kind: Kind::Toggle },
     // Módulos
     Item { cat: 5, key: "modules.system", label: "CPU e RAM", kind: Kind::Toggle },
     Item { cat: 5, key: "modules.battery", label: "Bateria", kind: Kind::Toggle },
