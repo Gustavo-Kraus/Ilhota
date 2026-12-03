@@ -129,7 +129,8 @@ e abra: ele pergunta se instala (sem administrador). Ou, compilando:
 
 ```powershell
 cargo build --release
-targetelease\ilhota.exe --install
+target
+elease\ilhota.exe --install
 ```
 
 Copia para `%LOCALAPPDATA%\Programs\Ilhota`, cria o atalho no menu Iniciar, liga o
