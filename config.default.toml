@@ -55,6 +55,16 @@ notice_ms = 4000
 claude_notices = true
 claude_when_focused = false   # avisar "terminou" mesmo com o Claude na frente
 claude_activity = true        # ilha fechada mostra o que o Claude está fazendo
+# Pontinhos na ilha quando um app usa a câmera (verde) ou o microfone (laranja).
+privacy_dots = true
+# Aviso quando um app começa a usar a câmera ou o microfone.
+notice_privacy = true
+# Prateleira: solte arquivos na ilha para guardar e arraste depois para onde quiser.
+shelf = true
+# Downloads (pasta Downloads) e cópias do Explorer em andamento na ilha fechada.
+transfers = true
+# Aviso quando um download ou cópia termina.
+notice_transfers = true
 notice_width = 360
 
 # Clima (Open-Meteo, grátis): cidade ou "latitude,longitude". Vazio = sem clima.

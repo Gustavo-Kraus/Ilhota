@@ -16,6 +16,8 @@ pub enum Tab {
     Today,
     Controls,
     Notifs,
+    /// Prateleira de arquivos.
+    Shelf,
     Settings,
 }
 
@@ -54,6 +56,11 @@ pub struct Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    ShelfOpen(u16),
+    ShelfRemove(u16),
+    ShelfClear,
+    /// Alça para arrastar tudo de uma vez.
+    ShelfAll,
     Prev,
     TogglePlay,
     Next,
@@ -183,6 +190,29 @@ pub struct Frame<'a> {
     pub claude_mix: f32,
     /// Animações vivas: segundos corridos e nível de cada barrinha (0..1).
     pub live: Option<Live>,
+    /// Download/cópia em andamento (o primeiro; `others` diz quantos mais).
+    pub transfer: Option<TransferView<'a>>,
+    /// (câmera, microfone) em uso agora.
+    pub privacy: (bool, bool),
+    pub shelf: &'a [ShelfItem],
+    /// Arrastando arquivos por cima da ilha.
+    pub shelf_hover: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct TransferView<'a> {
+    pub name: &'a str,
+    pub pct: Option<f32>,
+    /// "45%" ou "120 MB · 3 MB/s".
+    pub detail: &'a str,
+    pub copy: bool,
+    pub others: usize,
+}
+
+pub struct ShelfItem {
+    pub name: String,
+    /// Chave do ícone já carregado no renderizador.
+    pub key: String,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -339,6 +369,11 @@ const G_BRIGHT: char = '\u{E706}';
 const G_SETTINGS: char = '\u{E713}';
 const G_CONTROLS: char = '\u{E8A9}';
 pub const G_BELL: char = '\u{EA8F}';
+pub const G_SHELF: char = '\u{E7B8}';
+pub const G_DOWNLOAD: char = '\u{E896}';
+pub const G_COPY: char = '\u{E8C8}';
+pub const G_MIC: char = '\u{E720}';
+pub const G_CAM: char = '\u{E714}';
 pub const G_STAR: char = crate::render::SPARK;
 pub const G_BT: char = '\u{E702}';
 const G_WIFI: char = '\u{E701}';
@@ -445,15 +480,20 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     }
 
     // ---------- fechada ----------
-    let cm = if f.claude.is_some() { f.claude_mix.clamp(0.0, 1.0) } else { 0.0 };
+    let cm = if f.claude.is_some() || f.transfer.is_some() { f.claude_mix.clamp(0.0, 1.0) } else { 0.0 };
     if a_small * cm > 0.0 {
-        if let Some(c) = f.claude {
-            // entra subindo de baixo
-            let dy = if f.live.is_some() { (1.0 - cm) * 10.0 * s } else { 0.0 };
-            r.push_clip(isl);
-            draw_claude_pill(r, t, Rect::new(isl.x, isl.y + dy, isl.w, isl.h), s, a_small * cm, &c, f.live.map(|l| l.t));
-            r.pop_clip();
+        // entra subindo de baixo
+        let dy = if f.live.is_some() { (1.0 - cm) * 10.0 * s } else { 0.0 };
+        let pr = Rect::new(isl.x, isl.y + dy, isl.w, isl.h);
+        r.push_clip(isl);
+        // o Claude pedindo algo ganha; senão a transferência aparece no lugar dele
+        match (f.claude, f.transfer) {
+            (Some(c), Some(tv)) if !c.waiting => draw_transfer_pill(r, t, pr, s, a_small * cm, &tv, accent),
+            (Some(c), _) => draw_claude_pill(r, t, pr, s, a_small * cm, &c, f.live.map(|l| l.t)),
+            (None, Some(tv)) => draw_transfer_pill(r, t, pr, s, a_small * cm, &tv, accent),
+            (None, None) => {}
         }
+        r.pop_clip();
     }
     let a_small = a_small * (1.0 - cm);
     let shell = isl;
@@ -537,6 +577,46 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     }
     let isl = shell;
 
+    // barrinha do download/cópia e pontinhos de câmera/microfone (por cima de tudo)
+    let a_line = a_closed * (1.0 - osd);
+    if a_line > 0.0 {
+        if let Some(tv) = f.transfer {
+            let lh = 2.5 * s;
+            let x0 = isl.x + isl.h * 0.5;
+            let w = isl.w - isl.h;
+            let y = isl.y + isl.h - lh - 2.5 * s;
+            let track = Rect::new(x0, y, w, lh);
+            r.round_rect(track, lh / 2.0, with_alpha(t.track, a_line));
+            match tv.pct {
+                Some(p) => r.round_rect(Rect::new(x0, y, (w * p).max(lh), lh), lh / 2.0, with_alpha(accent, a_line)),
+                None => {
+                    // sem total: um pedaço indo e vindo
+                    let seg = w * 0.28;
+                    let k = f.live.map(|l| (l.t * 0.55) % 1.0).unwrap_or(0.35);
+                    r.push_clip(track);
+                    r.round_rect(Rect::new(x0 - seg + k * (w + seg), y, seg, lh), lh / 2.0, with_alpha(accent, a_line));
+                    r.pop_clip();
+                }
+            }
+        }
+        let (cam, mic) = f.privacy;
+        if cam || mic {
+            let x = isl.x + isl.w - 5.5 * s;
+            let cy = isl.y + isl.h / 2.0;
+            let rad = 2.4 * s;
+            let green = with_alpha([0.19, 0.82, 0.35, 1.0], a_line);
+            let orange = with_alpha([1.0, 0.62, 0.04, 1.0], a_line);
+            match (cam, mic) {
+                (true, true) => {
+                    r.circle(x, cy - 3.6 * s, rad, green);
+                    r.circle(x, cy + 3.6 * s, rad, orange);
+                }
+                (true, false) => r.circle(x, cy, rad, green),
+                _ => r.circle(x, cy, rad, orange),
+            }
+        }
+    }
+
     // ---------- pop-up ----------
     if a_osd > 0.0 {
         let fg = with_alpha(t.fg, a_osd);
@@ -604,6 +684,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Today => draw_today(r, f, &ctx, body, &mut hits),
             Tab::Controls => draw_controls(r, f, &ctx, body, &mut hits),
             Tab::Notifs => draw_notifs(r, f, &ctx, body, &mut hits),
+            Tab::Shelf => draw_shelf(r, f, &ctx, body, &mut hits),
             Tab::Settings => {}
         }
 
@@ -659,6 +740,9 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 }
                 let col = if f.tab == *tb { fg } else { dim };
                 r.icon(*g, br, 12.0 * s, col);
+                if *tb == Tab::Shelf && !f.shelf.is_empty() && f.tab != Tab::Shelf {
+                    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
+                }
                 if *tb == Tab::Notifs && !f.sys.notifs.is_empty() {
                     r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
                 }
@@ -840,6 +924,106 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
     }
 }
 
+fn draw_transfer_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, tv: &TransferView, accent: Color) {
+    let h = isl.h;
+    let pad = (h - 22.0 * s) / 2.0;
+    let ic = 22.0 * s;
+    let icr = Rect::new(isl.x + pad, isl.y + pad, ic, ic);
+    r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0, with_alpha(accent, a));
+    r.icon(if tv.copy { G_COPY } else { G_DOWNLOAD }, icr, 11.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a));
+    let detail = if tv.others > 0 { format!("{}  +{}", tv.detail, tv.others) } else { tv.detail.to_string() };
+    let dw = r.text_width(&detail, 11.5 * s, true) + 4.0 * s;
+    let dr = Rect::new(isl.x + isl.w - pad - 4.0 * s - dw, isl.y, dw, h);
+    r.text(&detail, dr, 11.5 * s, with_alpha(t.dim, a), Align::Right, true);
+    let label = if tv.copy { tv.name.to_string() } else { format!("Baixando {}", tv.name) };
+    let tx = icr.x + ic + 8.0 * s;
+    r.text(&label, Rect::new(tx, isl.y, (dr.x - 8.0 * s - tx).max(0.0), h), COLLAPSED_TITLE_SIZE * s, with_alpha(t.fg, a), Align::Left, true);
+}
+
+fn draw_shelf(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let head_h = 20.0 * s;
+    let n = f.shelf.len();
+    let label = match n {
+        0 => "Prateleira".to_string(),
+        1 => "Prateleira · 1 item".to_string(),
+        n => format!("Prateleira · {n} itens"),
+    };
+    r.text(&label, Rect::new(body.x, body.y, body.w * 0.5, head_h), 12.0 * s, fg, Align::Left, true);
+    if n > 0 {
+        let cw = 56.0 * s;
+        let cr = Rect::new(body.x + body.w - cw, body.y, cw, head_h);
+        let hot = c.hovered == Some(Action::ShelfClear);
+        if hot {
+            r.round_rect(cr, head_h / 2.0, with_alpha(t.track, a));
+        }
+        r.text("Limpar", cr, 11.5 * s, if hot { fg } else { dim }, Align::Center, true);
+        if c.live {
+            hits.push((cr, Action::ShelfClear));
+        }
+        if n > 1 {
+            // alça: arrasta todos de uma vez
+            let aw = 92.0 * s;
+            let ar = Rect::new(cr.x - 6.0 * s - aw, body.y, aw, head_h);
+            let hot = c.hovered == Some(Action::ShelfAll);
+            r.round_rect(ar, head_h / 2.0, with_alpha(t.track, a * if hot { 1.6 } else { 1.0 }));
+            r.text("Arrastar tudo", ar, 11.0 * s, fg, Align::Center, true);
+            if c.live {
+                hits.push((ar, Action::ShelfAll));
+            }
+        }
+    }
+    let area = Rect::new(body.x, body.y + head_h + 6.0 * s, body.w, body.h - head_h - 6.0 * s);
+    if f.shelf_hover {
+        r.round_rect(area, 12.0 * s, with_alpha(c.accent, a * 0.16));
+        r.text("Solte para guardar aqui", area, 13.0 * s, fg, Align::Center, true);
+        return;
+    }
+    if n == 0 {
+        r.text("Arraste arquivos até a ilha para guardar aqui", Rect::new(area.x, area.y + area.h * 0.3, area.w, 20.0 * s), 12.5 * s, fg, Align::Center, false);
+        r.text("Depois arraste daqui para qualquer pasta, e-mail ou conversa", Rect::new(area.x, area.y + area.h * 0.3 + 20.0 * s, area.w, 18.0 * s), 11.0 * s, dim, Align::Center, false);
+        return;
+    }
+    let cw = 80.0 * s;
+    let ch = 70.0 * s;
+    let cols = ((area.w / cw).floor() as usize).max(1);
+    let rows = ((area.h / ch).floor() as usize).max(1);
+    let gap = (area.w - cols as f32 * cw) / cols as f32;
+    let fits = cols * rows;
+    let shown = if n > fits { fits - 1 } else { n };
+    for (i, it) in f.shelf.iter().take(shown).enumerate() {
+        let (col, row) = (i % cols, i / cols);
+        let cell = Rect::new(area.x + col as f32 * (cw + gap) + gap / 2.0, area.y + row as f32 * ch, cw, ch - 4.0 * s);
+        let open = Action::ShelfOpen(i as u16);
+        let remove = Action::ShelfRemove(i as u16);
+        let hot = c.hovered == Some(open) || c.hovered == Some(remove);
+        if hot {
+            r.round_rect(cell, 10.0 * s, with_alpha(t.track, a));
+        }
+        let isz = 32.0 * s;
+        r.draw_image(&it.key, Rect::new(cell.x + (cw - isz) / 2.0, cell.y + 6.0 * s, isz, isz), a);
+        r.text(&it.name, Rect::new(cell.x + 4.0 * s, cell.y + 42.0 * s, cw - 8.0 * s, 18.0 * s), 10.5 * s, fg, Align::Center, false);
+        let xr = Rect::new(cell.x + cw - 20.0 * s, cell.y + 2.0 * s, 18.0 * s, 18.0 * s);
+        if hot {
+            r.circle(xr.x + xr.w / 2.0, xr.y + xr.h / 2.0, 8.0 * s, with_alpha(if c.hovered == Some(remove) { t.fg } else { t.dim }, a));
+            r.icon('\u{E711}', xr, 7.0 * s, with_alpha(t.bg, a));
+        }
+        if c.live {
+            hits.push((xr, remove)); // antes do item: o X ganha
+            hits.push((cell, open));
+        }
+    }
+    if shown < n {
+        let i = shown;
+        let (col, row) = (i % cols, i / cols);
+        let cell = Rect::new(area.x + col as f32 * (cw + gap) + gap / 2.0, area.y + row as f32 * ch, cw, ch - 4.0 * s);
+        r.text(&format!("+{}", n - shown), cell, 14.0 * s, dim, Align::Center, true);
+    }
+}
+
 fn draw_notifs(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let (t, a) = (c.t, c.a);
@@ -917,6 +1101,7 @@ pub fn visible_tabs(cfg: &Config) -> Vec<(Tab, char)> {
         (Tab::Today, G_TODAY, cfg.modules.today),
         (Tab::Controls, G_CONTROLS, cfg.modules.bluetooth || cfg.modules.network || cfg.modules.focus),
         (Tab::Notifs, G_BELL, cfg.modules.notifications),
+        (Tab::Shelf, G_SHELF, cfg.shelf),
         (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()

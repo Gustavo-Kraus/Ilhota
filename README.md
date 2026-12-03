@@ -33,6 +33,14 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   enquanto algo toca ou o Claude trabalha (desligue em Comportamento → "Animações na
   ilha fechada"). Os quadros seguem o vsync do monitor (60 por padrão; mude em
   "Quadros por segundo", até a taxa da sua tela).
+- Câmera e microfone: pontinho verde (câmera) ou laranja (microfone) na ponta da ilha
+  enquanto algum app usa, e um aviso dizendo qual app começou a usar.
+- Prateleira: arraste arquivos até a ilha e solte; eles ficam na aba Prateleira (só o
+  caminho, nada é copiado). Depois arraste de lá para qualquer pasta, e-mail ou
+  conversa, um por um ou com "Arrastar tudo". Clique abre; o X tira da prateleira.
+- Downloads e cópias: enquanto um navegador baixa algo na pasta Downloads ou o Explorer
+  copia arquivos, a ilha fechada mostra o nome, o tamanho/velocidade ou a porcentagem
+  e uma barrinha; avisa quando termina.
 - Avisos do Claude Code: "terminou", "pede permissão", "espera você" aparecem na ilha
   (clique abre o Claude). Ligue com hooks no `~/.claude/settings.json`:
   `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"C:/Users/<você>/AppData/Local/Programs/Ilhota/ilhota.exe","args":["--claude-hook"],"async":true}]}],"Notification":[...mesmo...]}}`

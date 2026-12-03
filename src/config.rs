@@ -130,6 +130,16 @@ pub struct Config {
     pub claude_when_focused: bool,
     /// Ilha fechada mostra o que o Claude está fazendo (alternando com a música).
     pub claude_activity: bool,
+    /// Pontinhos na ilha quando um app usa a câmera (verde) ou o microfone (laranja).
+    pub privacy_dots: bool,
+    /// Aviso quando um app começa a usar a câmera ou o microfone.
+    pub notice_privacy: bool,
+    /// Prateleira de arquivos: solte arquivos na ilha e arraste depois.
+    pub shelf: bool,
+    /// Downloads e cópias em andamento na ilha fechada.
+    pub transfers: bool,
+    /// Aviso quando um download ou cópia termina.
+    pub notice_transfers: bool,
     pub notice_width: f32,
     /// Cidade do clima ("Curitiba") ou coordenadas ("-25.43,-49.27"). Vazio = sem clima.
     pub weather_city: String,
@@ -211,6 +221,11 @@ impl Default for Config {
             claude_notices: true,
             claude_when_focused: false,
             claude_activity: true,
+            privacy_dots: true,
+            notice_privacy: true,
+            shelf: true,
+            transfers: true,
+            notice_transfers: true,
             notice_width: 360.0,
             weather_city: String::new(),
             lyrics: true,

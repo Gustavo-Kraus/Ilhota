@@ -10,6 +10,9 @@ mod config;
 mod explorer;
 mod fps;
 mod frames;
+mod privacy;
+mod shelf;
+mod transfer;
 mod gcal;
 mod http;
 mod icon;
@@ -71,6 +74,7 @@ const T_REMIND: usize = 12;
 const T_SAVE: usize = 13;
 const T_GAME: usize = 14;
 const T_CLAUDE: usize = 15;
+const T_TRANSFER: usize = 17;
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
 const CLAUDE_SHOW_MS: u32 = 4500;
@@ -156,6 +160,16 @@ struct App {
     claude_sess: Vec<ClaudeSess>,
     /// Vez do Claude no rodízio com a música.
     claude_turn: bool,
+    privacy: privacy::Privacy,
+    in_use: privacy::InUse,
+    shelf_items: Vec<std::path::PathBuf>,
+    shelf_hover: bool,
+    /// Apertou num item da prateleira (pode virar arrasto).
+    shelf_press: Option<(ui::Action, POINT)>,
+    /// Arrasto pronto para começar (fora do empréstimo do App).
+    shelf_drag: Option<Vec<std::path::PathBuf>>,
+    transfer_w: transfer::Watch,
+    transfers: Vec<transfer::Transfer>,
     /// Animações vivas rodando (no relógio de quadros).
     live_on: bool,
     live_last: Instant,
@@ -326,6 +340,18 @@ impl App {
         };
         let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active && self.osd.value <= 0.001 && !self.osd.active;
         let claude_view = self.claude_top().map(|(c, others)| (c.project.clone(), c.text.clone(), c.waiting, others));
+        let transfer_view = self.transfers.first().map(|t| {
+            let detail = match t.pct {
+                Some(p) => format!("{:.0}%", p * 100.0),
+                None => {
+                    let sp = transfer::speed_text(t.speed);
+                    let sz = explorer::fs::size_text(t.bytes);
+                    if sp.is_empty() { sz } else { format!("{sz} · {sp}") }
+                }
+            };
+            (t.name.clone(), t.pct, detail, t.copy, self.transfers.len() - 1)
+        });
+        let shelf_view = self.shelf_view();
         let frame = ui::Frame {
             cfg: &self.cfg,
             theme: &self.theme,
@@ -360,6 +386,10 @@ impl App {
             claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
             claude_mix: self.claude_mix.value,
             live: self.live_on.then(|| ui::Live { t: self.live_start.elapsed().as_secs_f32(), eq: self.eq }),
+            transfer: transfer_view.as_ref().map(|(n, p, d, c, o)| ui::TransferView { name: n, pct: *p, detail: d, copy: *c, others: *o }),
+            privacy: (self.cfg.privacy_dots && !self.in_use.cam.is_empty(), self.cfg.privacy_dots && !self.in_use.mic.is_empty()),
+            shelf: &shelf_view,
+            shelf_hover: self.shelf_hover,
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -393,7 +423,7 @@ impl App {
         }
         let music = self.mix.value > 0.5 && self.now.as_ref().is_some_and(|m| m.playing && ui::has_media(&self.cfg, Some(m)));
         let claude = self.claude_mix.value > 0.01 && !self.claude_sess.is_empty();
-        music || claude
+        music || claude || !self.transfers.is_empty()
     }
 
     fn update_live(&mut self) {
@@ -1062,6 +1092,147 @@ impl App {
         }
     }
 
+    // ---------- câmera e microfone ----------
+
+    fn privacy_changed(&mut self) {
+        let now = self.privacy.state.lock().unwrap().clone();
+        if self.cfg.notice_privacy {
+            let new_cam: Vec<String> = now.cam.iter().filter(|a| !self.in_use.cam.contains(a)).cloned().collect();
+            let new_mic: Vec<String> = now.mic.iter().filter(|a| !self.in_use.mic.contains(a)).cloned().collect();
+            if !new_cam.is_empty() {
+                self.show_notice(ui::G_CAM, "Câmera em uso".into(), new_cam.join(", "), Tab::Media);
+            } else if !new_mic.is_empty() {
+                self.show_notice(ui::G_MIC, "Microfone em uso".into(), new_mic.join(", "), Tab::Media);
+            }
+        }
+        if now != self.in_use {
+            log(&format!("privacidade: câmera {:?} · microfone {:?}", now.cam, now.mic));
+        }
+        self.in_use = now;
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    // ---------- prateleira ----------
+
+    fn shelf_view(&mut self) -> Vec<ui::ShelfItem> {
+        if self.tab != Tab::Shelf || self.open.value <= 0.0 {
+            return self.shelf_items.iter().map(|_| ui::ShelfItem { name: String::new(), key: String::new() }).collect();
+        }
+        let mut out = Vec::with_capacity(self.shelf_items.len());
+        for p in &self.shelf_items {
+            let key = format!("shelf:{}", p.display());
+            if !self.r.has_image(&key) {
+                let (icon, _) = explorer::shell::icon_and_type(p, p.is_dir(), true);
+                if let Some(h) = icon {
+                    self.r.add_hicon(&key, h);
+                    explorer::shell::destroy_icon(h);
+                }
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+            out.push(ui::ShelfItem { name, key });
+        }
+        out
+    }
+
+    fn shelf_msg(&mut self, wp: usize) {
+        if !self.cfg.shelf || self.hidden || self.game.is_some() {
+            return;
+        }
+        match wp {
+            1 => {
+                self.shelf_hover = true;
+                if !self.settings_open() {
+                    self.tab = Tab::Shelf;
+                    self.tab_hint = None;
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, T_LEAVE);
+                    }
+                    self.animate_to(1.0);
+                }
+            }
+            2 => {
+                let new = shelf::take_dropped();
+                log(&format!("prateleira: +{} item(ns)", new.len()));
+                shelf::merge(&mut self.shelf_items, new);
+                shelf::save(&self.shelf_items);
+                self.shelf_hover = false;
+                self.mouse_leave();
+            }
+            _ => {
+                self.shelf_hover = false;
+                self.mouse_leave();
+            }
+        }
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    fn shelf_paths(&self, act: ui::Action) -> Vec<std::path::PathBuf> {
+        match act {
+            ui::Action::ShelfOpen(i) => self.shelf_items.get(i as usize).cloned().into_iter().collect(),
+            ui::Action::ShelfAll => self.shelf_items.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Voltou do arrasto: tira o que foi movido para outro lugar.
+    fn after_shelf_drag(&mut self) {
+        self.shelf_items.retain(|p| p.exists());
+        shelf::save(&self.shelf_items);
+        self.hovered = None;
+        self.mouse_leave();
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    // ---------- downloads e cópias ----------
+
+    fn poll_transfers(&mut self) {
+        if !self.cfg.transfers {
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_TRANSFER);
+            }
+            if !self.transfers.is_empty() {
+                self.transfers.clear();
+                self.update_claude();
+            }
+            return;
+        }
+        let (list, done) = self.transfer_w.poll();
+        let changed = list.len() != self.transfers.len() || list.iter().zip(&self.transfers).any(|(a, b)| a.key != b.key || a.bytes != b.bytes || a.pct != b.pct);
+        for t in list.iter().filter(|t| !self.transfers.iter().any(|o| o.key == t.key)) {
+            log(&format!("transferência: começou {}", t.name));
+        }
+        self.transfers = list;
+        for d in done {
+            match &d {
+                transfer::Finished::Download(n) => log(&format!("transferência: download concluído {n}")),
+                transfer::Finished::Copy => log("transferência: cópia concluída"),
+            }
+            if !self.cfg.notice_transfers {
+                continue;
+            }
+            match d {
+                transfer::Finished::Download(name) => self.show_notice(ui::G_DOWNLOAD, "Download concluído".into(), name, Tab::Media),
+                transfer::Finished::Copy => self.show_notice(ui::G_COPY, "Cópia concluída".into(), String::new(), Tab::Media),
+            }
+        }
+        unsafe {
+            if self.transfers.is_empty() {
+                let _ = KillTimer(self.hwnd, T_TRANSFER);
+            } else {
+                SetTimer(self.hwnd, T_TRANSFER, 700, None);
+            }
+        }
+        if changed {
+            self.update_claude();
+        }
+    }
+
     // ---------- Claude trabalhando ----------
 
     fn claude_event(&mut self, a: claude::Activity) {
@@ -1094,7 +1265,7 @@ impl App {
     fn update_claude(&mut self) {
         // conversa sem notícia há 20 min: o Claude foi fechado sem avisar
         self.claude_sess.retain(|c| c.updated.elapsed().as_secs() < 20 * 60);
-        let active = self.cfg.claude_activity && !self.claude_sess.is_empty();
+        let active = (self.cfg.claude_activity && !self.claude_sess.is_empty()) || !self.transfers.is_empty();
         let has_music = self.now.as_ref().is_some_and(|m| ui::has_media(&self.cfg, Some(m)));
         let waiting = self.claude_sess.iter().any(|c| c.waiting);
         let target = if !active {
@@ -1236,6 +1407,7 @@ impl App {
     }
 
     fn apply_config(&mut self, cfg: Config) {
+        shelf::ENABLED.store(cfg.shelf, std::sync::atomic::Ordering::Relaxed);
         self.frames.set_fps(cfg.fps);
         self.theme = Theme::from(&cfg);
         self.r.set_font(&cfg.font_family);
@@ -1534,6 +1706,23 @@ impl App {
         if self.drag(x) || self.move_drag() {
             return;
         }
+        if let Some((act, start)) = self.shelf_press {
+            let mut p = POINT::default();
+            let down = unsafe {
+                let _ = GetCursorPos(&mut p);
+                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32) < 0
+            };
+            if !down {
+                self.shelf_press = None;
+            } else if (((p.x - start.x).pow(2) + (p.y - start.y).pow(2)) as f32).sqrt() > 6.0 * self.scale() {
+                self.shelf_press = None;
+                let items = self.shelf_paths(act);
+                if !items.is_empty() {
+                    self.shelf_drag = Some(items);
+                }
+                return;
+            }
+        }
         if !self.tracking {
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
             unsafe {
@@ -1582,6 +1771,14 @@ impl App {
     }
 
     fn mouse_down(&mut self, x: f32, y: f32) {
+        if let Some((_, act @ (Action::ShelfOpen(_) | Action::ShelfAll))) = self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() {
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+            }
+            self.shelf_press = Some((act, p));
+            return;
+        }
         if let Some((rect, Action::SettingsSlider(i))) = self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() {
             self.dragging = Some(i);
             unsafe {
@@ -1674,6 +1871,7 @@ impl App {
     }
 
     fn click(&mut self, x: f32, y: f32) {
+        self.shelf_press = None;
         if let Some(m) = self.mv.take() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -1768,6 +1966,22 @@ impl App {
                 }
             }
             Action::NotifRemove(id) => self.sys.send(sys::Cmd::RemoveNotif(id)),
+            Action::ShelfOpen(i) => {
+                if let Some(p) = self.shelf_items.get(i as usize) {
+                    explorer::shell::open(p);
+                }
+            }
+            Action::ShelfRemove(i) => {
+                if (i as usize) < self.shelf_items.len() {
+                    self.shelf_items.remove(i as usize);
+                    shelf::save(&self.shelf_items);
+                }
+            }
+            Action::ShelfClear => {
+                self.shelf_items.clear();
+                shelf::save(&self.shelf_items);
+            }
+            Action::ShelfAll => {}
             Action::NotifClear => {
                 self.notif_scroll = 0;
                 self.sys.send(sys::Cmd::ClearNotifs);
@@ -1905,6 +2119,19 @@ fn is_fullscreen(own: HWND, shadow: HWND) -> bool {
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
     let h = HWND_MAIN.with(|h| *h.borrow());
     let _ = PostMessageW(HWND(h as _), WM_FOREGROUND, WPARAM(0), LPARAM(0));
+}
+
+/// Uma janela apareceu: se for o progresso de cópia do Explorer, consulta.
+unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    if id_object != 0 || id_child != 0 {
+        return; // só janelas (OBJID_WINDOW, CHILDID_SELF)
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(h, &mut buf) as usize;
+    if String::from_utf16_lossy(&buf[..n]) == transfer::COPY_CLASS {
+        let main = HWND_MAIN.with(|h| *h.borrow());
+        let _ = PostMessageW(HWND(main as _), transfer::WM_TRANSFER, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn watch_config(hwnd: HWND) {
@@ -2133,7 +2360,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
-            with_app(|a| a.mouse_move(x, y));
+            let out = with_app(|a| {
+                a.mouse_move(x, y);
+                a.shelf_drag.take()
+            })
+            .flatten();
+            if let Some(items) = out {
+                // o Windows roda o laço do arrasto aqui dentro: fora do empréstimo do App
+                let folder = items[0].parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                shelf::DRAGGING_OUT.store(true, std::sync::atomic::Ordering::Relaxed);
+                explorer::dnd::drag_out(hwnd, &folder, &items);
+                shelf::DRAGGING_OUT.store(false, std::sync::atomic::Ordering::Relaxed);
+                with_app(|a| a.after_shelf_drag());
+            }
+        }
+        privacy::WM_PRIVACY => {
+            with_app(|a| a.privacy_changed());
+        }
+        shelf::WM_SHELF => {
+            with_app(|a| a.shelf_msg(wp.0));
+        }
+        transfer::WM_TRANSFER => {
+            with_app(|a| a.poll_transfers());
         }
         WM_MOUSELEAVE => {
             with_app(|a| a.mouse_leave());
@@ -2219,6 +2467,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.reload_config();
                 }
                 T_CLAUDE => a.claude_rotate(),
+                T_TRANSFER => a.poll_transfers(),
                 T_MINUTE => {
                     a.schedule_minute();
                     if !a.claude_sess.is_empty() {
@@ -2403,7 +2652,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 20] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 24] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -2424,13 +2673,29 @@ fn snapshot(dir: &str) -> Result<()> {
         ("18-novo-evento", &island, 1.0, true, None),
         ("19-claude", &island, 0.0, true, None),
         ("20-claude-sem-musica", &island, 0.0, false, None),
+        ("21-download", &island, 0.0, true, None),
+        ("22-copia-sem-musica", &island, 0.0, false, None),
+        ("23-prateleira", &island, 1.0, true, None),
+        ("24-prateleira-soltando", &island, 1.0, true, None),
     ];
+    let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
         let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-");
         let (w, h) = window_size(cfg, s, big);
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
+        let mut shelf_items = Vec::new();
+        if name.starts_with("23-") || name.starts_with("24-") {
+            for p in &shelf_demo {
+                let key = format!("shelf:{}", p.display());
+                if let (Some(h), _) = explorer::shell::icon_and_type(p, p.is_dir(), true) {
+                    sr.add_hicon(&key, h);
+                    explorer::shell::destroy_icon(h);
+                }
+                shelf_items.push(ui::ShelfItem { name: p.file_name().unwrap_or_default().to_string_lossy().to_string(), key });
+            }
+        }
         let frame = ui::Frame {
             cfg,
             theme: &theme,
@@ -2440,7 +2705,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else { Tab::Media },
+            tab: if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -2462,8 +2727,18 @@ fn snapshot(dir: &str) -> Result<()> {
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
-            claude_mix: if name.starts_with("19-") || name.starts_with("20-") { 1.0 } else { 0.0 },
+            claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") { 1.0 } else { 0.0 },
             live: Some(ui::Live { t: 0.45, eq: [0.55, 0.9, 0.35] }),
+            transfer: if name.starts_with("21-") {
+                Some(ui::TransferView { name: "relatorio-final.pdf", pct: None, detail: "18 MB · 4,2 MB/s", copy: false, others: 0 })
+            } else if name.starts_with("22-") {
+                Some(ui::TransferView { name: "Copiando arquivos", pct: Some(0.62), detail: "62%", copy: true, others: 0 })
+            } else {
+                None
+            },
+            privacy: if name.starts_with("21-") { (false, true) } else if name.starts_with("22-") { (true, true) } else { (false, false) },
+            shelf: &shelf_items,
+            shelf_hover: name.starts_with("24-"),
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
@@ -2678,6 +2953,9 @@ fn main() -> Result<()> {
         let cal_handle = gcal::Calendar::start(hwnd, cfg.google_client_id.clone(), cfg.google_client_secret.clone());
         let api_queue = cfg.api_enabled.then(|| api::start(hwnd, cfg.api_port));
         let fps = cfg.fps;
+        let privacy_w = privacy::Privacy::start(hwnd);
+        let in_use0 = privacy_w.state.lock().unwrap().clone();
+        shelf::ENABLED.store(cfg.shelf, std::sync::atomic::Ordering::Relaxed);
         let app = App {
             hwnd,
             shadow_hwnd,
@@ -2712,6 +2990,14 @@ fn main() -> Result<()> {
             claude_mix: Tween::new(0.0, false),
             claude_sess: Vec::new(),
             claude_turn: false,
+            privacy: privacy_w,
+            in_use: in_use0,
+            shelf_items: shelf::load(),
+            shelf_hover: false,
+            shelf_press: None,
+            shelf_drag: None,
+            transfer_w: transfer::Watch::start(hwnd),
+            transfers: Vec::new(),
             live_on: false,
             live_last: Instant::now(),
             frames: frames::Frames::new(hwnd, fps),
@@ -2769,6 +3055,10 @@ fn main() -> Result<()> {
         tray::add(hwnd);
         watch_config(hwnd);
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let _hook_show = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let _ = windows::Win32::System::Ole::RegisterDragDrop(hwnd, &shelf::Target::new(hwnd));
+        // download que já estava rodando quando a ilha abriu
+        let _ = PostMessageW(hwnd, transfer::WM_TRANSFER, WPARAM(0), LPARAM(0));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

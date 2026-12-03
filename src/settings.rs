@@ -112,6 +112,11 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 4, key: "claude_notices", label: "Avisos do Claude Code", kind: Kind::Toggle },
     Item { cat: 4, key: "claude_when_focused", label: "Claude: avisar mesmo na frente", kind: Kind::Toggle },
     Item { cat: 4, key: "claude_activity", label: "Mostrar o que o Claude faz", kind: Kind::Toggle },
+    Item { cat: 4, key: "notice_privacy", label: "Aviso de câmera e microfone", kind: Kind::Toggle },
+    Item { cat: 4, key: "notice_transfers", label: "Aviso de download concluído", kind: Kind::Toggle },
+    Item { cat: 5, key: "privacy_dots", label: "Pontinhos de câmera e microfone", kind: Kind::Toggle },
+    Item { cat: 5, key: "shelf", label: "Prateleira de arquivos", kind: Kind::Toggle },
+    Item { cat: 5, key: "transfers", label: "Progresso de downloads e cópias", kind: Kind::Toggle },
     // Módulos
     Item { cat: 5, key: "modules.system", label: "CPU e RAM", kind: Kind::Toggle },
     Item { cat: 5, key: "modules.battery", label: "Bateria", kind: Kind::Toggle },
