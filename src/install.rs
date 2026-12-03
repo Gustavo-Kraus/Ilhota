@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegDeleteTreeW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOWNORMAL, WM_APP};
 
@@ -17,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOW
 pub const WM_QUIT_APP: u32 = WM_APP + 99;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/// Entrada em Configurações › Aplicativos › Aplicativos instalados.
+const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ilhota";
 
 pub fn install_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into());
@@ -43,6 +45,35 @@ pub fn set_autostart(on: bool) {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), w!("Ilhota"));
         }
     }
+}
+
+fn set_str(key: &str, name: &str, value: &str) {
+    let v: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
+    }
+}
+
+fn set_dword(key: &str, name: &str, value: u32) {
+    unsafe {
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), REG_DWORD.0, Some(&value as *const u32 as *const _), 4);
+    }
+}
+
+/// Registra a Ilhota em "Aplicativos instalados" (desinstalar por lá roda `--uninstall`).
+fn register_uninstall(exe: &std::path::Path, ico: &std::path::Path) {
+    let k = UNINSTALL_KEY;
+    set_str(k, "DisplayName", "Ilhota");
+    set_str(k, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+    set_str(k, "Publisher", "Ilhota");
+    set_str(k, "DisplayIcon", &ico.display().to_string());
+    set_str(k, "InstallLocation", &install_dir().display().to_string());
+    set_str(k, "UninstallString", &format!("\"{}\" --uninstall", exe.display()));
+    set_str(k, "URLInfoAbout", &format!("https://github.com/{}", crate::update::REPO));
+    set_dword(k, "NoModify", 1);
+    set_dword(k, "NoRepair", 1);
+    let size_kb = std::fs::metadata(exe).map(|m| (m.len() / 1024) as u32).unwrap_or(0);
+    set_dword(k, "EstimatedSize", size_kb);
 }
 
 fn running() -> bool {
@@ -152,6 +183,7 @@ pub fn install(start: bool) -> Result<String, String> {
         Ok(()) => log.push("criei o atalho \"Ilhota\" no menu Iniciar".into()),
         Err(e) => log.push(format!("atalho do menu Iniciar falhou: {e}")),
     }
+    register_uninstall(&dest, &ico);
     let (cfg, _) = crate::config::load();
     set_autostart(cfg.start_with_windows);
     if cfg.start_with_windows {
@@ -174,16 +206,73 @@ pub fn uninstall() -> String {
     }
     set_autostart(false);
     log.push("desliguei o iniciar com o Windows".into());
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY));
+    }
     if let Some(l) = shortcut_path() {
         if std::fs::remove_file(l).is_ok() {
             log.push("removi o atalho do menu Iniciar".into());
         }
     }
-    let me = std::env::current_exe().ok();
-    if me.as_deref() != Some(installed_exe().as_path()) && std::fs::remove_dir_all(install_dir()).is_ok() {
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    let inside = me.is_some_and(|m| install_dir().canonicalize().is_ok_and(|d| m.starts_with(d)));
+    if !inside && std::fs::remove_dir_all(install_dir()).is_ok() {
         log.push(format!("apaguei {}", install_dir().display()));
+    } else if inside {
+        // o próprio executável está na pasta: apaga logo depois de sair
+        use std::os::windows::process::CommandExt;
+        let dir = install_dir();
+        let _ = std::process::Command::new("cmd.exe").raw_arg(format!("/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"{}\"", dir.display())).creation_flags(0x0800_0000).spawn();
+        log.push(format!("a pasta {} some em alguns segundos", dir.display()));
     } else {
-        log.push(format!("pode apagar a pasta {} (a configuração fica em %APPDATA%\\Ilhota)", install_dir().display()));
+        log.push(format!("pode apagar a pasta {}", install_dir().display()));
     }
+    log.push("a configuração fica em %APPDATA%\\Ilhota".into());
     log.join("\n")
+}
+
+/// Aberta com dois cliques fora da pasta de instalação (ex.: em Downloads):
+/// pergunta se instala. `true` = instalou (ou falhou e avisou): não abre esta cópia.
+pub fn offer_install() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDCANCEL, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL};
+    let Ok(me) = std::env::current_exe() else { return false };
+    let low = me.display().to_string().to_lowercase();
+    if low.contains("\\target\\") || me.canonicalize().ok() == installed_exe().canonicalize().ok() {
+        return false; // build de desenvolvimento ou já é a instalada
+    }
+    let update = installed_exe().exists();
+    let text = if update {
+        format!("A Ilhota já está instalada. Trocar pela versão {} deste arquivo?\n\nSim: atualiza e abre.\nNão: só abre este arquivo agora.", env!("CARGO_PKG_VERSION"))
+    } else {
+        format!("Instalar a Ilhota {}?\n\nFica em {}, no menu Iniciar e abre com o Windows (sem precisar de administrador). Dá para desinstalar em Configurações › Aplicativos.\n\nSim: instala e abre.\nNão: só abre este arquivo agora.", env!("CARGO_PKG_VERSION"), install_dir().display())
+    };
+    let r = unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Ilhota"), MB_YESNOCANCEL | MB_ICONQUESTION) };
+    if r == IDCANCEL {
+        return true;
+    }
+    if r != IDYES {
+        return false;
+    }
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+    }
+    if let Err(e) = install(true) {
+        unsafe {
+            MessageBoxW(None, &HSTRING::from(format!("Não consegui instalar: {e}")), w!("Ilhota"), MB_OK | MB_ICONERROR);
+        }
+    }
+    true
+}
+
+/// Sem console (ex.: desinstalar por Configurações › Aplicativos): mostra numa caixa.
+pub fn tell(text: &str) {
+    use windows::Win32::System::Console::GetConsoleWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    if unsafe { GetConsoleWindow() }.0.is_null() {
+        unsafe {
+            MessageBoxW(None, &HSTRING::from(text), w!("Ilhota"), MB_OK | MB_ICONINFORMATION);
+        }
+    } else {
+        println!("{text}");
+    }
 }

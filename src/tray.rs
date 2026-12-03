@@ -14,6 +14,8 @@ pub const CMD_CAL_CONNECT: usize = 14;
 pub const CMD_CAL_DISCONNECT: usize = 15;
 pub const CMD_SETTINGS: usize = 16;
 pub const CMD_EXPLORER: usize = 17;
+pub const CMD_UPDATE: usize = 18;
+pub const CMD_CHECK_UPDATE: usize = 19;
 
 thread_local! {
     static ICON: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -60,7 +62,9 @@ pub fn remove(hwnd: HWND) {
 }
 
 /// Mostra o menu e devolve o comando escolhido (0 = nenhum).
-pub fn menu(hwnd: HWND, calendar_connected: bool) -> usize {
+/// `update`: `None` = sem atualizador (cópia de desenvolvimento); `Some(None)` =
+/// procurar; `Some(Some(v))` = versão v baixada.
+pub fn menu(hwnd: HWND, calendar_connected: bool, update: Option<Option<&str>>) -> usize {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
         let item = |id: usize, text: PCWSTR| {
@@ -78,6 +82,11 @@ pub fn menu(hwnd: HWND, calendar_connected: bool) -> usize {
             item(CMD_CAL_CONNECT, w!("Conectar Google Agenda"));
         }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        match update {
+            Some(Some(v)) => item(CMD_UPDATE, PCWSTR(windows::core::HSTRING::from(format!("Atualizar para a versão {v}")).as_ptr())),
+            Some(None) => item(CMD_CHECK_UPDATE, w!("Procurar atualização")),
+            None => {}
+        }
         item(CMD_QUIT, w!("Sair"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);

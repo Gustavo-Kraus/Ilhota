@@ -188,6 +188,8 @@ pub struct Config {
     pub launcher_search_url: String,
     /// Abre sozinha quando o Windows inicia.
     pub start_with_windows: bool,
+    /// Procura versão nova nos Releases do GitHub a cada 12 h.
+    pub auto_update: bool,
     /// Esconde a ilha quando um destes apps está na frente ("vlc.exe, obs64").
     pub hide_for_apps: String,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
@@ -278,6 +280,7 @@ impl Default for Config {
             launcher_clipboard: true,
             launcher_search_url: "https://www.google.com/search?q={q}".into(),
             start_with_windows: true,
+            auto_update: true,
             hide_for_apps: String::new(),
             hover_delay_ms: 120,
             leave_delay_ms: 250,

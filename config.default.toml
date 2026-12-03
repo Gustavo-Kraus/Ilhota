@@ -122,6 +122,9 @@ launcher_search_url = "https://www.google.com/search?q={q}"
 # Abre sozinha quando o Windows inicia.
 start_with_windows = true
 
+# Procura versão nova (Releases do GitHub) a cada 12 h, baixa, confere e avisa.
+auto_update = true
+
 # Esconde a ilha quando um destes apps está na frente (nomes separados por vírgula).
 hide_for_apps = ""
 

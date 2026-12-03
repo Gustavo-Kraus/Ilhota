@@ -1,0 +1,36 @@
+# Publica um release quando uma tag vX.Y.Z é enviada:
+#   git tag v0.2.0 && git push origin v0.2.0
+# A Ilhota instalada procura aqui (ilhota.exe + ilhota.exe.sha256) a cada 12 h.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versão da tag confere com o Cargo.toml
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml $v"; exit 1; }
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Publicar
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist
+          cp target/release/ilhota.exe dist/ilhota.exe
+          cd dist
+          sha256sum ilhota.exe > ilhota.exe.sha256
+          gh release create "$GITHUB_REF_NAME" ilhota.exe ilhota.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "Ilhota $GITHUB_REF_NAME" --generate-notes

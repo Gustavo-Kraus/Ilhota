@@ -146,6 +146,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
     Item { cat: 7, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
+    Item { cat: 7, key: "auto_update", label: "Atualizar sozinha", kind: Kind::Toggle },
     Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "launcher_hotkey", label: "Atalho do lançador", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "launcher_clipboard", label: "Histórico do copiar (lançador)", kind: Kind::Toggle },

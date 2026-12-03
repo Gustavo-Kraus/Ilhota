@@ -124,14 +124,28 @@ Configurações → Sistema → Notificações.
 
 ## Instalar / atualizar
 
+Baixe o `ilhota.exe` do [último release](https://github.com/Gustavo-Kraus/Ilhota/releases/latest)
+e abra: ele pergunta se instala (sem administrador). Ou, compilando:
+
 ```powershell
 cargo build --release
-target\release\ilhota.exe --install
+targetelease\ilhota.exe --install
 ```
 
 Copia para `%LOCALAPPDATA%\Programs\Ilhota`, cria o atalho no menu Iniciar, liga o
-iniciar com o Windows e abre. Rodar de novo atualiza (fecha a aberta e troca).
-`ilhota.exe --uninstall` desfaz (a configuração fica).
+iniciar com o Windows, aparece em Configurações › Aplicativos › Aplicativos
+instalados (desinstalar por lá) e abre. Rodar de novo atualiza (fecha a aberta e
+troca). `ilhota.exe --uninstall` desfaz (a configuração fica).
+
+Atualização automática: a cópia instalada procura versão nova nos Releases a cada
+12 h, baixa, confere o SHA-256 e avisa na ilha — clique no aviso (ou na bandeja ›
+Atualizar) para trocar. Desligue em Configurações › Avançado › Atualizar sozinha;
+"Procurar atualização" fica na bandeja.
+
+Publicar uma versão: suba o `version` do `Cargo.toml`, faça commit e
+`git tag v0.2.0 && git push origin v0.2.0` — o GitHub Actions
+(`.github/workflows/release.yml`) testa, compila e publica `ilhota.exe` +
+`ilhota.exe.sha256`.
 
 ## Rodar sem instalar
 

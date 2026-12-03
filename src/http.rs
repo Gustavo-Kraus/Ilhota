@@ -1,7 +1,7 @@
 //! HTTP(S) mínimo sobre o WinHTTP do Windows (TLS e proxy do sistema, sem
 //! dependências extras). Sempre chamado de threads de trabalho: é bloqueante.
 
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
 
 pub struct Response {
@@ -43,7 +43,7 @@ pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<Response, String>
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
     unsafe {
-        let session = Handle(WinHttpOpen(w!("Ilhota/0.1"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        let session = Handle(WinHttpOpen(&HSTRING::from(concat!("Ilhota/", env!("CARGO_PKG_VERSION"))), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
         if session.0.is_null() {
             return Err("WinHttpOpen falhou".into());
         }
@@ -112,8 +112,8 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
                 break;
             }
             out.truncate(start + read as usize);
-            if out.len() > 8 * 1024 * 1024 {
-                break; // nada que a gente pede é tão grande
+            if out.len() > 32 * 1024 * 1024 {
+                break; // o maior é o executável da atualização (~4 MB)
             }
         }
         Ok(Response { status, body: out, etag })

@@ -31,6 +31,7 @@ mod settings;
 mod sys;
 mod claude;
 mod tray;
+mod update;
 mod activity;
 mod launcher;
 mod launcher_sys;
@@ -74,6 +75,7 @@ const WM_LAUNCH_INDEX: u32 = WM_APP + 68;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 /// Algo mudou no celular (KDE Connect).
 const WM_PHONE: u32 = WM_APP + 69;
+const WM_UPDATE: u32 = WM_APP + 70;
 
 const T_HOVER: usize = 2;
 const T_LEAVE: usize = 3;
@@ -252,6 +254,10 @@ struct App {
     phone_name: String,
     /// (aparelho, id da resposta, índice da notificação, texto, cursor)
     phone_reply: Option<(String, String, usize, String, usize)>,
+    /// Atualização pelos Releases do GitHub (só na cópia instalada).
+    updater: Option<update::Updater>,
+    /// O aviso na tela é o de atualização pronta: clicar instala.
+    update_notice: Option<std::path::PathBuf>,
     /// Atalho registrado agora (para saber quando a config mudou).
     hotkey_text: String,
     autostart: bool,
@@ -1445,6 +1451,26 @@ impl App {
         d.iter().find(|d| d.connected && (d.pairing.is_some() || d.ringing.is_some())).or_else(|| d.iter().find(|d| d.connected)).or_else(|| d.first())
     }
 
+    fn update_changed(&mut self) {
+        let Some(u) = &self.updater else { return };
+        let evs: Vec<update::Event> = u.events.lock().unwrap().drain(..).collect();
+        for e in evs {
+            match e {
+                update::Event::Ready(v, path, notes) => {
+                    let sub = if notes.is_empty() { "Clique para atualizar".to_string() } else { format!("{notes} · clique para atualizar") };
+                    self.show_notice(ui::G_SYNC, format!("Ilhota {v} disponível"), sub, Tab::Media);
+                    self.update_notice = Some(path);
+                    // fica mais tempo que um aviso comum
+                    unsafe {
+                        SetTimer(self.hwnd, T_OSD, 12_000, None);
+                    }
+                }
+                update::Event::UpToDate => self.show_notice(ui::G_SYNC, "Ilhota está atualizada".into(), format!("versão {}", update::CURRENT), Tab::Media),
+                update::Event::Failed(e) => self.show_notice(ui::G_SYNC, "Não deu para procurar atualização".into(), e, Tab::Media),
+            }
+        }
+    }
+
     fn phone_changed(&mut self) {
         let Some(p) = &self.phone else { return };
         let (devs, events) = {
@@ -2133,6 +2159,9 @@ impl App {
         if phone_toggled {
             self.update_phone();
         }
+        if let Some(u) = &self.updater {
+            u.auto.store(self.cfg.auto_update, std::sync::atomic::Ordering::Relaxed);
+        }
         self.check_fullscreen();
         self.paint();
     }
@@ -2226,6 +2255,7 @@ impl App {
             return;
         }
         self.claude_notice = false;
+        self.update_notice = None;
         self.osd_glyph = glyph;
         self.osd_title = title;
         self.osd_sub = sub;
@@ -2663,6 +2693,13 @@ impl App {
             self.end_keyboard();
         }
         let Some((rect, a)) = hit else {
+            // clique no aviso de atualização: instala
+            if self.update_notice.is_some() && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
+                if let Some(p) = self.update_notice.take() {
+                    update::apply(&p);
+                }
+                return;
+            }
             // clique no aviso do Claude: abre a janela dele
             if self.claude_notice && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
                 self.claude_notice = false;
@@ -3294,6 +3331,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_PHONE => {
             with_app(|a| a.phone_changed());
         }
+        WM_UPDATE => {
+            with_app(|a| a.update_changed());
+        }
         WM_CLIPBOARDUPDATE => {
             with_app(|a| a.clipboard_changed());
         }
@@ -3453,7 +3493,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ev = (lp.0 & 0xffff) as u32;
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
                 let connected = with_app(|a| a.cal_state.connected).unwrap_or(false);
-                match tray::menu(hwnd, connected) {
+                let upd: Option<Option<String>> = with_app(|a| a.updater.as_ref().map(|u| u.ready.lock().unwrap().as_ref().map(|(v, _)| v.clone()))).flatten();
+                match tray::menu(hwnd, connected, upd.as_ref().map(|o| o.as_deref())) {
+                    tray::CMD_UPDATE => {
+                        let p = with_app(|a| a.updater.as_ref().and_then(|u| u.ready.lock().unwrap().as_ref().map(|(_, p)| p.clone()))).flatten();
+                        if let Some(p) = p {
+                            update::apply(&p);
+                        }
+                    }
+                    tray::CMD_CHECK_UPDATE => {
+                        with_app(|a| {
+                            if let Some(u) = &a.updater {
+                                u.check_now();
+                            }
+                        });
+                    }
                     tray::CMD_CAL_CONNECT => {
                         with_app(|a| {
                             if a.cfg.google_client_id.is_empty() {
@@ -3838,7 +3892,7 @@ fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             },
-            "--uninstall" => println!("{}", install::uninstall()),
+            "--uninstall" => install::tell(&install::uninstall()),
             _ => {
                 let out = args.get(2).cloned().unwrap_or_else(|| "ilhota-icone.png".into());
                 let _ = icon::save_png(256, std::path::Path::new(&out));
@@ -3904,6 +3958,10 @@ fn main() -> Result<()> {
     }
     if args.len() >= 3 && args[1] == "--snapshot" {
         return snapshot(&args[2]);
+    }
+    // aberta com dois cliques de fora da instalação (ex.: baixada do GitHub)
+    if args.len() == 1 && install::offer_install() {
+        return Ok(());
     }
     unsafe {
         let _mutex = CreateMutexW(None, true, w!("Local\\Ilhota.Instancia"))?;
@@ -4035,6 +4093,8 @@ fn main() -> Result<()> {
             phone_devs: Vec::new(),
             phone_name: String::new(),
             phone_reply: None,
+            updater: None,
+            update_notice: None,
             hotkey_text: String::new(),
             autostart: true,
             game: None,
@@ -4055,6 +4115,12 @@ fn main() -> Result<()> {
             a.update_hook();
             a.hotkey_text = hotkeys_key(&a.cfg);
             a.update_phone();
+            if update::is_installed_copy() {
+                let h = a.hwnd.0 as isize;
+                a.updater = Some(update::start(a.cfg.auto_update, move || {
+                    let _ = PostMessageW(HWND(h as _), WM_UPDATE, WPARAM(0), LPARAM(0));
+                }));
+            }
             if a.cfg.launcher_clipboard {
                 let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(a.hwnd);
             }
