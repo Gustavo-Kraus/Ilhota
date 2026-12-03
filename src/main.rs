@@ -2594,9 +2594,11 @@ fn main() -> Result<()> {
         }
         let out = args.get(2).cloned().unwrap_or_else(|| "explorador.png".into());
         let folder = args.get(3).filter(|s| !s.is_empty() && *s != "-").map(std::path::PathBuf::from);
-        let sel = args.get(4).and_then(|s| s.parse().ok());
+        // "3" seleciona o 3º e o 5º (mostra seleção múltipla); "3!" só o 3º
+        let single = args.get(4).is_some_and(|s| s.ends_with('!'));
+        let sel = args.get(4).and_then(|s| s.trim_end_matches('!').parse().ok());
         let grid = args.get(5).is_some_and(|s| s == "grid");
-        return explorer::snapshot(&out, folder, sel, grid);
+        return explorer::snapshot(&out, folder, sel, single, grid);
     }
     if args.get(1).map(|s| s.as_str()) == Some("--calendar-test") {
         let (cfg, _) = config::load();

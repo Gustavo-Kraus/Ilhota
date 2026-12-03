@@ -142,9 +142,37 @@ enum PreviewKind {
     Text(Vec<String>),
     /// Arquivo só na nuvem: precisa de um clique para baixar.
     Cloud,
-    Folder,
+    /// O que tem dentro da pasta selecionada.
+    Folder(Box<FolderPeek>),
     Many,
     None,
+}
+
+struct FolderPeek {
+    items: Vec<Entry>,
+    dirs: usize,
+    files: usize,
+    bytes: u64,
+    err: Option<String>,
+}
+
+/// Lê a pasta para a prévia: pastas primeiro, em ordem natural. Não abre os
+/// arquivos (nada do OneDrive é baixado).
+fn folder_peek(dir: &Path, onedrive: &[PathBuf], show_hidden: bool) -> FolderPeek {
+    match fs::list(dir, onedrive) {
+        Ok(mut items) => {
+            items.retain(|e| show_hidden || !e.hidden());
+            fs::sort(&mut items, fs::SortKey::Name, false, &|_| String::new());
+            let dirs = items.iter().filter(|e| e.is_dir).count();
+            let bytes = items.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+            FolderPeek { dirs, files: items.len() - dirs, bytes, items, err: None }
+        }
+        Err(e) => FolderPeek { items: Vec::new(), dirs: 0, files: 0, bytes: 0, err: Some(e) },
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 #[derive(Clone)]
@@ -235,8 +263,8 @@ fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
     })
 }
 
-/// `ilhota --explorer-snapshot <png> [pasta] [nº do item] [grid]`: desenha o explorador num PNG.
-pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, grid: bool) -> windows::core::Result<()> {
+/// `ilhota --explorer-snapshot <png> [pasta] [nº do item, "N!" = só ele] [grid]`: desenha o explorador num PNG.
+pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, single: bool, grid: bool) -> windows::core::Result<()> {
     create([0.35, 0.78, 0.98, 1.0])?;
     with_exp(|e| {
         unsafe {
@@ -254,7 +282,7 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, grid:
         if let Some(i) = select {
             let i = i.min(e.item_count().saturating_sub(1));
             e.click_item(i, false, false);
-            if e.item_count() > i + 2 {
+            if !single && e.item_count() > i + 2 {
                 e.click_item(i + 2, true, false); // mostra seleção múltipla
             }
             e.update_preview(false);
@@ -974,7 +1002,7 @@ impl Explorer {
         self.close_preview();
         self.preview_path = Some(e.path.clone());
         if e.is_dir {
-            self.preview_kind = PreviewKind::Folder;
+            self.preview_kind = PreviewKind::Folder(Box::new(folder_peek(&e.path, &self.onedrive_roots, self.show_hidden)));
         } else if e.cloud == Cloud::Online && !allow_download {
             self.preview_kind = PreviewKind::Cloud;
         } else if let Some(p) = shell::Preview::open(self.hwnd, &e.path, &e.ext, self.preview_host_rect()) {
@@ -1582,7 +1610,54 @@ impl Explorer {
                     self.r.text("Baixar e mostrar", br, 12.0 * s, [0.0, 0.0, 0.0, 1.0], Align::Center, true);
                     hits.push((br, Hit::DownloadPreview));
                 }
-                PreviewKind::Folder | PreviewKind::None => {
+                PreviewKind::Folder(peek) => {
+                    let lh = 24.0 * s;
+                    let mut y = area.y + 2.0 * s;
+                    // resumo: "3 pastas · 12 arquivos · 45 MB"
+                    let mut parts = Vec::new();
+                    if peek.dirs > 0 {
+                        parts.push(plural(peek.dirs, "pasta", "pastas"));
+                    }
+                    if peek.files > 0 {
+                        parts.push(plural(peek.files, "arquivo", "arquivos"));
+                        parts.push(fs::size_text(peek.bytes));
+                    }
+                    let summary = match (&peek.err, parts.is_empty()) {
+                        (Some(e), _) => e.clone(),
+                        (None, true) => "Pasta vazia".to_string(),
+                        (None, false) => parts.join(" · "),
+                    };
+                    self.r.text(&summary, Rect::new(area.x, y, area.w, 20.0 * s), 11.5 * s, dim, Align::Left, false);
+                    y += 26.0 * s;
+                    let fits = (((area.y + area.h - y) / lh).floor().max(0.0)) as usize;
+                    let n = peek.items.len();
+                    let shown = if n > fits { fits.saturating_sub(1) } else { n };
+                    let items: Vec<Entry> = peek.items[..shown].to_vec();
+                    self.r.push_clip(area);
+                    for e in &items {
+                        let key = icon_key(e);
+                        if !self.r.has_image(&key) {
+                            let (icon, _) = shell::icon_and_type(&e.path, e.is_dir, key.starts_with("p:"));
+                            if let Some(h) = icon {
+                                self.r.add_hicon(&key, h);
+                                shell::destroy_icon(h);
+                            }
+                        }
+                        let alpha = if e.hidden() { 0.5 } else { 1.0 };
+                        self.r.draw_image(&key, Rect::new(area.x, y + (lh - 16.0 * s) / 2.0, 16.0 * s, 16.0 * s), alpha);
+                        let size_w = if e.is_dir { 0.0 } else { 70.0 * s };
+                        self.r.text(&e.name, Rect::new(area.x + 24.0 * s, y, area.w - 24.0 * s - size_w, lh), 12.0 * s, with_alpha(fg, alpha), Align::Left, false);
+                        if !e.is_dir {
+                            self.r.text(&fs::size_text(e.size), Rect::new(area.x + area.w - size_w, y, size_w, lh), 11.0 * s, dim, Align::Right, false);
+                        }
+                        y += lh;
+                    }
+                    if shown < n {
+                        self.r.text(&format!("+ {}", plural(n - shown, "item", "itens")), Rect::new(area.x + 24.0 * s, y, area.w - 24.0 * s, lh), 11.5 * s, dim, Align::Left, false);
+                    }
+                    self.r.pop_clip();
+                }
+                PreviewKind::None => {
                     if let Some(e) = self.focused() {
                         let key = icon_key(e);
                         self.r.draw_image(&key, Rect::new(area.x + area.w / 2.0 - 32.0 * s, area.y + area.h * 0.3, 64.0 * s, 64.0 * s), 1.0);
