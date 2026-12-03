@@ -185,7 +185,7 @@ impl Calendar {
 
 // ---------- OAuth ----------
 
-fn random_bytes(n: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
     unsafe {
         let _ = BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
@@ -193,7 +193,7 @@ fn random_bytes(n: usize) -> Vec<u8> {
     b
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     unsafe {
         let _ = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out);
@@ -201,7 +201,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn b64url(data: &[u8]) -> String {
+pub(crate) fn b64url(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut s = String::new();
     for c in data.chunks(3) {
@@ -385,20 +385,29 @@ fn token_path() -> std::path::PathBuf {
 }
 
 fn save_token(t: &str) {
+    save_secret("google.token", t);
+}
+
+/// Guarda um segredo cifrado para este usuário do Windows (DPAPI) em `config::dir()/file`.
+pub(crate) fn save_secret(file: &str, t: &str) {
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: t.len() as u32, pbData: t.as_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB::default();
-        if CryptProtectData(&input, w!("Ilhota Google"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).is_ok() {
+        if CryptProtectData(&input, w!("Ilhota"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).is_ok() {
             let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
             let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(out.pbData as _));
             let _ = std::fs::create_dir_all(crate::config::dir());
-            let _ = std::fs::write(token_path(), bytes);
+            let _ = std::fs::write(crate::config::dir().join(file), bytes);
         }
     }
 }
 
 fn load_token() -> Option<String> {
-    let data = std::fs::read(token_path()).ok()?;
+    load_secret("google.token")
+}
+
+pub(crate) fn load_secret(file: &str) -> Option<String> {
+    let data = std::fs::read(crate::config::dir().join(file)).ok()?;
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB::default();

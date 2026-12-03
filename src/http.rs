@@ -7,6 +7,8 @@ use windows::Win32::Networking::WinHttp::*;
 pub struct Response {
     pub status: u32,
     pub body: Vec<u8>,
+    /// Cabeçalho ETag (para perguntar de novo com If-None-Match).
+    pub etag: Option<String>,
 }
 
 impl Response {
@@ -88,6 +90,15 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
         let mut index = 0u32;
         let _ = WinHttpQueryHeaders(req.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut size, &mut index);
 
+        let mut etag = None;
+        {
+            let mut buf = [0u16; 256];
+            let mut size = (buf.len() * 2) as u32;
+            let mut index = 0u32;
+            if WinHttpQueryHeaders(req.0, WINHTTP_QUERY_ETAG, PCWSTR::null(), Some(buf.as_mut_ptr() as *mut _), &mut size, &mut index).is_ok() {
+                etag = Some(String::from_utf16_lossy(&buf[..(size / 2) as usize]));
+            }
+        }
         let mut out = Vec::new();
         loop {
             let mut avail = 0u32;
@@ -105,7 +116,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
                 break; // nada que a gente pede é tão grande
             }
         }
-        Ok(Response { status, body: out })
+        Ok(Response { status, body: out, etag })
     }
 }
 

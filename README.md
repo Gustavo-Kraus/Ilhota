@@ -35,6 +35,19 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   "Quadros por segundo", até a taxa da sua tela).
 - A ilha fechada cresce ou encolhe com o texto (música, Claude, download), até a
   "Largura máxima" em Tamanho; passou disso, o título rola.
+- Bateria: fone, mouse, teclado e controle Bluetooth mostram a bateria no bloco do
+  Bluetooth (aba Controles); ao conectar, o aviso diz a porcentagem; com 15% ou menos,
+  aviso de bateria fraca. Controles Xbox também (Windows.Gaming.Input).
+- Timer e cronômetro na aba Controles: clique começa/pausa, botão direito zera; role o
+  mouse em cima do timer parado para escolher os minutos. Rodando, aparecem na ilha
+  fechada (o foco tem prioridade).
+- Spotify mais completo: coração para curtir e "A seguir" (próxima da fila) na aba de
+  música. Crie um app em developer.spotify.com com o Redirect URI
+  `http://127.0.0.1:47823/callback`, cole o Client ID em Música e clique em Conectar.
+  A fila só vem para contas Premium.
+- GitHub Actions: coloque "dono/repo" em Avançado → "GitHub: repositórios"; workflow
+  rodando aparece na ilha fechada com o tempo, e avisa quando passa ou falha. Sem token
+  só repositórios públicos (usa ETag para caber no limite de 60 consultas/hora).
 - Câmera e microfone: pontinho verde (câmera) ou laranja (microfone) na ponta da ilha
   enquanto algum app usa, e um aviso dizendo qual app começou a usar.
 - Prateleira: arraste arquivos até a ilha e solte; eles ficam na aba Prateleira (só o

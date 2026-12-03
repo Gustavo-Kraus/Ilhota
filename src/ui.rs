@@ -56,6 +56,9 @@ pub struct Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    QuickTimer,
+    Stopwatch,
+    SpotLike,
     ShelfOpen(u16),
     ShelfRemove(u16),
     ShelfClear,
@@ -199,14 +202,38 @@ pub struct Frame<'a> {
     pub shelf: &'a [ShelfItem],
     /// Arrastando arquivos por cima da ilha.
     pub shelf_hover: bool,
+    /// Relógio da ilha fechada: foco, timer rápido ou cronômetro (o que estiver ativo).
+    pub pill_timer: Focus,
+    pub quick: Quick,
+    /// Bateria dos aparelhos (fone, mouse, controle).
+    pub batteries: &'a [crate::battery::Dev],
+    pub spotify: Option<SpotView<'a>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Quick {
+    /// Timer: (rodando, segundos restando); `None` = parado no começo.
+    pub timer: Option<(bool, u32)>,
+    pub timer_min: u32,
+    /// Cronômetro: (rodando, segundos); `None` = zerado.
+    pub sw: Option<(bool, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SpotView<'a> {
+    pub liked: Option<bool>,
+    pub next: Option<(&'a str, &'a str)>,
 }
 
 #[derive(Clone, Copy)]
 pub struct TransferView<'a> {
+    pub glyph: char,
+    /// Texto inteiro ("Baixando x.pdf", "Copiando arquivos", "Ilhota · CI").
     pub name: &'a str,
     pub pct: Option<f32>,
     /// "45%" ou "120 MB · 3 MB/s".
     pub detail: &'a str,
+    #[allow(dead_code)]
     pub copy: bool,
     pub others: usize,
 }
@@ -317,8 +344,7 @@ pub fn fit_widths(r: &mut Renderer, cfg: &Config, media: Option<&NowPlaying>, ti
 
 fn transfer_w(r: &mut Renderer, tv: &TransferView, pad: f32, size: f32, s: f32) -> f32 {
     let detail = if tv.others > 0 { format!("{}  +{}", tv.detail, tv.others) } else { tv.detail.to_string() };
-    let label = if tv.copy { tv.name.to_string() } else { format!("Baixando {}", tv.name) };
-    let lw = r.text_width(&label, size, true) / s;
+    let lw = r.text_width(tv.name, size, true) / s;
     let dw = r.text_width(&detail, 11.5 * s, true) / s + 4.0;
     pad * 2.0 + 22.0 + 8.0 + lw + 2.0 + 8.0 + dw + 4.0
 }
@@ -418,6 +444,12 @@ pub const G_DOWNLOAD: char = '\u{E896}';
 pub const G_COPY: char = '\u{E8C8}';
 pub const G_MIC: char = '\u{E720}';
 pub const G_CAM: char = '\u{E714}';
+pub const G_CODE: char = '\u{E943}';
+pub const G_HEART: char = '\u{EB51}';
+pub const G_HEART_FILL: char = '\u{EB52}';
+pub const G_STOPWATCH: char = '\u{E916}';
+pub const G_HOURGLASS: char = '\u{E823}';
+pub const G_BATTERY: char = '\u{E83F}';
 pub const G_STAR: char = crate::render::SPARK;
 pub const G_BT: char = '\u{E702}';
 const G_WIFI: char = '\u{E701}';
@@ -560,7 +592,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 }
 
                 // título: rolando (com clip) ou parado com reticências; ou a linha da letra
-                let timer = f.focus.active;
+                let timer = f.pill_timer.active;
                 let tb = collapsed_title_box(isl, s, timer);
                 let fg = with_alpha(t.fg, a_small * f.media_mix.clamp(0.0, 1.0));
                 let size = COLLAPSED_TITLE_SIZE * s;
@@ -583,8 +615,8 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
 
                 if timer {
                     let tr = Rect::new(isl.x + isl.w - pad - 46.0 * s, isl.y, 46.0 * s, h);
-                    let col = if f.focus.running { accent } else { t.dim };
-                    r.text(&mmss_u(f.focus.left), tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
+                    let col = if f.pill_timer.running { accent } else { t.dim };
+                    r.text(&mmss_u(f.pill_timer.left), tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
                 } else {
                     // três barrinhas: no ritmo do som (animações ligadas) ou paradas
                     let heights: [f32; 3] = match f.live {
@@ -602,12 +634,12 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     }
                 }
             }
-            None if f.focus.active => {
-                let col = if f.focus.running { accent } else { t.dim };
+            None if f.pill_timer.active => {
+                let col = if f.pill_timer.running { accent } else { t.dim };
                 let tw = 70.0 * s;
                 let x0 = isl.x + (isl.w - tw) / 2.0;
                 r.icon(G_TIMER, Rect::new(x0, isl.y, 18.0 * s, isl.h), 12.0 * s, with_alpha(col, a_small));
-                r.text(&mmss_u(f.focus.left), Rect::new(x0 + 20.0 * s, isl.y, tw - 20.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
+                r.text(&mmss_u(f.pill_timer.left), Rect::new(x0 + 20.0 * s, isl.y, tw - 20.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
             }
             None if cfg.modules.clock => {
                 let (hh, mm, ..) = f.clock;
@@ -884,6 +916,30 @@ fn draw_media(r: &mut Renderer, f: &Frame, c: &Ctx, media: Option<&NowPlaying>, 
             hits.push((br, act));
         }
     }
+    if let Some(sp) = f.spotify {
+        // coração à esquerda dos botões
+        if let Some(liked) = sp.liked {
+            let hr = Rect::new(tx, by, bsz, bsz);
+            if c.hovered == Some(Action::SpotLike) {
+                r.circle(hr.x + bsz / 2.0, by + bsz / 2.0, bsz / 2.0, with_alpha(t.track, a));
+            }
+            let col = if liked { with_alpha([0.12, 0.84, 0.38, 1.0], a) } else { fg };
+            r.icon(if liked { G_HEART_FILL } else { G_HEART }, hr, 15.0 * s, col);
+            if c.live {
+                hits.push((hr, Action::SpotLike));
+            }
+        }
+        // à direita: a próxima da fila
+        if let Some((title, artist)) = sp.next {
+            let x0 = center + bsz * 1.6 + bsz / 2.0 + 10.0 * s;
+            let w = (tx + tw - x0).max(0.0);
+            if w > 40.0 * s {
+                r.text("A seguir", Rect::new(x0, by + 1.0 * s, w, 14.0 * s), 9.5 * s, dim, Align::Left, false);
+                let line = if artist.is_empty() { title.to_string() } else { format!("{title} · {artist}") };
+                r.text(&line, Rect::new(x0, by + 14.0 * s, w, 18.0 * s), 11.0 * s, fg, Align::Left, true);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -908,6 +964,27 @@ fn tile(r: &mut Renderer, c: &Ctx, rect: Rect, glyph: char, on: bool, title: &st
     }
 }
 
+/// Bloco baixo: ícone pequeno, rótulo e valor (timer, cronômetro).
+#[allow(clippy::too_many_arguments)]
+fn mini_tile(r: &mut Renderer, c: &Ctx, rect: Rect, glyph: char, on: bool, label: &str, value: &str, act: Action, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let hot = c.hovered == Some(act);
+    r.round_rect(rect, 12.0 * s, with_alpha(t.track, a * if hot { 1.8 } else { 1.0 }));
+    let ic = 24.0 * s;
+    let icx = rect.x + 8.0 * s + ic / 2.0;
+    let icy = rect.y + rect.h / 2.0;
+    r.circle(icx, icy, ic / 2.0, with_alpha(if on { c.accent } else { t.track }, a * if on { 1.0 } else { 2.0 }));
+    r.icon(glyph, Rect::new(icx - ic / 2.0, icy - ic / 2.0, ic, ic), 11.0 * s, if on { [0.0, 0.0, 0.0, a] } else { with_alpha(t.fg, a) });
+    let tx = icx + ic / 2.0 + 7.0 * s;
+    let tw = (rect.x + rect.w - 6.0 * s - tx).max(0.0);
+    r.text(label, Rect::new(tx, icy - 15.0 * s, tw, 14.0 * s), 10.0 * s, with_alpha(t.dim, a), Align::Left, false);
+    r.text(value, Rect::new(tx, icy - 2.0 * s, tw, 17.0 * s), 12.5 * s, with_alpha(t.fg, a), Align::Left, true);
+    if c.live {
+        hits.push((rect, act));
+    }
+}
+
 fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let gap = 10.0 * s;
@@ -920,7 +997,16 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
             None => "Sem Bluetooth".to_string(),
             Some(false) => "Desligado".to_string(),
             Some(true) if st.bt_devices.is_empty() => "Ligado".to_string(),
-            Some(true) => st.bt_devices.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", "),
+            Some(true) => st
+                .bt_devices
+                .iter()
+                .map(|(_, n)| match f.batteries.iter().find(|b| b.name.eq_ignore_ascii_case(n) || n.contains(&b.name) || b.name.contains(n.as_str())) {
+                    Some(b) => format!("{}% {n}", b.pct),
+                    None => n.clone(),
+                })
+                .chain(f.batteries.iter().filter(|b| b.kind == crate::battery::Kind::Gamepad && !st.bt_devices.iter().any(|(_, n)| *n == b.name)).map(|b| format!("{}% {}", b.pct, b.name)))
+                .collect::<Vec<_>>()
+                .join(", "),
         };
         tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_BT, on, "Bluetooth", &sub, Action::ToggleBt, hits)));
     }
@@ -958,6 +1044,22 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
         };
         tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_TIMER, fo.running, "Foco", &sub, Action::ToggleFocus, hits)));
     }
+    {
+        let q = f.quick;
+        let tm_on = q.timer.is_some_and(|(run, _)| run);
+        let tm = match q.timer {
+            Some((_, left)) => mmss_u(left),
+            None => format!("{} min", q.timer_min),
+        };
+        let sw_on = q.sw.is_some_and(|(run, _)| run);
+        let sw = mmss_u(q.sw.map(|(_, v)| v).unwrap_or(0));
+        tiles.push(Box::new(move |r, rect, hits| {
+            let gap = 6.0 * r.scale;
+            let h = (rect.h - gap) / 2.0;
+            mini_tile(r, c, Rect::new(rect.x, rect.y, rect.w, h), G_HOURGLASS, tm_on, "Timer", &tm, Action::QuickTimer, hits);
+            mini_tile(r, c, Rect::new(rect.x, rect.y + h + gap, rect.w, h), G_STOPWATCH, sw_on, "Cronômetro", &sw, Action::Stopwatch, hits);
+        }));
+    }
     if tiles.is_empty() {
         return;
     }
@@ -974,14 +1076,14 @@ fn draw_transfer_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, tv
     let ic = 22.0 * s;
     let icr = Rect::new(isl.x + pad, isl.y + pad, ic, ic);
     r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0, with_alpha(accent, a));
-    r.icon(if tv.copy { G_COPY } else { G_DOWNLOAD }, icr, 11.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a));
+    r.icon(tv.glyph, icr, 11.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a));
     let detail = if tv.others > 0 { format!("{}  +{}", tv.detail, tv.others) } else { tv.detail.to_string() };
     let dw = r.text_width(&detail, 11.5 * s, true) + 4.0 * s;
     let dr = Rect::new(isl.x + isl.w - pad - 4.0 * s - dw, isl.y, dw, h);
     r.text(&detail, dr, 11.5 * s, with_alpha(t.dim, a), Align::Right, true);
-    let label = if tv.copy { tv.name.to_string() } else { format!("Baixando {}", tv.name) };
+    let label = tv.name;
     let tx = icr.x + ic + 8.0 * s;
-    r.text(&label, Rect::new(tx, isl.y, (dr.x - 8.0 * s - tx).max(0.0), h), COLLAPSED_TITLE_SIZE * s, with_alpha(t.fg, a), Align::Left, true);
+    r.text(label, Rect::new(tx, isl.y, (dr.x - 8.0 * s - tx).max(0.0), h), COLLAPSED_TITLE_SIZE * s, with_alpha(t.fg, a), Align::Left, true);
 }
 
 fn draw_shelf(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {

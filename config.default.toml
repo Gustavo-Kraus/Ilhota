@@ -68,6 +68,19 @@ shelf = true
 transfers = true
 # Aviso quando um download ou cópia termina.
 notice_transfers = true
+# Aviso de bateria fraca (15% ou menos) e da bateria ao conectar fone, mouse ou controle.
+battery_notices = true
+# Minutos do timer rápido (aba Controles; role o mouse em cima do timer para mudar).
+timer_minutes = 5
+# Spotify: crie um app em developer.spotify.com, coloque o Redirect URI
+# http://127.0.0.1:47823/callback e cole o Client ID aqui (curtir e próxima da fila).
+spotify_client_id = ""
+# GitHub Actions: workflow rodando aparece na ilha e avisa quando passa ou falha.
+github_status = true
+# Repositórios para olhar, separados por vírgula ("dono/repo").
+github_repos = ""
+# Token opcional (repositórios privados e mais consultas por hora).
+github_token = ""
 notice_width = 360
 
 # Clima (Open-Meteo, grátis): cidade ou "latitude,longitude". Vazio = sem clima.

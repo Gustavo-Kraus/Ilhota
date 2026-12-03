@@ -143,6 +143,18 @@ pub struct Config {
     pub transfers: bool,
     /// Aviso quando um download ou cópia termina.
     pub notice_transfers: bool,
+    /// Aviso de bateria fraca e da bateria ao conectar (fone, mouse, controle).
+    pub battery_notices: bool,
+    /// Minutos do timer rápido (aba Controles; role o mouse em cima para mudar).
+    pub timer_minutes: u32,
+    /// Spotify: Client ID do app em developer.spotify.com (curtir, próxima da fila).
+    pub spotify_client_id: String,
+    /// GitHub Actions na ilha.
+    pub github_status: bool,
+    /// "dono/repo, dono/outro".
+    pub github_repos: String,
+    /// Token opcional (repositórios privados e mais consultas).
+    pub github_token: String,
     pub notice_width: f32,
     /// Cidade do clima ("Curitiba") ou coordenadas ("-25.43,-49.27"). Vazio = sem clima.
     pub weather_city: String,
@@ -231,6 +243,12 @@ impl Default for Config {
             shelf: true,
             transfers: true,
             notice_transfers: true,
+            battery_notices: true,
+            timer_minutes: 5,
+            spotify_client_id: String::new(),
+            github_status: true,
+            github_repos: String::new(),
+            github_token: String::new(),
             notice_width: 360.0,
             weather_city: String::new(),
             lyrics: true,

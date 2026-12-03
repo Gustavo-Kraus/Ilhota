@@ -35,6 +35,7 @@ pub enum Btn {
     OpenFile,
     Defaults,
     FpsPermission,
+    Spotify,
 }
 
 pub struct Item {
@@ -99,6 +100,8 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 3, key: "modules.media", label: "Mostrar música", kind: Kind::Toggle },
     Item { cat: 3, key: "modules.progress", label: "Barra de progresso", kind: Kind::Toggle },
     Item { cat: 3, key: "lyrics", label: "Letras sincronizadas (LRCLIB)", kind: Kind::Toggle },
+    Item { cat: 3, key: "spotify_client_id", label: "Spotify: Client ID", kind: Kind::Text { secret: false } },
+    Item { cat: 3, key: "", label: "Spotify (curtir, fila)", kind: Kind::Button(Btn::Spotify) },
     Item { cat: 3, key: "lyrics_in_island", label: "Letra na ilha fechada", kind: Kind::Toggle },
     Item { cat: 3, key: "collapsed_lyrics_width", label: "Largura com letra", kind: sl(200.0, 600.0, 2.0) },
     // Pop-ups
@@ -116,6 +119,9 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 4, key: "claude_activity", label: "Mostrar o que o Claude faz", kind: Kind::Toggle },
     Item { cat: 4, key: "notice_privacy", label: "Aviso de câmera e microfone", kind: Kind::Toggle },
     Item { cat: 4, key: "notice_transfers", label: "Aviso de download concluído", kind: Kind::Toggle },
+    Item { cat: 4, key: "battery_notices", label: "Aviso de bateria (fone, controle)", kind: Kind::Toggle },
+    Item { cat: 5, key: "github_status", label: "Status do GitHub Actions", kind: Kind::Toggle },
+    Item { cat: 5, key: "timer_minutes", label: "Timer rápido (min)", kind: sl(1.0, 120.0, 1.0) },
     Item { cat: 5, key: "privacy_dots", label: "Pontinhos de câmera e microfone", kind: Kind::Toggle },
     Item { cat: 5, key: "shelf", label: "Prateleira de arquivos", kind: Kind::Toggle },
     Item { cat: 5, key: "transfers", label: "Progresso de downloads e cópias", kind: Kind::Toggle },
@@ -140,6 +146,8 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 7, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
     Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
+    Item { cat: 7, key: "github_repos", label: "GitHub: repositórios (dono/repo)", kind: Kind::Text { secret: false } },
+    Item { cat: 7, key: "github_token", label: "GitHub: token (opcional)", kind: Kind::Text { secret: true } },
     Item { cat: 7, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },
     Item { cat: 7, key: "", label: "Arquivo de configuração", kind: Kind::Button(Btn::OpenFile) },
     Item { cat: 7, key: "", label: "Restaurar o padrão", kind: Kind::Button(Btn::Defaults) },
@@ -262,6 +270,7 @@ pub struct View {
     pub editing: Option<(usize, String, usize)>,
     /// Texto do botão do Google Agenda (depende do estado da conexão).
     pub calendar_label: String,
+    pub spotify_label: String,
 }
 
 pub fn items_in(cat: usize) -> impl Iterator<Item = (usize, &'static Item)> {
@@ -423,6 +432,7 @@ pub fn draw(r: &mut Renderer, cfg: &Config, t: &Theme, isl: Rect, alpha: f32, v:
                     Btn::OpenFile => "Abrir arquivo",
                     Btn::Defaults => "Restaurar",
                     Btn::FpsPermission => "Permitir (admin)",
+                    Btn::Spotify => v.spotify_label.as_str(),
                 };
                 let act = Action::SettingsItem(id);
                 r.round_rect(ctl, ctl.h / 2.0, with_alpha(t.track, a * if hovered == Some(act) { 2.4 } else { 1.6 }));

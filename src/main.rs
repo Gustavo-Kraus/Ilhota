@@ -5,10 +5,13 @@
 //! um evento muda o estado; os timers de animação existem só enquanto algo se move.
 
 mod audio;
+mod battery;
 mod compose;
 mod config;
 mod explorer;
 mod fps;
+mod github;
+mod spotify;
 mod frames;
 mod privacy;
 mod shelf;
@@ -75,6 +78,7 @@ const T_SAVE: usize = 13;
 const T_GAME: usize = 14;
 const T_CLAUDE: usize = 15;
 const T_TRANSFER: usize = 17;
+const T_QUICK: usize = 18;
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
 const CLAUDE_SHOW_MS: u32 = 4500;
@@ -173,6 +177,20 @@ struct App {
     shelf_drag: Option<Vec<std::path::PathBuf>>,
     transfer_w: transfer::Watch,
     transfers: Vec<transfer::Transfer>,
+    batteries: battery::Batteries,
+    bat_list: Vec<battery::Dev>,
+    /// Aparelhos que acabaram de conectar: o aviso ganha a bateria quando ela chegar.
+    bat_connect: Vec<(String, Instant)>,
+    bat_minutes: u32,
+    timer_end: Option<Instant>,
+    timer_paused: Option<u32>,
+    timer_min: u32,
+    sw_start: Option<Instant>,
+    sw_acc: std::time::Duration,
+    spotify: spotify::Spotify,
+    spot: spotify::State,
+    github: github::GitHub,
+    gh_running: Vec<github::Run>,
     /// Animações vivas rodando (no relógio de quadros).
     live_on: bool,
     live_last: Instant,
@@ -343,22 +361,35 @@ impl App {
         };
         let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active && self.osd.value <= 0.001 && !self.osd.active;
         let claude_view = self.claude_top().map(|(c, others)| (c.project.clone(), c.text.clone(), c.waiting, others));
-        let transfer_view = self.transfers.first().map(|t| {
-            let detail = match t.pct {
-                Some(p) => format!("{:.0}%", p * 100.0),
-                None => {
-                    let sp = transfer::speed_text(t.speed);
-                    let sz = explorer::fs::size_text(t.bytes);
-                    if sp.is_empty() { sz } else { format!("{sz} · {sp}") }
-                }
-            };
-            (t.name.clone(), t.pct, detail, t.copy, self.transfers.len() - 1)
-        });
+        let n_act = self.transfers.len() + self.gh_running.len();
+        let transfer_view = match (self.transfers.first(), self.gh_running.first()) {
+            (Some(t), _) => {
+                let detail = match t.pct {
+                    Some(p) => format!("{:.0}%", p * 100.0),
+                    None => {
+                        let sp = transfer::speed_text(t.speed);
+                        let sz = explorer::fs::size_text(t.bytes);
+                        if sp.is_empty() { sz } else { format!("{sz} · {sp}") }
+                    }
+                };
+                let name = if t.copy { t.name.clone() } else { format!("Baixando {}", t.name) };
+                Some((if t.copy { ui::G_COPY } else { ui::G_DOWNLOAD }, name, t.pct, detail, t.copy, n_act - 1))
+            }
+            (None, Some(g)) => {
+                let secs = g.started.elapsed().as_secs() as u32;
+                Some((ui::G_CODE, format!("{} · {}", g.repo, g.name), None, mmss_u32(secs), false, n_act - 1))
+            }
+            (None, None) => None,
+        };
+        let pill_timer = self.pill_timer();
+        let quick = self.quick_view();
+        let spot_next = self.spot.next.clone();
+        let spot_on = self.spot.connected && now.as_ref().is_some_and(|m| m.app.to_lowercase().contains("spotify"));
         let shelf_view = self.shelf_view();
         {
             let cv = claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o });
-            let tv = transfer_view.as_ref().map(|(n, p, d, c, o)| ui::TransferView { name: n, pct: *p, detail: d, copy: *c, others: *o });
-            let timer = self.focus_view().active;
+            let tv = transfer_view.as_ref().map(|(gl, n, p, d, c, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, copy: *c, others: *o });
+            let timer = pill_timer.active;
             let (mw, sw) = ui::fit_widths(&mut self.r, &self.cfg, now.as_ref(), timer, cv, tv);
             let had_music = now.as_ref().is_some_and(|m| ui::has_media(&self.cfg, Some(m)));
             let target = if had_music { mw + (sw - mw) * self.claude_mix.value.clamp(0.0, 1.0) } else { sw };
@@ -406,10 +437,14 @@ impl App {
             claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
             claude_mix: self.claude_mix.value,
             live: self.live_on.then(|| ui::Live { t: self.live_start.elapsed().as_secs_f32(), eq: self.eq }),
-            transfer: transfer_view.as_ref().map(|(n, p, d, c, o)| ui::TransferView { name: n, pct: *p, detail: d, copy: *c, others: *o }),
+            transfer: transfer_view.as_ref().map(|(gl, n, p, d, c, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, copy: *c, others: *o }),
             privacy: (self.cfg.privacy_dots && !self.in_use.cam.is_empty(), self.cfg.privacy_dots && !self.in_use.mic.is_empty()),
             shelf: &shelf_view,
             shelf_hover: self.shelf_hover,
+            pill_timer,
+            quick,
+            batteries: &self.bat_list,
+            spotify: spot_on.then(|| ui::SpotView { liked: self.spot.liked, next: spot_next.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) }),
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -443,7 +478,7 @@ impl App {
         }
         let music = self.mix.value > 0.5 && self.now.as_ref().is_some_and(|m| m.playing && ui::has_media(&self.cfg, Some(m)));
         let claude = self.claude_mix.value > 0.01 && !self.claude_sess.is_empty();
-        music || claude || !self.transfers.is_empty()
+        music || claude || !self.transfers.is_empty() || !self.gh_running.is_empty()
     }
 
     fn update_live(&mut self) {
@@ -912,6 +947,18 @@ impl App {
                         self.pending_save.clear();
                         self.reload_config();
                     }
+                    settings::Kind::Button(settings::Btn::Spotify) => {
+                        if self.spot.connected {
+                            self.spotify.send(spotify::Cmd::Disconnect);
+                        } else if self.cfg.spotify_client_id.trim().is_empty() {
+                            self.show_notice(ui::G_INFO, "Spotify".into(), "Cole o Client ID do seu app do Spotify no campo acima".into(), self.tab);
+                        } else {
+                            self.save_settings();
+                            self.spotify.send(spotify::Cmd::SetClient(self.cfg.spotify_client_id.clone()));
+                            self.spotify.send(spotify::Cmd::Connect);
+                            self.show_notice(ui::G_INFO, "Spotify".into(), "Termine o login no navegador".into(), self.tab);
+                        }
+                    }
                     settings::Kind::Button(settings::Btn::FpsPermission) => {
                         fps::request_permission();
                         self.show_notice(ui::G_INFO, "Permissão de FPS".into(), "Aceite no Windows e depois saia e entre na conta".into(), self.tab);
@@ -1112,6 +1159,177 @@ impl App {
         }
     }
 
+    // ---------- bateria ----------
+
+    fn battery_changed(&mut self) {
+        let list = self.batteries.list.lock().unwrap().clone();
+        self.bat_connect.retain(|(_, t)| t.elapsed().as_secs() < 40);
+        for d in &list {
+            let prev = self.bat_list.iter().find(|p| p.name == d.name);
+            if let Some(pos) = self.bat_connect.iter().position(|(n, _)| n.eq_ignore_ascii_case(&d.name) || n.contains(&d.name) || d.name.contains(n.as_str())) {
+                self.bat_connect.remove(pos);
+                if self.cfg.notice_bluetooth {
+                    self.show_notice(ui::G_BT, d.name.clone(), format!("Conectado · {}% de bateria", d.pct), Tab::Controls);
+                }
+            } else if self.cfg.battery_notices && d.pct <= 15 && prev.map_or(true, |p| p.pct > 15) {
+                self.show_notice(ui::G_BATTERY, "Bateria fraca".into(), format!("{} · {}%", d.name, d.pct), Tab::Controls);
+            }
+        }
+        if list != self.bat_list {
+            log(&format!("bateria: {}", list.iter().map(|d| format!("{} {}%", d.name, d.pct)).collect::<Vec<_>>().join(", ")));
+        }
+        self.bat_list = list;
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    // ---------- timer rápido e cronômetro ----------
+
+    fn timer_left(&self) -> Option<u32> {
+        match (self.timer_end, self.timer_paused) {
+            (Some(end), _) => Some(end.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32),
+            (None, Some(left)) => Some(left),
+            _ => None,
+        }
+    }
+
+    fn sw_secs(&self) -> Option<u32> {
+        let run = self.sw_start.map(|t| t.elapsed()).unwrap_or_default();
+        let total = self.sw_acc + run;
+        (self.sw_start.is_some() || !total.is_zero()).then(|| total.as_secs() as u32)
+    }
+
+    fn quick_view(&self) -> ui::Quick {
+        ui::Quick { timer: self.timer_left().map(|l| (self.timer_end.is_some(), l)), timer_min: self.timer_min, sw: self.sw_secs().map(|v| (self.sw_start.is_some(), v)) }
+    }
+
+    /// O relógio da ilha fechada: foco primeiro, depois timer, depois cronômetro.
+    fn pill_timer(&self) -> ui::Focus {
+        let f = self.focus_view();
+        if f.active {
+            return f;
+        }
+        if let Some(left) = self.timer_left() {
+            return ui::Focus { left, running: self.timer_end.is_some(), active: true };
+        }
+        if let Some(v) = self.sw_secs() {
+            return ui::Focus { left: v, running: self.sw_start.is_some(), active: true };
+        }
+        f
+    }
+
+    fn sync_quick_timer(&self) {
+        unsafe {
+            if self.timer_end.is_some() || self.sw_start.is_some() {
+                SetTimer(self.hwnd, T_QUICK, 1000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, T_QUICK);
+            }
+        }
+    }
+
+    fn toggle_timer(&mut self) {
+        let now = Instant::now();
+        if let Some(end) = self.timer_end.take() {
+            self.timer_paused = Some(end.saturating_duration_since(now).as_secs_f32().ceil() as u32);
+        } else {
+            let left = self.timer_paused.take().unwrap_or(self.timer_min.max(1) * 60);
+            self.timer_end = Some(now + std::time::Duration::from_secs(left as u64));
+        }
+        self.sync_quick_timer();
+        self.paint();
+    }
+
+    fn reset_timer(&mut self) {
+        self.timer_end = None;
+        self.timer_paused = None;
+        self.sync_quick_timer();
+        self.paint();
+    }
+
+    fn toggle_stopwatch(&mut self) {
+        match self.sw_start.take() {
+            Some(t) => self.sw_acc += t.elapsed(),
+            None => self.sw_start = Some(Instant::now()),
+        }
+        self.sync_quick_timer();
+        self.paint();
+    }
+
+    fn reset_stopwatch(&mut self) {
+        self.sw_start = None;
+        self.sw_acc = std::time::Duration::ZERO;
+        self.sync_quick_timer();
+        self.paint();
+    }
+
+    fn quick_tick(&mut self) {
+        if self.timer_end.is_some() && self.timer_left() == Some(0) {
+            self.timer_end = None;
+            self.timer_paused = None;
+            unsafe {
+                let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+            }
+            let mins = self.timer_min;
+            self.show_notice(ui::G_HOURGLASS, "Timer acabou".into(), format!("{mins} min"), Tab::Controls);
+        }
+        self.sync_quick_timer();
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    // ---------- Spotify ----------
+
+    fn spotify_changed(&mut self) {
+        let st = self.spotify.state.lock().unwrap().clone();
+        if st.error.is_some() && st.error != self.spot.error {
+            self.show_notice(ui::G_WARN, "Spotify".into(), st.error.clone().unwrap_or_default(), Tab::Media);
+        }
+        self.spot = st;
+        self.refresh_spotify_label();
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    fn refresh_spotify_label(&mut self) {
+        self.set_view.spotify_label = if self.spot.connected {
+            "Desconectar".into()
+        } else if self.cfg.spotify_client_id.trim().is_empty() {
+            "Falta o Client ID".into()
+        } else {
+            "Conectar".into()
+        };
+    }
+
+    // ---------- GitHub ----------
+
+    fn github_changed(&mut self) {
+        let (running, done, err) = {
+            let mut st = self.github.state.lock().unwrap();
+            (st.running.clone(), std::mem::take(&mut st.done), st.error.clone())
+        };
+        for d in done {
+            log(&format!("github: {} · {} → {}", d.repo, d.name, d.conclusion));
+            let (glyph, title) = match d.conclusion.as_str() {
+                "success" => (ui::G_CHECK, format!("{} passou", d.name)),
+                "cancelled" => (ui::G_INFO, format!("{} cancelado", d.name)),
+                _ => (ui::G_ERROR, format!("{} falhou", d.name)),
+            };
+            let _ = d.ok;
+            self.show_notice(glyph, title, d.repo.clone(), Tab::Media);
+        }
+        if let Some(e) = err {
+            log(&e);
+        }
+        if running != self.gh_running {
+            self.gh_running = running;
+            self.update_claude();
+        }
+    }
+
     // ---------- câmera e microfone ----------
 
     fn privacy_changed(&mut self) {
@@ -1285,7 +1503,7 @@ impl App {
     fn update_claude(&mut self) {
         // conversa sem notícia há 20 min: o Claude foi fechado sem avisar
         self.claude_sess.retain(|c| c.updated.elapsed().as_secs() < 20 * 60);
-        let active = (self.cfg.claude_activity && !self.claude_sess.is_empty()) || !self.transfers.is_empty();
+        let active = (self.cfg.claude_activity && !self.claude_sess.is_empty()) || !self.transfers.is_empty() || !self.gh_running.is_empty();
         let has_music = self.now.as_ref().is_some_and(|m| ui::has_media(&self.cfg, Some(m)));
         let waiting = self.claude_sess.iter().any(|c| c.waiting);
         let target = if !active {
@@ -1378,7 +1596,7 @@ impl App {
         let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
         let s = self.r.scale;
         let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, self.music_w, 0.0, false, 0.0, 0.0);
-        let boxw = ui::collapsed_title_box(shape.rect, s, self.focus_view().active).w;
+        let boxw = ui::collapsed_title_box(shape.rect, s, self.pill_timer().active).w;
         let text = label(m);
         let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
         if tw <= boxw {
@@ -1428,6 +1646,15 @@ impl App {
     }
 
     fn apply_config(&mut self, cfg: Config) {
+        if cfg.spotify_client_id != self.cfg.spotify_client_id {
+            self.spotify.send(spotify::Cmd::SetClient(cfg.spotify_client_id.clone()));
+        }
+        if cfg.github_repos != self.cfg.github_repos || cfg.github_token != self.cfg.github_token || cfg.github_status != self.cfg.github_status {
+            self.github.send(github::Cmd::Config { repos: github::parse_repos(&cfg.github_repos), token: cfg.github_token.clone(), on: cfg.github_status });
+        }
+        if cfg.timer_minutes != self.cfg.timer_minutes {
+            self.timer_min = cfg.timer_minutes.max(1);
+        }
         shelf::ENABLED.store(cfg.shelf, std::sync::atomic::Ordering::Relaxed);
         self.frames.set_fps(cfg.fps);
         self.theme = Theme::from(&cfg);
@@ -1543,7 +1770,15 @@ impl App {
         self.notif_scroll = self.notif_scroll.min(max_scroll);
         for e in events {
             match e {
-                sys::Event::BtConnected(name) if self.cfg.notice_bluetooth => self.show_notice(ui::G_BT, name, "Conectado".into(), Tab::Controls),
+                sys::Event::BtConnected(name) => {
+                    // a bateria chega uns segundos depois de conectar
+                    self.bat_connect.push((name.clone(), Instant::now()));
+                    self.batteries.refresh(4000);
+                    self.batteries.refresh(12000);
+                    if self.cfg.notice_bluetooth {
+                        self.show_notice(ui::G_BT, name, "Conectado".into(), Tab::Controls);
+                    }
+                }
                 sys::Event::BtDisconnected(name) if self.cfg.notice_bluetooth => self.show_notice(ui::G_BT, name, "Desconectado".into(), Tab::Controls),
                 sys::Event::Notification(n) if self.cfg.notice_notifications => {
                     let title = if n.app.is_empty() { n.title.clone() } else { format!("{} · {}", n.app, n.title) };
@@ -1587,6 +1822,18 @@ impl App {
             let max = self.sys_state.notifs.len().saturating_sub(ui::notif_rows(&self.cfg));
             self.notif_scroll = if delta < 0 { (self.notif_scroll + 1).min(max) } else { self.notif_scroll.saturating_sub(1) };
             self.paint();
+            return;
+        }
+        if self.open.value > 0.5 && self.tab == Tab::Controls && self.hovered == Some(Action::QuickTimer) {
+            if self.timer_end.is_none() && self.timer_paused.is_none() {
+                let step = if self.timer_min >= 15 { 5 } else { 1 };
+                let up = delta > 0;
+                self.timer_min = if up { (self.timer_min + step).min(180) } else { self.timer_min.saturating_sub(step).max(1) };
+                if !up && self.timer_min > 15 && self.timer_min % 5 != 0 {
+                    self.timer_min -= self.timer_min % 5;
+                }
+                self.paint();
+            }
             return;
         }
         if !self.cfg.wheel_volume {
@@ -1697,6 +1944,9 @@ impl App {
             self.start_anim();
         }
         let song_changed = self.now.as_ref().map(label) != old_label;
+        if song_changed && self.spot.connected && self.now.as_ref().is_some_and(|m| m.app.to_lowercase().contains("spotify")) {
+            self.spotify.send(spotify::Cmd::Refresh);
+        }
         if song_changed {
             self.stop_marquee();
             self.lyrics_now = None;
@@ -2003,6 +2253,9 @@ impl App {
                 shelf::save(&self.shelf_items);
             }
             Action::ShelfAll => {}
+            Action::QuickTimer => self.toggle_timer(),
+            Action::Stopwatch => self.toggle_stopwatch(),
+            Action::SpotLike => self.spotify.send(spotify::Cmd::ToggleLike),
             Action::NotifClear => {
                 self.notif_scroll = 0;
                 self.sys.send(sys::Cmd::ClearNotifs);
@@ -2023,6 +2276,8 @@ impl App {
     fn right_click(&mut self, x: f32, y: f32) {
         match self.hits.iter().find(|(r, _)| r.contains(x, y)).copied() {
             Some((_, Action::ToggleFocus)) => self.reset_focus(),
+            Some((_, Action::QuickTimer)) => self.reset_timer(),
+            Some((_, Action::Stopwatch)) => self.reset_stopwatch(),
             Some((_, a)) => {
                 if let Some(page) = a.settings_page() {
                     open_uri(page);
@@ -2152,6 +2407,14 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, id_object: 
     if String::from_utf16_lossy(&buf[..n]) == transfer::COPY_CLASS {
         let main = HWND_MAIN.with(|h| *h.borrow());
         let _ = PostMessageW(HWND(main as _), transfer::WM_TRANSFER, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn mmss_u32(v: u32) -> String {
+    if v >= 3600 {
+        format!("{}:{:02}:{:02}", v / 3600, v / 60 % 60, v % 60)
+    } else {
+        format!("{}:{:02}", v / 60, v % 60)
     }
 }
 
@@ -2404,6 +2667,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         transfer::WM_TRANSFER => {
             with_app(|a| a.poll_transfers());
         }
+        battery::WM_BATTERY => {
+            with_app(|a| a.battery_changed());
+        }
+        spotify::WM_SPOTIFY => {
+            with_app(|a| a.spotify_changed());
+        }
+        github::WM_GITHUB => {
+            with_app(|a| a.github_changed());
+        }
         WM_MOUSELEAVE => {
             with_app(|a| a.mouse_leave());
         }
@@ -2489,8 +2761,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 T_CLAUDE => a.claude_rotate(),
                 T_TRANSFER => a.poll_transfers(),
+                T_QUICK => a.quick_tick(),
                 T_MINUTE => {
                     a.schedule_minute();
+                    a.bat_minutes += 1;
+                    if a.bat_minutes % 5 == 0 {
+                        a.batteries.refresh(0);
+                    }
                     if !a.claude_sess.is_empty() {
                         a.update_claude(); // limpa conversas esquecidas
                     }
@@ -2673,7 +2950,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 24] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 26] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -2698,7 +2975,10 @@ fn snapshot(dir: &str) -> Result<()> {
         ("22-copia-sem-musica", &island, 0.0, false, None),
         ("23-prateleira", &island, 1.0, true, None),
         ("24-prateleira-soltando", &island, 1.0, true, None),
+        ("25-github", &island, 0.0, true, None),
+        ("26-timer-sem-musica", &island, 0.0, false, None),
     ];
+    let bat_demo = vec![battery::Dev { name: "Fone".into(), pct: 80, kind: battery::Kind::Headset }];
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
@@ -2749,18 +3029,24 @@ fn snapshot(dir: &str) -> Result<()> {
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
-            claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") { 1.0 } else { 0.0 },
+            claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") || name.starts_with("25-") { 1.0 } else { 0.0 },
             live: Some(ui::Live { t: 0.45, eq: [0.55, 0.9, 0.35] }),
             transfer: if name.starts_with("21-") {
-                Some(ui::TransferView { name: "relatorio-final.pdf", pct: None, detail: "18 MB · 4,2 MB/s", copy: false, others: 0 })
+                Some(ui::TransferView { glyph: ui::G_DOWNLOAD, name: "Baixando relatorio-final.pdf", pct: None, detail: "18 MB · 4,2 MB/s", copy: false, others: 0 })
             } else if name.starts_with("22-") {
-                Some(ui::TransferView { name: "Copiando arquivos", pct: Some(0.62), detail: "62%", copy: true, others: 0 })
+                Some(ui::TransferView { glyph: ui::G_COPY, name: "Copiando arquivos", pct: Some(0.62), detail: "62%", copy: true, others: 0 })
+            } else if name.starts_with("25-") {
+                Some(ui::TransferView { glyph: ui::G_CODE, name: "Ilhota · CI", pct: None, detail: "1:42", copy: false, others: 0 })
             } else {
                 None
             },
             privacy: if name.starts_with("21-") { (false, true) } else if name.starts_with("22-") { (true, true) } else { (false, false) },
             shelf: &shelf_items,
             shelf_hover: name.starts_with("24-"),
+            pill_timer: if name.starts_with("26-") { ui::Focus { left: 272, running: true, active: true } } else { ui::Focus::default() },
+            quick: if name.starts_with("9-") { ui::Quick { timer: Some((true, 272)), timer_min: 5, sw: Some((false, 83)) } } else { ui::Quick { timer: None, timer_min: 5, sw: None } },
+            batteries: &bat_demo,
+            spotify: if name.starts_with("5-") { Some(ui::SpotView { liked: Some(true), next: Some(("Outra música", "Artista")) }) } else { None },
         };
         let mut frame = frame;
         {
@@ -2981,6 +3267,11 @@ fn main() -> Result<()> {
         let api_queue = cfg.api_enabled.then(|| api::start(hwnd, cfg.api_port));
         let fps = cfg.fps;
         let privacy_w = privacy::Privacy::start(hwnd);
+        let batteries0 = battery::Batteries::new(hwnd);
+        batteries0.refresh(1500);
+        let timer_min0 = cfg.timer_minutes.max(1);
+        let spotify0 = spotify::Spotify::start(hwnd, cfg.spotify_client_id.clone());
+        let github0 = github::GitHub::start(hwnd, github::parse_repos(&cfg.github_repos), cfg.github_token.clone(), cfg.github_status);
         let in_use0 = privacy_w.state.lock().unwrap().clone();
         shelf::ENABLED.store(cfg.shelf, std::sync::atomic::Ordering::Relaxed);
         let app = App {
@@ -3027,6 +3318,19 @@ fn main() -> Result<()> {
             shelf_drag: None,
             transfer_w: transfer::Watch::start(hwnd),
             transfers: Vec::new(),
+            batteries: batteries0,
+            bat_list: Vec::new(),
+            bat_connect: Vec::new(),
+            bat_minutes: 0,
+            timer_end: None,
+            timer_paused: None,
+            timer_min: timer_min0,
+            sw_start: None,
+            sw_acc: std::time::Duration::ZERO,
+            spotify: spotify0,
+            spot: spotify::State::default(),
+            github: github0,
+            gh_running: Vec::new(),
             live_on: false,
             live_last: Instant::now(),
             frames: frames::Frames::new(hwnd, fps),
