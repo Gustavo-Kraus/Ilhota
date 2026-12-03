@@ -41,7 +41,7 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFil
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_LWIN, VK_N, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_B, VK_LWIN, VK_N, VK_S, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
 use windows::Win32::UI::Shell::{ShellExecuteW, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -1291,13 +1291,16 @@ impl App {
 
     fn update_taskbar(&mut self) {
         if self.cfg.taskbar && self.bar.is_none() {
-            self.bar = taskbar::Bar::create(Some(bar_proc));
+            self.bar = taskbar::Bar::create(Some(bar_proc), &self.cfg.bar);
             self.paint_bar();
         } else if !self.cfg.taskbar {
             if let Some(mut b) = self.bar.take() {
                 b.destroy();
             }
         } else {
+            if let Some(b) = self.bar.as_mut() {
+                b.set_geometry(&self.cfg.bar);
+            }
             self.paint_bar();
         }
     }
@@ -1318,6 +1321,8 @@ impl App {
             center: self.cfg.taskbar_center,
             wifi: self.sys_state.net.wlan,
             battery: self.sampler.current.battery.map(|b| (b.percent, b.charging)),
+            island_bg: self.theme.bg,
+            cfg: &self.cfg.bar,
         };
         if let Some(b) = self.bar.as_mut() {
             if !b.hidden_for_fullscreen {
@@ -1345,6 +1350,9 @@ impl App {
                 Some(taskbar::Hit::Start) => taskbar::press(&[VK_LWIN]),
                 Some(taskbar::Hit::Quick) => taskbar::press(&[VK_LWIN, VK_A]),
                 Some(taskbar::Hit::Clock) => taskbar::press(&[VK_LWIN, VK_N]),
+                Some(taskbar::Hit::Search) => taskbar::press(&[VK_LWIN, VK_S]),
+                // Win+B: foco na bandeja (mostra a barra do Windows escondida)
+                Some(taskbar::Hit::Tray) => taskbar::press(&[VK_LWIN, VK_B]),
                 Some(taskbar::Hit::PlayPause) => self.media.send(Cmd::TogglePlay),
                 Some(taskbar::Hit::Music) => {
                     self.tab = Tab::Media;
@@ -2479,6 +2487,37 @@ fn main() -> Result<()> {
     }
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
         return media::debug(args.get(2).map(|s| s.as_str()));
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--bar-snapshot") {
+        // ilhota --bar-snapshot saida.png [chave=valor ...]  (ex.: bar.floating=true)
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        let (mut cfg, _) = config::load();
+        cfg.bar = config::BarCfg::default();
+        for kv in args.iter().skip(3) {
+            if let Some((k, v)) = kv.split_once('=') {
+                let val = serde_json::from_str(v).unwrap_or(serde_json::Value::from(v));
+                if let Some(c) = settings::set(&cfg, Box::leak(k.to_string().into_boxed_str()), val) {
+                    cfg = c;
+                }
+            }
+        }
+        let theme = Theme::from(&cfg);
+        let info = taskbar::Info {
+            accent: theme.accent,
+            fg: theme.fg,
+            dim: theme.dim,
+            music: Some(("Música de teste · Artista", true)),
+            focus: Some((17 * 60 + 42, true)),
+            clock: (14, 37, 3, 12, 3),
+            center: cfg.taskbar_center,
+            wifi: false,
+            battery: None,
+            island_bg: theme.bg,
+            cfg: &cfg.bar,
+        };
+        let out = args.get(2).cloned().unwrap_or_else(|| "barra.png".into());
+        taskbar::Bar::snapshot(&cfg.bar, &info, 1600.0, 1.25, &out)?;
+        return Ok(());
     }
     if args.get(1).map(|s| s.as_str()) == Some("--claude-hook") {
         // chamado pelos hooks do Claude Code: sempre sai com 0 (nunca trava o Claude)

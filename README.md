@@ -40,6 +40,10 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   agrupar, segundos no relógio, cor de destaque, transparência), sem mexer no
   explorer.exe. Opcional: a barra própria da Ilhota (apps fixados/abertos, música,
   timer, relógio), com a do Windows em ocultar automaticamente.
+  Personalizável em Configurações › Barra de tarefas (ou `[bar]` no config): solta com
+  cantos arredondados, altura, tamanho dos ícones, opacidade e cor do fundo, nome dos
+  apps, e cada parte liga/desliga (Pesquisar, música, timer, rede/volume, bandeja ^,
+  data). `ilhota --bar-snapshot barra.png bar.floating=true` gera uma prévia em PNG.
 - API local para scripts: `POST http://127.0.0.1:47821/notify {"title","body","icon"}`
   ou `ilhota.exe --notify "título" "detalhe" check`.
 - CPU, RAM, bateria e relógio

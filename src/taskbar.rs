@@ -20,7 +20,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::render::{with_alpha, Align, Color, Rect, Renderer};
 
 pub const WM_APPBAR: u32 = WM_APP + 70;
-pub const BAR_H: f32 = 48.0;
 
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -35,6 +34,8 @@ pub struct Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Start,
+    Search,
+    Tray,
     Item(usize),
     PlayPause,
     Music,
@@ -56,6 +57,9 @@ pub struct Info<'a> {
     pub wifi: bool,
     /// (%, carregando), só em PCs com bateria.
     pub battery: Option<(u8, bool)>,
+    /// Fundo da ilha (usado quando a barra não tem cor própria).
+    pub island_bg: Color,
+    pub cfg: &'a crate::config::BarCfg,
 }
 
 pub struct Bar {
@@ -71,6 +75,20 @@ pub struct Bar {
     registered: bool,
     pub hidden_for_fullscreen: bool,
     shell_msg: u32,
+    /// Geometria atual (px lógicos): altura da barra e espaço livre embaixo.
+    geo: (f32, f32, bool),
+    /// `--bar-snapshot`: salva em PNG em vez de mostrar.
+    snap: Option<String>,
+}
+
+/// (altura, espaço livre embaixo, solta) em px lógicos.
+fn geometry(cfg: &crate::config::BarCfg) -> (f32, f32, bool) {
+    let h = cfg.height.clamp(28.0, 96.0);
+    if cfg.floating {
+        (h, cfg.margin.clamp(0.0, 60.0), true)
+    } else {
+        (h, 0.0, false)
+    }
 }
 
 fn state_file() -> PathBuf {
@@ -104,7 +122,7 @@ pub fn restore_after_crash() {
 }
 
 impl Bar {
-    pub fn create(wndproc: WNDPROC) -> Option<Bar> {
+    pub fn create(wndproc: WNDPROC, cfg: &crate::config::BarCfg) -> Option<Bar> {
         unsafe {
             let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into();
             let wc = WNDCLASSW { lpfnWndProc: wndproc, hInstance: hinst, lpszClassName: w!("IlhotaTaskbar"), hCursor: LoadCursorW(None, IDC_ARROW).ok()?, ..Default::default() };
@@ -114,7 +132,7 @@ impl Bar {
             let r = Renderer::new(1, 1, s, "Segoe UI Variable Text").ok()?;
             let shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));
             let _ = RegisterShellHookWindow(hwnd);
-            let mut bar = Bar { hwnd, r, items: Vec::new(), hits: Vec::new(), hover: None, tracking: false, x: 0, y: 0, prev_state: None, registered: false, hidden_for_fullscreen: false, shell_msg };
+            let mut bar = Bar { hwnd, r, items: Vec::new(), hits: Vec::new(), hover: None, tracking: false, x: 0, y: 0, prev_state: None, registered: false, hidden_for_fullscreen: false, shell_msg, geo: geometry(cfg), snap: None };
             // barra do Windows em ocultar automaticamente (guarda como estava)
             let prev = appbar_state();
             bar.prev_state = Some(prev);
@@ -139,7 +157,8 @@ impl Bar {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi);
             let m = mi.rcMonitor;
-            let h = (BAR_H * s).round() as i32;
+            let (bar_h, gap, _) = self.geo;
+            let h = ((bar_h + gap) * s).round() as i32;
             let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_APPBAR, uEdge: ABE_BOTTOM, ..Default::default() };
             if !self.registered {
                 SHAppBarMessage(ABM_NEW, &mut abd);
@@ -159,6 +178,15 @@ impl Bar {
 
     pub fn reposition(&mut self) {
         self.register();
+    }
+
+    /// Mudou altura/estilo nas configurações: reserva a faixa de novo.
+    pub fn set_geometry(&mut self, cfg: &crate::config::BarCfg) {
+        let g = geometry(cfg);
+        if g != self.geo {
+            self.geo = g;
+            self.register();
+        }
     }
 
     pub fn destroy(&mut self) {
@@ -230,49 +258,80 @@ impl Bar {
 
     pub fn paint(&mut self, info: &Info) {
         let s = self.r.scale;
-        let (w, h) = (self.r.width as f32, self.r.height as f32);
+        let cfg = info.cfg;
+        let (ww, wh) = (self.r.width as f32, self.r.height as f32);
+        let (_, gap, floating) = self.geo;
+        // painel: de ponta a ponta, ou solto das bordas com cantos
+        let m = if floating { gap * s } else { 0.0 };
+        let panel = Rect::new(m, 0.0, ww - m * 2.0, wh - m);
+        let (l, r_, h) = (panel.x, panel.x + panel.w, panel.h);
+        let w = panel.w;
         let mut hits = Vec::new();
         self.r.begin();
-        self.r.round_rect(Rect::new(0.0, 0.0, w, h), 0.0, [0.06, 0.06, 0.075, 0.94]);
-        self.r.hline(0.0, 0.0, w, [1.0, 1.0, 1.0, 0.08]);
+        let mut bg = if cfg.background.trim().is_empty() { info.island_bg } else { crate::config::parse_color(&cfg.background) };
+        bg[3] = cfg.opacity.clamp(0.0, 1.0).max(0.004); // quase invisível ainda recebe cliques
+        if floating {
+            self.r.round_rect(panel, (cfg.radius * s).min(h / 2.0), bg);
+        } else {
+            self.r.round_rect(panel, 0.0, bg);
+            self.r.hline(0.0, 0.0, ww, [1.0, 1.0, 1.0, 0.08]);
+        }
         let fg = info.fg;
         let dim = info.dim;
         let hover = [1.0, 1.0, 1.0, 0.08];
         let fg_win = unsafe { GetForegroundWindow().0 as isize };
+        let pad = (h * 0.12).max(3.0 * s);
+        let pill = (h * 0.18).max(5.0 * s);
 
-        // ---- direita: música | foco | rápido | relógio ----
-        let mut rx = w - 10.0 * s;
-        let clock_w = 92.0 * s;
-        let cr = Rect::new(rx - clock_w, 4.0 * s, clock_w, h - 8.0 * s);
+        // ---- direita: música | foco | bandeja | rápido | relógio ----
+        let mut rx = r_ - 8.0 * s;
+        let (hh, mm, d, mo, _) = info.clock;
+        let clock_w = if cfg.date { 92.0 } else { 58.0 } * s;
+        let cr = Rect::new(rx - clock_w, pad, clock_w, h - pad * 2.0);
         if self.hover == Some(Hit::Clock) {
             self.r.round_rect(cr, 8.0 * s, hover);
         }
-        let (hh, mm, d, mo, _) = info.clock;
-        let year = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wYear;
-        self.r.text(&format!("{hh:02}:{mm:02}"), Rect::new(cr.x, cr.y + 2.0 * s, cr.w - 10.0 * s, cr.h / 2.0), 12.0 * s, fg, Align::Right, false);
-        self.r.text(&format!("{d:02}/{mo:02}/{year}"), Rect::new(cr.x, cr.y + cr.h / 2.0 - 2.0 * s, cr.w - 10.0 * s, cr.h / 2.0), 11.0 * s, dim, Align::Right, false);
+        if cfg.date && h >= 40.0 * s {
+            let year = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wYear;
+            self.r.text(&format!("{hh:02}:{mm:02}"), Rect::new(cr.x, cr.y + 1.0 * s, cr.w - 10.0 * s, cr.h / 2.0), 12.0 * s, fg, Align::Right, false);
+            self.r.text(&format!("{d:02}/{mo:02}/{year}"), Rect::new(cr.x, cr.y + cr.h / 2.0 - 1.0 * s, cr.w - 10.0 * s, cr.h / 2.0), 11.0 * s, dim, Align::Right, false);
+        } else {
+            self.r.text(&format!("{hh:02}:{mm:02}"), Rect::new(cr.x, cr.y, cr.w - 10.0 * s, cr.h), 12.5 * s, fg, Align::Right, false);
+        }
         hits.push((cr, Hit::Clock));
         rx = cr.x - 4.0 * s;
 
-        let qr = Rect::new(rx - 92.0 * s, 6.0 * s, 92.0 * s, h - 12.0 * s);
-        if self.hover == Some(Hit::Quick) {
-            self.r.round_rect(qr, 8.0 * s, hover);
+        if cfg.quick {
+            let qr = Rect::new(rx - 88.0 * s, pad + 2.0 * s, 88.0 * s, h - pad * 2.0 - 4.0 * s);
+            if self.hover == Some(Hit::Quick) {
+                self.r.round_rect(qr, 8.0 * s, hover);
+            }
+            let net = if info.wifi { '\u{E701}' } else { '\u{E839}' };
+            self.r.icon(net, Rect::new(qr.x + 6.0 * s, qr.y, 24.0 * s, qr.h), 11.0 * s, fg);
+            self.r.icon('\u{E767}', Rect::new(qr.x + 32.0 * s, qr.y, 24.0 * s, qr.h), 11.0 * s, fg);
+            // bateria só em notebook; no desktop, o sino das notificações
+            let third = match info.battery {
+                Some((_, true)) => '\u{E83E}',
+                Some((_, false)) => '\u{E83F}',
+                None => '\u{EA8F}',
+            };
+            self.r.icon(third, Rect::new(qr.x + 58.0 * s, qr.y, 24.0 * s, qr.h), 11.0 * s, fg);
+            hits.push((qr, Hit::Quick));
+            rx = qr.x - 4.0 * s;
         }
-        let net = if info.wifi { '\u{E701}' } else { '\u{E839}' };
-        self.r.icon(net, Rect::new(qr.x + 8.0 * s, qr.y, 24.0 * s, qr.h), 11.0 * s, fg);
-        self.r.icon('\u{E767}', Rect::new(qr.x + 34.0 * s, qr.y, 24.0 * s, qr.h), 11.0 * s, fg);
-        // bateria só em notebook; no desktop, o sino das notificações
-        let third = match info.battery {
-            Some((_, true)) => '\u{E83E}',
-            Some((_, false)) => '\u{E83F}',
-            None => '\u{EA8F}',
-        };
-        self.r.icon(third, Rect::new(qr.x + 60.0 * s, qr.y, 24.0 * s, qr.h), 11.0 * s, fg);
-        hits.push((qr, Hit::Quick));
-        rx = qr.x - 6.0 * s;
 
-        if let Some((left, running)) = info.focus {
-            let fr = Rect::new(rx - 74.0 * s, 8.0 * s, 74.0 * s, h - 16.0 * s);
+        if cfg.tray {
+            let tr = Rect::new(rx - 30.0 * s, pad + 2.0 * s, 30.0 * s, h - pad * 2.0 - 4.0 * s);
+            if self.hover == Some(Hit::Tray) {
+                self.r.round_rect(tr, 8.0 * s, hover);
+            }
+            self.r.icon('\u{E70E}', tr, 10.0 * s, fg);
+            hits.push((tr, Hit::Tray));
+            rx = tr.x - 6.0 * s;
+        }
+
+        if let (true, Some((left, running))) = (cfg.focus, info.focus) {
+            let fr = Rect::new(rx - 74.0 * s, pill, 74.0 * s, h - pill * 2.0);
             self.r.round_rect(fr, fr.h / 2.0, if self.hover == Some(Hit::Focus) { hover } else { [1.0, 1.0, 1.0, 0.05] });
             let col = if running { info.accent } else { dim };
             self.r.icon('\u{E916}', Rect::new(fr.x + 6.0 * s, fr.y, 18.0 * s, fr.h), 10.0 * s, col);
@@ -281,9 +340,9 @@ impl Bar {
             rx = fr.x - 8.0 * s;
         }
 
-        if let Some((label, playing)) = info.music {
+        if let (true, Some((label, playing))) = (cfg.music, info.music) {
             let mw = (240.0 * s).min(w * 0.22);
-            let mr = Rect::new(rx - mw, 8.0 * s, mw, h - 16.0 * s);
+            let mr = Rect::new(rx - mw, pill, mw, h - pill * 2.0);
             self.r.round_rect(mr, mr.h / 2.0, if self.hover == Some(Hit::Music) { hover } else { [1.0, 1.0, 1.0, 0.05] });
             let pr = Rect::new(mr.x + 4.0 * s, mr.y + 2.0 * s, mr.h - 4.0 * s, mr.h - 4.0 * s);
             if self.hover == Some(Hit::PlayPause) {
@@ -296,36 +355,64 @@ impl Bar {
             rx = mr.x - 8.0 * s;
         }
 
-        // ---- Iniciar + apps ----
-        let slot = 44.0 * s;
+        // ---- Iniciar, Pesquisar + apps ----
+        let isz = (cfg.icon_size * s).min(h - 10.0 * s).max(12.0 * s);
+        let slot = (isz + 20.0 * s).max(36.0 * s);
+        let lab_size = 11.5 * s;
         let n = self.items.len();
-        let apps_w = slot * (n as f32 + 1.0);
+        // largura de cada app (com nome: ícone + texto até 120 px)
+        let mut widths = Vec::with_capacity(n);
+        for i in 0..n {
+            let it = &self.items[i];
+            let wd = if cfg.labels && !it.windows.is_empty() {
+                let t = self.label_of(i);
+                slot + self.r.text_width(&t, lab_size, false).min(120.0 * s) + 6.0 * s
+            } else {
+                slot
+            };
+            widths.push(wd);
+        }
+        let lead = slot * if cfg.search { 2.0 } else { 1.0 };
+        let apps_w = lead + widths.iter().sum::<f32>();
         let left_limit = rx - 8.0 * s;
-        let x0 = if info.center { ((w - apps_w) / 2.0).max(8.0 * s).min(left_limit - apps_w) } else { 8.0 * s };
-        let x0 = x0.max(8.0 * s);
-        let sr = Rect::new(x0 + 2.0 * s, 4.0 * s, slot - 4.0 * s, h - 8.0 * s);
+        let x0 = if info.center { (l + (w - apps_w) / 2.0).min(left_limit - apps_w) } else { l + 8.0 * s };
+        let x0 = x0.max(l + 8.0 * s);
+        let tile = |x: f32, wd: f32| Rect::new(x + 2.0 * s, pad, wd - 4.0 * s, h - pad * 2.0);
+        let sr = tile(x0, slot);
         if self.hover == Some(Hit::Start) {
             self.r.round_rect(sr, 8.0 * s, hover);
         }
-        if !self.r.has_image("start") {
-            if let Some(h) = crate::icon::hicon((26.0 * s) as i32) {
-                self.r.add_hicon("start", h);
+        let start_key = format!("start{}", isz as i32);
+        if !self.r.has_image(&start_key) {
+            self.r.remove_prefix("start");
+            if let Some(hi) = crate::icon::hicon((isz + 2.0 * s) as i32) {
+                self.r.add_hicon(&start_key, hi);
                 unsafe {
-                    let _ = DestroyIcon(h);
+                    let _ = DestroyIcon(hi);
                 }
             }
         }
-        self.r.draw_image("start", Rect::new(sr.x + (sr.w - 24.0 * s) / 2.0, sr.y + (sr.h - 24.0 * s) / 2.0, 24.0 * s, 24.0 * s), 1.0);
+        self.r.draw_image(&start_key, Rect::new(sr.x + (sr.w - isz) / 2.0, sr.y + (sr.h - isz) / 2.0, isz, isz), 1.0);
         hits.push((sr, Hit::Start));
+        let mut x = x0 + slot;
+        if cfg.search {
+            let qr = tile(x, slot);
+            if self.hover == Some(Hit::Search) {
+                self.r.round_rect(qr, 8.0 * s, hover);
+            }
+            self.r.icon('\u{E721}', qr, (isz * 0.6).max(10.0 * s), fg);
+            hits.push((qr, Hit::Search));
+            x += slot;
+        }
         for i in 0..n {
-            let x = x0 + slot * (i as f32 + 1.0);
-            if x + slot > left_limit {
+            let wd = widths[i];
+            if x + wd > left_limit {
                 break; // sem espaço: o resto fica de fora
             }
-            let ir = Rect::new(x + 2.0 * s, 4.0 * s, slot - 4.0 * s, h - 8.0 * s);
+            let ir = tile(x, wd);
             // separador entre fixados e só abertos
             if i > 0 && self.items[i - 1].pinned && !self.items[i].pinned {
-                self.r.vline(x, 14.0 * s, h - 28.0 * s, [1.0, 1.0, 1.0, 0.12]);
+                self.r.vline(x, h * 0.3, h * 0.4, [1.0, 1.0, 1.0, 0.12]);
             }
             let active = self.items[i].windows.contains(&fg_win);
             if active {
@@ -334,16 +421,51 @@ impl Bar {
                 self.r.round_rect(ir, 8.0 * s, hover);
             }
             let key = self.icon_key(i);
-            self.r.draw_image(&key, Rect::new(ir.x + (ir.w - 24.0 * s) / 2.0, ir.y + (ir.h - 24.0 * s) / 2.0 - 2.0 * s, 24.0 * s, 24.0 * s), 1.0);
+            let ix = if wd > slot { ir.x + 8.0 * s } else { ir.x + (ir.w - isz) / 2.0 };
+            self.r.draw_image(&key, Rect::new(ix, ir.y + (ir.h - isz) / 2.0 - 1.0 * s, isz, isz), 1.0);
+            if wd > slot {
+                let t = self.label_of(i);
+                self.r.text(&t, Rect::new(ix + isz + 8.0 * s, ir.y, ir.w - isz - 20.0 * s, ir.h), lab_size, fg, Align::Left, false);
+            }
             let open = self.items[i].windows.len();
             if open > 0 {
                 let lw = if active { 16.0 } else { 6.0 } * s;
-                self.r.round_rect(Rect::new(ir.x + (ir.w - lw) / 2.0, ir.y + ir.h - 4.0 * s, lw, 3.0 * s), 1.5 * s, if active { info.accent } else { with_alpha(fg, 0.5) });
+                self.r.round_rect(Rect::new(ir.x + (ir.w - lw) / 2.0, ir.y + ir.h - 3.0 * s, lw, 3.0 * s), 1.5 * s, if active { info.accent } else { with_alpha(fg, 0.5) });
             }
             hits.push((ir, Hit::Item(i)));
+            x += wd;
         }
-        let _ = self.r.present(self.hwnd, self.x, self.y);
+        match self.snap.clone() {
+            Some(path) => {
+                let _ = self.r.save_png(&path);
+            }
+            None => {
+                let _ = self.r.present(self.hwnd, self.x, self.y);
+            }
+        }
         self.hits = hits;
+    }
+
+    /// Desenha a barra num PNG (sem janela nem appbar), com os apps fixados de verdade.
+    pub fn snapshot(cfg: &crate::config::BarCfg, info: &Info, width: f32, scale: f32, out: &str) -> windows::core::Result<()> {
+        let geo = geometry(cfg);
+        let h = ((geo.0 + geo.1) * scale).round() as i32;
+        let mut r = Renderer::new((width * scale) as i32, h, scale, "Segoe UI Variable Text")?;
+        r.set_scale(scale);
+        let mut bar = Bar { hwnd: HWND::default(), r, items: pinned(), hits: Vec::new(), hover: None, tracking: false, x: 0, y: 0, prev_state: None, registered: false, hidden_for_fullscreen: false, shell_msg: 0, geo, snap: Some(out.to_string()) };
+        // dois "abertos" para ver indicador e nomes
+        for it in bar.items.iter_mut().take(2) {
+            it.windows.push(0);
+        }
+        bar.paint(info);
+        Ok(())
+    }
+
+    /// Nome mostrado ao lado do ícone: título da janela da frente do app, ou o nome do app.
+    fn label_of(&self, i: usize) -> String {
+        let it = &self.items[i];
+        let t = it.windows.first().map(|w| window_title(HWND(*w as _))).unwrap_or_default();
+        if t.trim().is_empty() { it.name.clone() } else { t }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
