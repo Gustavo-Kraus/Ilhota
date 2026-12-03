@@ -27,6 +27,14 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   Ctrl+L, Ctrl+F, Ctrl+H (ocultos), Ctrl+P/Alt+P (prévia), Esc (fecha a prévia),
   Ctrl+T/Ctrl+W/Ctrl+Tab (abas), clique do meio abre pasta em aba nova,
   Alt+Enter (propriedades).
+  Busca nas subpastas (Enter na caixa de busca) e Acesso rápido igual ao do Windows.
+- Jogos em tela cheia: a ilha vira uma faixa fina com FPS, CPU e GPU (FPS precisa de
+  permissão uma vez: Configurações › Comportamento › Leitura de FPS), ou some.
+- Barra de tarefas (Configurações › Barra de tarefas): muda as opções oficiais da barra
+  do Windows na hora (alinhamento, ocultar, Pesquisa, Visão de tarefas, Widgets,
+  agrupar, segundos no relógio, cor de destaque, transparência), sem mexer no
+  explorer.exe. Opcional: a barra própria da Ilhota (apps fixados/abertos, música,
+  timer, relógio), com a do Windows em ocultar automaticamente.
 - API local para scripts: `POST http://127.0.0.1:47821/notify {"title","body","icon"}`
   ou `ilhota.exe --notify "título" "detalhe" check`.
 - CPU, RAM, bateria e relógio

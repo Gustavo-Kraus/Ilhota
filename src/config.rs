@@ -14,6 +14,15 @@ pub enum Mode {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+pub enum FullscreenMode {
+    /// Vira uma faixa fina com FPS, CPU, GPU e RAM.
+    Strip,
+    /// Some da tela.
+    Hide,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum WheelTarget {
     /// Volume do app que está tocando (Spotify, navegador...); cai no do Windows se não achar.
     App,
@@ -134,6 +143,10 @@ pub struct Config {
     pub explorer_hotkey: String,
     /// Abre sozinha quando o Windows inicia.
     pub start_with_windows: bool,
+    /// Barra de tarefas da Ilhota no lugar da do Windows (a original fica em ocultar automaticamente).
+    pub taskbar: bool,
+    /// Ícones da barra no centro (como o Windows 11) ou à esquerda.
+    pub taskbar_center: bool,
     /// Esconde a ilha quando um destes apps está na frente ("vlc.exe, obs64").
     pub hide_for_apps: String,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
@@ -142,6 +155,8 @@ pub struct Config {
     pub leave_delay_ms: u32,
     pub animation_ms: u32,
     pub hide_in_fullscreen: bool,
+    /// O que fazer em tela cheia (com `hide_in_fullscreen` ligado).
+    pub fullscreen_mode: FullscreenMode,
     /// Só aparece quando o ponteiro encosta na borda superior.
     pub auto_hide: bool,
     pub font_family: String,
@@ -195,11 +210,14 @@ impl Default for Config {
             api_port: 47821,
             explorer_hotkey: "Alt+X".into(),
             start_with_windows: true,
+            taskbar: false,
+            taskbar_center: true,
             hide_for_apps: String::new(),
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,
             hide_in_fullscreen: true,
+            fullscreen_mode: FullscreenMode::Strip,
             auto_hide: false,
             font_family: "Segoe UI Variable Text".into(),
             colors: Colors::default(),

@@ -445,6 +445,29 @@ impl Renderer {
         }
     }
 
+    /// Texto com quebra de linha dentro de `r` (centralizado na horizontal, a partir
+    /// do topo); o que não cabe termina em reticências.
+    pub fn text_wrap(&mut self, s: &str, r: Rect, size: f32, col: Color, bold: bool) {
+        if s.is_empty() {
+            return;
+        }
+        let Some(f) = self.format(size, false, Align::Center, bold) else { return };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            if let Ok(layout) = self.dwrite.CreateTextLayout(&w, &f, r.w, r.h) {
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+                let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&f) {
+                    let _ = layout.SetTrimming(&trimming, &sign);
+                }
+                self.target.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                self.target.DrawTextLayout(D2D_POINT_2F { x: r.x, y: r.y }, &layout, self.color(col), D2D1_DRAW_TEXT_OPTIONS_NONE);
+                self.target.PopAxisAlignedClip();
+            }
+        }
+    }
+
     pub fn text_width(&mut self, s: &str, size: f32, bold: bool) -> f32 {
         let Some(f) = self.format(size, false, Align::Left, bold) else { return 0.0 };
         let w: Vec<u16> = s.encode_utf16().collect();

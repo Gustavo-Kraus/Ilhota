@@ -34,6 +34,7 @@ pub enum Btn {
     Calendar,
     OpenFile,
     Defaults,
+    FpsPermission,
 }
 
 pub struct Item {
@@ -43,7 +44,7 @@ pub struct Item {
     pub kind: Kind,
 }
 
-pub const CATS: [&str; 8] = ["Aparência", "Tamanho", "Comportamento", "Música", "Pop-ups", "Módulos", "Clima e agenda", "Avançado"];
+pub const CATS: [&str; 9] = ["Aparência", "Tamanho", "Comportamento", "Música", "Pop-ups", "Módulos", "Clima e agenda", "Barra de tarefas", "Avançado"];
 
 const fn sl(min: f32, max: f32, step: f32) -> Kind {
     Kind::Slider { min, max, step }
@@ -51,6 +52,10 @@ const fn sl(min: f32, max: f32, step: f32) -> Kind {
 
 const MODE: &[(&str, &str)] = &[("island", "Ilha"), ("notch", "Notch")];
 const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", "Windows")];
+const FULLSCREEN: &[(&str, &str)] = &[("strip", "Faixa de FPS"), ("hide", "Esconder")];
+const WIN_ALIGN: &[(&str, &str)] = &[("0", "Esquerda"), ("1", "Centro")];
+const WIN_SEARCH: &[(&str, &str)] = &[("0", "Oculta"), ("1", "Ícone"), ("2", "Caixa")];
+const WIN_COMBINE: &[(&str, &str)] = &[("0", "Sempre"), ("1", "Se cheia"), ("2", "Nunca")];
 
 pub const ITEMS: &[Item] = &[
     // Aparência
@@ -79,7 +84,9 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "hover_delay_ms", label: "Espera para abrir (ms)", kind: sl(0.0, 1000.0, 10.0) },
     Item { cat: 2, key: "leave_delay_ms", label: "Espera para fechar (ms)", kind: sl(0.0, 2000.0, 10.0) },
     Item { cat: 2, key: "animation_ms", label: "Duração da animação (ms)", kind: sl(80.0, 800.0, 10.0) },
-    Item { cat: 2, key: "hide_in_fullscreen", label: "Esconder em tela cheia", kind: Kind::Toggle },
+    Item { cat: 2, key: "hide_in_fullscreen", label: "Mudar em tela cheia (jogos)", kind: Kind::Toggle },
+    Item { cat: 2, key: "fullscreen_mode", label: "Em tela cheia", kind: Kind::Choice(FULLSCREEN) },
+    Item { cat: 2, key: "", label: "Leitura de FPS (uma vez)", kind: Kind::Button(Btn::FpsPermission) },
     Item { cat: 2, key: "auto_hide", label: "Esconder até o mouse encostar no topo", kind: Kind::Toggle },
     Item { cat: 2, key: "hide_for_apps", label: "Esconder com estes apps na frente", kind: Kind::Text { secret: false } },
     Item { cat: 2, key: "marquee", label: "Título rolando", kind: Kind::Toggle },
@@ -119,12 +126,24 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "calendar_reminder_repeat_min", label: "Repetir o aviso a cada (min)", kind: sl(0.0, 15.0, 1.0) },
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
-    Item { cat: 7, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
-    Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
-    Item { cat: 7, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },
-    Item { cat: 7, key: "", label: "Arquivo de configuração", kind: Kind::Button(Btn::OpenFile) },
-    Item { cat: 7, key: "", label: "Restaurar o padrão", kind: Kind::Button(Btn::Defaults) },
+    Item { cat: 8, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
+    Item { cat: 8, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
+    Item { cat: 8, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },
+    // Barra de tarefas: as do Windows ("win.*", direto no sistema) e a da Ilhota
+    Item { cat: 7, key: "win.align", label: "Ícones do Windows", kind: Kind::Choice(WIN_ALIGN) },
+    Item { cat: 7, key: "win.autohide", label: "Ocultar automaticamente", kind: Kind::Toggle },
+    Item { cat: 7, key: "win.search", label: "Pesquisa", kind: Kind::Choice(WIN_SEARCH) },
+    Item { cat: 7, key: "win.taskview", label: "Botão Visão de tarefas", kind: Kind::Toggle },
+    Item { cat: 7, key: "win.widgets", label: "Botão Widgets", kind: Kind::Toggle },
+    Item { cat: 7, key: "win.combine", label: "Agrupar janelas", kind: Kind::Choice(WIN_COMBINE) },
+    Item { cat: 7, key: "win.seconds", label: "Segundos no relógio", kind: Kind::Toggle },
+    Item { cat: 7, key: "win.accent", label: "Cor de destaque na barra", kind: Kind::Toggle },
+    Item { cat: 7, key: "win.transparency", label: "Transparência", kind: Kind::Toggle },
+    Item { cat: 7, key: "taskbar", label: "Usar a barra da Ilhota", kind: Kind::Toggle },
+    Item { cat: 7, key: "taskbar_center", label: "Barra da Ilhota: centro", kind: Kind::Toggle },
+    Item { cat: 8, key: "", label: "Arquivo de configuração", kind: Kind::Button(Btn::OpenFile) },
+    Item { cat: 8, key: "", label: "Restaurar o padrão", kind: Kind::Button(Btn::Defaults) },
 ];
 
 /// Chaves que guardam inteiros (u32/u16) no Config.
@@ -137,6 +156,9 @@ fn pointer(key: &str) -> String {
 }
 
 pub fn get(cfg: &Config, key: &str) -> Value {
+    if crate::winbar::is_win(key) {
+        return crate::winbar::get(key);
+    }
     serde_json::to_value(cfg).ok().and_then(|v| v.pointer(&pointer(key)).cloned()).unwrap_or(Value::Null)
 }
 
@@ -404,6 +426,7 @@ pub fn draw(r: &mut Renderer, cfg: &Config, t: &Theme, isl: Rect, alpha: f32, v:
                     Btn::Calendar => v.calendar_label.as_str(),
                     Btn::OpenFile => "Abrir arquivo",
                     Btn::Defaults => "Restaurar",
+                    Btn::FpsPermission => "Permitir (admin)",
                 };
                 let act = Action::SettingsItem(id);
                 r.round_rect(ctl, ctl.h / 2.0, with_alpha(t.track, a * if hovered == Some(act) { 2.4 } else { 1.6 }));

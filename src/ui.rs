@@ -957,6 +957,37 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     }
 }
 
+/// Faixa fina por cima de jogos: "144 FPS · CPU 23% · GPU 87% · RAM 61%".
+/// Devolve a área desenhada.
+pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, st: &Snapshot) -> Rect {
+    let s = r.scale;
+    let mut parts: Vec<(String, Color)> = Vec::new();
+    if let Some(f) = fps {
+        parts.push((f.to_string(), t.accent));
+    }
+    let pct = |v: f32| format!("{:.0}%", v * 100.0);
+    let warn = |v: f32| if v > 0.9 { [1.0, 0.42, 0.38, 1.0] } else { t.fg };
+    parts.push((format!("CPU {}", pct(st.cpu)), warn(st.cpu)));
+    if let Some(g) = st.gpu {
+        parts.push((format!("GPU {}", pct(g)), warn(g)));
+    }
+    parts.push((format!("RAM {}", pct(st.ram)), warn(st.ram)));
+    let size = 11.5 * s;
+    let gap = 14.0 * s;
+    let widths: Vec<f32> = parts.iter().map(|(p, _)| r.text_width(p, size, true)).collect();
+    let total: f32 = widths.iter().sum::<f32>() + gap * (parts.len() as f32 - 1.0) + 24.0 * s;
+    let h = 22.0 * s;
+    let y = if cfg.mode == Mode::Island { 4.0 * s } else { 0.0 };
+    let rect = Rect::new(((r.width as f32 - total) / 2.0).round(), y, total.round(), h);
+    r.round_rect(rect, h / 2.0, [0.0, 0.0, 0.0, 0.72]);
+    let mut x = rect.x + 12.0 * s;
+    for ((p, col), w) in parts.iter().zip(widths) {
+        r.text(p, Rect::new(x, rect.y, w + 2.0, h), size, *col, Align::Left, true);
+        x += w + gap;
+    }
+    rect
+}
+
 #[allow(clippy::too_many_arguments)]
 fn meter_compact(r: &mut Renderer, t: &Theme, accent: Color, a: f32, x: f32, y: f32, h: f32, label: &str, val: f32) -> f32 {
     let s = r.scale;

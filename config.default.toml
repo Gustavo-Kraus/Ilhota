@@ -78,6 +78,12 @@ explorer_hotkey = "Alt+X"
 
 # Abre sozinha quando o Windows inicia.
 start_with_windows = true
+
+# Barra de tarefas da Ilhota no lugar da do Windows. A original fica em "ocultar
+# automaticamente" (encostar na borda de baixo mostra ela, com a bandeja).
+# Desligar ou fechar a Ilhota devolve tudo como estava.
+taskbar = false
+taskbar_center = true
 # Esconde a ilha quando um destes apps está na frente (nomes separados por vírgula).
 hide_for_apps = ""
 
@@ -88,6 +94,8 @@ animation_ms = 260
 
 # Esconde quando um app/jogo está em tela cheia.
 hide_in_fullscreen = true
+# Em tela cheia: "strip" = faixa fina com FPS/CPU/GPU/RAM; "hide" = some.
+fullscreen_mode = "strip"
 # Fica escondida até o ponteiro encostar na borda superior.
 auto_hide = false
 

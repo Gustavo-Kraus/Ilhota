@@ -29,6 +29,8 @@ const WM_DIRCHANGED: u32 = WM_APP + 50;
 const T_REFRESH: usize = 1;
 const T_PREVIEW: usize = 2;
 const T_THUMBS: usize = 3;
+const WM_SEARCH: u32 = WM_APP + 51;
+const WM_QUICK: u32 = WM_APP + 52;
 
 // medidas em px lógicos
 const TABS_H: f32 = 38.0;
@@ -41,7 +43,7 @@ const ROW_H: f32 = 30.0;
 const STATUS_H: f32 = 28.0;
 const SIDE_ROW: f32 = 30.0;
 const TILE_W: f32 = 124.0;
-const TILE_H: f32 = 138.0;
+const TILE_H: f32 = 156.0;
 const THUMB: f32 = 92.0;
 const DRAG_START: f32 = 6.0;
 
@@ -203,6 +205,21 @@ struct Explorer {
     watch_stop: isize,
     watch_gen: u64,
     thumbs_pending: bool,
+    /// Busca nas subpastas em andamento / concluída.
+    deep: Option<Deep>,
+    /// Acesso rápido do Windows (chega em segundo plano).
+    pinned_quick: Vec<PathBuf>,
+    quick_loading: bool,
+}
+
+/// Busca nas subpastas: uma thread anda pelas pastas e entrega lotes.
+struct Deep {
+    query: String,
+    gen: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    inbox: std::sync::Arc<std::sync::Mutex<(Vec<Entry>, usize, bool)>>, // (novos, pastas vistas, terminou)
+    scanned: usize,
+    done: bool,
 }
 
 thread_local! {
@@ -275,7 +292,7 @@ pub fn toggle(accent: Color) {
         return;
     }
     if let Err(e) = create(accent) {
-        eprintln!("explorador: {e:?}");
+        crate::log(&format!("explorador não abriu: {e:?}"));
     }
 }
 
@@ -312,6 +329,7 @@ fn create(accent: Color) -> windows::core::Result<()> {
         let s = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
+        crate::log(&format!("explorador: janela criada, cliente {}x{}", rc.right - rc.left, rc.bottom - rc.top));
         let r = Renderer::new((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1), s, "Segoe UI Variable Text")?;
         let onedrive = fs::onedrive_roots();
         let mut e = Explorer {
@@ -353,22 +371,68 @@ fn create(accent: Color) -> windows::core::Result<()> {
             watch_stop: 0,
             watch_gen: 0,
             thumbs_pending: false,
+            deep: None,
+            pinned_quick: Vec::new(),
+            quick_loading: false,
         };
         e.build_side(&onedrive);
+        e.load_quick_async();
         let start = LAST_PATH.with(|l| l.borrow().clone());
         e.navigate(start, false);
         EXP.with(|x| *x.borrow_mut() = Some(e));
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let shown = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        crate::log(&format!("explorador: ShowWindow → {} visível={}", shown.as_bool(), IsWindowVisible(hwnd).as_bool()));
     }
     Ok(())
 }
 
 impl Explorer {
+    /// Lê o Acesso rápido do Windows numa thread: no Windows 11 a consulta pode
+    /// demorar (recomendações do OneDrive/Office) e travaria a abertura da janela.
+    fn load_quick_async(&mut self) {
+        if self.quick_loading {
+            return;
+        }
+        self.quick_loading = true;
+        let hwnd = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new().name("explorer-quick".into()).spawn(move || unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let list = fs::windows_quick_access();
+            let ptr = Box::into_raw(Box::new(list));
+            if PostMessageW(HWND(hwnd as _), WM_QUICK, WPARAM(0), LPARAM(ptr as isize)).is_err() {
+                drop(Box::from_raw(ptr)); // janela já fechou
+            }
+        });
+    }
+
+    fn quick_arrived(&mut self, list: Vec<PathBuf>) {
+        self.quick_loading = false;
+        if list != self.pinned_quick {
+            self.pinned_quick = list;
+            let od = fs::onedrive_roots();
+            self.build_side(&od);
+            self.invalidate();
+        }
+    }
+
     fn build_side(&mut self, onedrive: &[(String, PathBuf)]) {
         let mut v = vec![Side::Header("Acesso rápido")];
-        for (label, path, g) in fs::quick_access() {
-            v.push(Side::Item { label, path: Some(path), glyph: g });
+        let known = fs::quick_access();
+        let pinned = self.pinned_quick.clone();
+        if pinned.is_empty() {
+            for (label, path, g) in known {
+                v.push(Side::Item { label, path: Some(path), glyph: g });
+            }
+        } else {
+            // o mesmo Acesso rápido do Windows: fixar/desafixar lá aparece aqui
+            for p in pinned {
+                let (label, glyph) = match known.iter().find(|(_, k, _)| *k == p) {
+                    Some((l, _, g)) => (l.clone(), *g),
+                    None => (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string()), '\u{E8B7}'),
+                };
+                v.push(Side::Item { label, path: Some(p), glyph });
+            }
         }
         if !onedrive.is_empty() {
             v.push(Side::Header("OneDrive"));
@@ -455,6 +519,7 @@ impl Explorer {
     // ---------- navegação ----------
 
     fn navigate(&mut self, to: Option<PathBuf>, push: bool) {
+        self.stop_deep();
         let to = to.map(|p| normalize(&p));
         let (list, err) = match &to {
             Some(p) => match fs::list(p, &self.onedrive_roots) {
@@ -533,6 +598,10 @@ impl Explorer {
     }
 
     fn refresh(&mut self) {
+        if self.deep.is_some() {
+            self.invalidate(); // resultados de busca não são a pasta: não recarrega
+            return;
+        }
         let keep: Vec<PathBuf> = self.selected_paths();
         let focus = self.focused().map(|e| e.path.clone());
         if let Some(p) = self.path.clone() {
@@ -552,6 +621,103 @@ impl Explorer {
         if self.sel.is_none() {
             self.sel = self.multi.iter().next().copied();
         }
+        self.invalidate();
+    }
+
+    // ---------- busca nas subpastas ----------
+
+    fn start_deep(&mut self) {
+        let q = self.search.trim().to_lowercase();
+        let Some(root) = self.path.clone() else { return };
+        if q.is_empty() {
+            return;
+        }
+        self.stop_deep();
+        self.watch_gen += 1;
+        let gen = self.watch_gen;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inbox = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0usize, false)));
+        let (c2, i2, roots) = (cancel.clone(), inbox.clone(), self.onedrive_roots.clone());
+        let (hwnd, q2) = (self.hwnd.0 as isize, q.clone());
+        let _ = std::thread::Builder::new().name("explorer-search".into()).spawn(move || {
+            use std::sync::atomic::Ordering;
+            let mut stack = vec![root];
+            let mut found = 0usize;
+            let mut last_post = std::time::Instant::now();
+            let mut batch: Vec<Entry> = Vec::new();
+            let mut scanned = 0usize;
+            while let Some(dir) = stack.pop() {
+                if c2.load(Ordering::Relaxed) {
+                    return;
+                }
+                scanned += 1;
+                if let Ok(list) = fs::list(&dir, &roots) {
+                    for e in list {
+                        // não segue atalhos de pasta (junções) para não andar em círculo
+                        if e.is_dir && e.attrs & 0x400 == 0 {
+                            stack.push(e.path.clone());
+                        }
+                        if e.name.to_lowercase().contains(&q2) && found < 5000 {
+                            found += 1;
+                            batch.push(e);
+                        }
+                    }
+                }
+                if last_post.elapsed().as_millis() > 120 {
+                    let mut g = i2.lock().unwrap();
+                    g.0.append(&mut batch);
+                    g.1 = scanned;
+                    drop(g);
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd as _), WM_SEARCH, WPARAM(gen as usize), LPARAM(0));
+                    }
+                    last_post = std::time::Instant::now();
+                }
+            }
+            let mut g = i2.lock().unwrap();
+            g.0.append(&mut batch);
+            g.1 = scanned;
+            g.2 = true;
+            drop(g);
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as _), WM_SEARCH, WPARAM(gen as usize), LPARAM(0));
+            }
+        });
+        self.all.clear();
+        self.clear_sel();
+        self.scroll = 0.0;
+        self.close_preview();
+        self.deep = Some(Deep { query: q, gen, cancel, inbox, scanned: 0, done: false });
+        self.resort();
+        self.invalidate();
+    }
+
+    fn stop_deep(&mut self) {
+        if let Some(d) = self.deep.take() {
+            d.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Sai da busca nas subpastas e volta para a pasta.
+    fn end_deep(&mut self) {
+        if self.deep.is_some() {
+            self.stop_deep();
+            self.refresh();
+        }
+    }
+
+    fn deep_arrived(&mut self, gen: u64) {
+        let Some(d) = self.deep.as_mut().filter(|d| d.gen == gen) else { return };
+        let (mut new, scanned, done) = {
+            let mut g = d.inbox.lock().unwrap();
+            (std::mem::take(&mut g.0), g.1, g.2)
+        };
+        d.scanned = scanned;
+        d.done = done;
+        let focus = self.focused().map(|e| e.path.clone());
+        self.all.append(&mut new);
+        self.resort();
+        self.sel = focus.and_then(|f| self.view.iter().position(|&k| self.all[k].path == f));
         self.invalidate();
     }
 
@@ -1056,7 +1222,7 @@ impl Explorer {
         if editing_search {
             draw_edit(&mut self.r, &self.search, self.caret, si, 12.5 * s, fg, accent);
         } else if self.search.is_empty() {
-            let place = self.path.as_ref().and_then(|p| p.file_name()).map(|n| format!("Pesquisar em {}", n.to_string_lossy())).unwrap_or_else(|| "Pesquisar".into());
+            let place = self.path.as_ref().and_then(|p| p.file_name()).map(|n| format!("Pesquisar em {} (Enter: subpastas)", n.to_string_lossy())).unwrap_or_else(|| "Pesquisar".into());
             self.r.text(&place, si, 12.0 * s, dim, Align::Left, false);
         } else {
             self.r.text(&self.search, si, 12.5 * s, fg, Align::Left, false);
@@ -1129,7 +1295,7 @@ impl Explorer {
                 vec![
                     (SortKey::Name, "Nome", cols.name_x, cols.name_w, Align::Left),
                     (SortKey::Modified, "Data de modificação", cols.date_x, cols.date_w, Align::Left),
-                    (SortKey::Type, "Tipo", cols.type_x, cols.type_w, Align::Left),
+                    (SortKey::Type, if self.deep.is_some() { "Local" } else { "Tipo" }, cols.type_x, cols.type_w, Align::Left),
                     (SortKey::Size, "Tamanho", cols.size_x, cols.size_w, Align::Right),
                 ]
             };
@@ -1268,12 +1434,15 @@ impl Explorer {
                 if let Some((g, c)) = cloud {
                     self.r.icon(g, Rect::new(tile.x + tile.w - 22.0 * s, tile.y + 6.0 * s, 16.0 * s, 16.0 * s), 9.0 * s, c);
                 }
-                let name_r = Rect::new(tile.x + 6.0 * s, tile.y + 8.0 * s + THUMB * s + 4.0 * s, tile.w - 12.0 * s, 20.0 * s);
+                let name_y = tile.y + 8.0 * s + THUMB * s + 4.0 * s;
                 if self.edit == Some(Edit::Rename(i)) {
+                    let name_r = Rect::new(tile.x + 6.0 * s, name_y, tile.w - 12.0 * s, 20.0 * s);
                     self.r.round_rect(name_r, 5.0 * s, [0.0, 0.0, 0.0, 0.7]);
                     draw_edit(&mut self.r, &self.text, self.caret, name_r, 12.0 * s, fg, accent);
                 } else {
-                    self.r.text(&e.name, name_r, 12.0 * s, if e.hidden() { dim } else { fg }, Align::Center, false);
+                    // até duas linhas, como no Explorer
+                    let name_r = Rect::new(tile.x + 4.0 * s, name_y, tile.w - 8.0 * s, 34.0 * s);
+                    self.r.text_wrap(&e.name, name_r, 12.0 * s, if e.hidden() { dim } else { fg }, false);
                 }
                 hits.push((tile, Hit::Row(i)));
                 if e.is_dir {
@@ -1308,7 +1477,11 @@ impl Explorer {
             if cols.date_w > 0.0 {
                 self.r.text(&fs::date_text(e.modified), Rect::new(cols.date_x, ry, cols.date_w - 8.0 * s, rh), 12.0 * s, dim, Align::Left, false);
             }
-            if cols.type_w > 0.0 {
+            if cols.type_w > 0.0 && self.deep.is_some() {
+                let loc = e.path.parent().and_then(|p| self.path.as_ref().and_then(|root| p.strip_prefix(root).ok())).map(|r| r.display().to_string()).unwrap_or_default();
+                let loc = if loc.is_empty() { ".".to_string() } else { loc };
+                self.r.text(&loc, Rect::new(cols.type_x, ry, cols.type_w - 8.0 * s, rh), 12.0 * s, dim, Align::Left, false);
+            } else if cols.type_w > 0.0 {
                 let ty = self.type_of(k);
                 self.r.text(&ty, Rect::new(cols.type_x, ry, cols.type_w - 8.0 * s, rh), 12.0 * s, dim, Align::Left, false);
             }
@@ -1323,6 +1496,7 @@ impl Explorer {
         if count == 0 {
             let msg = match &self.error {
                 Some(e) => e.clone(),
+                None if self.deep.as_ref().is_some_and(|d| !d.done) => "Procurando nas subpastas…".into(),
                 None if !self.search.is_empty() => "Nenhum item corresponde à pesquisa".into(),
                 None => "Esta pasta está vazia".into(),
             };
@@ -1343,6 +1517,13 @@ impl Explorer {
         // ----- barra de status -----
         self.r.hline(l.status.x, l.status.y, l.status.w + l.preview.w, line);
         let mut st = format!("{count} {}", if count == 1 { "item" } else { "itens" });
+        if let Some(d) = &self.deep {
+            st = if d.done {
+                format!("{count} resultado(s) para \"{}\" nas subpastas ({} pastas)", d.query, d.scanned)
+            } else {
+                format!("Procurando \"{}\"…  {count} até agora, {} pastas vistas", d.query, d.scanned)
+            };
+        }
         let ns = self.multi.len();
         if ns > 0 && !computer {
             let size: u64 = self.multi.iter().filter_map(|&i| self.view.get(i)).map(|&k| &self.all[k]).filter(|e| !e.is_dir).map(|e| e.size).sum();
@@ -1655,12 +1836,19 @@ impl Explorer {
                         self.error = Some(format!("Não encontrei \"{t}\""));
                     }
                 }
-                Edit::Search => self.edit = None,
+                Edit::Search => {
+                    // Enter: procura também em todas as subpastas
+                    self.edit = None;
+                    self.start_deep();
+                }
                 Edit::Rename(_) => self.commit_rename(),
             },
             0x1B => {
                 if edit == Edit::Search {
                     self.search.clear();
+                    if self.deep.is_some() {
+                        self.end_deep();
+                    }
                     self.resort();
                 }
                 self.edit = None;
@@ -1668,6 +1856,9 @@ impl Explorer {
             _ => {
                 if edit == Edit::Search {
                     crate::edit_char(&mut self.search, &mut self.caret, ch);
+                    if self.deep.is_some() {
+                        self.end_deep(); // voltou a digitar: filtra a pasta de novo
+                    }
                     self.clear_sel();
                     self.scroll = 0.0;
                     self.resort();
@@ -1816,6 +2007,7 @@ impl Explorer {
 
 impl Drop for Explorer {
     fn drop(&mut self) {
+        self.stop_deep();
         self.preview = None;
         if self.watch_stop != 0 {
             unsafe {
@@ -2081,6 +2273,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 _ => {}
             }
+        }
+        WM_SEARCH => {
+            let gen = wp.0 as u64;
+            with_exp(|e| e.deep_arrived(gen));
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xffff) != 0 {
+                // o Acesso rápido pode ter mudado em outro lugar (fixar no Explorer)
+                with_exp(|e| e.load_quick_async());
+            }
+        }
+        WM_QUICK => {
+            let list = *Box::from_raw(lp.0 as *mut Vec<PathBuf>);
+            with_exp(|e| e.quick_arrived(list));
+            return LRESULT(0);
         }
         WM_DIRCHANGED => {
             let gen = wp.0 as u64;

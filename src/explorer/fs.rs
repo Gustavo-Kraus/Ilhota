@@ -214,6 +214,37 @@ pub fn quick_access() -> Vec<(String, PathBuf, char)> {
     list.iter().filter_map(|(n, id, g)| known_folder(id).filter(|p| p.is_dir()).map(|p| (n.to_string(), p, *g))).collect()
 }
 
+/// Pastas do "Acesso rápido" do próprio Windows (fixadas e frequentes), na ordem
+/// que o Explorer mostra. Fixar/desafixar pelo menu do Windows aparece aqui.
+pub fn windows_quick_access() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(windows::core::w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None) else { return out };
+        let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
+        loop {
+            let mut arr = [None];
+            let mut n = 0u32;
+            if items.Next(&mut arr, Some(&mut n)).is_err() || n == 0 {
+                break;
+            }
+            let Some(item) = arr[0].take() else { break };
+            if let Ok(p) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                let s = p.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(p.0 as *const _));
+                let path = PathBuf::from(s);
+                if path.is_dir() && !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+            if out.len() >= 24 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Drive {
     pub root: PathBuf,
