@@ -59,6 +59,9 @@ pub struct Shape {
     pub ear_r: f32,
 }
 
+/// Caractere "falso" que `icon` desenha como a faísca do Claude.
+pub const SPARK: char = '\u{F8FF}';
+
 pub enum Fill {
     Solid(Color),
     /// Gradiente radial: cor no centro desbotando até `outer` na borda.
@@ -482,7 +485,47 @@ impl Renderer {
         }
     }
 
+    /// Faísca do Claude: raios afinando do centro, com comprimentos irregulares.
+    pub fn spark(&self, cx: f32, cy: f32, rad: f32, rot: f32, col: Color) {
+        // (ângulo em graus, comprimento relativo)
+        const RAYS: [(f32, f32); 12] = [
+            (0.0, 1.0), (31.0, 0.8), (59.0, 0.97), (91.0, 0.85), (121.0, 1.0), (151.0, 0.79),
+            (181.0, 0.95), (211.0, 0.87), (240.0, 1.0), (271.0, 0.82), (301.0, 0.96), (331.0, 0.86),
+        ];
+        let wb = rad * 0.13; // meia largura na base
+        let wt = rad * 0.075; // meia largura na ponta
+        unsafe {
+            let Ok(g) = self.factory.CreatePathGeometry() else { return };
+            let Ok(sink) = g.Open() else { return };
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            let mut tips = Vec::with_capacity(RAYS.len());
+            for (deg, len) in RAYS {
+                let a = deg.to_radians() + rot;
+                let (dx, dy) = (a.cos(), a.sin());
+                let (nx, ny) = (-dy, dx);
+                let l = rad * len - wt;
+                let p = |d: f32, w: f32| D2D_POINT_2F { x: cx + dx * d + nx * w, y: cy + dy * d + ny * w };
+                sink.BeginFigure(p(0.0, wb), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&[p(l, wt), p(l, -wt), p(0.0, -wb)]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                tips.push((cx + dx * l, cy + dy * l));
+            }
+            if sink.Close().is_err() {
+                return;
+            }
+            self.target.FillGeometry(&g, self.color(col), None);
+            for (x, y) in tips {
+                self.circle(x, y, wt, col);
+            }
+            self.circle(cx, cy, wb * 1.25, col);
+        }
+    }
+
     pub fn icon(&mut self, glyph: char, r: Rect, size: f32, col: Color) {
+        if glyph == SPARK {
+            self.spark(r.x + r.w / 2.0, r.y + r.h / 2.0, size * 0.62, 0.0, col);
+            return;
+        }
         let Some(f) = self.format(size, true, Align::Center, false) else { return };
         let mut buf = [0u16; 2];
         let w = glyph.encode_utf16(&mut buf);

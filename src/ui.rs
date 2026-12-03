@@ -271,13 +271,20 @@ fn draw_claude_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, c: &
         Some(lt) => (1.0 + 0.07 * (lt * 3.0).sin(), 0.0),
         None => (1.0, 0.0),
     };
-    if live.is_some() && !c.waiting {
-        // halo suave atrás do selo
-        let k = 0.5 + 0.5 * (live.unwrap_or(0.0) * 3.0).sin();
-        r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0 + 2.5 * s * k, with_alpha(col, a * 0.18 * k));
+    let (cx, cy) = (icr.x + ic / 2.0, icr.y + ic / 2.0);
+    if c.waiting {
+        // esperando você: selo com o sino
+        r.circle(cx, cy, ic / 2.0, with_alpha(col, a));
+        r.icon(G_BELL, Rect::new(icr.x + wiggle, icr.y, icr.w, icr.h), 11.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a));
+    } else {
+        // trabalhando: a faísca do Claude girando devagar e respirando
+        let rot = live.map(|lt| lt * 0.9).unwrap_or(0.0);
+        if let Some(lt) = live {
+            let k = 0.5 + 0.5 * (lt * 3.0).sin();
+            r.circle(cx, cy, ic / 2.0 + 1.5 * s * k, with_alpha(col, a * 0.14 * k));
+        }
+        r.spark(cx, cy, ic / 2.0 * 0.92 * pulse, rot, with_alpha(col, a));
     }
-    r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0 * pulse, with_alpha(col, a));
-    r.icon(if c.waiting { G_BELL } else { G_STAR }, Rect::new(icr.x + wiggle, icr.y, icr.w, icr.h), 11.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a));
     // direita: "+N" com outras conversas, senão três pontinhos
     let right_w = if c.others > 0 { 26.0 * s } else { 22.0 * s };
     let rr = Rect::new(isl.x + isl.w - pad - right_w, isl.y, right_w, h);
@@ -332,7 +339,7 @@ const G_BRIGHT: char = '\u{E706}';
 const G_SETTINGS: char = '\u{E713}';
 const G_CONTROLS: char = '\u{E8A9}';
 pub const G_BELL: char = '\u{EA8F}';
-pub const G_STAR: char = '\u{E735}';
+pub const G_STAR: char = crate::render::SPARK;
 pub const G_BT: char = '\u{E702}';
 const G_WIFI: char = '\u{E701}';
 const G_ETH: char = '\u{E839}';
