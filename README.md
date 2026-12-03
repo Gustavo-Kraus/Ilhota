@@ -36,7 +36,7 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
 - A ilha fechada cresce ou encolhe com o texto (música, Claude, download), até a
   "Largura máxima" em Tamanho; passou disso, o título rola.
 - Bateria: fone, mouse, teclado e controle Bluetooth mostram a bateria no bloco do
-  Bluetooth (aba Controles); ao conectar, o aviso diz a porcentagem; com 15% ou menos,
+  Bluetooth (aba Controles), uma linha por aparelho; ao conectar, o aviso diz a porcentagem; com 15% ou menos,
   aviso de bateria fraca. Controles Xbox também (Windows.Gaming.Input) e headsets
   Corsair sem fio pelo receptor USB (HS80, HS70, Virtuoso), sem precisar do iCUE.
 - Timer e cronômetro na aba Controles: clique começa/pausa, botão direito zera; role o

@@ -2979,7 +2979,7 @@ fn snapshot(dir: &str) -> Result<()> {
         ("25-github", &island, 0.0, true, None),
         ("26-timer-sem-musica", &island, 0.0, false, None),
     ];
-    let bat_demo = vec![battery::Dev { name: "Fone".into(), pct: 80, kind: battery::Kind::Headset }];
+    let bat_demo = vec![battery::Dev { name: "MX Master 3S".into(), pct: 50, kind: battery::Kind::Mouse }, battery::Dev { name: "HS80".into(), pct: 43, kind: battery::Kind::Headset }];
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);

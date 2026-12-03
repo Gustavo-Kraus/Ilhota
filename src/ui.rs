@@ -989,30 +989,43 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
     let s = r.scale;
     let gap = 10.0 * s;
     let mut tiles: Vec<Box<dyn Fn(&mut Renderer, Rect, &mut Vec<(Rect, Action)>)>> = Vec::new();
+    // peso de largura de cada bloco (o do Bluetooth cresce com a lista de baterias)
+    let mut weights: Vec<f32> = Vec::new();
     let st = f.sys;
 
     if f.cfg.modules.bluetooth {
         let on = st.bt == Some(true);
         let same = |b: &crate::battery::Dev, n: &str| b.name.eq_ignore_ascii_case(n) || n.contains(&b.name) || b.name.contains(n);
-        // aparelhos com bateria que não são Bluetooth (controle Xbox, HS80 pelo receptor)
-        let others: Vec<String> = f.batteries.iter().filter(|b| !st.bt_devices.iter().any(|(_, n)| same(b, n))).map(|b| format!("{}% {}", b.pct, b.name)).collect();
+        // cada aparelho com bateria ganha uma linha no meio do bloco (Bluetooth,
+        // controle Xbox, HS80 pelo receptor); embaixo do título só o resto
+        let mut bats: Vec<(String, u8)> = f.batteries.iter().map(|b| (b.name.clone(), b.pct)).collect();
+        bats.sort_by_key(|(n, _)| f.batteries.iter().find(|b| &b.name == n).map(|b| b.kind != crate::battery::Kind::Headset));
+        let plain: Vec<String> = st.bt_devices.iter().filter(|(_, n)| !f.batteries.iter().any(|b| same(b, n))).map(|(_, n)| n.clone()).collect();
         let sub = match st.bt {
-            _ if st.bt != Some(true) && !others.is_empty() => others.join(", "),
             None => "Sem Bluetooth".to_string(),
             Some(false) => "Desligado".to_string(),
-            Some(true) if st.bt_devices.is_empty() && others.is_empty() => "Ligado".to_string(),
-            Some(true) => st
-                .bt_devices
-                .iter()
-                .map(|(_, n)| match f.batteries.iter().find(|b| same(b, n)) {
-                    Some(b) => format!("{}% {n}", b.pct),
-                    None => n.clone(),
-                })
-                .chain(others)
-                .collect::<Vec<_>>()
-                .join(", "),
+            Some(true) if plain.is_empty() => if st.bt_devices.is_empty() { "Ligado".to_string() } else { "Conectado".to_string() },
+            Some(true) => plain.join(", "),
         };
-        tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_BT, on, "Bluetooth", &sub, Action::ToggleBt, hits)));
+        tiles.push(Box::new(move |r, rect, hits| {
+            tile(r, c, rect, G_BT, on, "Bluetooth", &sub, Action::ToggleBt, hits);
+            let s = r.scale;
+            // ao lado do ícone, de cima para baixo até o título
+            let top = rect.y + 12.0 * s;
+            let bottom = rect.y + rect.h - 46.0 * s;
+            let line = 17.0 * s;
+            let fit = (((bottom - top) / line).floor().max(0.0)) as usize;
+            let tx = rect.x + (12.0 + 34.0 + 8.0) * s;
+            let tw = rect.x + rect.w - 8.0 * s - tx;
+            for (i, (name, pct)) in bats.iter().take(fit).enumerate() {
+                let y = top + i as f32 * line;
+                let low = *pct <= 15;
+                let pw = r.text_width(&format!("{pct}%"), 10.5 * s, true) + 4.0 * s;
+                r.text(&format!("{pct}%"), Rect::new(tx, y, pw, line), 10.5 * s, if low { with_alpha([1.0, 0.42, 0.38, 1.0], c.a) } else { with_alpha(c.t.fg, c.a) }, Align::Left, true);
+                r.text(name, Rect::new(tx + pw, y, (tw - pw).max(0.0), line), 10.5 * s, with_alpha(c.t.dim, c.a), Align::Left, false);
+            }
+        }));
+        weights.push(if f.batteries.is_empty() { 1.0 } else { 1.7 });
     }
     if f.cfg.modules.network {
         let n = &st.net;
@@ -1067,10 +1080,14 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
     if tiles.is_empty() {
         return;
     }
+    weights.resize(tiles.len(), 1.0);
     let n = tiles.len() as f32;
-    let w = (body.w - gap * (n - 1.0)) / n;
-    for (i, draw) in tiles.iter().enumerate() {
-        draw(r, Rect::new(body.x + i as f32 * (w + gap), body.y, w, body.h), hits);
+    let unit = (body.w - gap * (n - 1.0)) / weights.iter().sum::<f32>();
+    let mut x = body.x;
+    for (draw, wt) in tiles.iter().zip(&weights) {
+        let w = unit * wt;
+        draw(r, Rect::new(x, body.y, w, body.h), hits);
+        x += w + gap;
     }
 }
 
