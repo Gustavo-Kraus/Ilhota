@@ -993,18 +993,22 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
 
     if f.cfg.modules.bluetooth {
         let on = st.bt == Some(true);
+        let same = |b: &crate::battery::Dev, n: &str| b.name.eq_ignore_ascii_case(n) || n.contains(&b.name) || b.name.contains(n);
+        // aparelhos com bateria que não são Bluetooth (controle Xbox, HS80 pelo receptor)
+        let others: Vec<String> = f.batteries.iter().filter(|b| !st.bt_devices.iter().any(|(_, n)| same(b, n))).map(|b| format!("{}% {}", b.pct, b.name)).collect();
         let sub = match st.bt {
+            _ if st.bt != Some(true) && !others.is_empty() => others.join(", "),
             None => "Sem Bluetooth".to_string(),
             Some(false) => "Desligado".to_string(),
-            Some(true) if st.bt_devices.is_empty() => "Ligado".to_string(),
+            Some(true) if st.bt_devices.is_empty() && others.is_empty() => "Ligado".to_string(),
             Some(true) => st
                 .bt_devices
                 .iter()
-                .map(|(_, n)| match f.batteries.iter().find(|b| b.name.eq_ignore_ascii_case(n) || n.contains(&b.name) || b.name.contains(n.as_str())) {
+                .map(|(_, n)| match f.batteries.iter().find(|b| same(b, n)) {
                     Some(b) => format!("{}% {n}", b.pct),
                     None => n.clone(),
                 })
-                .chain(f.batteries.iter().filter(|b| b.kind == crate::battery::Kind::Gamepad && !st.bt_devices.iter().any(|(_, n)| *n == b.name)).map(|b| format!("{}% {}", b.pct, b.name)))
+                .chain(others)
                 .collect::<Vec<_>>()
                 .join(", "),
         };

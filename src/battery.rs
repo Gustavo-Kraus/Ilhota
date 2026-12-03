@@ -3,7 +3,8 @@
 //! O Windows guarda o nível que o aparelho informa na propriedade
 //! `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2` do nó do aparelho (é o que a tela
 //! de Bluetooth das Configurações mostra). Controles Xbox respondem pelo
-//! Windows.Gaming.Input. A leitura roda numa thread e avisa com `WM_BATTERY`.
+//! Windows.Gaming.Input; headsets Corsair (HS80...) pelo receptor USB, em
+//! `corsair.rs`. A leitura roda numa thread e avisa com `WM_BATTERY`.
 
 use std::sync::{Arc, Mutex};
 use windows::core::GUID;
@@ -54,6 +55,7 @@ impl Batteries {
             }
             let mut now = scan();
             now.extend(gamepads());
+            now.extend(crate::corsair::headsets());
             let changed = {
                 let mut g = me.list.lock().unwrap();
                 let c = *g != now;

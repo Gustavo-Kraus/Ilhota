@@ -7,6 +7,7 @@
 mod audio;
 mod battery;
 mod compose;
+mod corsair;
 mod config;
 mod explorer;
 mod fps;
