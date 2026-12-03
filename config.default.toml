@@ -17,6 +17,11 @@ collapsed_max_width = 420
 collapsed_height = 34
 expanded_width = 440
 expanded_height = 184
+# Abas com lista (Bluetooth, notificações, foco...) abrem maiores para o texto caber.
+list_width = 500
+list_height = 290
+list_tabs = ["today", "controls", "notifs", "shelf", "activity", "phone", "notes"]
+tab_button_size = 30          # botões das abas no rodapé
 corner_radius = 17
 expanded_corner_radius = 30
 notch_ear_radius = 10         # curvas do topo no modo notch
@@ -89,6 +94,7 @@ notice_width = 360
 
 # Clima (Open-Meteo, grátis): cidade ou "latitude,longitude". Vazio = sem clima.
 weather_city = ""
+rain_alert = true             # aviso na ilha quando a chuva está chegando
 
 # Letras sincronizadas (LRCLIB). Manda título, artista, álbum e duração da música,
 # uma vez por música. Desligue para nada sobre a sua música sair do PC.
@@ -98,6 +104,14 @@ collapsed_lyrics_width = 380
 
 # Timer de foco (aba Controles): clique começa/pausa, botão direito zera.
 focus_minutes = 25
+
+# Aba Notas: tarefas rápidas com lembrete (salvas em notas.json, ao lado do config).
+notes = true
+
+# Pausas: depois de break_minutes usando o PC sem parar, um aviso para descansar a
+# vista. Parar 5 min (sem mexer no mouse/teclado) zera a contagem.
+break_reminder = true
+break_minutes = 50
 
 # Google Agenda: crie um "ID do cliente OAuth" (app para computador) no Google Cloud
 # e cole aqui. Depois: ícone da bandeja → Conectar Google Agenda.

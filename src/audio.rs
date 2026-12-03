@@ -209,6 +209,79 @@ impl Audio {
         }
     }
 
+    /// Apps com som aberto na saída padrão, um por programa: (chave = caminho do
+    /// executável, nome bonito, volume, mudo). Os "Sons do sistema" ficam de fora.
+    pub fn app_sessions(&self) -> Vec<(String, String, f32, bool)> {
+        let mut out: Vec<(String, String, f32, bool)> = Vec::new();
+        unsafe {
+            let Ok(dev) = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return out };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return out };
+            let Ok(list) = mgr.GetSessionEnumerator() else { return out };
+            for i in 0..list.GetCount().unwrap_or(0) {
+                let Ok(ctl) = list.GetSession(i) else { continue };
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+                if ctl2.IsSystemSoundsSession().0 == 0 {
+                    continue; // S_OK = é a sessão dos sons do sistema
+                }
+                // sessões encerradas (app fechou) não entram
+                if ctl.GetState().map(|st| st.0 == 2).unwrap_or(true) {
+                    continue;
+                }
+                let Ok(pid) = ctl2.GetProcessId() else { continue };
+                if pid == 0 {
+                    continue;
+                }
+                let Some(path) = process_path(pid) else { continue };
+                let key = path.to_lowercase();
+                if out.iter().any(|(k, ..)| *k == key) {
+                    continue;
+                }
+                let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
+                let v = vol.GetMasterVolume().unwrap_or(1.0);
+                let m = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                out.push((key, pretty_name(&path), v, m));
+            }
+        }
+        out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        out
+    }
+
+    /// Volume (0..1) de todas as sessões do programa `key` (caminho em minúsculas).
+    pub fn set_app(&self, key: &str, volume: Option<f32>, toggle_mute: bool) {
+        unsafe {
+            let Ok(dev) = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
+            let Ok(list) = mgr.GetSessionEnumerator() else { return };
+            let mut mute_to: Option<bool> = None;
+            for i in 0..list.GetCount().unwrap_or(0) {
+                let Ok(ctl) = list.GetSession(i) else { continue };
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+                let Ok(pid) = ctl2.GetProcessId() else { continue };
+                if pid == 0 || process_path(pid).map(|p| p.to_lowercase()).as_deref() != Some(key) {
+                    continue;
+                }
+                let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
+                if let Some(v) = volume {
+                    let _ = vol.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+                    let _ = vol.SetMute(false, std::ptr::null());
+                }
+                if toggle_mute {
+                    let to = *mute_to.get_or_insert(!vol.GetMute().map(|b| b.as_bool()).unwrap_or(false));
+                    let _ = vol.SetMute(to, std::ptr::null());
+                }
+            }
+        }
+    }
+
+    /// Volume do sistema direto (0..1); tira do mudo.
+    pub fn set(&self, v: f32) {
+        let Some(ep) = self.endpoint.as_ref() else { return };
+        unsafe {
+            let _ = ep.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+            let _ = ep.SetMute(false, std::ptr::null());
+        }
+    }
+
     pub fn toggle_mute(&self) {
         let Some(ep) = self.endpoint.as_ref() else { return };
         let Some((_, muted)) = self.get() else { return };
@@ -237,6 +310,22 @@ fn process_path(pid: u32) -> Option<String> {
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(h);
         ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Caminho do executável → nome do app ("Spotify"); nomes conhecidos ficam bonitos.
+fn pretty_name(path: &str) -> String {
+    const BS: char = '\x5c';
+    let file = path.rsplit(BS).next().unwrap_or(path);
+    let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+    let known = [("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("brave", "Brave"), ("opera", "Opera"), ("discord", "Discord"), ("spotify", "Spotify"), ("vlc", "VLC"), ("steam", "Steam"), ("steamwebhelper", "Steam"), ("teams", "Teams"), ("ms-teams", "Teams"), ("zoom", "Zoom"), ("whatsapp", "WhatsApp"), ("telegram", "Telegram")];
+    if let Some((_, n)) = known.iter().find(|(k, _)| stem.eq_ignore_ascii_case(k)) {
+        return n.to_string();
+    }
+    let mut c = stem.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => stem.to_string(),
     }
 }
 

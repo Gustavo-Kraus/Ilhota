@@ -22,6 +22,7 @@ mod launcher;
 mod launcher_sys;
 mod lyrics;
 mod media;
+mod notes;
 mod phone;
 #[allow(dead_code)]
 mod platform;

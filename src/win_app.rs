@@ -192,6 +192,8 @@ struct App {
     // painel de configurações
     set_view: settings::View,
     set_mix: Tween,
+    /// 0 = aberta compacta (música), 1 = grande (aba com lista).
+    size_mix: Tween,
     /// Janela no tamanho grande (painel aberto ou animando).
     set_big: bool,
     dragging: Option<u16>,
@@ -214,6 +216,16 @@ struct App {
     phone_name: String,
     /// (aparelho, id da resposta, índice da notificação, texto, cursor)
     phone_reply: Option<(String, String, usize, String, usize)>,
+    /// Mixer (aba Controles): chave de cada linha (vazio = sistema) e o que desenhar.
+    mixer_keys: Vec<String>,
+    mixer_rows: Vec<ui::MixerRow>,
+    notes: notes::Store,
+    /// Escrevendo nota nova: (texto, cursor).
+    note_edit: Option<(String, usize)>,
+    /// Usando o PC sem parar desde quando (para o lembrete de pausa).
+    active_since: Option<Instant>,
+    /// Último aviso de chuva (um por chuva, no máximo a cada 3 h).
+    rain_alerted: Option<Instant>,
     /// Atualização pelos Releases do GitHub (só na cópia instalada).
     updater: Option<update::Updater>,
     /// O aviso na tela é o de atualização pronta: clicar instala.
@@ -276,6 +288,13 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// Instante Unix de amanhã às 9h (hora local).
+fn tomorrow_9(now: i64) -> i64 {
+    let t = unsafe { GetLocalTime() };
+    let since_midnight = t.wHour as i64 * 3600 + t.wMinute as i64 * 60 + t.wSecond as i64;
+    now - since_midnight + 24 * 3600 + 9 * 3600
+}
+
 fn clock() -> (u16, u16, u16, u16, u16) {
     let t = unsafe { GetLocalTime() };
     (t.wHour, t.wMinute, t.wDay, t.wMonth, t.wDayOfWeek)
@@ -293,8 +312,9 @@ fn label(m: &NowPlaying) -> String {
 fn window_size(cfg: &Config, s: f32, big: bool) -> (i32, i32) {
     let over = 1.08;
     let pad = if cfg.shadow { cfg.shadow_size * 1.3 } else { 0.0 } + cfg.notch_ear_radius + 4.0;
-    let mut wl = cfg.expanded_width.max(cfg.collapsed_media_width).max(cfg.collapsed_width).max(cfg.collapsed_lyrics_width).max(cfg.notice_width).max(if cfg.fit_text { cfg.collapsed_max_width } else { 0.0 });
-    let mut hl = cfg.expanded_height.max(cfg.collapsed_height);
+    let (ow, oh) = ui::max_open_size(cfg);
+    let mut wl = ow.max(cfg.collapsed_media_width).max(cfg.collapsed_width).max(cfg.collapsed_lyrics_width).max(cfg.notice_width).max(if cfg.fit_text { cfg.collapsed_max_width } else { 0.0 });
+    let mut hl = oh.max(cfg.collapsed_height);
     if big {
         wl = wl.max(settings::PANEL_W);
         hl = hl.max(settings::PANEL_H);
@@ -421,6 +441,15 @@ impl App {
                 self.start_anim();
             }
         }
+        {
+            // aba com lista abre maior; trocar de aba anima o tamanho (fechada: pula)
+            let target = if ui::is_list_tab(&self.cfg, self.tab) { 1.0 } else { 0.0 };
+            if self.open.value < 0.05 && !self.open.active {
+                self.size_mix = Tween::new(target, true);
+            } else if self.size_mix.go(target) {
+                self.start_anim();
+            }
+        }
         let face_view = self.cfg.face.then(|| {
             let now = Instant::now();
             let low = stats.battery.is_some_and(|b| !b.charging && b.percent <= 15);
@@ -475,6 +504,9 @@ impl App {
             activities: &self.act_list,
             spotify: spot_on.then(|| ui::SpotView { liked: self.spot.liked, next: spot_next.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) }),
             face: face_view,
+            size_mix: self.size_mix.value,
+            mixer: &self.mixer_rows,
+            notes: self.cfg.notes.then(|| ui::NotesView { items: &self.notes.items, input: self.note_edit.as_ref().map(|(t, c)| (t.as_str(), *c)), now: notes::now_unix() }),
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -490,7 +522,7 @@ impl App {
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
             let s = self.sr.scale;
-            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value);
+            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value, self.size_mix.value);
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
         }
@@ -793,7 +825,7 @@ impl App {
     }
 
     fn typing(&self) -> bool {
-        self.set_view.editing.is_some() || self.compose.as_ref().is_some_and(|c| c.editing) || self.launcher.is_some() || self.phone_reply.is_some()
+        self.set_view.editing.is_some() || self.compose.as_ref().is_some_and(|c| c.editing) || self.launcher.is_some() || self.phone_reply.is_some() || self.note_edit.is_some()
     }
 
     // ---------- novo evento / Meet ----------
@@ -1098,6 +1130,31 @@ impl App {
     }
 
     fn key_char(&mut self, ch: u32) {
+        if let Some((text, caret)) = self.note_edit.as_mut() {
+            match ch {
+                0x1B => {
+                    self.note_edit = None;
+                    self.end_keyboard();
+                }
+                0x0D => {
+                    let t = std::mem::take(text);
+                    *caret = 0;
+                    if self.notes.add(&t) {
+                        self.notes.save();
+                    }
+                }
+                0x16 => {
+                    if let Some(p) = clipboard_text() {
+                        for c in p.chars().filter(|c| !c.is_control()) {
+                            edit_char(text, caret, c as u32);
+                        }
+                    }
+                }
+                _ => edit_char(text, caret, ch),
+            }
+            self.paint();
+            return;
+        }
         if let Some(r) = self.phone_reply.as_mut() {
             match ch {
                 0x1B => {
@@ -1177,6 +1234,23 @@ impl App {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
         if self.launcher.is_some() {
             return self.launcher_key(vk);
+        }
+        if let Some((text, caret)) = self.note_edit.as_mut() {
+            let n = text.chars().count();
+            match vk {
+                v if v == VK_LEFT.0 => *caret = caret.saturating_sub(1),
+                v if v == VK_RIGHT.0 => *caret = (*caret + 1).min(n),
+                v if v == VK_HOME.0 => *caret = 0,
+                v if v == VK_END.0 => *caret = n,
+                v if v == VK_DELETE.0 && *caret < n => {
+                    let mut v: Vec<char> = text.chars().collect();
+                    v.remove(*caret);
+                    *text = v.into_iter().collect();
+                }
+                _ => return false,
+            }
+            self.paint();
+            return true;
         }
         if let Some(r) = self.phone_reply.as_mut() {
             let n = r.3.chars().count();
@@ -2010,7 +2084,7 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active || self.claude_mix.active || self.set_mix.active || self.fit_w.active
+        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active || self.claude_mix.active || self.set_mix.active || self.fit_w.active || self.size_mix.active
     }
 
     fn start_anim(&self) {
@@ -2042,6 +2116,7 @@ impl App {
         self.claude_mix.step(dur);
         self.fit_w.step(dur);
         self.set_mix.step(dur);
+        self.size_mix.step(dur);
         if !self.animating() {
             unsafe {
                 if self.open.to < 0.5 {
@@ -2066,7 +2141,7 @@ impl App {
         }
         let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
         let s = self.r.scale;
-        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, self.music_w, 0.0, false, 0.0, 0.0);
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, self.music_w, 0.0, false, 0.0, 0.0, 0.0);
         let boxw = ui::collapsed_title_box(shape.rect, s, self.pill_timer().active).w;
         let text = label(m);
         let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
@@ -2385,6 +2460,82 @@ impl App {
         }
     }
 
+    /// Lê os apps com som (mixer da aba Controles). O sistema vem primeiro.
+    fn refresh_mixer(&mut self) {
+        let Some(au) = self.audio.as_ref() else {
+            self.mixer_rows.clear();
+            self.mixer_keys.clear();
+            return;
+        };
+        let mut keys = vec![String::new()];
+        let (v, m) = au.get().unwrap_or((0.0, false));
+        let mut rows = vec![ui::MixerRow { name: "Sistema".into(), volume: v, muted: m }];
+        for (k, name, v, m) in au.app_sessions() {
+            keys.push(k);
+            rows.push(ui::MixerRow { name, volume: v, muted: m });
+        }
+        self.mixer_keys = keys;
+        self.mixer_rows = rows;
+    }
+
+    /// Chuva chegando em até 30 min: um aviso por chuva (de novo só depois de 3 h).
+    fn rain_check(&mut self) {
+        if !self.cfg.rain_alert {
+            return;
+        }
+        let Some(mins) = self.weather_now.as_ref().and_then(|w| w.rain_in) else { return };
+        if mins > 30 || self.rain_alerted.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3 * 3600)) {
+            return;
+        }
+        self.rain_alerted = Some(Instant::now());
+        let title = if mins == 0 { "Começou a chover".to_string() } else { format!("Chuva em ~{mins} min") };
+        let place = self.weather_now.as_ref().map(|w| w.place.clone()).unwrap_or_default();
+        let sub = if place.is_empty() { "Bom levar um guarda-chuva".to_string() } else { format!("{place} · bom levar um guarda-chuva") };
+        self.show_notice(ui::G_RAIN, title, sub, Tab::Today);
+    }
+
+    /// Uso contínuo: parar 5 min zera; passou de `break_minutes`, aviso de pausa.
+    fn break_check(&mut self) {
+        if !self.cfg.break_reminder {
+            self.active_since = None;
+            return;
+        }
+        let idle = unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+            let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            if GetLastInputInfo(&mut li).as_bool() {
+                std::time::Duration::from_millis(windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime) as u64)
+            } else {
+                std::time::Duration::ZERO
+            }
+        };
+        let now = Instant::now();
+        if idle >= std::time::Duration::from_secs(5 * 60) {
+            self.active_since = None;
+            return;
+        }
+        let since = *self.active_since.get_or_insert(now);
+        let limit = std::time::Duration::from_secs(self.cfg.break_minutes.max(5) as u64 * 60);
+        // jogo em tela cheia: espera acabar (o aviso sai na faixa e atrapalha)
+        if now.duration_since(since) >= limit && self.game.is_none() {
+            self.active_since = Some(now);
+            let mins = self.cfg.break_minutes.max(5);
+            self.face.react(face::Mood::Sleepy, 12.0, now);
+            self.show_notice(ui::G_EYE, "Hora de uma pausa".into(), format!("{mins} min direto · olhe para longe por 20 s"), Tab::Media);
+        }
+    }
+
+    /// Lembretes das notas que venceram.
+    fn notes_due(&mut self) {
+        let due = self.notes.due(notes::now_unix());
+        if due.is_empty() {
+            return;
+        }
+        self.notes.save();
+        let title = if due.len() == 1 { "Lembrete".to_string() } else { format!("{} lembretes", due.len()) };
+        self.show_notice(ui::G_BELL, title, due.join(" · "), Tab::Notes);
+    }
+
     fn schedule_minute(&self) {
         let t = unsafe { GetLocalTime() };
         let ms = (60 - t.wSecond as u32) * 1000 - t.wMilliseconds as u32 + 50;
@@ -2590,7 +2741,7 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, T_HOVER);
         }
-        if self.settings_open() || self.compose.is_some() || self.launcher.is_some() || self.phone_reply.is_some() {
+        if self.settings_open() || self.compose.is_some() || self.launcher.is_some() || self.phone_reply.is_some() || self.note_edit.is_some() {
             self.paint(); // painel/formulário fica aberto até fechar
             return;
         }
@@ -2727,6 +2878,10 @@ impl App {
             }
             self.end_keyboard();
         }
+        if self.note_edit.is_some() && !matches!(hit, Some((_, Action::NoteNew))) {
+            self.note_edit = None;
+            self.end_keyboard();
+        }
         let Some((rect, a)) = hit else {
             // clique no aviso de atualização: instala
             if self.update_notice.is_some() && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
@@ -2779,6 +2934,59 @@ impl App {
             return;
         }
         match a {
+            Action::MixerSet(i) => {
+                let inner = rect.inflate(-4.0 * self.r.scale);
+                let v = ((x - inner.x) / inner.w.max(1.0)).clamp(0.0, 1.0);
+                let v = (v * 50.0).round() / 50.0;
+                if let (Some(au), Some(key)) = (self.audio.as_ref(), self.mixer_keys.get(i as usize)) {
+                    if key.is_empty() {
+                        au.set(v);
+                    } else {
+                        au.set_app(key, Some(v), false);
+                    }
+                }
+                self.refresh_mixer();
+                self.paint();
+            }
+            Action::MixerMute(i) => {
+                if let (Some(au), Some(key)) = (self.audio.as_ref(), self.mixer_keys.get(i as usize)) {
+                    if key.is_empty() {
+                        au.toggle_mute();
+                    } else {
+                        au.set_app(key, None, true);
+                    }
+                }
+                self.refresh_mixer();
+                self.paint();
+            }
+            Action::NoteNew => {
+                if self.note_edit.is_none() {
+                    self.note_edit = Some((String::new(), 0));
+                    self.begin_keyboard();
+                }
+                self.paint();
+            }
+            Action::NoteToggle(i) => {
+                self.notes.toggle(i as usize);
+                self.notes.save();
+                self.paint();
+            }
+            Action::NoteRemind(i) => {
+                let now = notes::now_unix();
+                self.notes.cycle_reminder(i as usize, now, tomorrow_9(now));
+                self.notes.save();
+                self.paint();
+            }
+            Action::NoteRemove(i) => {
+                self.notes.remove(i as usize);
+                self.notes.save();
+                self.paint();
+            }
+            Action::NoteClearDone => {
+                self.notes.items.retain(|n| !n.done);
+                self.notes.save();
+                self.paint();
+            }
             Action::Prev => self.media.send(Cmd::Prev),
             Action::TogglePlay => self.media.send(Cmd::TogglePlay),
             Action::Next => self.media.send(Cmd::Next),
@@ -2793,6 +3001,9 @@ impl App {
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.hovered = None;
+                if tab == Tab::Controls {
+                    self.refresh_mixer();
+                }
                 if tab == Tab::Today && self.cal_state.connected && self.cal_state.error.is_some() {
                     self.cal.send(gcal::Cmd::Refresh); // tenta de novo na hora
                 }
@@ -3382,6 +3593,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if a.cfg.modules.system || a.cfg.modules.battery {
                         a.sampler.sample();
                     }
+                    if a.tab == Tab::Controls && a.open.value > 0.5 {
+                        a.refresh_mixer();
+                    }
                     if !a.animating() {
                         a.paint();
                     }
@@ -3397,6 +3611,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_FACE => a.face_tick(),
                 T_MINUTE => {
                     a.schedule_minute();
+                    a.break_check();
+                    a.notes_due();
                     a.bat_minutes += 1;
                     if a.bat_minutes % 5 == 0 {
                         a.batteries.refresh(0);
@@ -3446,6 +3662,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         weather::WM_WEATHER => {
             with_app(|a| {
                 a.weather_now = a.weather.state.lock().unwrap().clone();
+                a.rain_check();
                 if !a.animating() {
                     a.paint();
                 }
@@ -3587,7 +3804,7 @@ fn snapshot(dir: &str) -> Result<()> {
     for (i, (app, title, body)) in [("WhatsApp", "Maria", "Chego em 10 minutos, pode descer"), ("Segurança do Windows", "Resumo do Microsoft Defender", "Nenhuma ameaça encontrada"), ("Outlook", "Reunião às 15h", "Sala 3 · Planejamento")].iter().enumerate() {
         sys_st.notifs.push(sys::Notif { id: i as u32, app: app.to_string(), title: title.to_string(), body: body.to_string(), time: now_ft - (i as i64 * 7 + 2) * 600_000_000 });
     }
-    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0 };
+    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0, rain_in: Some(15) };
     let mut cal_st = gcal::CalState { configured: true, connected: true, ..Default::default() };
     for (t, title, day) in [("15:00", "Reunião de planejamento", ""), ("18:30", "Academia", ""), ("09:00", "Dentista", "amanhã")] {
         cal_st.events.push(gcal::Event { id: title.into(), title: title.into(), time: t.into(), day: day.into(), start: 0 });
@@ -3598,7 +3815,22 @@ fn snapshot(dir: &str) -> Result<()> {
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
     let island_phone = Config { phone: true, ..island.clone() };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 34] = [
+    let mixer_demo = vec![
+        ui::MixerRow { name: "Sistema".into(), volume: 0.64, muted: false },
+        ui::MixerRow { name: "Spotify".into(), volume: 0.8, muted: false },
+        ui::MixerRow { name: "Discord".into(), volume: 0.45, muted: false },
+        ui::MixerRow { name: "Chrome".into(), volume: 1.0, muted: true },
+    ];
+    let notes_demo = {
+        let mut st = notes::Store::default();
+        st.add("Pagar a conta de luz");
+        st.add("Responder o e-mail do cliente");
+        st.add("Comprar café");
+        st.items[1].remind_at = Some(15 * 60);
+        st.toggle(2);
+        st.items
+    };
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 36] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -3633,6 +3865,8 @@ fn snapshot(dir: &str) -> Result<()> {
         ("32-rosto-feliz", &island, 0.0, false, None),
         ("33-rosto-surpreso", &island, 0.0, false, None),
         ("34-rosto-sono", &island, 0.0, false, None),
+        ("35-controles-mixer", &island, 1.0, true, None),
+        ("36-notas", &island, 1.0, false, None),
     ];
     let phone_demo = vec![phone::Device {
         id: "x".into(),
@@ -3693,7 +3927,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("30-") { Tab::Phone } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("30-") { Tab::Phone } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -3746,8 +3980,12 @@ fn snapshot(dir: &str) -> Result<()> {
                 _ => None,
             }
             .map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: if m == face::Mood::Neutral { 0.5 } else { 0.0 } }),
+            size_mix: 0.0,
+            mixer: &mixer_demo,
+            notes: name.starts_with("36-").then(|| ui::NotesView { items: &notes_demo, input: None, now: 0 }),
         };
         let mut frame = frame;
+        frame.size_mix = if ui::is_list_tab(cfg, frame.tab) { 1.0 } else { 0.0 };
         {
             let (mw, sw) = ui::fit_widths(&mut sr, cfg, frame.media, false, frame.claude, frame.transfer);
             frame.media_w = if frame.media.is_some() { mw + (sw - mw) * frame.claude_mix } else { sw };
@@ -3756,7 +3994,7 @@ fn snapshot(dir: &str) -> Result<()> {
         sr.begin();
         sr.round_rect(render::Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);
         if cfg.shadow {
-            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.media_w, frame.osd, frame.osd_kind == OsdKind::Notice, frame.lyrics_mix, frame.settings_mix);
+            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.media_w, frame.osd, frame.osd_kind == OsdKind::Notice, frame.lyrics_mix, frame.settings_mix, frame.size_mix);
             sr.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
         }
         ui::draw(&mut sr, &frame);
@@ -4078,6 +4316,7 @@ fn main() -> Result<()> {
             focus_paused: None,
             set_view: settings::View::default(),
             set_mix: Tween::new(0.0, false),
+            size_mix: Tween::new(0.0, true),
             set_big: false,
             dragging: None,
             mv: None,
@@ -4092,6 +4331,12 @@ fn main() -> Result<()> {
             phone_devs: Vec::new(),
             phone_name: String::new(),
             phone_reply: None,
+            mixer_keys: Vec::new(),
+            mixer_rows: Vec::new(),
+            notes: notes::Store::load(),
+            note_edit: None,
+            active_since: None,
+            rain_alerted: None,
             updater: None,
             update_notice: None,
             hotkey_text: String::new(),

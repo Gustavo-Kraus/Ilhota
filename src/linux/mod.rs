@@ -111,8 +111,9 @@ fn clock() -> (u16, u16, u16, u16, u16) {
 fn window_size(cfg: &Config) -> (u32, u32) {
     let over = 1.08;
     let pad = if cfg.shadow { cfg.shadow_size * 1.3 } else { 0.0 } + cfg.notch_ear_radius + 4.0;
-    let wl = cfg.expanded_width.max(cfg.collapsed_media_width).max(cfg.collapsed_width).max(cfg.collapsed_lyrics_width).max(cfg.notice_width).max(if cfg.fit_text { cfg.collapsed_max_width } else { 0.0 });
-    let hl = cfg.expanded_height.max(cfg.collapsed_height);
+    let (ow, oh) = ui::max_open_size(cfg);
+    let wl = ow.max(cfg.collapsed_media_width).max(cfg.collapsed_width).max(cfg.collapsed_lyrics_width).max(cfg.notice_width).max(if cfg.fit_text { cfg.collapsed_max_width } else { 0.0 });
+    let hl = oh.max(cfg.collapsed_height);
     let w = wl * over + pad * 2.0;
     let top = if cfg.mode == config::Mode::Island { cfg.offset_y } else { 0.0 };
     let h = hl * over + top + pad;
@@ -127,6 +128,7 @@ fn linux_defaults(cfg: &mut Config) {
     cfg.modules.focus = false;
     cfg.shelf = false;
     cfg.phone = false;
+    cfg.notes = false; // precisa de teclado (ainda não no Linux)
 }
 
 fn load_config() -> Config {
@@ -207,6 +209,7 @@ struct App {
     mix: Tween,
     fit_w: Tween,
     osd: Tween,
+    size_mix: Tween,
 
     media: mpris::Media,
     now: Option<NowPlaying>,
@@ -232,7 +235,7 @@ struct App {
 
 impl App {
     fn animating(&self) -> bool {
-        self.open.active || self.mix.active || self.fit_w.active || self.osd.active
+        self.open.active || self.mix.active || self.fit_w.active || self.osd.active || self.size_mix.active
     }
 
     fn playing(&self) -> bool {
@@ -302,6 +305,7 @@ impl App {
             self.mix.step(dur);
             self.fit_w.step(dur);
             self.osd.step(dur * 0.8);
+            self.size_mix.step(dur);
             self.dirty = true;
         }
         if self.live_wanted() {
@@ -495,6 +499,12 @@ impl App {
             self.fit_w.go(target);
         }
 
+        let target = if ui::is_list_tab(&self.cfg, self.tab) { 1.0 } else { 0.0 };
+        if self.open.value < 0.05 && !self.open.active {
+            self.size_mix = Tween::new(target, true);
+        } else {
+            self.size_mix.go(target);
+        }
         let face_view = self.cfg.face.then(|| {
             let t = Instant::now();
             let low = stats.battery.is_some_and(|b| !b.charging && b.percent <= 15);
@@ -551,10 +561,13 @@ impl App {
             activities: &[],
             spotify: None,
             face: face_view,
+            size_mix: self.size_mix.value,
+            mixer: &[],
+            notes: None,
         };
 
         self.r.begin();
-        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, self.open.value, self.mix.value, self.fit_w.value, self.osd.value, false, 0.0, 0.0);
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, self.open.value, self.mix.value, self.fit_w.value, self.osd.value, false, 0.0, 0.0, self.size_mix.value);
         if self.cfg.shadow && !peek_only {
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.r.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
@@ -696,6 +709,7 @@ pub fn main() {
         mix: Tween::new(0.0, false),
         fit_w: Tween::new(0.0, false),
         osd: Tween::new(0.0, false),
+        size_mix: Tween::new(0.0, true),
         media: mpris::Media::start(),
         now: None,
         sampler: stats::Sampler::default(),

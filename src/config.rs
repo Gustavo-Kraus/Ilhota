@@ -95,6 +95,14 @@ pub struct Config {
     pub collapsed_height: f32,
     pub expanded_width: f32,
     pub expanded_height: f32,
+    /// Abas com lista (Controles, Notificações, Hoje...): a ilha abre maior nelas.
+    pub list_width: f32,
+    pub list_height: f32,
+    /// Quais abas usam o tamanho grande (media, lyrics, today, controls, notifs,
+    /// shelf, activity, phone, notes).
+    pub list_tabs: Vec<String>,
+    /// Botões das abas no rodapé (px).
+    pub tab_button_size: f32,
     pub corner_radius: f32,
     pub expanded_corner_radius: f32,
     /// Raio das curvas "para fora" no topo, no modo notch.
@@ -168,6 +176,13 @@ pub struct Config {
     pub lyrics_in_island: bool,
     pub collapsed_lyrics_width: f32,
     pub focus_minutes: u32,
+    /// Aviso "chuva em ~15 min" (precisa de `weather_city`).
+    pub rain_alert: bool,
+    /// Aba Notas (lista de tarefas com lembrete).
+    pub notes: bool,
+    /// Lembrete de pausa depois de tanto tempo usando o PC sem parar.
+    pub break_reminder: bool,
+    pub break_minutes: u32,
     pub google_client_id: String,
     pub google_client_secret: String,
     /// Aviso na ilha N minutos antes de um evento (0 = sem aviso).
@@ -227,6 +242,10 @@ impl Default for Config {
             collapsed_height: 34.0,
             expanded_width: 440.0,
             expanded_height: 184.0,
+            list_width: 500.0,
+            list_height: 290.0,
+            list_tabs: ["today", "controls", "notifs", "shelf", "activity", "phone", "notes"].iter().map(|s| s.to_string()).collect(),
+            tab_button_size: 30.0,
             corner_radius: 17.0,
             expanded_corner_radius: 30.0,
             notch_ear_radius: 10.0,
@@ -271,6 +290,10 @@ impl Default for Config {
             lyrics_in_island: true,
             collapsed_lyrics_width: 380.0,
             focus_minutes: 25,
+            rain_alert: true,
+            notes: true,
+            break_reminder: true,
+            break_minutes: 50,
             google_client_id: String::new(),
             google_client_secret: String::new(),
             calendar_reminder_min: 10,

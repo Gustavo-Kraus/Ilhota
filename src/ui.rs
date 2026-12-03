@@ -22,7 +22,52 @@ pub enum Tab {
     Activity,
     /// Celular (KDE Connect).
     Phone,
+    /// Notas e tarefas rápidas.
+    Notes,
     Settings,
+}
+
+impl Tab {
+    /// Nome no config (`list_tabs`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Tab::Media => "media",
+            Tab::Lyrics => "lyrics",
+            Tab::Today => "today",
+            Tab::Controls => "controls",
+            Tab::Notifs => "notifs",
+            Tab::Shelf => "shelf",
+            Tab::Activity => "activity",
+            Tab::Phone => "phone",
+            Tab::Notes => "notes",
+            Tab::Settings => "settings",
+        }
+    }
+}
+
+/// A aba abre no tamanho grande (lista)?
+pub fn is_list_tab(cfg: &Config, tab: Tab) -> bool {
+    cfg.list_tabs.iter().any(|n| n.trim().eq_ignore_ascii_case(tab.key()))
+}
+
+/// Tamanho da ilha aberta: 0 = compacta (música), 1 = grande (abas com lista).
+pub fn open_size(cfg: &Config, size_mix: f32) -> (f32, f32) {
+    let m = size_mix.clamp(0.0, 1.0);
+    (lerp(cfg.expanded_width, cfg.list_width, m), lerp(cfg.expanded_height, cfg.list_height, m))
+}
+
+/// Maior tamanho aberto possível (para o tamanho da janela).
+pub fn max_open_size(cfg: &Config) -> (f32, f32) {
+    (cfg.expanded_width.max(cfg.list_width), cfg.expanded_height.max(cfg.list_height))
+}
+
+/// Altura do rodapé (cresce com os botões das abas).
+pub fn footer_h(cfg: &Config) -> f32 {
+    (tab_btn(cfg) + 8.0).max(30.0)
+}
+
+fn tab_btn(cfg: &Config) -> f32 {
+    cfg.tab_button_size.clamp(18.0, 48.0)
 }
 
 /// Formulário "novo evento" na aba Hoje.
@@ -123,6 +168,15 @@ pub enum Action {
     ComposeMeet,
     ComposeCancel,
     ComposeCreate,
+    /// Mixer: posição do clique na barra vira o volume do app (índice da linha).
+    MixerSet(u8),
+    MixerMute(u8),
+    /// Notas: campo de nova nota, marcar, lembrete, apagar.
+    NoteNew,
+    NoteToggle(u8),
+    NoteRemind(u8),
+    NoteRemove(u8),
+    NoteClearDone,
 }
 
 impl Action {
@@ -231,6 +285,27 @@ pub struct Frame<'a> {
     pub phone: Option<PhoneView<'a>>,
     /// Rostinho da ilha fechada (`None` = desligado).
     pub face: Option<crate::face::View>,
+    /// 0 = ilha aberta compacta, 1 = grande (aba com lista); animado.
+    pub size_mix: f32,
+    /// Mixer de volume (aba Controles): sistema primeiro, depois os apps com som.
+    pub mixer: &'a [MixerRow],
+    pub notes: Option<NotesView<'a>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MixerRow {
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct NotesView<'a> {
+    pub items: &'a [crate::notes::Note],
+    /// Escrevendo uma nota nova: (texto, cursor).
+    pub input: Option<(&'a str, usize)>,
+    /// Agora (segundos Unix), para "em 15 min".
+    pub now: i64,
 }
 
 /// Aba Celular.
@@ -319,7 +394,7 @@ pub const NOTICE_HEIGHT: f32 = 52.0;
 /// Forma da ilha dentro da janela, para o progresso dado.
 #[allow(clippy::too_many_arguments)]
 /// `media_w`: largura da ilha fechada com conteúdo (música/Claude/download), em px lógicos.
-pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, media_w: f32, osd: f32, notice: bool, lyrics_mix: f32, settings_mix: f32) -> Shape {
+pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, media_w: f32, osd: f32, notice: bool, lyrics_mix: f32, settings_mix: f32, size_mix: f32) -> Shape {
     let osd = osd.clamp(0.0, 1.0);
     let cw = lerp(cfg.collapsed_width, media_w, media_mix);
     let cw = lerp(cw, cfg.collapsed_lyrics_width.max(cw), lyrics_mix.clamp(0.0, 1.0));
@@ -327,8 +402,9 @@ pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, me
     let cw = lerp(cw, ow.max(cw), osd);
     let ch = lerp(cfg.collapsed_height, oh.max(cfg.collapsed_height), osd);
     let sm = settings_mix.clamp(0.0, 1.0);
-    let w = lerp(lerp(cw, cfg.expanded_width, p), crate::settings::PANEL_W, sm) * s;
-    let h = lerp(lerp(ch, cfg.expanded_height, p), crate::settings::PANEL_H, sm) * s;
+    let (ew, eh) = open_size(cfg, size_mix);
+    let w = lerp(lerp(cw, ew, p), crate::settings::PANEL_W, sm) * s;
+    let h = lerp(lerp(ch, eh, p), crate::settings::PANEL_H, sm) * s;
     let cr = lerp(cfg.corner_radius, if notice { 22.0 } else { cfg.corner_radius }, osd);
     let r = lerp(lerp(cr, cfg.expanded_corner_radius, p.clamp(0.0, 1.0)), 26.0, sm) * s;
     let notch = cfg.mode == Mode::Notch;
@@ -479,6 +555,10 @@ pub const G_CAM: char = '\u{E714}';
 pub const G_CODE: char = '\u{E943}';
 pub const G_ACTIVITY: char = '\u{E9D9}';
 pub const G_PHONE: char = '\u{E8EA}';
+pub const G_NOTES: char = '\u{E70B}';
+pub const G_ADD: char = '\u{E710}';
+pub const G_EYE: char = '\u{E890}';
+pub const G_RAIN: char = G_CLOUD;
 pub const G_CALL: char = '\u{E717}';
 pub const G_RENDER: char = '\u{E714}';
 pub const G_SYNC: char = '\u{E895}';
@@ -607,7 +687,8 @@ fn ago(now: i64, then: i64) -> String {
 
 /// Quantas notificações cabem na aba aberta.
 pub fn notif_rows(cfg: &Config) -> usize {
-    let body_h = cfg.expanded_height - 36.0 - 30.0;
+    let h = if is_list_tab(cfg, Tab::Notifs) { cfg.list_height } else { cfg.expanded_height };
+    let body_h = h - 36.0 - footer_h(cfg);
     (((body_h - 22.0) / NOTIF_ROW_H).floor() as usize).max(1)
 }
 
@@ -633,7 +714,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     };
 
     let notice = f.osd_kind == OsdKind::Notice;
-    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.media_w, f.osd, notice, f.lyrics_mix, f.settings_mix);
+    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.media_w, f.osd, notice, f.lyrics_mix, f.settings_mix, f.size_mix);
     let isl = shape.rect;
     r.fill_shape(&shape, &Fill::Solid(t.bg));
 
@@ -869,7 +950,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     // ---------- aberta ----------
     if a_big > 0.0 {
         let pad = 18.0 * s;
-        let footer_h = 30.0 * s;
+        let footer_h = footer_h(cfg) * s;
         let body = Rect::new(isl.x + pad, isl.y + pad, isl.w - pad * 2.0, isl.h - pad * 2.0 - footer_h);
         let ctx = Ctx { t, accent, a: a_big, hovered: f.hovered, live: a_big > 0.9 };
 
@@ -882,6 +963,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Shelf => draw_shelf(r, f, &ctx, body, &mut hits),
             Tab::Activity => draw_activity(r, f, &ctx, body, &mut hits),
             Tab::Phone => draw_phone(r, f, &ctx, body, &mut hits),
+            Tab::Notes => draw_notes(r, f, &ctx, body, &mut hits),
             Tab::Settings => {}
         }
 
@@ -892,7 +974,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let dim = with_alpha(t.dim, a_big);
         let mut x = body.x;
         let n_tabs = visible_tabs(cfg, !f.activities.is_empty()).len() as f32;
-        let tabs_room = if n_tabs > 1.0 { n_tabs * 27.0 * s + 8.0 * s } else { 0.0 };
+        let tabs_room = if n_tabs > 1.0 { n_tabs * (tab_btn(cfg) + 3.0) * s + 8.0 * s } else { 0.0 };
         if cfg.modules.system {
             let mut meters = vec![("CPU", f.stats.cpu), ("RAM", f.stats.ram)];
             if let Some(g) = f.stats.gpu {
@@ -921,7 +1003,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         }
 
         let tabs = visible_tabs(cfg, !f.activities.is_empty());
-        let tsz = 24.0 * s;
+        let tsz = tab_btn(cfg) * s;
         let gap = 3.0 * s;
         let tabs_w = if tabs.len() > 1 { tabs.len() as f32 * tsz + (tabs.len() - 1) as f32 * gap } else { 0.0 };
         let tx0 = body.x + body.w - tabs_w;
@@ -936,7 +1018,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     r.round_rect(br, tsz / 2.0, with_alpha(t.track, a_big));
                 }
                 let col = if f.tab == *tb { fg } else { dim };
-                r.icon(*g, br, 12.0 * s, col);
+                r.icon(*g, br, tsz * 0.5, col);
                 let phone_alert = f.phone.is_some_and(|p| p.devices.iter().any(|d| d.ringing.is_some() || d.pairing.is_some()));
                 if *tb == Tab::Phone && phone_alert && f.tab != Tab::Phone {
                     r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
@@ -1211,12 +1293,181 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
     weights.resize(tiles.len(), 1.0);
     let n = tiles.len() as f32;
     let unit = (body.w - gap * (n - 1.0)) / weights.iter().sum::<f32>();
+    // com o mixer embaixo, os blocos ficam na altura de sempre e o resto é dele
+    let mix_rows = f.mixer.len().min(((body.h - 100.0 * s - gap) / (MIXER_ROW_H * s)).floor().max(0.0) as usize);
+    let tiles_h = if mix_rows > 0 { (body.h - gap - mix_rows as f32 * MIXER_ROW_H * s).max(100.0 * s) } else { body.h };
     let mut x = body.x;
     for (draw, wt) in tiles.iter().zip(&weights) {
         let w = unit * wt;
-        draw(r, Rect::new(x, body.y, w, body.h), hits);
+        draw(r, Rect::new(x, body.y, w, tiles_h), hits);
         x += w + gap;
     }
+    if mix_rows > 0 {
+        let area = Rect::new(body.x, body.y + tiles_h + gap, body.w, body.h - tiles_h - gap);
+        draw_mixer(r, f, c, area, mix_rows, hits);
+    }
+}
+
+pub const MIXER_ROW_H: f32 = 26.0;
+
+/// Linhas do mixer: nome, barra (clique muda o volume), porcentagem e mudo.
+fn draw_mixer(r: &mut Renderer, f: &Frame, c: &Ctx, area: Rect, rows: usize, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let rh = MIXER_ROW_H * s;
+    for (i, m) in f.mixer.iter().take(rows).enumerate() {
+        let y = area.y + i as f32 * rh;
+        let row = Rect::new(area.x, y, area.w, rh);
+        let name_w = 110.0 * s;
+        r.text(&m.name, Rect::new(row.x + 4.0 * s, y, name_w - 8.0 * s, rh), 11.5 * s, with_alpha(if i == 0 { t.fg } else { t.dim }, a), Align::Left, i == 0);
+        let mute = Action::MixerMute(i as u8);
+        let mr = Rect::new(row.x + row.w - 24.0 * s, y + (rh - 22.0 * s) / 2.0, 22.0 * s, 22.0 * s);
+        if c.hovered == Some(mute) {
+            r.round_rect(mr, 11.0 * s, with_alpha(t.track, a * 1.6));
+        }
+        r.icon(if m.muted { G_MUTE } else { G_VOLUME }, mr, 10.5 * s, with_alpha(if m.muted { t.dim } else { t.fg }, a));
+        let pct_w = 36.0 * s;
+        r.text(&format!("{:.0}%", m.volume * 100.0), Rect::new(mr.x - 4.0 * s - pct_w, y, pct_w, rh), 11.0 * s, with_alpha(t.dim, a), Align::Right, false);
+        let bx = row.x + name_w;
+        let bw = (mr.x - 8.0 * s - pct_w - 8.0 * s - bx).max(0.0);
+        let bh = 5.0 * s;
+        let set = Action::MixerSet(i as u8);
+        let hot = c.hovered == Some(set);
+        let track = Rect::new(bx, y + (rh - bh) / 2.0, bw, bh);
+        r.round_rect(track, bh / 2.0, with_alpha(t.track, a * if hot { 1.8 } else { 1.2 }));
+        let v = if m.muted { 0.0 } else { m.volume.clamp(0.0, 1.0) };
+        if v > 0.0 {
+            r.round_rect(Rect::new(bx, track.y, (bw * v).max(bh), bh), bh / 2.0, with_alpha(if m.muted { t.dim } else { c.accent }, a));
+        }
+        if hot {
+            r.circle(bx + bw * v, track.y + bh / 2.0, 5.5 * s, with_alpha(t.fg, a));
+        }
+        if c.live {
+            // área de clique da barra mais alta que a barra (fácil de acertar)
+            hits.push((Rect::new(bx - 4.0 * s, y, bw + 8.0 * s, rh), set));
+            hits.push((mr, mute));
+        }
+    }
+}
+
+/// Aba Notas: campo de nova nota no topo e a lista (feitas no fim, riscadas).
+fn draw_notes(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let Some(nv) = f.notes else { return };
+    let push = |rect: Rect, act: Action, hits: &mut Vec<(Rect, Action)>| {
+        if c.live {
+            hits.push((rect, act));
+        }
+    };
+    let rh = 28.0 * s;
+    // campo de nova nota
+    let field = Rect::new(body.x, body.y, body.w, rh);
+    let editing = nv.input.is_some();
+    let hot = c.hovered == Some(Action::NoteNew);
+    r.round_rect(field, 10.0 * s, with_alpha(t.track, a * if editing { 2.2 } else if hot { 1.6 } else { 1.0 }));
+    r.icon(G_ADD, Rect::new(field.x + 6.0 * s, field.y, 20.0 * s, rh), 10.0 * s, with_alpha(if editing { c.accent } else { t.dim }, a));
+    let inner = Rect::new(field.x + 30.0 * s, field.y, field.w - 40.0 * s, rh);
+    match nv.input {
+        Some((text, caret)) => {
+            let before: String = text.chars().take(caret).collect();
+            let bw = r.text_width(&before, 12.0 * s, false);
+            let shift = (bw - inner.w + 4.0 * s).max(0.0);
+            r.push_clip(inner);
+            if text.is_empty() {
+                r.text("Escreva e aperte Enter…", inner, 12.0 * s, dim, Align::Left, false);
+            } else {
+                r.text_raw(text, inner.x - shift, inner.y, inner.h, 12.0 * s, fg, false);
+            }
+            r.round_rect(Rect::new(inner.x - shift + bw, inner.y + 7.0 * s, 1.5 * s, inner.h - 14.0 * s), 0.0, with_alpha(c.accent, a));
+            r.pop_clip();
+        }
+        None => r.text("Nova nota", inner, 12.0 * s, dim, Align::Left, false),
+    }
+    push(field, Action::NoteNew, hits);
+
+    let top = field.y + rh + 6.0 * s;
+    let room = body.y + body.h - top;
+    if nv.items.is_empty() {
+        r.text("Nada por aqui. Anote algo rápido; o sino lembra você depois.", Rect::new(body.x, top + 8.0 * s, body.w, 18.0 * s), 11.5 * s, dim, Align::Center, false);
+        return;
+    }
+    let fit = ((room / rh).floor() as usize).max(1);
+    let n = nv.items.len();
+    let show = if n > fit { fit - 1 } else { n };
+    for (i, note) in nv.items.iter().take(show).enumerate() {
+        let row = Rect::new(body.x, top + i as f32 * rh, body.w, rh - 2.0 * s);
+        let (tog, rem, del) = (Action::NoteToggle(i as u8), Action::NoteRemind(i as u8), Action::NoteRemove(i as u8));
+        if [tog, rem, del].iter().any(|x| c.hovered == Some(*x)) {
+            r.round_rect(row, 9.0 * s, with_alpha(t.track, a));
+        }
+        // bolinha de feito
+        let cb = Rect::new(row.x + 6.0 * s, row.y + (row.h - 16.0 * s) / 2.0, 16.0 * s, 16.0 * s);
+        if note.done {
+            r.circle(cb.x + 8.0 * s, cb.y + 8.0 * s, 8.0 * s, with_alpha(c.accent, a));
+            r.icon(G_CHECK, cb, 8.5 * s, [0.0, 0.0, 0.0, a]);
+        } else {
+            r.circle(cb.x + 8.0 * s, cb.y + 8.0 * s, 8.0 * s, with_alpha(t.dim, a * 0.9));
+            r.circle(cb.x + 8.0 * s, cb.y + 8.0 * s, 6.5 * s, with_alpha(t.bg, a));
+        }
+        push(Rect::new(row.x, row.y, 28.0 * s, row.h), tog, hits);
+        // apagar e lembrete à direita
+        let xr = Rect::new(row.x + row.w - 22.0 * s, row.y + (row.h - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s);
+        r.icon('\u{E711}', xr, 8.0 * s, if c.hovered == Some(del) { fg } else { dim });
+        push(xr, del, hits);
+        let mut right = xr.x - 4.0 * s;
+        if !note.done {
+            let label = note.remind_at.map(|at| crate::notes::reminder_label(at, nv.now, local_hm));
+            let lw = label.as_ref().map(|l| r.text_width(l, 10.5 * s, true) + 6.0 * s).unwrap_or(0.0);
+            let br = Rect::new(right - 22.0 * s - lw, row.y + (row.h - 20.0 * s) / 2.0, 22.0 * s + lw, 20.0 * s);
+            let on = note.remind_at.is_some();
+            if on || c.hovered == Some(rem) {
+                r.round_rect(br, 10.0 * s, with_alpha(if on { c.accent } else { t.track }, a * if on { 0.22 } else { 1.6 }));
+            }
+            let col = if on { with_alpha(c.accent, a) } else if c.hovered == Some(rem) { fg } else { dim };
+            r.icon(G_BELL, Rect::new(br.x + 1.0 * s, br.y, 20.0 * s, br.h), 9.5 * s, col);
+            if let Some(l) = &label {
+                r.text(l, Rect::new(br.x + 20.0 * s, br.y, lw, br.h), 10.5 * s, col, Align::Left, true);
+            }
+            push(br, rem, hits);
+            right = br.x - 6.0 * s;
+        }
+        let tx = cb.x + cb.w + 9.0 * s;
+        let tr = Rect::new(tx, row.y, (right - tx).max(0.0), row.h);
+        r.text(&note.text, tr, 12.0 * s, if note.done { dim } else { fg }, Align::Left, false);
+        if note.done {
+            let w = r.text_width(&note.text, 12.0 * s, false).min(tr.w);
+            r.round_rect(Rect::new(tx, row.y + row.h / 2.0, w, 1.0 * s), 0.0, dim);
+        }
+    }
+    if show < n {
+        let y = top + show as f32 * rh;
+        r.text(&format!("+{} notas", n - show), Rect::new(body.x + 8.0 * s, y, body.w * 0.5, rh), 11.0 * s, dim, Align::Left, false);
+    }
+    if nv.items.iter().any(|n| n.done) {
+        let lbl = "Limpar feitas";
+        let bw = r.text_width(lbl, 11.0 * s, true) + 16.0 * s;
+        let y = top + (show.min(fit - 1)) as f32 * rh;
+        let br = Rect::new(body.x + body.w - bw, y + (rh - 22.0 * s) / 2.0, bw, 22.0 * s);
+        if show < n || show < fit {
+            let hot = c.hovered == Some(Action::NoteClearDone);
+            if hot {
+                r.round_rect(br, 11.0 * s, with_alpha(t.track, a * 1.6));
+            }
+            r.text(lbl, br, 11.0 * s, if hot { fg } else { dim }, Align::Center, true);
+            push(br, Action::NoteClearDone, hits);
+        }
+    }
+}
+
+/// Hora e minuto locais de um instante Unix.
+fn local_hm(at: i64) -> (u16, u16) {
+    let now = crate::notes::now_unix();
+    let t = crate::platform::local_time();
+    let mins = (t.wHour as i64 * 60 + t.wMinute as i64 + (at - now).div_euclid(60)).rem_euclid(24 * 60);
+    ((mins / 60) as u16, (mins % 60) as u16)
 }
 
 fn draw_transfer_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, tv: &TransferView, accent: Color) {
@@ -1726,6 +1977,7 @@ pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
         (Tab::Notifs, G_BELL, cfg.modules.notifications),
         (Tab::Shelf, G_SHELF, cfg.shelf),
         (Tab::Phone, G_PHONE, cfg.phone),
+        (Tab::Notes, G_NOTES, cfg.notes),
         (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()
@@ -1806,6 +2058,11 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
             r.text(w.describe(), Rect::new(left.x, left.y + 52.0 * s, left.w, 18.0 * s), 12.0 * s, fg, Align::Left, false);
             let place = if w.place.is_empty() { String::new() } else { format!("{} · ", w.place) };
             r.text(&format!("{place}máx {:.0}° mín {:.0}°", w.max, w.min), Rect::new(left.x, left.y + 72.0 * s, left.w, 16.0 * s), 11.0 * s, dim, Align::Left, false);
+            if let Some(m) = w.rain_in {
+                let txt = if m == 0 { "Chovendo agora".to_string() } else { format!("Chuva em ~{m} min") };
+                r.icon(G_RAIN, Rect::new(left.x, left.y + 92.0 * s, 16.0 * s, 18.0 * s), 11.0 * s, with_alpha(c.accent, a));
+                r.text(&txt, Rect::new(left.x + 20.0 * s, left.y + 92.0 * s, left.w - 20.0 * s, 18.0 * s), 11.5 * s, with_alpha(c.accent, a), Align::Left, true);
+            }
         }
         None => {
             let (hh, mm, d, mo, wd) = f.clock;

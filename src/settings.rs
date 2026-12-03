@@ -76,6 +76,9 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 1, key: "collapsed_height", label: "Altura fechada", kind: sl(22.0, 60.0, 1.0) },
     Item { cat: 1, key: "expanded_width", label: "Largura aberta", kind: sl(380.0, 720.0, 2.0) },
     Item { cat: 1, key: "expanded_height", label: "Altura aberta", kind: sl(170.0, 320.0, 2.0) },
+    Item { cat: 1, key: "list_width", label: "Largura aberta (abas com lista)", kind: sl(380.0, 720.0, 2.0) },
+    Item { cat: 1, key: "list_height", label: "Altura aberta (abas com lista)", kind: sl(170.0, 400.0, 2.0) },
+    Item { cat: 1, key: "tab_button_size", label: "Botões das abas", kind: sl(22.0, 40.0, 1.0) },
     Item { cat: 1, key: "corner_radius", label: "Cantos fechada", kind: sl(0.0, 30.0, 1.0) },
     Item { cat: 1, key: "expanded_corner_radius", label: "Cantos aberta", kind: sl(0.0, 50.0, 1.0) },
     Item { cat: 1, key: "offset_y", label: "Distância do topo (ilha)", kind: sl(0.0, 80.0, 1.0) },
@@ -138,8 +141,12 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "modules.focus", label: "Timer de foco", kind: Kind::Toggle },
     Item { cat: 5, key: "focus_minutes", label: "Minutos de foco", kind: sl(5.0, 120.0, 5.0) },
     Item { cat: 5, key: "modules.notifications", label: "Notificações", kind: Kind::Toggle },
+    Item { cat: 5, key: "notes", label: "Aba Notas", kind: Kind::Toggle },
+    Item { cat: 5, key: "break_reminder", label: "Lembrete de pausa", kind: Kind::Toggle },
+    Item { cat: 5, key: "break_minutes", label: "Pausa a cada (min)", kind: sl(15.0, 120.0, 5.0) },
     // Clima e agenda
     Item { cat: 6, key: "weather_city", label: "Cidade do clima", kind: Kind::Text { secret: false } },
+    Item { cat: 6, key: "rain_alert", label: "Avisar quando a chuva estiver chegando", kind: Kind::Toggle },
     Item { cat: 6, key: "google_client_id", label: "Google: ID do cliente", kind: Kind::Text { secret: false } },
     Item { cat: 6, key: "google_client_secret", label: "Google: chave secreta", kind: Kind::Text { secret: true } },
     Item { cat: 6, key: "calendar_reminder_min", label: "Aviso antes do evento (min)", kind: sl(0.0, 60.0, 5.0) },
@@ -161,7 +168,7 @@ pub const ITEMS: &[Item] = &[
 
 /// Chaves que guardam inteiros (u32/u16) no Config.
 fn is_int(key: &str) -> bool {
-    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
+    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "break_minutes" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
 }
 
 fn pointer(key: &str) -> String {

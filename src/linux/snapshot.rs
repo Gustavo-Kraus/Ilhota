@@ -31,7 +31,7 @@ pub fn run(dir: &str) -> Result<(), String> {
     let mut notch = island.clone();
     notch.mode = config::Mode::Notch;
     let sys_st = crate::sys::State::default();
-    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0 };
+    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0, rain_in: Some(15) };
     let cal_st = gcal::CalState::default();
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
     let set_v = crate::settings::View::default();
@@ -100,11 +100,14 @@ pub fn run(dir: &str) -> Result<(), String> {
             activities: &[],
             spotify: None,
             face: mood.map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: 0.0 }),
+            size_mix: if ui::is_list_tab(cfg, tab) { 1.0 } else { 0.0 },
+            mixer: &[],
+            notes: None,
         };
         r.begin();
         r.round_rect(Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);
         if cfg.shadow {
-            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.media_w, 0.0, false, 0.0, 0.0);
+            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.media_w, 0.0, false, 0.0, 0.0, frame.size_mix);
             r.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
         }
         ui::draw(&mut r, &frame);
