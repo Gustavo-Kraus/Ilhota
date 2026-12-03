@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ilhota
+Comment=Ilha dinâmica no topo da tela
+Exec=ilhota
+Icon=media-playback-start
+Terminal=false
+Categories=Utility;
+X-KDE-autostart-after=panel

@@ -162,7 +162,19 @@ Ainda só no Windows: Bluetooth/rede, notificações, prateleira, celular, explo
 pop-ups de volume e o painel de configurações. No Linux a engrenagem abre o
 `~/.config/ilhota/config.toml` no editor; salvou, recarregou.
 
-Instalar (sem root; no Arch, para compilar: `sudo pacman -S --needed rust base-devel`):
+Cada sistema tem o seu executável, compilado do mesmo código: `ilhota.exe` no Windows,
+`ilhota` no Linux (o código só do Windows nem entra no binário do Linux, e vice-versa).
+
+Arch Linux — pacote (o jeito normal; o pacman cuida de atualizar e remover):
+
+```bash
+cd packaging/arch
+makepkg -si
+```
+
+Instala `/usr/bin/ilhota`, o atalho no menu e o início automático da sessão.
+
+Sem pacote, só para o seu usuário (precisa de `sudo pacman -S --needed rust base-devel`):
 
 ```bash
 cargo build --release
