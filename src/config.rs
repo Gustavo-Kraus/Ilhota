@@ -162,6 +162,8 @@ pub struct Config {
     pub animation_ms: u32,
     /// Ilha fechada viva: equalizador no ritmo do som, Claude pulsando, transições.
     pub animations: bool,
+    /// Quadros por segundo das animações (limitado à taxa do monitor).
+    pub fps: u32,
     pub hide_in_fullscreen: bool,
     /// O que fazer em tela cheia (com `hide_in_fullscreen` ligado).
     pub fullscreen_mode: FullscreenMode,
@@ -228,6 +230,7 @@ impl Default for Config {
             leave_delay_ms: 250,
             animation_ms: 260,
             animations: true,
+            fps: 60,
             hide_in_fullscreen: true,
             fullscreen_mode: FullscreenMode::Strip,
             auto_hide: false,

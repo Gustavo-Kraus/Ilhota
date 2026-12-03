@@ -9,6 +9,7 @@ mod compose;
 mod config;
 mod explorer;
 mod fps;
+mod frames;
 mod gcal;
 mod http;
 mod icon;
@@ -56,7 +57,6 @@ const WM_CONFIG_CHANGED: u32 = WM_APP + 4;
 const WM_VOLKEY: u32 = WM_APP + 5;
 const HOTKEY_EXPLORER: i32 = 1;
 
-const T_ANIM: usize = 1;
 const T_HOVER: usize = 2;
 const T_LEAVE: usize = 3;
 const T_TICK: usize = 4; // 1 s enquanto aberta: recursos + progresso da música
@@ -71,9 +71,6 @@ const T_REMIND: usize = 12;
 const T_SAVE: usize = 13;
 const T_GAME: usize = 14;
 const T_CLAUDE: usize = 15;
-const T_LIVE: usize = 16;
-/// Quadro das animações vivas (~30 por segundo).
-const LIVE_MS: u32 = 33;
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
 const CLAUDE_SHOW_MS: u32 = 4500;
@@ -159,8 +156,10 @@ struct App {
     claude_sess: Vec<ClaudeSess>,
     /// Vez do Claude no rodízio com a música.
     claude_turn: bool,
-    /// Animações vivas rodando (timer T_LIVE).
+    /// Animações vivas rodando (no relógio de quadros).
     live_on: bool,
+    live_last: Instant,
+    frames: frames::Frames,
     live_start: Instant,
     eq: [f32; 3],
     /// Quadro só do conteúdo (a forma não mudou: sombra fica como está).
@@ -401,14 +400,25 @@ impl App {
         let want = self.live_wanted();
         if want != self.live_on {
             self.live_on = want;
-            unsafe {
-                if want {
-                    SetTimer(self.hwnd, T_LIVE, LIVE_MS, None);
-                } else {
-                    let _ = KillTimer(self.hwnd, T_LIVE);
-                    self.eq = [0.0; 3];
-                }
+            if !want {
+                self.eq = [0.0; 3];
             }
+            self.live_last = Instant::now();
+        }
+        self.frames.run(self.live_on || self.animating());
+    }
+
+    /// Um quadro da tela: avança as transições e as animações vivas.
+    fn frame(&mut self) {
+        self.frames.handled();
+        if self.animating() {
+            self.tick();
+        }
+        if self.live_on {
+            self.live_tick();
+        }
+        if !self.animating() && !self.live_on {
+            self.frames.run(false);
         }
     }
 
@@ -417,11 +427,15 @@ impl App {
         let (l, r) = self.audio.as_ref().map(|a| a.peaks()).unwrap_or((0.0, 0.0));
         let t = self.live_start.elapsed().as_secs_f32();
         let base = [l, (l + r) * 0.5, r];
+        // o mesmo jeito a 30 ou a 144 quadros por segundo
+        let dt = self.live_last.elapsed().as_secs_f32().clamp(0.001, 0.1);
+        self.live_last = Instant::now();
+        let attack = 1.0 - 0.4f32.powf(dt * 30.0);
         for i in 0..3 {
             let wob = 0.75 + 0.25 * (t * (7.0 + i as f32 * 2.3) + i as f32).sin();
             let target = (base[i].sqrt() * wob * 1.15).clamp(0.0, 1.0);
             // sobe rápido, desce devagar
-            self.eq[i] = if target > self.eq[i] { self.eq[i] + (target - self.eq[i]) * 0.6 } else { (self.eq[i] - 0.06).max(target) };
+            self.eq[i] = if target > self.eq[i] { self.eq[i] + (target - self.eq[i]) * attack } else { (self.eq[i] - 1.8 * dt).max(target) };
         }
         if !self.animating() {
             self.skip_shadow = true;
@@ -1120,7 +1134,7 @@ impl App {
     }
 
     fn start_anim(&self) {
-        unsafe { SetTimer(self.hwnd, T_ANIM, 10, None) };
+        self.frames.run(true);
     }
 
     fn animate_to(&mut self, target: f32) {
@@ -1149,7 +1163,6 @@ impl App {
         self.set_mix.step(dur);
         if !self.animating() {
             unsafe {
-                let _ = KillTimer(self.hwnd, T_ANIM);
                 if self.open.to < 0.5 {
                     let _ = KillTimer(self.hwnd, T_TICK);
                 }
@@ -1223,6 +1236,7 @@ impl App {
     }
 
     fn apply_config(&mut self, cfg: Config) {
+        self.frames.set_fps(cfg.fps);
         self.theme = Theme::from(&cfg);
         self.r.set_font(&cfg.font_family);
         if cfg.weather_city != self.cfg.weather_city {
@@ -2141,6 +2155,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
             explorer::toggle(accent);
         }
+        frames::WM_FRAME => {
+            with_app(|a| a.frame());
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
             with_app(|a| a.wheel(delta));
@@ -2178,7 +2195,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             let id = wp.0;
             with_app(|a| match id {
-                T_ANIM => a.tick(),
                 T_HOVER => {
                     let _ = KillTimer(hwnd, T_HOVER);
                     a.animate_to(1.0);
@@ -2203,7 +2219,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.reload_config();
                 }
                 T_CLAUDE => a.claude_rotate(),
-                T_LIVE => a.live_tick(),
                 T_MINUTE => {
                     a.schedule_minute();
                     if !a.claude_sess.is_empty() {
@@ -2660,6 +2675,7 @@ fn main() -> Result<()> {
         let weather_handle = weather::WeatherHandle::start(hwnd, cfg.weather_city.clone());
         let cal_handle = gcal::Calendar::start(hwnd, cfg.google_client_id.clone(), cfg.google_client_secret.clone());
         let api_queue = cfg.api_enabled.then(|| api::start(hwnd, cfg.api_port));
+        let fps = cfg.fps;
         let app = App {
             hwnd,
             shadow_hwnd,
@@ -2695,6 +2711,8 @@ fn main() -> Result<()> {
             claude_sess: Vec::new(),
             claude_turn: false,
             live_on: false,
+            live_last: Instant::now(),
+            frames: frames::Frames::new(hwnd, fps),
             live_start: Instant::now(),
             eq: [0.0; 3],
             skip_shadow: false,
