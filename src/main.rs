@@ -29,6 +29,7 @@ mod settings;
 mod sys;
 mod claude;
 mod tray;
+mod activity;
 mod api;
 mod ui;
 mod weather;
@@ -80,6 +81,7 @@ const T_GAME: usize = 14;
 const T_CLAUDE: usize = 15;
 const T_TRANSFER: usize = 17;
 const T_QUICK: usize = 18;
+const T_ACTIVITY: usize = 19;
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
 const CLAUDE_SHOW_MS: u32 = 4500;
@@ -192,6 +194,9 @@ struct App {
     spot: spotify::State,
     github: github::GitHub,
     gh_running: Vec<github::Run>,
+    /// Atividades ao vivo: a lista compartilhada com a API e a cópia desenhada.
+    acts: activity::Shared,
+    act_list: Vec<activity::Activity>,
     /// Animações vivas rodando (no relógio de quadros).
     live_on: bool,
     live_last: Instant,
@@ -362,8 +367,18 @@ impl App {
         };
         let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active && self.osd.value <= 0.001 && !self.osd.active;
         let claude_view = self.claude_top().map(|(c, others)| (c.project.clone(), c.text.clone(), c.waiting, others));
-        let n_act = self.transfers.len() + self.gh_running.len();
+        let n_act = self.transfers.len() + self.gh_running.len() + self.act_list.len();
+        let live_act = self.act_list.first().filter(|_| self.transfers.is_empty());
         let transfer_view = match (self.transfers.first(), self.gh_running.first()) {
+            (None, _) if live_act.is_some() => {
+                let a = live_act.unwrap();
+                let detail = match a.progress {
+                    Some(p) => format!("{:.0}%", p * 100.0),
+                    None => mmss_u32(a.started.elapsed().as_secs() as u32),
+                };
+                let glyph = if a.icon.is_empty() { ui::G_ACTIVITY } else { ui::glyph_for(&a.icon) };
+                Some((glyph, a.title.clone(), a.progress, detail, true, n_act - 1))
+            }
             (Some(t), _) => {
                 let detail = match t.pct {
                     Some(p) => format!("{:.0}%", p * 100.0),
@@ -445,6 +460,7 @@ impl App {
             pill_timer,
             quick,
             batteries: &self.bat_list,
+            activities: &self.act_list,
             spotify: spot_on.then(|| ui::SpotView { liked: self.spot.liked, next: spot_next.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) }),
         };
         self.r.begin();
@@ -479,7 +495,7 @@ impl App {
         }
         let music = self.mix.value > 0.5 && self.now.as_ref().is_some_and(|m| m.playing && ui::has_media(&self.cfg, Some(m)));
         let claude = self.claude_mix.value > 0.01 && !self.claude_sess.is_empty();
-        music || claude || !self.transfers.is_empty() || !self.gh_running.is_empty()
+        music || claude || !self.transfers.is_empty() || !self.gh_running.is_empty() || !self.act_list.is_empty()
     }
 
     fn update_live(&mut self) {
@@ -1305,6 +1321,54 @@ impl App {
         };
     }
 
+    // ---------- atividades ao vivo ----------
+
+    fn activity_changed(&mut self) {
+        let (list, ended) = {
+            let mut st = self.acts.lock().unwrap();
+            (st.list.clone(), std::mem::take(&mut st.ended))
+        };
+        for e in ended {
+            log(&format!("atividade: {} → {:?} ({})", e.title, e.how, activity::took_text(e.took)));
+            let glyph = if e.how == activity::End::Done { ui::G_CHECK } else { ui::G_ERROR };
+            let detail = if e.detail.is_empty() && !e.took.is_zero() { activity::took_text(e.took) } else { e.detail.clone() };
+            self.show_notice(glyph, e.title, detail, Tab::Media);
+        }
+        let had = !self.act_list.is_empty();
+        if list.len() > self.act_list.len() {
+            if let Some(n) = list.last() {
+                log(&format!("atividade: começou {} ({})", n.id, n.title));
+            }
+        }
+        self.act_list = list;
+        unsafe {
+            if self.act_list.is_empty() {
+                let _ = KillTimer(self.hwnd, T_ACTIVITY);
+            } else if !had {
+                SetTimer(self.hwnd, T_ACTIVITY, 1000, None);
+            }
+        }
+        if self.act_list.is_empty() && self.tab == Tab::Activity {
+            self.tab = Tab::Media;
+        }
+        self.update_claude();
+        self.update_live();
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    /// A cada segundo enquanto há atividade: tira as abandonadas e atualiza o tempo.
+    fn activity_tick(&mut self) {
+        if self.acts.lock().unwrap().prune() {
+            self.activity_changed();
+            return;
+        }
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
     // ---------- GitHub ----------
 
     fn github_changed(&mut self) {
@@ -1504,7 +1568,7 @@ impl App {
     fn update_claude(&mut self) {
         // conversa sem notícia há 20 min: o Claude foi fechado sem avisar
         self.claude_sess.retain(|c| c.updated.elapsed().as_secs() < 20 * 60);
-        let active = (self.cfg.claude_activity && !self.claude_sess.is_empty()) || !self.transfers.is_empty() || !self.gh_running.is_empty();
+        let active = (self.cfg.claude_activity && !self.claude_sess.is_empty()) || !self.transfers.is_empty() || !self.gh_running.is_empty() || !self.act_list.is_empty();
         let has_music = self.now.as_ref().is_some_and(|m| ui::has_media(&self.cfg, Some(m)));
         let waiting = self.claude_sess.iter().any(|c| c.waiting);
         let target = if !active {
@@ -1674,7 +1738,7 @@ impl App {
             self.lyrics_now = None;
             self.lyr.clear();
         }
-        if self.tab != Tab::Settings && !ui::visible_tabs(&cfg).iter().any(|(t, _)| *t == self.tab) {
+        if self.tab != Tab::Settings && !ui::visible_tabs(&cfg, !self.act_list.is_empty()).iter().any(|(t, _)| *t == self.tab) {
             self.tab = Tab::Media;
         }
         self.cfg = cfg;
@@ -2181,6 +2245,10 @@ impl App {
                 return;
             }
             if self.open.value < 0.5 {
+                // a ilha fechada mostrava uma atividade: abre direto nela
+                if !self.act_list.is_empty() && self.transfers.is_empty() && self.claude_mix.value > 0.5 && self.claude_top().is_none() {
+                    self.tab = Tab::Activity;
+                }
                 self.animate_to(1.0);
             }
             return;
@@ -2255,6 +2323,24 @@ impl App {
             }
             Action::ShelfAll => {}
             Action::QuickTimer => self.toggle_timer(),
+            Action::ActButton(i, b) => {
+                if let Some(act) = self.act_list.get(i as usize) {
+                    if let Some(btn) = act.buttons.get(b as usize) {
+                        if !btn.open.is_empty() {
+                            open_uri(&btn.open);
+                        }
+                        log(&format!("atividade: {} · clicou {}", act.id, btn.id));
+                        self.acts.lock().unwrap().click(&act.id, &btn.id);
+                    }
+                }
+            }
+            Action::ActDismiss(i) => {
+                if let Some(act) = self.act_list.get(i as usize) {
+                    let id = act.id.clone();
+                    self.acts.lock().unwrap().dismiss(&id);
+                    self.activity_changed();
+                }
+            }
             Action::Stopwatch => self.toggle_stopwatch(),
             Action::SpotLike => self.spotify.send(spotify::Cmd::ToggleLike),
             Action::NotifClear => {
@@ -2674,6 +2760,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         spotify::WM_SPOTIFY => {
             with_app(|a| a.spotify_changed());
         }
+        api::WM_ACTIVITY => {
+            with_app(|a| a.activity_changed());
+        }
         github::WM_GITHUB => {
             with_app(|a| a.github_changed());
         }
@@ -2763,6 +2852,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_CLAUDE => a.claude_rotate(),
                 T_TRANSFER => a.poll_transfers(),
                 T_QUICK => a.quick_tick(),
+                T_ACTIVITY => a.activity_tick(),
                 T_MINUTE => {
                     a.schedule_minute();
                     a.bat_minutes += 1;
@@ -2951,7 +3041,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 26] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 28] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -2978,7 +3068,20 @@ fn snapshot(dir: &str) -> Result<()> {
         ("24-prateleira-soltando", &island, 1.0, true, None),
         ("25-github", &island, 0.0, true, None),
         ("26-timer-sem-musica", &island, 0.0, false, None),
+        ("27-atividade", &island, 0.0, true, None),
+        ("28-atividades", &island, 1.0, true, None),
     ];
+    let act_demo = {
+        let mut st = activity::Store::default();
+        for j in [
+            serde_json::json!({"id": "r", "title": "Render · video-final.mp4", "progress": 62, "detail": "1080p · 3 min restando", "icon": "render", "buttons": [{"id": "stop", "label": "Parar"}]}),
+            serde_json::json!({"id": "b", "title": "cargo build --release", "detail": "Compiling ilhota v0.1.0", "icon": "code"}),
+            serde_json::json!({"id": "d", "title": "Deploy · produção", "progress": 0.3, "icon": "deploy", "buttons": [{"label": "Abrir", "open": "https://example.com"}]}),
+        ] {
+            st.apply(activity::Update::from_json(&j).unwrap());
+        }
+        st.list
+    };
     let bat_demo = vec![battery::Dev { name: "MX Master 3S".into(), pct: 50, kind: battery::Kind::Mouse }, battery::Dev { name: "HS80".into(), pct: 43, kind: battery::Kind::Headset }];
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
@@ -3008,7 +3111,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -3030,7 +3133,7 @@ fn snapshot(dir: &str) -> Result<()> {
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
-            claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") || name.starts_with("25-") { 1.0 } else { 0.0 },
+            claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") || name.starts_with("25-") || name.starts_with("27-") { 1.0 } else { 0.0 },
             live: Some(ui::Live { t: 0.45, eq: [0.55, 0.9, 0.35] }),
             transfer: if name.starts_with("21-") {
                 Some(ui::TransferView { glyph: ui::G_DOWNLOAD, name: "Baixando relatorio-final.pdf", pct: None, detail: "18 MB · 4,2 MB/s", copy: false, others: 0 })
@@ -3038,6 +3141,8 @@ fn snapshot(dir: &str) -> Result<()> {
                 Some(ui::TransferView { glyph: ui::G_COPY, name: "Copiando arquivos", pct: Some(0.62), detail: "62%", copy: true, others: 0 })
             } else if name.starts_with("25-") {
                 Some(ui::TransferView { glyph: ui::G_CODE, name: "Ilhota · CI", pct: None, detail: "1:42", copy: false, others: 0 })
+            } else if name.starts_with("27-") {
+                Some(ui::TransferView { glyph: ui::G_RENDER, name: "Render · video-final.mp4", pct: Some(0.62), detail: "62%", copy: true, others: 2 })
             } else {
                 None
             },
@@ -3047,6 +3152,7 @@ fn snapshot(dir: &str) -> Result<()> {
             pill_timer: if name.starts_with("26-") { ui::Focus { left: 272, running: true, active: true } } else { ui::Focus::default() },
             quick: if name.starts_with("9-") { ui::Quick { timer: Some((true, 272)), timer_min: 5, sw: Some((false, 83)) } } else { ui::Quick { timer: None, timer_min: 5, sw: None } },
             batteries: &bat_demo,
+            activities: if name.starts_with("28-") { &act_demo } else { &[] },
             spotify: if name.starts_with("5-") { Some(ui::SpotView { liked: Some(true), next: Some(("Outra música", "Artista")) }) } else { None },
         };
         let mut frame = frame;
@@ -3104,6 +3210,30 @@ fn main() -> Result<()> {
         let (cfg, _) = config::load();
         claude::hook(cfg.api_port);
         std::process::exit(0);
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--activity") {
+        let (cfg, _) = config::load();
+        let r = activity::cli_json(&args[2..]).and_then(|j| api::post(cfg.api_port, "/activity", &j.to_string()));
+        if let Err(e) = r {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--run") {
+        let (cfg, _) = config::load();
+        let port = cfg.api_port;
+        let code = activity::run_cli(
+            &args[2..],
+            |j| api::post(port, "/activity", &j.to_string()),
+            |id| {
+                api::get_json(port, &format!("/activity/clicks?id={}", http::encode(id)))
+                    .ok()
+                    .and_then(|j| j["clicks"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()))
+                    .unwrap_or_default()
+            },
+        );
+        std::process::exit(code);
     }
     if args.get(1).map(|s| s.as_str()) == Some("--notify") {
         let (cfg, _) = config::load();
@@ -3265,7 +3395,8 @@ fn main() -> Result<()> {
         let sys_handle = sys::Sys::start(hwnd, cfg.modules.notifications);
         let weather_handle = weather::WeatherHandle::start(hwnd, cfg.weather_city.clone());
         let cal_handle = gcal::Calendar::start(hwnd, cfg.google_client_id.clone(), cfg.google_client_secret.clone());
-        let api_queue = cfg.api_enabled.then(|| api::start(hwnd, cfg.api_port));
+        let acts0 = activity::shared();
+        let api_queue = cfg.api_enabled.then(|| api::start(hwnd, cfg.api_port, acts0.clone()));
         let fps = cfg.fps;
         let privacy_w = privacy::Privacy::start(hwnd);
         let batteries0 = battery::Batteries::new(hwnd);
@@ -3332,6 +3463,8 @@ fn main() -> Result<()> {
             spot: spotify::State::default(),
             github: github0,
             gh_running: Vec::new(),
+            acts: acts0,
+            act_list: Vec::new(),
             live_on: false,
             live_last: Instant::now(),
             frames: frames::Frames::new(hwnd, fps),

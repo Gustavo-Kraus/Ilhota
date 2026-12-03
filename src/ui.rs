@@ -18,6 +18,8 @@ pub enum Tab {
     Notifs,
     /// Prateleira de arquivos.
     Shelf,
+    /// Atividades ao vivo (API local, `--run`).
+    Activity,
     Settings,
 }
 
@@ -56,6 +58,9 @@ pub struct Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Botão de uma atividade: (atividade, botão).
+    ActButton(u16, u8),
+    ActDismiss(u16),
     QuickTimer,
     Stopwatch,
     SpotLike,
@@ -208,6 +213,7 @@ pub struct Frame<'a> {
     /// Bateria dos aparelhos (fone, mouse, controle).
     pub batteries: &'a [crate::battery::Dev],
     pub spotify: Option<SpotView<'a>>,
+    pub activities: &'a [crate::activity::Activity],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -445,6 +451,9 @@ pub const G_COPY: char = '\u{E8C8}';
 pub const G_MIC: char = '\u{E720}';
 pub const G_CAM: char = '\u{E714}';
 pub const G_CODE: char = '\u{E943}';
+pub const G_ACTIVITY: char = '\u{E9D9}';
+pub const G_RENDER: char = '\u{E714}';
+pub const G_SYNC: char = '\u{E895}';
 pub const G_HEART: char = '\u{EB51}';
 pub const G_HEART_FILL: char = '\u{EB52}';
 pub const G_STOPWATCH: char = '\u{E916}';
@@ -476,6 +485,13 @@ pub fn glyph_for(name: &str) -> char {
         "timer" => G_TIMER,
         "bell" | "claude-wait" => G_BELL,
         "claude" => G_STAR,
+        "code" | "build" | "terminal" => G_CODE,
+        "download" => G_DOWNLOAD,
+        "copy" => G_COPY,
+        "video" | "render" => G_RENDER,
+        "cloud" | "deploy" | "upload" => G_CLOUD,
+        "sync" => G_SYNC,
+        "activity" => G_ACTIVITY,
         _ => G_INFO,
     }
 }
@@ -761,6 +777,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Controls => draw_controls(r, f, &ctx, body, &mut hits),
             Tab::Notifs => draw_notifs(r, f, &ctx, body, &mut hits),
             Tab::Shelf => draw_shelf(r, f, &ctx, body, &mut hits),
+            Tab::Activity => draw_activity(r, f, &ctx, body, &mut hits),
             Tab::Settings => {}
         }
 
@@ -770,7 +787,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let fg = with_alpha(t.fg, a_big);
         let dim = with_alpha(t.dim, a_big);
         let mut x = body.x;
-        let n_tabs = visible_tabs(cfg).len() as f32;
+        let n_tabs = visible_tabs(cfg, !f.activities.is_empty()).len() as f32;
         let tabs_room = if n_tabs > 1.0 { n_tabs * 27.0 * s + 8.0 * s } else { 0.0 };
         if cfg.modules.system {
             let mut meters = vec![("CPU", f.stats.cpu), ("RAM", f.stats.ram)];
@@ -799,7 +816,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             }
         }
 
-        let tabs = visible_tabs(cfg);
+        let tabs = visible_tabs(cfg, !f.activities.is_empty());
         let tsz = 24.0 * s;
         let gap = 3.0 * s;
         let tabs_w = if tabs.len() > 1 { tabs.len() as f32 * tsz + (tabs.len() - 1) as f32 * gap } else { 0.0 };
@@ -816,6 +833,9 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 }
                 let col = if f.tab == *tb { fg } else { dim };
                 r.icon(*g, br, 12.0 * s, col);
+                if *tb == Tab::Activity && f.tab != Tab::Activity {
+                    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
+                }
                 if *tb == Tab::Shelf && !f.shelf.is_empty() && f.tab != Tab::Shelf {
                     r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
                 }
@@ -1191,6 +1211,83 @@ fn draw_shelf(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     }
 }
 
+fn draw_activity(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let n = f.activities.len();
+    if n == 0 {
+        r.text("Nada rodando", Rect::new(body.x, body.y + body.h * 0.3, body.w, 20.0 * s), 13.0 * s, fg, Align::Center, true);
+        r.text("ilhota --run -- comando  ·  POST 127.0.0.1:47821/activity", Rect::new(body.x, body.y + body.h * 0.3 + 22.0 * s, body.w, 18.0 * s), 11.0 * s, dim, Align::Center, false);
+        return;
+    }
+    let rh = if n <= 2 { 58.0 * s } else { 44.0 * s };
+    let rows = ((body.h / rh).floor() as usize).max(1);
+    for (i, act) in f.activities.iter().take(rows).enumerate() {
+        let row = Rect::new(body.x, body.y + i as f32 * rh, body.w, rh - 6.0 * s);
+        let dismiss = Action::ActDismiss(i as u16);
+        let hot_row = c.hovered.is_some_and(|h| h == dismiss || matches!(h, Action::ActButton(k, _) if k == i as u16));
+        r.round_rect(row, 12.0 * s, with_alpha(t.track, a * if hot_row { 1.4 } else { 1.0 }));
+        let ic = 28.0 * s;
+        let icx = row.x + 10.0 * s + ic / 2.0;
+        let icy = row.y + row.h / 2.0;
+        r.circle(icx, icy, ic / 2.0, with_alpha(c.accent, a));
+        r.icon(glyph_for(if act.icon.is_empty() { "activity" } else { &act.icon }), Rect::new(icx - ic / 2.0, icy - ic / 2.0, ic, ic), 12.0 * s, [0.0, 0.0, 0.0, a]);
+        // direita: botões, tempo e X
+        let mut rx = row.x + row.w - 8.0 * s;
+        let xr = Rect::new(rx - 20.0 * s, icy - 10.0 * s, 20.0 * s, 20.0 * s);
+        let xhot = c.hovered == Some(dismiss);
+        if xhot {
+            r.circle(xr.x + xr.w / 2.0, xr.y + xr.h / 2.0, 9.0 * s, with_alpha(t.fg, a * 0.2));
+        }
+        r.icon('\u{E711}', xr, 8.0 * s, if xhot { fg } else { dim });
+        if c.live {
+            hits.push((xr, dismiss));
+        }
+        rx = xr.x - 6.0 * s;
+        for (bi, b) in act.buttons.iter().enumerate().rev() {
+            let bw = r.text_width(&b.label, 11.0 * s, true) + 20.0 * s;
+            let br = Rect::new(rx - bw, icy - 12.0 * s, bw, 24.0 * s);
+            let act_b = Action::ActButton(i as u16, bi as u8);
+            let hot = c.hovered == Some(act_b);
+            r.round_rect(br, 12.0 * s, with_alpha(if hot { c.accent } else { t.track }, a * if hot { 1.0 } else { 2.2 }));
+            r.text(&b.label, br, 11.0 * s, if hot { [0.0, 0.0, 0.0, a] } else { fg }, Align::Center, true);
+            if c.live {
+                hits.push((br, act_b));
+            }
+            rx = br.x - 6.0 * s;
+        }
+        let secs = act.started.elapsed().as_secs() as u32;
+        let right = match act.progress {
+            Some(p) => format!("{:.0}%", p * 100.0),
+            None => mmss_u(secs),
+        };
+        let tw_r = r.text_width(&right, 11.5 * s, true) + 4.0 * s;
+        r.text(&right, Rect::new(rx - tw_r, row.y, tw_r, row.h), 11.5 * s, fg, Align::Right, true);
+        rx -= tw_r + 10.0 * s;
+        let tx = icx + ic / 2.0 + 10.0 * s;
+        let tw = (rx - tx).max(0.0);
+        let two = !act.detail.is_empty() || act.progress.is_some();
+        let ty = if two { icy - 17.0 * s } else { icy - 9.0 * s };
+        r.text(&act.title, Rect::new(tx, ty, tw, 18.0 * s), 12.5 * s, fg, Align::Left, true);
+        if let Some(p) = act.progress {
+            let by = icy + 4.0 * s;
+            let bw = tw.min(220.0 * s);
+            r.round_rect(Rect::new(tx, by, bw, 4.0 * s), 2.0 * s, with_alpha(t.track, a * 2.5));
+            r.round_rect(Rect::new(tx, by, (bw * p).max(4.0 * s), 4.0 * s), 2.0 * s, with_alpha(c.accent, a));
+            if !act.detail.is_empty() && tw > bw + 40.0 * s {
+                r.text(&act.detail, Rect::new(tx + bw + 8.0 * s, icy - 3.0 * s, tw - bw - 8.0 * s, 16.0 * s), 10.5 * s, dim, Align::Left, false);
+            }
+        } else if !act.detail.is_empty() {
+            r.text(&act.detail, Rect::new(tx, icy + 1.0 * s, tw, 16.0 * s), 11.0 * s, dim, Align::Left, false);
+        }
+    }
+    if n > rows {
+        r.text(&format!("+{} rodando", n - rows), Rect::new(body.x, body.y + body.h - 14.0 * s, body.w, 14.0 * s), 10.5 * s, dim, Align::Right, false);
+    }
+}
+
 fn draw_notifs(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let (t, a) = (c.t, c.a);
@@ -1260,9 +1357,10 @@ fn draw_notifs(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<
     }
 }
 
-/// Abas que aparecem no rodapé, na ordem.
-pub fn visible_tabs(cfg: &Config) -> Vec<(Tab, char)> {
+/// Abas que aparecem no rodapé, na ordem. `activity`: há atividade ao vivo.
+pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
     [
+        (Tab::Activity, G_ACTIVITY, activity),
         (Tab::Media, G_MUSIC, true),
         (Tab::Lyrics, G_LYRICS, cfg.lyrics && cfg.modules.media),
         (Tab::Today, G_TODAY, cfg.modules.today),

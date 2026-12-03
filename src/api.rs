@@ -4,6 +4,8 @@
 //!   POST http://127.0.0.1:47821/notify   {"title": "Build ok", "body": "2m13s", "icon": "check"}
 //!   GET  http://127.0.0.1:47821/notify?title=Build%20ok&icon=check
 //!   ilhota.exe --notify "Build ok" "2m13s" check
+//!
+//! Atividades ao vivo (progresso, botões): ver `activity.rs`.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -17,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::http;
 
 pub const WM_API: u32 = WM_APP + 33;
+/// Atividade ao vivo mudou (lista em `activity::Shared`).
+pub const WM_ACTIVITY: u32 = WM_APP + 67;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -29,7 +33,7 @@ pub struct Notice {
 
 pub type Queue = Arc<Mutex<VecDeque<Notice>>>;
 
-pub fn start(hwnd: HWND, port: u16) -> Queue {
+pub fn start(hwnd: HWND, port: u16, acts: crate::activity::Shared) -> Queue {
     let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
     let queue = q.clone();
     let raw = hwnd.0 as isize;
@@ -40,7 +44,8 @@ pub fn start(hwnd: HWND, port: u16) -> Queue {
         };
         // accept() bloqueia: thread parada até alguém chamar
         for conn in listener.incoming().flatten() {
-            if let Some(n) = handle(conn) {
+            let mut changed = false;
+            if let Some(n) = handle(conn, &acts, &mut changed) {
                 let mut g = queue.lock().unwrap();
                 if g.len() < 20 {
                     g.push_back(n);
@@ -48,6 +53,11 @@ pub fn start(hwnd: HWND, port: u16) -> Queue {
                 drop(g);
                 unsafe {
                     let _ = PostMessageW(HWND(raw as _), WM_API, WPARAM(0), LPARAM(0));
+                }
+            }
+            if changed {
+                unsafe {
+                    let _ = PostMessageW(HWND(raw as _), WM_ACTIVITY, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -59,7 +69,7 @@ fn respond(s: &mut TcpStream, code: &str, body: &str) {
     let _ = s.write_all(format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
 }
 
-fn handle(mut s: TcpStream) -> Option<Notice> {
+fn handle(mut s: TcpStream, acts: &crate::activity::Shared, changed: &mut bool) -> Option<Notice> {
     s.set_read_timeout(Some(Duration::from_secs(3))).ok();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -99,11 +109,41 @@ fn handle(mut s: TcpStream) -> Option<Notice> {
         let act = crate::claude::Activity { session: get("session"), state: get("state"), project: get("project"), text: get("text") };
         return Some(Notice { title: String::new(), body: String::new(), icon: String::new(), claude: Some(act) });
     }
-    if path != "/notify" {
-        respond(&mut s, "404 Not Found", r#"{"ok":false,"error":"use /notify"}"#);
-        return None;
-    }
     let param = |k: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|(a, _)| *a == k).map(|(_, v)| http::decode(v)));
+    match path {
+        "/activity" => {
+            let body = &buf[head_end..(head_end + len).min(buf.len())];
+            let u = if method == "POST" {
+                serde_json::from_slice::<serde_json::Value>(body).map_err(|_| "JSON inválido".to_string()).and_then(|j| crate::activity::Update::from_json(&j))
+            } else {
+                crate::activity::Update::from_query(param)
+            };
+            match u {
+                Ok(u) => {
+                    *changed = acts.lock().unwrap().apply(u);
+                    respond(&mut s, "200 OK", r#"{"ok":true}"#);
+                }
+                Err(e) => respond(&mut s, "400 Bad Request", &serde_json::json!({"ok": false, "error": e}).to_string()),
+            }
+            return None;
+        }
+        "/activity/clicks" => {
+            let id = param("id").unwrap_or_default();
+            let c = acts.lock().unwrap().take_clicks(&id);
+            respond(&mut s, "200 OK", &serde_json::json!({"ok": true, "clicks": c}).to_string());
+            return None;
+        }
+        "/activities" => {
+            let j = acts.lock().unwrap().to_json();
+            respond(&mut s, "200 OK", &serde_json::json!({"ok": true, "activities": j}).to_string());
+            return None;
+        }
+        "/notify" => {}
+        _ => {
+            respond(&mut s, "404 Not Found", r#"{"ok":false,"error":"use /notify, /activity, /activity/clicks ou /activities"}"#);
+            return None;
+        }
+    }
     let mut n = Notice { title: param("title").unwrap_or_default(), body: param("body").unwrap_or_default(), icon: param("icon").unwrap_or_default(), claude: None };
     if method == "POST" {
         let body = &buf[head_end..(head_end + len).min(buf.len())];
@@ -130,6 +170,17 @@ fn handle(mut s: TcpStream) -> Option<Notice> {
 pub fn send_cli(port: u16, title: &str, body: &str, icon: &str) -> Result<(), String> {
     let json = serde_json::json!({ "title": title, "body": body, "icon": icon }).to_string();
     post(port, "/notify", &json)
+}
+
+/// GET na ilha que está rodando; devolve o JSON da resposta.
+pub fn get_json(port: u16, path: &str) -> Result<serde_json::Value, String> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "a Ilhota não está rodando".to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    let body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    serde_json::from_str(body).map_err(|e| e.to_string())
 }
 
 /// POST com JSON para a ilha que está rodando.

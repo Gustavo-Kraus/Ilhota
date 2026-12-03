@@ -68,6 +68,15 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   Configurações › Tamanho › Posição na tela / Travar.
 - Jogos em tela cheia: a ilha vira uma faixa fina com FPS, CPU e GPU (FPS precisa de
   permissão uma vez: Configurações › Comportamento › Leitura de FPS), ou some.
+- Atividades ao vivo: qualquer programa ou script mostra na ilha o que está fazendo,
+  com barra de progresso, botões e aviso no fim (aba Atividades aparece enquanto há
+  alguma). O jeito mais fácil é rodar o comando pela Ilhota:
+  `ilhota.exe --run -- cargo build --release` (mostra o tempo, pega "42%" ou "12/340"
+  da saída, botão Parar, aviso "terminou"/"falhou"). Ou pela API:
+  `POST http://127.0.0.1:47821/activity {"id":"render","title":"Render","progress":40,"buttons":[{"id":"stop","label":"Parar"}]}`,
+  depois `{"id":"render","state":"done"}` (ou `failed`, `end`); cliques nos botões
+  em `GET /activity/clicks?id=render`. Pela linha de comando:
+  `ilhota.exe --activity render --title Render --progress 40` … `--done`.
 - API local para scripts: `POST http://127.0.0.1:47821/notify {"title","body","icon"}`
   ou `ilhota.exe --notify "título" "detalhe" check`.
 - CPU, RAM, bateria e relógio
