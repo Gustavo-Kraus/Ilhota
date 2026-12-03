@@ -1621,19 +1621,45 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
 
 /// Faixa fina por cima de jogos: "144 FPS · CPU 23% · GPU 87% · RAM 61%".
 /// Devolve a área desenhada.
-pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, st: &Snapshot) -> Rect {
+/// O que mais aparece na faixa do modo jogo.
+#[derive(Clone, Debug, Default)]
+pub struct StripExtra {
+    /// °C da GPU.
+    pub gpu_temp: Option<u32>,
+    /// Em chamada no Discord: `Some(alguém falando)`.
+    pub voice: Option<bool>,
+    /// Aparelhos com bateria fraca.
+    pub low: Vec<(String, u8)>,
+    /// Aviso que chegou durante o jogo (timer, build...).
+    pub msg: Option<String>,
+}
+
+pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, st: &Snapshot, ex: &StripExtra) -> Rect {
     let s = r.scale;
+    let red = [1.0, 0.42, 0.38, 1.0];
     let mut parts: Vec<(String, Color)> = Vec::new();
+    if let Some(m) = &ex.msg {
+        parts.push((m.chars().take(60).collect(), t.accent));
+    }
     if let Some(f) = fps {
         parts.push((f.to_string(), t.accent));
     }
     let pct = |v: f32| format!("{:.0}%", v * 100.0);
     let warn = |v: f32| if v > 0.9 { [1.0, 0.42, 0.38, 1.0] } else { t.fg };
     parts.push((format!("CPU {}", pct(st.cpu)), warn(st.cpu)));
-    if let Some(g) = st.gpu {
-        parts.push((format!("GPU {}", pct(g)), warn(g)));
+    match (st.gpu, ex.gpu_temp) {
+        (Some(g), Some(tc)) => parts.push((format!("GPU {} {tc}°", pct(g)), if tc >= 83 { red } else { warn(g) })),
+        (Some(g), None) => parts.push((format!("GPU {}", pct(g)), warn(g))),
+        (None, Some(tc)) => parts.push((format!("GPU {tc}°"), if tc >= 83 { red } else { t.fg })),
+        (None, None) => {}
     }
     parts.push((format!("RAM {}", pct(st.ram)), warn(st.ram)));
+    if let Some(talk) = ex.voice {
+        parts.push(("Discord".into(), if talk { t.accent } else { t.dim }));
+    }
+    for (n, p) in &ex.low {
+        parts.push((format!("{n} {p}%"), red));
+    }
     let size = 11.5 * s;
     let gap = 14.0 * s;
     let widths: Vec<f32> = parts.iter().map(|(p, _)| r.text_width(p, size, true)).collect();

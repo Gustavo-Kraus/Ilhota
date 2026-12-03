@@ -18,6 +18,7 @@ mod privacy;
 mod shelf;
 mod transfer;
 mod gcal;
+mod gputemp;
 mod http;
 mod icon;
 mod install;
@@ -364,8 +365,14 @@ impl App {
                 _ => None,
             };
             let st = self.sampler.current;
+            let ex = ui::StripExtra {
+                gpu_temp: g.gpu_temp,
+                voice: g.voice,
+                low: if self.cfg.battery_notices { self.bat_list.iter().filter(|b| b.pct <= 15).map(|b| (b.name.clone(), b.pct)).collect() } else { Vec::new() },
+                msg: g.msg.as_ref().map(|(m, _)| m.clone()),
+            };
             self.r.begin();
-            ui::draw_strip(&mut self.r, &self.cfg, &self.theme, label.as_deref(), &st);
+            ui::draw_strip(&mut self.r, &self.cfg, &self.theme, label.as_deref(), &st, &ex);
             let _ = self.r.present(self.hwnd, self.win_x, self.win_y);
             self.sr.begin();
             let _ = self.sr.present(self.shadow_hwnd, self.win_x, self.win_y);
@@ -2063,6 +2070,13 @@ impl App {
     }
 
     fn show_notice(&mut self, glyph: char, title: String, sub: String, tab: Tab) {
+        // no jogo a ilha é só a faixa: o aviso aparece nela por uns segundos
+        if let Some(g) = self.game.as_mut() {
+            let _ = glyph;
+            g.msg = Some((if sub.is_empty() { title } else { format!("{title} · {sub}") }, Instant::now() + std::time::Duration::from_secs(6)));
+            self.paint();
+            return;
+        }
         self.claude_notice = false;
         self.osd_glyph = glyph;
         self.osd_title = title;
@@ -2216,12 +2230,14 @@ impl App {
         };
         // desliga a sessão antiga antes (se trocou de jogo)
         self.game = None;
-        self.game = Some(Game { pid, fps, err });
+        let nvml = gputemp::Nvml::open();
+        let gpu_temp = nvml.as_ref().and_then(|n| n.temp());
+        self.game = Some(Game { pid, fps, err, nvml, gpu_temp, voice: None, msg: None, ticks: 0 });
         unsafe {
             // o clique passa direto para o jogo
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as isize);
-            SetTimer(self.hwnd, T_GAME, 1000, None);
+            SetTimer(self.hwnd, T_GAME, 250, None);
         }
         self.sampler.sample();
         self.paint();
@@ -2239,12 +2255,26 @@ impl App {
         self.paint();
     }
 
+    /// 4× por segundo: quem fala no Discord; 1× por segundo: CPU, GPU, FPS.
     fn game_tick(&mut self) {
-        if self.game.is_none() {
-            return;
+        let in_call = self.in_use.mic.iter().any(|a| a.to_lowercase().contains("discord"));
+        let voice = if in_call { Some(self.audio.as_ref().and_then(|a| a.app_peak("Discord")).is_some_and(|p| p > 0.015)) } else { None };
+        let Some(g) = self.game.as_mut() else { return };
+        g.ticks += 1;
+        let mut dirty = g.voice != voice;
+        g.voice = voice;
+        if g.msg.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+            g.msg = None;
+            dirty = true;
         }
-        self.sampler.sample();
-        self.paint();
+        if g.ticks % 4 == 0 {
+            g.gpu_temp = g.nvml.as_ref().and_then(|n| n.temp());
+            self.sampler.sample();
+            dirty = true;
+        }
+        if dirty {
+            self.paint();
+        }
     }
 
     fn media_changed(&mut self) {
@@ -2791,6 +2821,13 @@ struct Game {
     pid: u32,
     fps: Option<fps::Fps>,
     err: Option<fps::Error>,
+    nvml: Option<gputemp::Nvml>,
+    gpu_temp: Option<u32>,
+    /// Em chamada no Discord: `Some(alguém falando agora)`.
+    voice: Option<bool>,
+    /// Aviso que chegou durante o jogo, até quando fica.
+    msg: Option<(String, Instant)>,
+    ticks: u32,
 }
 
 /// "Alt+X", "Ctrl+Shift+E", "Win+F1" → (modificadores, tecla virtual).
@@ -3475,11 +3512,12 @@ fn strip_snapshot(out: &str) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let cfg = Config::default();
     let theme = Theme::from(&cfg);
-    let mut r = Renderer::new(700, 60, 1.5, &cfg.font_family)?;
+    let mut r = Renderer::new(1100, 60, 1.5, &cfg.font_family)?;
     let st = stats::Snapshot { cpu: 0.41, ram: 0.63, gpu: Some(0.93), ..Default::default() };
     r.begin();
-    r.round_rect(render::Rect::new(0.0, 0.0, 700.0, 60.0), 0.0, [0.25, 0.32, 0.22, 1.0]);
-    ui::draw_strip(&mut r, &cfg, &theme, Some("144 FPS"), &st);
+    r.round_rect(render::Rect::new(0.0, 0.0, 1100.0, 60.0), 0.0, [0.25, 0.32, 0.22, 1.0]);
+    let ex = ui::StripExtra { gpu_temp: Some(71), voice: Some(true), low: vec![("HS80".into(), 12)], msg: Some("Build terminou · 2:13".into()) };
+    ui::draw_strip(&mut r, &cfg, &theme, Some("144 FPS"), &st, &ex);
     r.save_png(out)
 }
 

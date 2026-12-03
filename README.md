@@ -66,8 +66,11 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   SessionEnd com o mesmo comando.
 - Arraste a ilha com o mouse para qualquer lugar do topo (gruda no meio); ou
   Configurações › Tamanho › Posição na tela / Travar.
-- Jogos em tela cheia: a ilha vira uma faixa fina com FPS, CPU e GPU (FPS precisa de
-  permissão uma vez: Configurações › Comportamento › Leitura de FPS), ou some.
+- Jogos em tela cheia: a ilha vira uma faixa fina com FPS, CPU, GPU e temperatura da
+  GPU (NVIDIA, pela NVML que vem no driver), "Discord" aceso quando alguém fala na
+  chamada, aparelho com bateria fraca (ex.: HS80 12%) e os avisos que chegarem
+  (timer, build terminou...) por 6 s. FPS precisa de permissão uma vez:
+  Configurações › Comportamento › Leitura de FPS. Ou a ilha some.
 - Lançador (Alt+Espaço; se o PowerToys Run já usa, fica Win+Alt+Espaço): busca
   programas (menu Iniciar e apps da Loja) e arquivos das pastas pessoais, faz contas
   (`2+3*4`, `20% de 150`), converte (`10 km em mi`, `100 f em c`, `2 gb em mb`),

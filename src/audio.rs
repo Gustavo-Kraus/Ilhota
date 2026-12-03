@@ -181,6 +181,34 @@ impl Audio {
         }
     }
 
+    /// Nível do som que um app está tocando agora (0..1), em qualquer saída
+    /// ativa (o Discord costuma falar no fone, não na saída padrão).
+    /// `None` = o app não tem som aberto.
+    pub fn app_peak(&self, app_id: &str) -> Option<f32> {
+        use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+        unsafe {
+            let devs = self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+            let mut best: Option<f32> = None;
+            for d in 0..devs.GetCount().unwrap_or(0) {
+                let Ok(dev) = devs.Item(d) else { continue };
+                let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let Ok(list) = mgr.GetSessionEnumerator() else { continue };
+                for i in 0..list.GetCount().unwrap_or(0) {
+                    let Ok(ctl) = list.GetSession(i) else { continue };
+                    let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+                    let Ok(pid) = ctl2.GetProcessId() else { continue };
+                    if pid == 0 || !process_matches(pid, app_id) {
+                        continue;
+                    }
+                    let Ok(m) = ctl.cast::<IAudioMeterInformation>() else { continue };
+                    let v = m.GetPeakValue().unwrap_or(0.0);
+                    best = Some(best.unwrap_or(0.0).max(v));
+                }
+            }
+            best
+        }
+    }
+
     pub fn toggle_mute(&self) {
         let Some(ep) = self.endpoint.as_ref() else { return };
         let Some((_, muted)) = self.get() else { return };
