@@ -119,6 +119,8 @@ enum Hit {
     Drive(usize),
     Content,
     DownloadPreview,
+    /// Item `i` da lista da prévia de pasta.
+    PeekItem(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1634,7 +1636,12 @@ impl Explorer {
                     let shown = if n > fits { fits.saturating_sub(1) } else { n };
                     let items: Vec<Entry> = peek.items[..shown].to_vec();
                     self.r.push_clip(area);
-                    for e in &items {
+                    for (j, e) in items.iter().enumerate() {
+                        let row = Rect::new(area.x - 6.0 * s, y, area.w + 12.0 * s, lh);
+                        if self.hover == Some(Hit::PeekItem(j)) {
+                            self.r.round_rect(row, 6.0 * s, hover_c);
+                        }
+                        hits.push((row, Hit::PeekItem(j)));
                         let key = icon_key(e);
                         if !self.r.has_image(&key) {
                             let (icon, _) = shell::icon_and_type(&e.path, e.is_dir, key.starts_with("p:"));
@@ -1793,6 +1800,18 @@ impl Explorer {
                 }
             }
             Some(Hit::DownloadPreview) => self.update_preview(true),
+            Some(Hit::PeekItem(j)) => {
+                // pasta: entra nela; arquivo: abre no app padrão
+                if let PreviewKind::Folder(peek) = &self.preview_kind {
+                    if let Some(e) = peek.items.get(j).cloned() {
+                        if e.is_dir {
+                            self.navigate(Some(e.path), true);
+                        } else {
+                            shell::open(&e.path);
+                        }
+                    }
+                }
+            }
             None => {}
         }
         self.invalidate();
