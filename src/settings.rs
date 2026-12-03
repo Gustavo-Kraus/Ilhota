@@ -70,6 +70,8 @@ pub const ITEMS: &[Item] = &[
     // Tamanho
     Item { cat: 1, key: "collapsed_width", label: "Largura fechada", kind: sl(100.0, 420.0, 2.0) },
     Item { cat: 1, key: "collapsed_media_width", label: "Largura fechada com música", kind: sl(140.0, 520.0, 2.0) },
+    Item { cat: 1, key: "fit_text", label: "Fechada do tamanho do texto", kind: Kind::Toggle },
+    Item { cat: 1, key: "collapsed_max_width", label: "Largura máxima (fechada)", kind: sl(240.0, 600.0, 10.0) },
     Item { cat: 1, key: "collapsed_height", label: "Altura fechada", kind: sl(22.0, 60.0, 1.0) },
     Item { cat: 1, key: "expanded_width", label: "Largura aberta", kind: sl(380.0, 720.0, 2.0) },
     Item { cat: 1, key: "expanded_height", label: "Altura aberta", kind: sl(170.0, 320.0, 2.0) },

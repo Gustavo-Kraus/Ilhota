@@ -153,6 +153,8 @@ pub struct Frame<'a> {
     pub progress: f32,
     /// 0 = largura sem música, 1 = largura com música (animado).
     pub media_mix: f32,
+    /// Largura da ilha fechada com conteúdo (px lógicos; animada, segue o texto).
+    pub media_w: f32,
     /// Modo auto-ocultar e ponteiro longe: desenha só a faixa invisível de toque.
     pub peek_only: bool,
     pub media: Option<&'a NowPlaying>,
@@ -257,9 +259,10 @@ pub const NOTICE_HEIGHT: f32 = 52.0;
 
 /// Forma da ilha dentro da janela, para o progresso dado.
 #[allow(clippy::too_many_arguments)]
-pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, osd: f32, notice: bool, lyrics_mix: f32, settings_mix: f32) -> Shape {
+/// `media_w`: largura da ilha fechada com conteúdo (música/Claude/download), em px lógicos.
+pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, media_w: f32, osd: f32, notice: bool, lyrics_mix: f32, settings_mix: f32) -> Shape {
     let osd = osd.clamp(0.0, 1.0);
-    let cw = lerp(cfg.collapsed_width, cfg.collapsed_media_width, media_mix);
+    let cw = lerp(cfg.collapsed_width, media_w, media_mix);
     let cw = lerp(cw, cfg.collapsed_lyrics_width.max(cw), lyrics_mix.clamp(0.0, 1.0));
     let (ow, oh) = if notice { (cfg.notice_width, NOTICE_HEIGHT) } else { (cfg.osd_width, cfg.collapsed_height) };
     let cw = lerp(cw, ow.max(cw), osd);
@@ -277,6 +280,47 @@ pub fn island_shape(cfg: &Config, s: f32, win_w: f32, p: f32, media_mix: f32, os
         bottom_r: r,
         ear_r: if notch { cfg.notch_ear_radius * s } else { 0.0 },
     }
+}
+
+/// Larguras (px lógicos) que cabem o conteúdo da ilha fechada: (música, Claude/download).
+/// Espelha o desenho de cada pílula; respeita o mínimo e o máximo do config.
+pub fn fit_widths(r: &mut Renderer, cfg: &Config, media: Option<&NowPlaying>, timer: bool, claude: Option<ClaudeView>, transfer: Option<TransferView>) -> (f32, f32) {
+    if !cfg.fit_text {
+        return (cfg.collapsed_media_width, cfg.collapsed_media_width);
+    }
+    let s = r.scale;
+    let size = COLLAPSED_TITLE_SIZE * s;
+    let pad = (cfg.collapsed_height - 22.0) / 2.0;
+    let tw = |r: &mut Renderer, t: &str, sz: f32| r.text_width(t, sz, true) / s;
+    let lo = cfg.collapsed_width.min(cfg.collapsed_media_width).max(120.0);
+    let hi = cfg.collapsed_max_width.max(lo);
+    let clamp = |w: f32| w.ceil().clamp(lo, hi);
+    let music = match media.filter(|m| has_media(cfg, Some(m))) {
+        Some(m) => {
+            let label = if m.artist.is_empty() { m.title.clone() } else { format!("{} · {}", m.title, m.artist) };
+            clamp(pad * 2.0 + 22.0 + 10.0 + tw(r, &label, size) + 4.0 + if timer { 46.0 } else { 15.0 } + 12.0)
+        }
+        None => cfg.collapsed_width,
+    };
+    let slot = match (claude, transfer) {
+        (Some(c), Some(tv)) if !c.waiting => transfer_w(r, &tv, pad, size, s),
+        (Some(c), _) => {
+            let proj = if c.project.is_empty() { 0.0 } else { tw(r, c.project, size) + 2.0 + 6.0 };
+            let text = if c.text.is_empty() { "Trabalhando" } else { c.text };
+            pad * 2.0 + 22.0 + 10.0 + proj + tw(r, text, size) + 4.0 + 8.0 + if c.others > 0 { 26.0 } else { 22.0 }
+        }
+        (None, Some(tv)) => transfer_w(r, &tv, pad, size, s),
+        (None, None) => music,
+    };
+    (music, clamp(slot))
+}
+
+fn transfer_w(r: &mut Renderer, tv: &TransferView, pad: f32, size: f32, s: f32) -> f32 {
+    let detail = if tv.others > 0 { format!("{}  +{}", tv.detail, tv.others) } else { tv.detail.to_string() };
+    let label = if tv.copy { tv.name.to_string() } else { format!("Baixando {}", tv.name) };
+    let lw = r.text_width(&label, size, true) / s;
+    let dw = r.text_width(&detail, 11.5 * s, true) / s + 4.0;
+    pad * 2.0 + 22.0 + 8.0 + lw + 2.0 + 8.0 + dw + 4.0
 }
 
 /// Área do título na ilha fechada com música. `timer`: o lado direito mostra o
@@ -458,7 +502,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     };
 
     let notice = f.osd_kind == OsdKind::Notice;
-    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.osd, notice, f.lyrics_mix, f.settings_mix);
+    let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.media_w, f.osd, notice, f.lyrics_mix, f.settings_mix);
     let isl = shape.rect;
     r.fill_shape(&shape, &Fill::Solid(t.bg));
 

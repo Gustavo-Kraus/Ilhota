@@ -89,6 +89,9 @@ pub struct Config {
     pub collapsed_width: f32,
     /// Largura fechada quando há música (capa + título + barrinhas).
     pub collapsed_media_width: f32,
+    /// Ilha fechada do tamanho do texto (música, Claude, download), até `collapsed_max_width`.
+    pub fit_text: bool,
+    pub collapsed_max_width: f32,
     pub collapsed_height: f32,
     pub expanded_width: f32,
     pub expanded_height: f32,
@@ -193,6 +196,8 @@ impl Default for Config {
             lock_position: false,
             collapsed_width: 200.0,
             collapsed_media_width: 300.0,
+            fit_text: true,
+            collapsed_max_width: 420.0,
             collapsed_height: 34.0,
             expanded_width: 440.0,
             expanded_height: 184.0,

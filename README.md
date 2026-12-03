@@ -33,6 +33,8 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   enquanto algo toca ou o Claude trabalha (desligue em Comportamento → "Animações na
   ilha fechada"). Os quadros seguem o vsync do monitor (60 por padrão; mude em
   "Quadros por segundo", até a taxa da sua tela).
+- A ilha fechada cresce ou encolhe com o texto (música, Claude, download), até a
+  "Largura máxima" em Tamanho; passou disso, o título rola.
 - Câmera e microfone: pontinho verde (câmera) ou laranja (microfone) na ponta da ilha
   enquanto algum app usa, e um aviso dizendo qual app começou a usar.
 - Prateleira: arraste arquivos até a ilha e solte; eles ficam na aba Prateleira (só o

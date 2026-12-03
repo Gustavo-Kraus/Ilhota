@@ -160,6 +160,9 @@ struct App {
     claude_sess: Vec<ClaudeSess>,
     /// Vez do Claude no rodízio com a música.
     claude_turn: bool,
+    /// Largura da ilha fechada (segue o texto, animada) e a que cabe a música.
+    fit_w: Tween,
+    music_w: f32,
     privacy: privacy::Privacy,
     in_use: privacy::InUse,
     shelf_items: Vec<std::path::PathBuf>,
@@ -275,7 +278,7 @@ fn label(m: &NowPlaying) -> String {
 fn window_size(cfg: &Config, s: f32, big: bool) -> (i32, i32) {
     let over = 1.08;
     let pad = if cfg.shadow { cfg.shadow_size * 1.3 } else { 0.0 } + cfg.notch_ear_radius + 4.0;
-    let mut wl = cfg.expanded_width.max(cfg.collapsed_media_width).max(cfg.collapsed_width).max(cfg.collapsed_lyrics_width).max(cfg.notice_width);
+    let mut wl = cfg.expanded_width.max(cfg.collapsed_media_width).max(cfg.collapsed_width).max(cfg.collapsed_lyrics_width).max(cfg.notice_width).max(if cfg.fit_text { cfg.collapsed_max_width } else { 0.0 });
     let mut hl = cfg.expanded_height.max(cfg.collapsed_height);
     if big {
         wl = wl.max(settings::PANEL_W);
@@ -352,12 +355,29 @@ impl App {
             (t.name.clone(), t.pct, detail, t.copy, self.transfers.len() - 1)
         });
         let shelf_view = self.shelf_view();
+        {
+            let cv = claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o });
+            let tv = transfer_view.as_ref().map(|(n, p, d, c, o)| ui::TransferView { name: n, pct: *p, detail: d, copy: *c, others: *o });
+            let timer = self.focus_view().active;
+            let (mw, sw) = ui::fit_widths(&mut self.r, &self.cfg, now.as_ref(), timer, cv, tv);
+            let had_music = now.as_ref().is_some_and(|m| ui::has_media(&self.cfg, Some(m)));
+            let target = if had_music { mw + (sw - mw) * self.claude_mix.value.clamp(0.0, 1.0) } else { sw };
+            if mw != self.music_w {
+                self.music_w = mw;
+            }
+            if self.fit_w.value <= 0.0 {
+                self.fit_w = Tween::new(target, false); // primeira vez: sem animar
+            } else if (target - self.fit_w.to).abs() >= 1.0 && self.fit_w.go(target) {
+                self.start_anim();
+            }
+        }
         let frame = ui::Frame {
             cfg: &self.cfg,
             theme: &self.theme,
             progress: self.open.value,
             // largura: o Claude precisa do espaço da ilha com música
             media_mix: self.mix.value.max(self.claude_mix.value),
+            media_w: self.fit_w.value,
             peek_only,
             media: now.as_ref(),
             stats: &stats,
@@ -405,7 +425,7 @@ impl App {
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
             let s = self.sr.scale;
-            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value);
+            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value);
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
         }
@@ -1301,7 +1321,7 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active || self.claude_mix.active || self.set_mix.active
+        self.open.active || self.mix.active || self.osd.active || self.lyrics_mix.active || self.claude_mix.active || self.set_mix.active || self.fit_w.active
     }
 
     fn start_anim(&self) {
@@ -1331,6 +1351,7 @@ impl App {
         self.osd.step(dur * 0.8);
         self.lyrics_mix.step(dur);
         self.claude_mix.step(dur);
+        self.fit_w.step(dur);
         self.set_mix.step(dur);
         if !self.animating() {
             unsafe {
@@ -1356,7 +1377,7 @@ impl App {
         }
         let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
         let s = self.r.scale;
-        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, 0.0, false, 0.0, 0.0);
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, self.music_w, 0.0, false, 0.0, 0.0);
         let boxw = ui::collapsed_title_box(shape.rect, s, self.focus_view().active).w;
         let text = label(m);
         let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
@@ -2700,7 +2721,8 @@ fn snapshot(dir: &str) -> Result<()> {
             cfg,
             theme: &theme,
             progress: p,
-            media_mix: if with_song || name.starts_with("20-") { 1.0 } else { 0.0 },
+            media_mix: if with_song || name.starts_with("20-") || name.starts_with("22-") { 1.0 } else { 0.0 },
+            media_w: 0.0,
             peek_only: false,
             media,
             stats: &st,
@@ -2740,11 +2762,16 @@ fn snapshot(dir: &str) -> Result<()> {
             shelf: &shelf_items,
             shelf_hover: name.starts_with("24-"),
         };
+        let mut frame = frame;
+        {
+            let (mw, sw) = ui::fit_widths(&mut sr, cfg, frame.media, false, frame.claude, frame.transfer);
+            frame.media_w = if frame.media.is_some() { mw + (sw - mw) * frame.claude_mix } else { sw };
+        }
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
         sr.round_rect(render::Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);
         if cfg.shadow {
-            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.osd, frame.osd_kind == OsdKind::Notice, frame.lyrics_mix, frame.settings_mix);
+            let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.media_w, frame.osd, frame.osd_kind == OsdKind::Notice, frame.lyrics_mix, frame.settings_mix);
             sr.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
         }
         ui::draw(&mut sr, &frame);
@@ -2990,6 +3017,8 @@ fn main() -> Result<()> {
             claude_mix: Tween::new(0.0, false),
             claude_sess: Vec::new(),
             claude_turn: false,
+            fit_w: Tween::new(0.0, false),
+            music_w: 0.0,
             privacy: privacy_w,
             in_use: in_use0,
             shelf_items: shelf::load(),

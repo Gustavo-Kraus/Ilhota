@@ -11,6 +11,9 @@ lock_position = false
 # Tamanhos em pixels lógicos (escalam com o DPI do monitor).
 collapsed_width = 200
 collapsed_media_width = 300   # fechada com música
+# A ilha fechada cresce ou encolhe para caber o texto (até collapsed_max_width).
+fit_text = true
+collapsed_max_width = 420
 collapsed_height = 34
 expanded_width = 440
 expanded_height = 184
