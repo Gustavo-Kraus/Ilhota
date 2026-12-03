@@ -353,6 +353,51 @@ impl Renderer {
         }
     }
 
+    /// Polígono fechado, cor sólida.
+    pub fn fill_poly(&self, pts: &[(f32, f32)], col: Color) {
+        if pts.len() < 3 {
+            return;
+        }
+        unsafe {
+            let Ok(g) = self.factory.CreatePathGeometry() else { return };
+            let Ok(sink) = g.Open() else { return };
+            let p: Vec<D2D_POINT_2F> = pts.iter().map(|&(x, y)| D2D_POINT_2F { x, y }).collect();
+            sink.BeginFigure(p[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&p[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            self.target.FillGeometry(&g, self.color(col), None);
+        }
+    }
+
+    /// Traço com pontas redondas ao longo da curva (a, controle c, b).
+    pub fn stroke_curve(&self, a: (f32, f32), c: (f32, f32), b: (f32, f32), width: f32, col: Color) {
+        let q = |t: f32| {
+            let u = 1.0 - t;
+            (u * u * a.0 + 2.0 * u * t * c.0 + t * t * b.0, u * u * a.1 + 2.0 * u * t * c.1 + t * t * b.1)
+        };
+        const N: usize = 12;
+        let hw = width / 2.0;
+        let mut left = Vec::with_capacity(N + 1);
+        let mut right = Vec::with_capacity(N + 1);
+        for i in 0..=N {
+            let t = i as f32 / N as f32;
+            let p = q(t);
+            let (p0, p1) = (q((t - 0.02).max(0.0)), q((t + 0.02).min(1.0)));
+            let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+            let l = (dx * dx + dy * dy).sqrt().max(1e-6);
+            left.push((p.0 - dy / l * hw, p.1 + dx / l * hw));
+            right.push((p.0 + dy / l * hw, p.1 - dx / l * hw));
+        }
+        right.reverse();
+        left.extend(right);
+        self.fill_poly(&left, col);
+        self.circle(a.0, a.1, hw, col);
+        self.circle(b.0, b.1, hw, col);
+    }
+
     /// Sombra suave: camadas sobrepostas, cada uma um pouco maior e mais fraca.
     pub fn shadow(&self, sh: &Shape, size: f32, opacity: f32) {
         const N: usize = 12;

@@ -229,6 +229,8 @@ pub struct Frame<'a> {
     pub activities: &'a [crate::activity::Activity],
     pub launcher: Option<&'a crate::launcher::State>,
     pub phone: Option<PhoneView<'a>>,
+    /// Rostinho da ilha fechada (`None` = desligado).
+    pub face: Option<crate::face::View>,
 }
 
 /// Aba Celular.
@@ -502,6 +504,61 @@ pub const G_WARN: char = '\u{E7BA}';
 pub const G_ERROR: char = '\u{E783}';
 
 /// Ícone para o `icon` que um script mandou.
+/// Largura do rostinho (px lógicos).
+pub const FACE_W: f32 = 20.0;
+
+/// Rostinho: dois olhinhos e uma boca, coloridos conforme o humor.
+pub fn draw_face(r: &mut Renderer, t: &Theme, cx: f32, cy: f32, s: f32, a: f32, v: &crate::face::View) {
+    let p = &v.p;
+    let col = |c: [f32; 3], k: f32| [c[0], c[1], c[2], a * k];
+    let look = v.look * 1.6 * s;
+    let ey = cy - 2.2 * s;
+    let pill = (1.0 - p.eye_arc) * (1.0 - p.squint);
+    for side in [-1.0f32, 1.0] {
+        let ex = cx + side * 4.6 * s + look;
+        if pill > 0.01 {
+            let w = p.eye_w * s;
+            let h = (p.eye_h * (1.0 - v.blink)).max(1.4) * s;
+            r.round_rect(Rect::new(ex - w / 2.0, ey - h / 2.0, w, h), w / 2.0, col(p.eye_col, pill));
+            // brilhinho no olho aberto
+            if h > 4.0 * s {
+                r.circle(ex - w * 0.12, ey - h * 0.24, w * 0.22, [1.0, 1.0, 1.0, a * pill * 0.85]);
+            }
+        }
+        if p.eye_arc > 0.01 {
+            // "^": fecha um pouco ao piscar
+            let lift = 3.4 * (1.0 - v.blink * 0.7) * s;
+            r.stroke_curve((ex - 2.4 * s, ey + 1.2 * s), (ex, ey + 1.2 * s - lift * 2.0), (ex + 2.4 * s, ey + 1.2 * s), 1.9 * s, col(p.eye_col, p.eye_arc));
+        }
+        if p.squint > 0.01 {
+            // "> <": as pontas apontam para o meio
+            let tip = (ex - side * 1.6 * s, ey);
+            let back = ex + side * 1.8 * s;
+            let c = col(p.eye_col, p.squint);
+            r.stroke_curve((back, ey - 2.6 * s), ((back + tip.0) / 2.0, ey - 1.3 * s), tip, 1.7 * s, c);
+            r.stroke_curve((back, ey + 2.6 * s), ((back + tip.0) / 2.0, ey + 1.3 * s), tip, 1.7 * s, c);
+        }
+    }
+    let mx = cx + look * 0.4;
+    let my = cy + 5.4 * s;
+    if p.blush > 0.01 {
+        for side in [-1.0f32, 1.0] {
+            r.circle(cx + side * 8.0 * s, my - 2.0 * s, 1.8 * s, [1.0, 0.45, 0.6, a * 0.35 * p.blush]);
+        }
+    }
+    let line = 1.0 - p.mouth_open;
+    if line > 0.01 {
+        let hw = p.mouth_w * s / 2.0;
+        let depth = p.mouth_curve * s;
+        r.stroke_curve((mx - hw, my - depth * 0.3), (mx, my + depth * 1.4), (mx + hw, my - depth * 0.3), 1.7 * s, col(p.mouth_col, line));
+    }
+    if p.mouth_open > 0.01 {
+        let rad = 2.3 * s * p.mouth_open.max(0.4);
+        r.circle(mx, my, rad, col(p.mouth_col, p.mouth_open));
+        r.circle(mx, my, rad * 0.5, with_alpha(t.bg, a * p.mouth_open));
+    }
+}
+
 pub fn glyph_for(name: &str) -> char {
     match name.to_lowercase().as_str() {
         "check" | "ok" | "success" => G_CHECK,
@@ -659,6 +716,9 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     let tr = Rect::new(isl.x + isl.w - pad - 46.0 * s, isl.y, 46.0 * s, h);
                     let col = if f.pill_timer.running { accent } else { t.dim };
                     r.text(&mmss_u(f.pill_timer.left), tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
+                } else if let (false, Some(v)) = (m.playing, f.face) {
+                    // música pausada: no lugar das barrinhas paradas, o rostinho
+                    draw_face(r, t, isl.x + isl.w - pad - 9.0 * s, isl.y + h / 2.0, s * 0.9, a_small, &v);
                 } else {
                     // três barrinhas: no ritmo do som (animações ligadas) ou paradas
                     let heights: [f32; 3] = match f.live {
@@ -685,9 +745,25 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             }
             None if cfg.modules.clock => {
                 let (hh, mm, ..) = f.clock;
-                r.text(&format!("{hh:02}:{mm:02}"), isl, 13.0 * s, with_alpha(t.fg, a_small), Align::Center, true);
+                let txt = format!("{hh:02}:{mm:02}");
+                match f.face {
+                    Some(v) => {
+                        // rostinho e relógio juntos, centralizados
+                        let tw = r.text_width(&txt, 13.0 * s, true);
+                        let fw = FACE_W * 1.15 * s;
+                        let gap = 8.0 * s;
+                        let x0 = isl.x + (isl.w - fw - gap - tw) / 2.0;
+                        draw_face(r, t, x0 + fw / 2.0, isl.y + isl.h / 2.0 - 0.8 * s, s * 1.15, a_small, &v);
+                        r.text(&txt, Rect::new(x0 + fw + gap, isl.y, tw + 2.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
+                    }
+                    None => r.text(&txt, isl, 13.0 * s, with_alpha(t.fg, a_small), Align::Center, true),
+                }
             }
-            None => {}
+            None => {
+                if let Some(v) = f.face {
+                    draw_face(r, t, isl.x + isl.w / 2.0, isl.y + isl.h / 2.0, s, a_small, &v);
+                }
+            }
         }
     }
     if clipped {

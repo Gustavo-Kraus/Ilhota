@@ -31,6 +31,7 @@ mod settings;
 mod sys;
 mod claude;
 mod tray;
+mod face;
 mod update;
 mod activity;
 mod launcher;
@@ -94,6 +95,7 @@ const T_CLAUDE: usize = 15;
 const T_TRANSFER: usize = 17;
 const T_QUICK: usize = 18;
 const T_ACTIVITY: usize = 19;
+const T_FACE: usize = 20;
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
 const CLAUDE_SHOW_MS: u32 = 4500;
@@ -269,6 +271,8 @@ struct App {
     // ponteiro
     tracking: bool,
     hovering: bool,
+    /// Rostinho da ilha fechada.
+    face: face::Face,
     hovered: Option<Action>,
     hits: Vec<(render::Rect, Action)>,
     // posição
@@ -459,6 +463,13 @@ impl App {
                 self.start_anim();
             }
         }
+        let face_view = self.cfg.face.then(|| {
+            let now = Instant::now();
+            let low = stats.battery.is_some_and(|b| !b.charging && b.percent <= 15);
+            let inputs = face::Inputs { hovering: self.hovering && self.open.value < 0.5, focus: self.focus_end.is_some(), low_battery: low, hour: clock().0 };
+            self.face.set_mood(face::mood_for(&inputs), now);
+            self.face.view(now)
+        });
         let frame = ui::Frame {
             cfg: &self.cfg,
             theme: &self.theme,
@@ -505,6 +516,7 @@ impl App {
             batteries: &bats,
             activities: &self.act_list,
             spotify: spot_on.then(|| ui::SpotView { liked: self.spot.liked, next: spot_next.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) }),
+            face: face_view,
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -538,7 +550,37 @@ impl App {
         }
         let music = self.mix.value > 0.5 && self.now.as_ref().is_some_and(|m| m.playing && ui::has_media(&self.cfg, Some(m)));
         let claude = self.claude_mix.value > 0.01 && !self.claude_sess.is_empty();
-        music || claude || !self.transfers.is_empty() || !self.gh_running.is_empty() || !self.act_list.is_empty()
+        music || claude || !self.transfers.is_empty() || !self.gh_running.is_empty() || !self.act_list.is_empty() || (self.face_visible() && self.face.animating(Instant::now()))
+    }
+
+    /// O rostinho está à vista? (ilha fechada parada: relógio ou música pausada)
+    fn face_visible(&self) -> bool {
+        if !self.cfg.face || self.hidden || self.game.is_some() || self.open.value > 0.05 || self.set_mix.value > 0.0 || self.osd.value > 0.5 || self.claude_mix.value > 0.01 || !self.transfers.is_empty() {
+            return false;
+        }
+        let playing = self.now.as_ref().is_some_and(|m| m.playing && ui::has_media(&self.cfg, Some(m)));
+        !playing && !self.pill_timer().active
+    }
+
+    /// Timer do rostinho: pisca/olha na hora certa e marca o próximo.
+    fn face_tick(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, T_FACE);
+        }
+        let now = Instant::now();
+        let wait = if self.face_visible() {
+            if self.face.tick(now) {
+                self.update_live();
+            } else if !self.animating() && !self.live_on {
+                self.paint(); // fim de reação: volta ao humor normal
+            }
+            self.face.next_wake(now).as_millis() as u32
+        } else {
+            4000
+        };
+        unsafe {
+            SetTimer(self.hwnd, T_FACE, wait.max(16), None);
+        }
     }
 
     fn update_live(&mut self) {
@@ -560,6 +602,7 @@ impl App {
             self.tick();
         }
         if self.live_on {
+            self.face.tick(Instant::now());
             self.live_tick();
         }
         if !self.animating() && !self.live_on {
@@ -1486,7 +1529,14 @@ impl App {
                         continue;
                     }
                     let t = if title.is_empty() { app.clone() } else { title };
-                    (ui::G_PHONE, t, if text.is_empty() { app } else { text }, false)
+                    // "WhatsApp · Chego em 10 min": dá para saber de onde veio
+                    let sub = match (app.is_empty() || app == t, text.is_empty()) {
+                        (_, true) => app,
+                        (true, false) => text,
+                        (false, false) => format!("{app} · {text}"),
+                    };
+                    let long = sub.chars().count() > 40;
+                    (ui::G_PHONE, t, sub, long)
                 }
                 E::Ringing { who } => (ui::G_CALL, format!("{who} ligando"), "Celular · aba Celular silencia".into(), true),
                 E::Missed { who } => (ui::G_CALL, "Ligação perdida".into(), who, false),
@@ -2256,6 +2306,21 @@ impl App {
         }
         self.claude_notice = false;
         self.update_notice = None;
+        {
+            let low = title.to_lowercase();
+            let mood = if glyph == ui::G_CHECK {
+                face::Mood::Happy
+            } else if ["falhou", "erro", "não deu", "não consegui"].iter().any(|k| low.contains(k)) {
+                face::Mood::Stressed
+            } else {
+                face::Mood::Surprised
+            };
+            // dura o aviso e mais um pouco depois que ele recolhe
+            self.face.react(mood, self.cfg.notice_ms as f32 / 1000.0 + 2.5, Instant::now());
+            unsafe {
+                SetTimer(self.hwnd, T_FACE, 50, None);
+            }
+        }
         self.osd_glyph = glyph;
         self.osd_title = title;
         self.osd_sub = sub;
@@ -2497,6 +2562,17 @@ impl App {
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {
+        if self.face_visible() {
+            // os olhinhos seguem o mouse (relativo ao meio da ilha)
+            let rel = (x - self.r.width as f32 / 2.0) / (70.0 * self.scale());
+            if self.face.follow(Some(rel), Instant::now()) {
+                self.update_live();
+                if !self.live_on && !self.animating() {
+                    self.paint();
+                }
+            }
+        }
+        let _ = y;
         if self.drag(x) || self.move_drag() {
             return;
         }
@@ -2549,6 +2625,7 @@ impl App {
     }
 
     fn mouse_leave(&mut self) {
+        self.face.follow(None, Instant::now());
         self.tracking = false;
         self.hovering = false;
         self.hovered = None;
@@ -3408,6 +3485,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_TRANSFER => a.poll_transfers(),
                 T_QUICK => a.quick_tick(),
                 T_ACTIVITY => a.activity_tick(),
+                T_FACE => a.face_tick(),
                 T_MINUTE => {
                     a.schedule_minute();
                     a.bat_minutes += 1;
@@ -3611,7 +3689,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
     let island_phone = Config { phone: true, ..island.clone() };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 30] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 34] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -3642,6 +3720,10 @@ fn snapshot(dir: &str) -> Result<()> {
         ("28-atividades", &island, 1.0, true, None),
         ("29-lancador", &island, 1.0, true, None),
         ("30-celular", &island_phone, 1.0, true, None),
+        ("31-rosto", &island, 0.0, false, None),
+        ("32-rosto-feliz", &island, 0.0, false, None),
+        ("33-rosto-surpreso", &island, 0.0, false, None),
+        ("34-rosto-sono", &island, 0.0, false, None),
     ];
     let phone_demo = vec![phone::Device {
         id: "x".into(),
@@ -3747,6 +3829,14 @@ fn snapshot(dir: &str) -> Result<()> {
             batteries: &bat_demo,
             activities: if name.starts_with("28-") { &act_demo } else { &[] },
             spotify: if name.starts_with("5-") { Some(ui::SpotView { liked: Some(true), next: Some(("Outra música", "Artista")) }) } else { None },
+            face: match &name[..3] {
+                "31-" => Some(face::Mood::Neutral),
+                "32-" => Some(face::Mood::Happy),
+                "33-" => Some(face::Mood::Surprised),
+                "34-" => Some(face::Mood::Sleepy),
+                _ => None,
+            }
+            .map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: if m == face::Mood::Neutral { 0.5 } else { 0.0 } }),
         };
         let mut frame = frame;
         {
@@ -4102,6 +4192,7 @@ fn main() -> Result<()> {
             marquee_len: 0.0,
             tracking: false,
             hovering: false,
+            face: face::Face::new(Instant::now()),
             hovered: None,
             hits: Vec::new(),
             win_x: 0,
@@ -4115,6 +4206,7 @@ fn main() -> Result<()> {
             a.update_hook();
             a.hotkey_text = hotkeys_key(&a.cfg);
             a.update_phone();
+            SetTimer(a.hwnd, T_FACE, 1000, None);
             if update::is_installed_copy() {
                 let h = a.hwnd.0 as isize;
                 a.updater = Some(update::start(a.cfg.auto_update, move || {

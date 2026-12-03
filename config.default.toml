@@ -135,6 +135,9 @@ animation_ms = 260
 # Ilha fechada viva: equalizador no ritmo do som, Claude pulsando, transições.
 # Gasta um pouco de CPU só enquanto algo toca ou o Claude trabalha.
 animations = true
+
+# Rostinho na ilha fechada: pisca, olha para os lados e reage (mouse, avisos, foco, madrugada).
+face = true
 # Quadros por segundo das animações (vai até a taxa do monitor: 60, 120, 144...).
 fps = 60
 

@@ -87,6 +87,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "leave_delay_ms", label: "Espera para fechar (ms)", kind: sl(0.0, 2000.0, 10.0) },
     Item { cat: 2, key: "animation_ms", label: "Duração da animação (ms)", kind: sl(80.0, 800.0, 10.0) },
     Item { cat: 2, key: "animations", label: "Animações na ilha fechada", kind: Kind::Toggle },
+    Item { cat: 2, key: "face", label: "Rostinho na ilha", kind: Kind::Toggle },
     Item { cat: 2, key: "fps", label: "Quadros por segundo", kind: sl(30.0, 240.0, 10.0) },
     Item { cat: 2, key: "hide_in_fullscreen", label: "Mudar em tela cheia (jogos)", kind: Kind::Toggle },
     Item { cat: 2, key: "fullscreen_mode", label: "Em tela cheia", kind: Kind::Choice(FULLSCREEN) },
