@@ -3,6 +3,10 @@
 # "island" flutua abaixo da borda; "notch" fica preso ao topo.
 mode = "island"
 offset_y = 8
+# Posição na largura da tela: 0 = esquerda, 0.5 = meio, 1 = direita.
+# Também dá para arrastar a ilha com o mouse (lock_position = true trava).
+position_x = 0.5
+lock_position = false
 
 # Tamanhos em pixels lógicos (escalam com o DPI do monitor).
 collapsed_width = 200
@@ -47,6 +51,9 @@ osd_width = 250
 notice_bluetooth = true       # aparelho Bluetooth conectou / desconectou
 notice_notifications = true   # chegou uma notificação
 notice_ms = 4000
+# Claude Code: aviso quando ele termina ou precisa de você (clique abre o Claude).
+claude_notices = true
+claude_when_focused = false   # avisar "terminou" mesmo com o Claude na frente
 notice_width = 360
 
 # Clima (Open-Meteo, grátis): cidade ou "latitude,longitude". Vazio = sem clima.

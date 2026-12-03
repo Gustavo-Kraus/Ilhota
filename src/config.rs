@@ -82,6 +82,10 @@ pub struct Config {
     pub mode: Mode,
     /// Distância da borda superior no modo ilha (px lógicos).
     pub offset_y: f32,
+    /// Onde fica o centro da ilha na largura da tela (0 = esquerda, 0,5 = meio, 1 = direita).
+    pub position_x: f32,
+    /// Não deixa arrastar a ilha.
+    pub lock_position: bool,
     pub collapsed_width: f32,
     /// Largura fechada quando há música (capa + título + barrinhas).
     pub collapsed_media_width: f32,
@@ -120,6 +124,10 @@ pub struct Config {
     /// Aviso na ilha quando chega uma notificação.
     pub notice_notifications: bool,
     pub notice_ms: u32,
+    /// Avisos do Claude Code (terminou, pede permissão, espera resposta).
+    pub claude_notices: bool,
+    /// Avisar que o Claude terminou mesmo com a janela dele na frente.
+    pub claude_when_focused: bool,
     pub notice_width: f32,
     /// Cidade do clima ("Curitiba") ou coordenadas ("-25.43,-49.27"). Vazio = sem clima.
     pub weather_city: String,
@@ -169,6 +177,8 @@ impl Default for Config {
         Self {
             mode: Mode::Island,
             offset_y: 8.0,
+            position_x: 0.5,
+            lock_position: false,
             collapsed_width: 200.0,
             collapsed_media_width: 300.0,
             collapsed_height: 34.0,
@@ -196,6 +206,8 @@ impl Default for Config {
             notice_bluetooth: true,
             notice_notifications: true,
             notice_ms: 4000,
+            claude_notices: true,
+            claude_when_focused: false,
             notice_width: 360.0,
             weather_city: String::new(),
             lyrics: true,

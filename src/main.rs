@@ -19,6 +19,7 @@ mod render;
 mod stats;
 mod settings;
 mod sys;
+mod claude;
 mod taskbar;
 mod winbar;
 mod tray;
@@ -165,6 +166,10 @@ struct App {
     /// Janela no tamanho grande (painel aberto ou animando).
     set_big: bool,
     dragging: Option<u16>,
+    /// Arrastando a ilha para outro lugar.
+    mv: Option<MoveDrag>,
+    /// O aviso na tela é do Claude (clique abre a janela dele).
+    claude_notice: bool,
     pending_save: Vec<&'static str>,
     compose: Option<ui::Compose>,
     /// Atalho registrado agora (para saber quando a config mudou).
@@ -271,7 +276,8 @@ impl App {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(mon, &mut mi);
             let m = mi.rcMonitor;
-            self.win_x = m.left + ((m.right - m.left) - w) / 2;
+            let center = m.left + ((m.right - m.left) as f32 * self.cfg.position_x.clamp(0.0, 1.0)) as i32;
+            self.win_x = (center - w / 2).clamp(m.left, (m.right - w).max(m.left));
             self.win_y = m.top;
         }
     }
@@ -949,8 +955,27 @@ impl App {
         let Some(q) = &self.api_q else { return };
         let items: Vec<api::Notice> = q.lock().unwrap().drain(..).collect();
         if let Some(n) = items.into_iter().last() {
+            let from_claude = claude::is_claude(&n.icon);
+            if from_claude {
+                log(&format!("claude: {} | {}", n.title, n.body));
+            }
+            if from_claude {
+                if !self.cfg.claude_notices {
+                    return;
+                }
+                // "terminou" com o Claude na frente: você já está vendo
+                if n.icon == claude::ICON_DONE && !self.cfg.claude_when_focused && claude_in_front() {
+                    return;
+                }
+            }
             let tab = self.tab;
+            let wait = n.icon == claude::ICON_WAIT;
             self.show_notice(ui::glyph_for(&n.icon), n.title, n.body, tab);
+            self.claude_notice = from_claude;
+            if wait {
+                // pedido de atenção fica mais tempo
+                unsafe { SetTimer(self.hwnd, T_OSD, (self.cfg.notice_ms * 3).max(8000), None) };
+            }
         }
     }
 
@@ -1146,6 +1171,7 @@ impl App {
     }
 
     fn show_notice(&mut self, glyph: char, title: String, sub: String, tab: Tab) {
+        self.claude_notice = false;
         self.osd_glyph = glyph;
         self.osd_title = title;
         self.osd_sub = sub;
@@ -1434,7 +1460,7 @@ impl App {
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {
-        if self.drag(x) {
+        if self.drag(x) || self.move_drag() {
             return;
         }
         if !self.tracking {
@@ -1491,7 +1517,81 @@ impl App {
                 SetCapture(self.hwnd);
             }
             self.slider_to(i, rect, x);
+            return;
         }
+        if !self.cfg.lock_position && !self.typing() && self.game.is_none() {
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+                SetCapture(self.hwnd);
+            }
+            self.mv = Some(MoveDrag { start: p, win: (self.win_x, self.win_y), active: false });
+        }
+    }
+
+    fn primary_rect() -> RECT {
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(mon, &mut mi);
+            mi.rcMonitor
+        }
+    }
+
+    /// Arrastando a ilha: segue o mouse (gruda no meio da tela).
+    fn move_drag(&mut self) -> bool {
+        let Some(mut m) = self.mv else { return false };
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        let s = self.scale();
+        let (dx, dy) = (p.x - m.start.x, p.y - m.start.y);
+        if !m.active {
+            if ((dx * dx + dy * dy) as f32).sqrt() < 6.0 * s {
+                return false;
+            }
+            m.active = true;
+            self.mv = Some(m);
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_HOVER);
+            }
+        }
+        let mon = Self::primary_rect();
+        let w = self.r.width;
+        let mut x = (m.win.0 + dx).clamp(mon.left, (mon.right - w).max(mon.left));
+        let mid = (mon.left + mon.right) / 2;
+        if ((x + w / 2) - mid).abs() < (16.0 * s) as i32 {
+            x = mid - w / 2;
+        }
+        let y = if self.cfg.mode == config::Mode::Island {
+            let up = (self.cfg.offset_y * s) as i32;
+            let down = ((80.0 - self.cfg.offset_y).max(0.0) * s) as i32;
+            mon.top + dy.clamp(-up, down)
+        } else {
+            m.win.1
+        };
+        if (x, y) != (self.win_x, self.win_y) {
+            self.win_x = x;
+            self.win_y = y;
+            self.paint();
+        }
+        true
+    }
+
+    /// Soltou: guarda a posição nova no config.
+    fn finish_move(&mut self) {
+        let s = self.scale();
+        let mon = Self::primary_rect();
+        let w = self.r.width;
+        let pos = ((self.win_x + w / 2 - mon.left) as f32 / (mon.right - mon.left).max(1) as f32).clamp(0.0, 1.0);
+        let pos = (pos * 1000.0).round() / 1000.0;
+        let dy = self.win_y - mon.top;
+        if self.cfg.mode == config::Mode::Island && dy != 0 {
+            let off = (self.cfg.offset_y + dy as f32 / s).clamp(0.0, 80.0).round();
+            self.apply_setting("offset_y", serde_json::Value::from(off));
+        }
+        self.apply_setting("position_x", serde_json::Value::from(pos));
     }
 
     fn drag(&mut self, x: f32) -> bool {
@@ -1503,6 +1603,15 @@ impl App {
     }
 
     fn click(&mut self, x: f32, y: f32) {
+        if let Some(m) = self.mv.take() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if m.active {
+                self.finish_move();
+                return;
+            }
+        }
         if self.dragging.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -1521,6 +1630,15 @@ impl App {
             self.end_keyboard();
         }
         let Some((rect, a)) = hit else {
+            // clique no aviso do Claude: abre a janela dele
+            if self.claude_notice && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
+                self.claude_notice = false;
+                claude::focus_window();
+                if self.osd.go(0.0) {
+                    self.start_anim();
+                }
+                return;
+            }
             if self.open.value < 0.5 {
                 self.animate_to(1.0);
             }
@@ -1635,6 +1753,23 @@ fn foreground_app_hidden(list: &str) -> bool {
         GetWindowThreadProcessId(fg, Some(&mut pid));
         let Some(exe) = foreground_exe(pid) else { return false };
         names.iter().any(|n| *n == exe)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MoveDrag {
+    start: POINT,
+    win: (i32, i32),
+    active: bool,
+}
+
+/// A janela da frente é o app do Claude.
+fn claude_in_front() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        foreground_exe(pid).as_deref() == Some("claude")
     }
 }
 
@@ -1923,6 +2058,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSELEAVE => {
             with_app(|a| a.mouse_leave());
+        }
+        WM_CAPTURECHANGED => {
+            // perdeu o mouse no meio do arrasto (Alt+Tab etc.): fica onde está
+            with_app(|a| {
+                if let Some(m) = a.mv.take() {
+                    if m.active {
+                        a.finish_move();
+                    }
+                }
+            });
         }
         install::WM_QUIT_APP => {
             let _ = DestroyWindow(hwnd);
@@ -2335,6 +2480,12 @@ fn main() -> Result<()> {
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
         return media::debug(args.get(2).map(|s| s.as_str()));
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--claude-hook") {
+        // chamado pelos hooks do Claude Code: sempre sai com 0 (nunca trava o Claude)
+        let (cfg, _) = config::load();
+        claude::hook(cfg.api_port);
+        std::process::exit(0);
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--notify") {
         let (cfg, _) = config::load();
         let arg = |i: usize| args.get(i).map(|s| s.as_str()).unwrap_or("");
@@ -2537,6 +2688,8 @@ fn main() -> Result<()> {
             set_mix: Tween::new(0.0, false),
             set_big: false,
             dragging: None,
+            mv: None,
+            claude_notice: false,
             pending_save: Vec::new(),
             compose: None,
             hotkey_text: String::new(),

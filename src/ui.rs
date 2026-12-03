@@ -252,6 +252,7 @@ const G_BRIGHT: char = '\u{E706}';
 const G_SETTINGS: char = '\u{E713}';
 const G_CONTROLS: char = '\u{E8A9}';
 pub const G_BELL: char = '\u{EA8F}';
+pub const G_STAR: char = '\u{E735}';
 pub const G_BT: char = '\u{E702}';
 const G_WIFI: char = '\u{E701}';
 const G_ETH: char = '\u{E839}';
@@ -275,7 +276,8 @@ pub fn glyph_for(name: &str) -> char {
         "error" | "fail" | "erro" => G_ERROR,
         "music" => G_MUSIC,
         "timer" => G_TIMER,
-        "bell" => G_BELL,
+        "bell" | "claude-wait" => G_BELL,
+        "claude" => G_STAR,
         _ => G_INFO,
     }
 }

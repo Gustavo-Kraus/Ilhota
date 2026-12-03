@@ -78,7 +78,9 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 1, key: "expanded_height", label: "Altura aberta", kind: sl(170.0, 320.0, 2.0) },
     Item { cat: 1, key: "corner_radius", label: "Cantos fechada", kind: sl(0.0, 30.0, 1.0) },
     Item { cat: 1, key: "expanded_corner_radius", label: "Cantos aberta", kind: sl(0.0, 50.0, 1.0) },
-    Item { cat: 1, key: "offset_y", label: "Distância do topo (ilha)", kind: sl(0.0, 40.0, 1.0) },
+    Item { cat: 1, key: "offset_y", label: "Distância do topo (ilha)", kind: sl(0.0, 80.0, 1.0) },
+    Item { cat: 1, key: "position_x", label: "Posição na tela", kind: sl(0.0, 1.0, 0.01) },
+    Item { cat: 1, key: "lock_position", label: "Travar (não arrastar)", kind: Kind::Toggle },
     Item { cat: 1, key: "notch_ear_radius", label: "Curvas do topo (notch)", kind: sl(0.0, 24.0, 1.0) },
     // Comportamento
     Item { cat: 2, key: "hover_delay_ms", label: "Espera para abrir (ms)", kind: sl(0.0, 1000.0, 10.0) },
@@ -108,6 +110,8 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 4, key: "notice_bluetooth", label: "Aviso de Bluetooth", kind: Kind::Toggle },
     Item { cat: 4, key: "notice_notifications", label: "Aviso de notificação", kind: Kind::Toggle },
     Item { cat: 4, key: "notice_ms", label: "Tempo do aviso (ms)", kind: sl(1000.0, 10000.0, 250.0) },
+    Item { cat: 4, key: "claude_notices", label: "Avisos do Claude Code", kind: Kind::Toggle },
+    Item { cat: 4, key: "claude_when_focused", label: "Claude: avisar mesmo na frente", kind: Kind::Toggle },
     // Módulos
     Item { cat: 5, key: "modules.system", label: "CPU e RAM", kind: Kind::Toggle },
     Item { cat: 5, key: "modules.battery", label: "Bateria", kind: Kind::Toggle },

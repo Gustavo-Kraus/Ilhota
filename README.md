@@ -28,6 +28,11 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   Ctrl+T/Ctrl+W/Ctrl+Tab (abas), clique do meio abre pasta em aba nova,
   Alt+Enter (propriedades).
   Busca nas subpastas (Enter na caixa de busca) e Acesso rápido igual ao do Windows.
+- Avisos do Claude Code: "terminou", "pede permissão", "espera você" aparecem na ilha
+  (clique abre o Claude). Ligue com hooks no `~/.claude/settings.json`:
+  `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"C:/Users/<você>/AppData/Local/Programs/Ilhota/ilhota.exe","args":["--claude-hook"],"async":true}]}],"Notification":[...mesmo...]}}`
+- Arraste a ilha com o mouse para qualquer lugar do topo (gruda no meio); ou
+  Configurações › Tamanho › Posição na tela / Travar.
 - Jogos em tela cheia: a ilha vira uma faixa fina com FPS, CPU e GPU (FPS precisa de
   permissão uma vez: Configurações › Comportamento › Leitura de FPS), ou some.
 - Barra de tarefas (Configurações › Barra de tarefas): muda as opções oficiais da barra
