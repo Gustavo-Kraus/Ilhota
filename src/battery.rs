@@ -7,14 +7,17 @@
 //! `corsair.rs`. A leitura roda numa thread e avisa com `WM_BATTERY`.
 
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
 use windows::core::GUID;
+#[cfg(windows)]
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+#[cfg(windows)]
 use windows::Win32::Devices::Properties::*;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use crate::platform::WM_APP;
 
 pub const WM_BATTERY: u32 = WM_APP + 64;
 
+#[cfg(windows)]
 const BATTERY_KEY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5), pid: 2 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,9 +42,10 @@ pub struct Batteries {
     hwnd: isize,
 }
 
+#[cfg(windows)]
 impl Batteries {
-    pub fn new(hwnd: HWND) -> Batteries {
-        Batteries { list: Arc::new(Mutex::new(Vec::new())), hwnd: hwnd.0 as isize }
+    pub fn new(hwnd: isize) -> Batteries {
+        Batteries { list: Arc::new(Mutex::new(Vec::new())), hwnd: hwnd }
     }
 
     /// Lê de novo numa thread (depois de `delay_ms`: o aparelho demora a informar
@@ -63,14 +67,13 @@ impl Batteries {
                 c
             };
             if changed {
-                unsafe {
-                    let _ = PostMessageW(HWND(me.hwnd as _), WM_BATTERY, WPARAM(0), LPARAM(0));
-                }
+                crate::platform::post(me.hwnd, WM_BATTERY, 0, 0);
             }
         });
     }
 }
 
+#[cfg(windows)]
 fn scan() -> Vec<Dev> {
     let mut out: Vec<Dev> = Vec::new();
     unsafe {
@@ -102,6 +105,7 @@ fn scan() -> Vec<Dev> {
     out
 }
 
+#[cfg(windows)]
 unsafe fn instance_id(set: HDEVINFO, info: &SP_DEVINFO_DATA) -> String {
     let mut buf = [0u16; 400];
     let mut need = 0u32;
@@ -112,6 +116,7 @@ unsafe fn instance_id(set: HDEVINFO, info: &SP_DEVINFO_DATA) -> String {
     String::from_utf16_lossy(&buf[..n]).to_uppercase()
 }
 
+#[cfg(windows)]
 unsafe fn string_prop(set: HDEVINFO, info: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<String> {
     let mut ty = DEVPROPTYPE::default();
     let mut buf = [0u8; 512];
@@ -121,6 +126,7 @@ unsafe fn string_prop(set: HDEVINFO, info: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -
     Some(String::from_utf16_lossy(&w))
 }
 
+#[cfg(windows)]
 /// Tira os sufixos que o Windows põe nos nós de áudio ("Hands-Free AG", "Stereo"...).
 pub fn clean_name(n: &str) -> String {
     let mut s = n.trim().to_string();
@@ -147,6 +153,7 @@ pub fn kind_of(name: &str) -> Kind {
     }
 }
 
+#[cfg(windows)]
 /// Controles Xbox (USB, sem fio ou Bluetooth) pelo Windows.Gaming.Input.
 fn gamepads() -> Vec<Dev> {
     use windows::Gaming::Input::RawGameController;

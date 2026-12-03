@@ -1,8 +1,12 @@
 //! CPU, RAM e bateria. Leituras baratas, feitas só enquanto a ilha está aberta.
 
+#[cfg(windows)]
 use windows::Win32::Foundation::FILETIME;
+#[cfg(windows)]
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+#[cfg(windows)]
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+#[cfg(windows)]
 use windows::Win32::System::Threading::GetSystemTimes;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -22,6 +26,7 @@ pub struct Snapshot {
     pub gpu: Option<f32>,
 }
 
+#[cfg(windows)]
 #[derive(Default)]
 pub struct Sampler {
     last: Option<(u64, u64)>, // (idle, total)
@@ -30,6 +35,7 @@ pub struct Sampler {
     gpu_failed: bool,
 }
 
+#[cfg(windows)]
 /// Contador "GPU Engine" do Windows (o mesmo do Gerenciador de Tarefas). Nome em
 /// inglês: o PDH traduz para o idioma do sistema.
 struct Gpu {
@@ -37,6 +43,7 @@ struct Gpu {
     counter: isize,
 }
 
+#[cfg(windows)]
 impl Gpu {
     fn open() -> Option<Gpu> {
         use windows::Win32::System::Performance::*;
@@ -78,6 +85,7 @@ impl Gpu {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
@@ -86,10 +94,12 @@ impl Drop for Gpu {
     }
 }
 
+#[cfg(windows)]
 fn ft(f: FILETIME) -> u64 {
     ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
 }
 
+#[cfg(windows)]
 impl Sampler {
     pub fn sample(&mut self) -> Snapshot {
         let mut s = self.current;

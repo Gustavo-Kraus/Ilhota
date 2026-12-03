@@ -5,8 +5,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use crate::platform::WM_APP;
 
 use crate::http;
 
@@ -53,11 +52,11 @@ pub struct LyricsHandle {
 }
 
 impl LyricsHandle {
-    pub fn start(hwnd: HWND) -> LyricsHandle {
+    pub fn start(hwnd: isize) -> LyricsHandle {
         let (tx, rx) = channel::<Query>();
         let state = Arc::new(Mutex::new(None));
         let st = state.clone();
-        let raw = hwnd.0 as isize;
+        let raw = hwnd;
         let _ = std::thread::Builder::new().name("lyrics".into()).spawn(move || {
             let mut cache: HashMap<String, Option<Lyrics>> = HashMap::new();
             while let Ok(mut q) = rx.recv() {
@@ -78,9 +77,7 @@ impl LyricsHandle {
                     }
                 };
                 *st.lock().unwrap() = found;
-                unsafe {
-                    let _ = PostMessageW(HWND(raw as _), WM_LYRICS, WPARAM(0), LPARAM(0));
-                }
+                crate::platform::post(raw, WM_LYRICS, 0, 0);
             }
         });
         LyricsHandle { tx, state }

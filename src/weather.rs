@@ -5,8 +5,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use crate::platform::WM_APP;
 
 use crate::http;
 
@@ -51,11 +50,11 @@ pub struct WeatherHandle {
 }
 
 impl WeatherHandle {
-    pub fn start(hwnd: HWND, place: String) -> WeatherHandle {
+    pub fn start(hwnd: isize, place: String) -> WeatherHandle {
         let (tx, rx) = channel::<String>();
         let state = Arc::new(Mutex::new(None));
         let st = state.clone();
-        let raw = hwnd.0 as isize;
+        let raw = hwnd;
         let _ = std::thread::Builder::new().name("weather".into()).spawn(move || {
             let mut place = place;
             let mut coords: Option<(f64, f64, String)> = None;
@@ -67,9 +66,7 @@ impl WeatherHandle {
                     if let Some((lat, lon, name)) = &coords {
                         if let Some(w) = forecast(*lat, *lon, name) {
                             *st.lock().unwrap() = Some(w);
-                            unsafe {
-                                let _ = PostMessageW(HWND(raw as _), WM_WEATHER, WPARAM(0), LPARAM(0));
-                            }
+                            crate::platform::post(raw, WM_WEATHER, 0, 0);
                         }
                     }
                 }

@@ -203,7 +203,14 @@ fn last_reply(path: &str) -> Option<String> {
     None
 }
 
+/// Linux: ainda não traz a janela para a frente.
+#[cfg(not(windows))]
+pub fn focus_window() -> bool {
+    false
+}
+
 /// Traz a janela do Claude (app de desktop) para a frente.
+#[cfg(windows)]
 pub fn focus_window() -> bool {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};

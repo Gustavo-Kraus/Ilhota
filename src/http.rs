@@ -1,7 +1,10 @@
-//! HTTP(S) mínimo sobre o WinHTTP do Windows (TLS e proxy do sistema, sem
-//! dependências extras). Sempre chamado de threads de trabalho: é bloqueante.
+//! HTTP(S) mínimo. Windows: WinHTTP (TLS e proxy do sistema). Linux: HTTP/1.1
+//! sobre rustls (o mesmo TLS em Rust puro do celular) com as raízes da Mozilla.
+//! Sempre chamado de threads de trabalho: é bloqueante.
 
+#[cfg(windows)]
 use windows::core::{HSTRING, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Networking::WinHttp::*;
 
 pub struct Response {
@@ -20,8 +23,10 @@ impl Response {
     }
 }
 
+#[cfg(windows)]
 struct Handle(*mut core::ffi::c_void);
 
+#[cfg(windows)]
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -41,6 +46,7 @@ pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<Response, String>
     request("POST", url, &[("Content-Type", "application/x-www-form-urlencoded")], body.as_bytes())
 }
 
+#[cfg(windows)]
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
     unsafe {
         let session = Handle(WinHttpOpen(&HSTRING::from(concat!("Ilhota/", env!("CARGO_PKG_VERSION"))), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
@@ -120,6 +126,154 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
     }
 }
 
+#[cfg(not(windows))]
+pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
+    let mut url = url.to_string();
+    let mut method = method.to_string();
+    let mut body = body.to_vec();
+    // segue até 5 redirecionamentos (GitHub manda o download para outro host)
+    for _ in 0..6 {
+        let (status, hdrs, out) = once(&method, &url, headers, &body)?;
+        let header = |n: &str| hdrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone());
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = header("location") {
+                url = if loc.starts_with("http") { loc } else { format!("{}{}", origin(&url), loc) };
+                if status == 303 {
+                    method = "GET".into();
+                    body.clear();
+                }
+                continue;
+            }
+        }
+        return Ok(Response { status, body: out, etag: header("etag") });
+    }
+    Err("redirecionamentos demais".into())
+}
+
+#[cfg(not(windows))]
+fn origin(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or("");
+    format!("{}://{}", url.split("://").next().unwrap_or("https"), host)
+}
+
+#[cfg(not(windows))]
+fn tls() -> std::sync::Arc<rustls::ClientConfig> {
+    use std::sync::{Arc, OnceLock};
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("TLS")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(cfg)
+    })
+    .clone()
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::type_complexity)]
+fn once(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u32, Vec<(String, String)>, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    let (scheme, rest) = url.split_once("://").ok_or("URL inválida")?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let https = scheme.eq_ignore_ascii_case("https");
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p.parse().unwrap_or(443)),
+        _ => (hostport, if https { 443 } else { 80 }),
+    };
+    let addr = (host, port).to_socket_addrs().map_err(|e| format!("DNS: {e}"))?.next().ok_or("DNS: sem endereço")?;
+    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("conexão: {e}"))?;
+    sock.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    sock.set_write_timeout(Some(Duration::from_secs(15))).ok();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Ilhota/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n", env!("CARGO_PKG_VERSION"));
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("user-agent") {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        } else {
+            req = req.replacen(&format!("User-Agent: Ilhota/{}", env!("CARGO_PKG_VERSION")), &format!("User-Agent: {v}"), 1);
+        }
+    }
+    if !body.is_empty() || method != "GET" {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    let mut raw = Vec::new();
+    let mut io = |s: &mut dyn ReadWrite| -> Result<(), String> {
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        s.write_all(body).map_err(|e| e.to_string())?;
+        s.flush().map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 16384];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.len() > 32 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                // servidor que fecha sem close_notify: o que chegou vale
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) if !raw.is_empty() && e.kind() == std::io::ErrorKind::ConnectionAborted => break,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    };
+    if https {
+        let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+        let conn = rustls::ClientConnection::new(tls(), name).map_err(|e| e.to_string())?;
+        let mut st = rustls::StreamOwned::new(conn, sock);
+        io(&mut st)?;
+    } else {
+        let mut st = sock;
+        io(&mut st)?;
+    }
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("resposta sem cabeçalho")?;
+    let head = String::from_utf8_lossy(&raw[..end]).to_string();
+    let mut lines = head.split("\r\n");
+    let status = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).ok_or("status inválido")?;
+    let hdrs: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
+    let mut out = raw[end + 4..].to_vec();
+    if hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")) {
+        out = dechunk(&out);
+    }
+    Ok((status, hdrs, out))
+}
+
+#[cfg(not(windows))]
+trait ReadWrite: std::io::Read + std::io::Write {}
+#[cfg(not(windows))]
+impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+/// Corpo "chunked" do HTTP/1.1 → bytes.
+#[cfg_attr(windows, allow(dead_code))]
+fn dechunk(mut b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let Some(i) = b.windows(2).position(|w| w == b"\r\n") else { break };
+        let size = usize::from_str_radix(String::from_utf8_lossy(&b[..i]).split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        b = &b[i + 2..];
+        if size == 0 || size > b.len() {
+            if size > 0 {
+                out.extend_from_slice(b);
+            }
+            break;
+        }
+        out.extend_from_slice(&b[..size]);
+        b = b.get(size + 2..).unwrap_or(&[]);
+    }
+    out
+}
+
 /// Codificação para URL / formulário (RFC 3986, sem reservar nada).
 pub fn encode(s: &str) -> String {
     let mut o = String::with_capacity(s.len() * 3);
@@ -157,6 +311,11 @@ pub fn decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked() {
+        assert_eq!(dechunk(b"4\r\nWiki\r\n5;x=1\r\npedia\r\n0\r\n\r\n"), b"Wikipedia");
+    }
 
     #[test]
     fn roundtrip() {

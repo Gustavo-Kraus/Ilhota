@@ -13,8 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use crate::platform::WM_APP;
 
 use crate::http;
 
@@ -33,10 +32,10 @@ pub struct Notice {
 
 pub type Queue = Arc<Mutex<VecDeque<Notice>>>;
 
-pub fn start(hwnd: HWND, port: u16, acts: crate::activity::Shared) -> Queue {
+pub fn start(hwnd: isize, port: u16, acts: crate::activity::Shared) -> Queue {
     let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
     let queue = q.clone();
-    let raw = hwnd.0 as isize;
+    let raw = hwnd;
     let _ = std::thread::Builder::new().name("api".into()).spawn(move || {
         let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
             eprintln!("api: porta {port} ocupada");
@@ -51,14 +50,10 @@ pub fn start(hwnd: HWND, port: u16, acts: crate::activity::Shared) -> Queue {
                     g.push_back(n);
                 }
                 drop(g);
-                unsafe {
-                    let _ = PostMessageW(HWND(raw as _), WM_API, WPARAM(0), LPARAM(0));
-                }
+                crate::platform::post(raw, WM_API, 0, 0);
             }
             if changed {
-                unsafe {
-                    let _ = PostMessageW(HWND(raw as _), WM_ACTIVITY, WPARAM(0), LPARAM(0));
-                }
+                crate::platform::post(raw, WM_ACTIVITY, 0, 0);
             }
         }
     });

@@ -6,19 +6,22 @@ use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
 use windows::core::Result;
+#[cfg(windows)]
 use windows::Foundation::TypedEventHandler;
+#[cfg(windows)]
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+#[cfg(windows)]
 use windows::Storage::Streams::DataReader;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub const WM_MEDIA: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+pub const WM_MEDIA: u32 = crate::platform::WM_APP + 1;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NowPlaying {
@@ -59,18 +62,20 @@ pub enum Cmd {
     Seek(f64),
 }
 
+#[cfg(windows)]
 #[derive(Clone)]
 pub struct Media {
     tx: Sender<Cmd>,
     pub state: Arc<Mutex<Option<NowPlaying>>>,
 }
 
+#[cfg(windows)]
 impl Media {
-    pub fn start(hwnd: HWND) -> Media {
+    pub fn start(hwnd: isize) -> Media {
         let (tx, rx) = channel();
         let state = Arc::new(Mutex::new(None));
         let m = Media { tx: tx.clone(), state: state.clone() };
-        let hwnd_raw = hwnd.0 as isize;
+        let hwnd_raw = hwnd;
         std::thread::Builder::new()
             .name("media".into())
             .spawn(move || {
@@ -90,6 +95,7 @@ impl Media {
     }
 }
 
+#[cfg(windows)]
 fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>, hwnd: isize) -> Result<()> {
     let mgr = Manager::RequestAsync()?.get()?;
     {
@@ -175,9 +181,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
                     changed
                 };
                 if changed {
-                    unsafe {
-                        let _ = PostMessageW(HWND(hwnd as _), WM_MEDIA, WPARAM(0), LPARAM(0));
-                    }
+                    crate::platform::post(hwnd, WM_MEDIA, 0, 0);
                 }
             }
             Cmd::TogglePlay => {
@@ -224,6 +228,7 @@ fn same_visible(a: &Option<NowPlaying>, b: &Option<NowPlaying>) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn read(s: &Session, last_key: &mut String, art_id: &mut u64, state: &Arc<Mutex<Option<NowPlaying>>>) -> Result<NowPlaying> {
     let props = s.TryGetMediaPropertiesAsync()?.get()?;
     let title = props.Title()?.to_string();
@@ -245,6 +250,7 @@ fn read(s: &Session, last_key: &mut String, art_id: &mut u64, state: &Arc<Mutex<
     Ok(NowPlaying { title, artist, album, app, playing, art, art_id: *art_id, position, duration, anchor: Some(std::time::Instant::now()) })
 }
 
+#[cfg(windows)]
 /// (posição atual, duração) em segundos. A posição que o Windows informa é a da
 /// última atualização do app; somamos o tempo desde então se estiver tocando.
 fn timeline(s: &Session, playing: bool) -> Result<(f64, f64)> {
@@ -261,6 +267,7 @@ fn timeline(s: &Session, playing: bool) -> Result<(f64, f64)> {
     Ok((if dur > 0.0 { p.min(dur) } else { p }, dur))
 }
 
+#[cfg(windows)]
 fn read_thumb(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Result<Option<Arc<Vec<u8>>>> {
     let Ok(thumb) = props.Thumbnail() else { return Ok(None) };
     let stream = thumb.OpenReadAsync()?.get()?;
@@ -275,6 +282,7 @@ fn read_thumb(props: &windows::Media::Control::GlobalSystemMediaTransportControl
     Ok(Some(Arc::new(buf)))
 }
 
+#[cfg(windows)]
 /// `ilhota --media-test`: mostra no console o que o Windows informa sobre a mídia.
 pub fn debug(dump_art: Option<&str>) -> Result<()> {
     unsafe {
@@ -304,7 +312,7 @@ pub fn debug(dump_art: Option<&str>) -> Result<()> {
                         n.duration
                     );
                     if std::env::var_os("ILHOTA_LYRICS").is_some() {
-                        let h = crate::lyrics::LyricsHandle::start(windows::Win32::Foundation::HWND::default());
+                        let h = crate::lyrics::LyricsHandle::start(0);
                         h.request(crate::lyrics::Query { title: n.title.clone(), artist: n.artist.clone(), album: n.album.clone(), duration: n.duration });
                         for _ in 0..40 {
                             std::thread::sleep(std::time::Duration::from_millis(250));

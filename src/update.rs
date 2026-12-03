@@ -105,15 +105,28 @@ impl Updater {
     }
 }
 
+/// (pasta da instalação, executável instalado).
+#[cfg(windows)]
+fn installed() -> (PathBuf, PathBuf) {
+    (crate::install::install_dir(), crate::install::installed_exe())
+}
+
+/// Linux: ~/.local/share/ilhota e ~/.local/bin/ilhota.
+#[cfg(not(windows))]
+fn installed() -> (PathBuf, PathBuf) {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    (home.join(".local/share/ilhota"), home.join(".local/bin/ilhota"))
+}
+
 /// Pasta onde o novo executável espera ser instalado.
 pub fn staging_dir() -> PathBuf {
-    crate::install::install_dir().join("atualizacao")
+    installed().0.join("atualizacao")
 }
 
 /// Esta cópia é a instalada? (dev builds em `target\` nunca se atualizam)
 pub fn is_installed_copy() -> bool {
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
-    let inst = crate::install::installed_exe().canonicalize().ok();
+    let inst = installed().1.canonicalize().ok();
     me.is_some() && me == inst
 }
 

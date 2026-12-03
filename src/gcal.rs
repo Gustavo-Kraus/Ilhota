@@ -10,12 +10,11 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+#[cfg(windows)]
+use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::Security::Cryptography::*;
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+use crate::platform::WM_APP;
 
 use crate::http;
 
@@ -76,15 +75,13 @@ pub struct Calendar {
 }
 
 impl Calendar {
-    pub fn start(hwnd: HWND, client_id: String, client_secret: String) -> Calendar {
+    pub fn start(hwnd: isize, client_id: String, client_secret: String) -> Calendar {
         let (tx, rx) = channel::<Cmd>();
         let state = Arc::new(Mutex::new(CalState { configured: !client_id.is_empty(), ..Default::default() }));
         let st = state.clone();
-        let raw = hwnd.0 as isize;
+        let raw = hwnd;
         let _ = std::thread::Builder::new().name("calendar".into()).spawn(move || {
-            let post = || unsafe {
-                let _ = PostMessageW(HWND(raw as _), WM_CAL, WPARAM(0), LPARAM(0));
-            };
+            let post = || crate::platform::post(raw, WM_CAL, 0, 0);
             let mut id = client_id;
             let mut secret = client_secret;
             let mut refresh = load_token();
@@ -187,18 +184,23 @@ impl Calendar {
 
 pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
+    #[cfg(windows)]
     unsafe {
         let _ = BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let _ = f.read_exact(&mut b);
+        }
     }
     b
 }
 
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    unsafe {
-        let _ = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out);
-    }
-    out
+    use sha2::Digest;
+    sha2::Sha256::digest(data).into()
 }
 
 pub(crate) fn b64url(data: &[u8]) -> String {
@@ -230,9 +232,7 @@ fn login(id: &str, secret: &str) -> Result<(String, String, u64), String> {
         challenge,
         state
     );
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
-    }
+    crate::platform::open(&url);
 
     // espera até 5 min pelo navegador voltar
     listener.set_nonblocking(true).ok();
@@ -340,7 +340,7 @@ fn create(token: &str, ev: &NewEvent) -> Result<(String, Option<String>, String)
 
 /// Dia local (0 = hoje, 1 = amanhã) + minutos desde a meia-noite local → Unix.
 pub fn local_to_unix(day_offset: i64, minutes: u32) -> i64 {
-    let lt = unsafe { GetLocalTime() };
+    let lt = crate::platform::local_time();
     let wall_now = days_from_civil(lt.wYear as i64, lt.wMonth as u32, lt.wDay as u32) * 86_400 + lt.wHour as i64 * 3600 + lt.wMinute as i64 * 60 + lt.wSecond as i64;
     // fuso local, arredondado a 15 min
     let offset = ((wall_now - now_unix()) as f64 / 900.0).round() as i64 * 900;
@@ -350,7 +350,7 @@ pub fn local_to_unix(day_offset: i64, minutes: u32) -> i64 {
 
 /// Data local de hoje.
 pub fn today() -> (i64, u32, u32) {
-    let lt = unsafe { GetLocalTime() };
+    let lt = crate::platform::local_time();
     (lt.wYear as i64, lt.wMonth as u32, lt.wDay as u32)
 }
 
@@ -369,7 +369,7 @@ pub fn local_date_to_unix(y: i64, m: u32, d: u32, minutes: u32) -> i64 {
 
 /// Próximo horário "redondo" (meia hora) a partir de agora: (dia, minutos).
 pub fn next_slot() -> (u8, u32) {
-    let lt = unsafe { GetLocalTime() };
+    let lt = crate::platform::local_time();
     let m = ((lt.wHour as u32 * 60 + lt.wMinute as u32) / 30 + 1) * 30;
     if m >= 24 * 60 {
         (1, 9 * 60)
@@ -389,6 +389,7 @@ fn save_token(t: &str) {
 }
 
 /// Guarda um segredo cifrado para este usuário do Windows (DPAPI) em `config::dir()/file`.
+#[cfg(windows)]
 pub(crate) fn save_secret(file: &str, t: &str) {
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: t.len() as u32, pbData: t.as_ptr() as *mut u8 };
@@ -406,6 +407,7 @@ fn load_token() -> Option<String> {
     load_secret("google.token")
 }
 
+#[cfg(windows)]
 pub(crate) fn load_secret(file: &str) -> Option<String> {
     let data = std::fs::read(crate::config::dir().join(file)).ok()?;
     unsafe {
@@ -418,12 +420,26 @@ pub(crate) fn load_secret(file: &str) -> Option<String> {
     }
 }
 
+/// Linux: arquivo só do usuário (0600). (Próximo passo: guardar na carteira do KDE.)
+#[cfg(not(windows))]
+pub(crate) fn save_secret(file: &str, t: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(crate::config::dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(crate::config::dir().join(file)) {
+        let _ = f.write_all(t.as_bytes());
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn load_secret(file: &str) -> Option<String> {
+    std::fs::read_to_string(crate::config::dir().join(file)).ok()
+}
+
 // ---------- datas ----------
 
 pub fn now_unix() -> i64 {
-    let f = unsafe { GetSystemTimeAsFileTime() };
-    let ft = ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
-    (ft - 116_444_736_000_000_000) / 10_000_000
+    (crate::platform::filetime_now() - 116_444_736_000_000_000) / 10_000_000
 }
 
 /// Dias desde 1970-01-01 → (ano, mês, dia). (Howard Hinnant, "civil_from_days")
@@ -475,7 +491,7 @@ const WEEKDAYS: [&str; 7] = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
 const MONTHS: [&str; 12] = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
 
 fn day_label(date: &str) -> String {
-    let lt = unsafe { GetLocalTime() };
+    let lt = crate::platform::local_time();
     let today = days_from_civil(lt.wYear as i64, lt.wMonth as u32, lt.wDay as u32);
     let n = |a: usize, b: usize| date.get(a..b).and_then(|x| x.parse::<i64>().ok());
     let (Some(y), Some(m), Some(d)) = (n(0, 4), n(5, 7), n(8, 10)) else { return String::new() };
@@ -540,7 +556,7 @@ mod tests {
 
     #[test]
     fn local_time_roundtrip() {
-        let lt = unsafe { GetLocalTime() };
+        let lt = crate::platform::local_time();
         let mins = lt.wHour as u32 * 60 + lt.wMinute as u32;
         let t = local_to_unix(0, mins);
         let now = now_unix();

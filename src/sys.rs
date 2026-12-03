@@ -5,19 +5,29 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
 use windows::core::{Result, HSTRING};
+#[cfg(windows)]
 use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
+#[cfg(windows)]
 use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationUpdate, DeviceWatcher};
+#[cfg(windows)]
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+#[cfg(windows)]
 use windows::Foundation::TypedEventHandler;
+#[cfg(windows)]
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation, NetworkStatusChangedEventHandler};
+#[cfg(windows)]
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
+#[cfg(windows)]
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use crate::platform::WM_APP;
 
 pub const WM_SYS: u32 = WM_APP + 20;
 
@@ -81,12 +91,13 @@ pub struct Sys {
     pub state: Arc<Mutex<State>>,
 }
 
+#[cfg(windows)]
 impl Sys {
-    pub fn start(hwnd: HWND, notifications: bool) -> Sys {
+    pub fn start(hwnd: isize, notifications: bool) -> Sys {
         let (tx, rx) = channel();
         let state = Arc::new(Mutex::new(State::default()));
         let s = Sys { tx: tx.clone(), state: state.clone() };
-        let raw = hwnd.0 as isize;
+        let raw = hwnd;
         let _ = std::thread::Builder::new().name("sys".into()).spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -101,12 +112,12 @@ impl Sys {
     }
 }
 
+#[cfg(windows)]
 fn post(hwnd: isize) {
-    unsafe {
-        let _ = PostMessageW(HWND(hwnd as _), WM_SYS, WPARAM(0), LPARAM(0));
-    }
+    crate::platform::post(hwnd, WM_SYS, 0, 0);
 }
 
+#[cfg(windows)]
 struct Ctx {
     radios: Vec<Radio>,
     _watchers: Vec<DeviceWatcher>,
@@ -117,6 +128,7 @@ struct Ctx {
     bt_pending: usize,
 }
 
+#[cfg(windows)]
 fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, notifications: bool) {
     let mut ctx = Ctx { radios: Vec::new(), _watchers: Vec::new(), listener: None, seen: HashSet::new(), bt_pending: 0 };
 
@@ -239,6 +251,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<State>>, hwnd: isize
     }
 }
 
+#[cfg(windows)]
 fn watch_devices(selector: &HSTRING, tx: &Sender<Cmd>) -> Result<DeviceWatcher> {
     let w = DeviceInformation::CreateWatcherAqsFilter(selector)?;
     let t = tx.clone();
@@ -265,6 +278,7 @@ fn watch_devices(selector: &HSTRING, tx: &Sender<Cmd>) -> Result<DeviceWatcher> 
     Ok(w)
 }
 
+#[cfg(windows)]
 fn refresh_radios(ctx: &Ctx, state: &Arc<Mutex<State>>) {
     let get = |kind: RadioKind| {
         ctx.radios.iter().find(|r| r.Kind().ok() == Some(kind)).map(|r| r.State().ok() == Some(RadioState::On))
@@ -277,6 +291,7 @@ fn refresh_radios(ctx: &Ctx, state: &Arc<Mutex<State>>) {
     }
 }
 
+#[cfg(windows)]
 fn toggle(ctx: &Ctx, kind: RadioKind) {
     if let Some(r) = ctx.radios.iter().find(|r| r.Kind().ok() == Some(kind)) {
         let on = r.State().ok() == Some(RadioState::On);
@@ -284,11 +299,13 @@ fn toggle(ctx: &Ctx, kind: RadioKind) {
     }
 }
 
+#[cfg(windows)]
 fn refresh_net(state: &Arc<Mutex<State>>) {
     let net = read_net().unwrap_or_default();
     state.lock().unwrap().net = net;
 }
 
+#[cfg(windows)]
 fn read_net() -> Result<Net> {
     let p = NetworkInformation::GetInternetConnectionProfile()?;
     let level = p.GetNetworkConnectivityLevel()?;
@@ -309,6 +326,7 @@ fn read_net() -> Result<Net> {
     })
 }
 
+#[cfg(windows)]
 fn read_notif(n: &UserNotification) -> Result<Notif> {
     let id = n.Id()?;
     let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|h| h.to_string()).unwrap_or_default();
@@ -320,6 +338,7 @@ fn read_notif(n: &UserNotification) -> Result<Notif> {
     Ok(Notif { id, app, title, body, time })
 }
 
+#[cfg(windows)]
 fn refresh_notifs(ctx: &mut Ctx, state: &Arc<Mutex<State>>, announce: bool) {
     let Some(l) = &ctx.listener else { return };
     let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|op| op.get()) else { return };
@@ -336,6 +355,7 @@ fn refresh_notifs(ctx: &mut Ctx, state: &Arc<Mutex<State>>, announce: bool) {
     st.notifs = all;
 }
 
+#[cfg(windows)]
 fn watch_notification_db(tx: Sender<Cmd>) {
     let _ = std::thread::Builder::new().name("notif-watch".into()).spawn(move || unsafe {
         let Some(base) = std::env::var_os("LOCALAPPDATA") else { return };

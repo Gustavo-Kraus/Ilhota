@@ -303,8 +303,7 @@ impl Default for Config {
 pub const DEFAULT_FILE: &str = include_str!("../config.default.toml");
 
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into());
-    base.join("Ilhota")
+    crate::platform::config_dir()
 }
 
 pub fn path() -> PathBuf {
