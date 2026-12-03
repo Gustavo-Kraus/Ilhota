@@ -71,6 +71,9 @@ const T_REMIND: usize = 12;
 const T_SAVE: usize = 13;
 const T_GAME: usize = 14;
 const T_CLAUDE: usize = 15;
+const T_LIVE: usize = 16;
+/// Quadro das animações vivas (~30 por segundo).
+const LIVE_MS: u32 = 33;
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
 const CLAUDE_SHOW_MS: u32 = 4500;
@@ -156,6 +159,12 @@ struct App {
     claude_sess: Vec<ClaudeSess>,
     /// Vez do Claude no rodízio com a música.
     claude_turn: bool,
+    /// Animações vivas rodando (timer T_LIVE).
+    live_on: bool,
+    live_start: Instant,
+    eq: [f32; 3],
+    /// Quadro só do conteúdo (a forma não mudou: sombra fica como está).
+    skip_shadow: bool,
     cal: gcal::Calendar,
     cal_state: gcal::CalState,
     /// Avisos já mostrados: "id@instante".
@@ -351,6 +360,7 @@ impl App {
             compose: self.compose.as_ref(),
             claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
             claude_mix: self.claude_mix.value,
+            live: self.live_on.then(|| ui::Live { t: self.live_start.elapsed().as_secs_f32(), eq: self.eq }),
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -358,6 +368,10 @@ impl App {
             eprintln!("present: {e:?}");
         }
 
+        if self.skip_shadow {
+            self.update_live();
+            return;
+        }
         // sombra numa janela separada que ignora o mouse
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
@@ -368,6 +382,54 @@ impl App {
         }
         let _ = self.sr.present(self.shadow_hwnd, self.win_x, self.win_y);
         self.schedule_lyric();
+        self.update_live();
+    }
+
+    // ---------- animações vivas ----------
+
+    /// Precisa de quadros? Só com a ilha fechada à vista e algo se mexendo nela.
+    fn live_wanted(&self) -> bool {
+        if !self.cfg.animations || self.hidden || self.game.is_some() || self.open.value > 0.05 || self.set_mix.value > 0.0 || self.osd.value > 0.5 {
+            return false;
+        }
+        let music = self.mix.value > 0.5 && self.now.as_ref().is_some_and(|m| m.playing && ui::has_media(&self.cfg, Some(m)));
+        let claude = self.claude_mix.value > 0.01 && !self.claude_sess.is_empty();
+        music || claude
+    }
+
+    fn update_live(&mut self) {
+        let want = self.live_wanted();
+        if want != self.live_on {
+            self.live_on = want;
+            unsafe {
+                if want {
+                    SetTimer(self.hwnd, T_LIVE, LIVE_MS, None);
+                } else {
+                    let _ = KillTimer(self.hwnd, T_LIVE);
+                    self.eq = [0.0; 3];
+                }
+            }
+        }
+    }
+
+    fn live_tick(&mut self) {
+        // equalizador: nível real do som, cada barra com seu jeito
+        let (l, r) = self.audio.as_ref().map(|a| a.peaks()).unwrap_or((0.0, 0.0));
+        let t = self.live_start.elapsed().as_secs_f32();
+        let base = [l, (l + r) * 0.5, r];
+        for i in 0..3 {
+            let wob = 0.75 + 0.25 * (t * (7.0 + i as f32 * 2.3) + i as f32).sin();
+            let target = (base[i].sqrt() * wob * 1.15).clamp(0.0, 1.0);
+            // sobe rápido, desce devagar
+            self.eq[i] = if target > self.eq[i] { self.eq[i] + (target - self.eq[i]) * 0.6 } else { (self.eq[i] - 0.06).max(target) };
+        }
+        if !self.animating() {
+            self.skip_shadow = true;
+            self.paint();
+            self.skip_shadow = false;
+        } else {
+            self.update_live();
+        }
     }
 
     // ---------- foco ----------
@@ -2141,6 +2203,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.reload_config();
                 }
                 T_CLAUDE => a.claude_rotate(),
+                T_LIVE => a.live_tick(),
                 T_MINUTE => {
                     a.schedule_minute();
                     if !a.claude_sess.is_empty() {
@@ -2385,6 +2448,7 @@ fn snapshot(dir: &str) -> Result<()> {
             compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
             claude_mix: if name.starts_with("19-") || name.starts_with("20-") { 1.0 } else { 0.0 },
+            live: Some(ui::Live { t: 0.45, eq: [0.55, 0.9, 0.35] }),
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
         sr.begin();
@@ -2630,6 +2694,10 @@ fn main() -> Result<()> {
             claude_mix: Tween::new(0.0, false),
             claude_sess: Vec::new(),
             claude_turn: false,
+            live_on: false,
+            live_start: Instant::now(),
+            eq: [0.0; 3],
+            skip_shadow: false,
             cal: cal_handle,
             cal_state: gcal::CalState::default(),
             reminded: Default::default(),

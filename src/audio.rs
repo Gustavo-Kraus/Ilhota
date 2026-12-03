@@ -6,7 +6,7 @@
 
 use windows::core::{implement, w, Result, BSTR, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl};
+use windows::Win32::Media::Audio::Endpoints::{IAudioMeterInformation, IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl};
 use windows::core::Interface;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
@@ -78,6 +78,8 @@ pub struct Audio {
     watcher: IMMNotificationClient,
     endpoint: Option<IAudioEndpointVolume>,
     callback: IAudioEndpointVolumeCallback,
+    /// Nível do som saindo agora (para o equalizador da ilha).
+    meter: Option<IAudioMeterInformation>,
 }
 
 impl Audio {
@@ -88,7 +90,7 @@ impl Audio {
             let watcher: IMMNotificationClient = DeviceWatcher { hwnd }.into();
             enumerator.RegisterEndpointNotificationCallback(&watcher)?;
             let callback: IAudioEndpointVolumeCallback = VolumeCallback { hwnd }.into();
-            let mut a = Audio { hwnd, enumerator, watcher, endpoint: None, callback };
+            let mut a = Audio { hwnd, enumerator, watcher, endpoint: None, callback, meter: None };
             a.rebind();
             Ok(a)
         }
@@ -101,11 +103,29 @@ impl Audio {
                 let _ = e.UnregisterControlChangeNotify(&self.callback);
             }
             let Ok(dev) = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
+            self.meter = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
             let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return };
             let _ = ep.RegisterControlChangeNotify(&self.callback);
             self.endpoint = Some(ep);
         }
         let _ = self.hwnd;
+    }
+
+    /// Pico do som (0..1) por canal: (esquerdo, direito).
+    pub fn peaks(&self) -> (f32, f32) {
+        let Some(m) = self.meter.as_ref() else { return (0.0, 0.0) };
+        unsafe {
+            let n = m.GetMeteringChannelCount().unwrap_or(0);
+            if n >= 2 {
+                let mut v = [0f32; 8];
+                let n = (n as usize).min(8);
+                if m.GetChannelsPeakValues(&mut v[..n]).is_ok() {
+                    return (v[0], v[1]);
+                }
+            }
+            let p = m.GetPeakValue().unwrap_or(0.0);
+            (p, p)
+        }
     }
 
     pub fn get(&self) -> Option<(f32, bool)> {

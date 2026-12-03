@@ -181,6 +181,14 @@ pub struct Frame<'a> {
     pub claude: Option<ClaudeView<'a>>,
     /// 0..1: a ilha fechada mostra o Claude em vez da música / relógio.
     pub claude_mix: f32,
+    /// Animações vivas: segundos corridos e nível de cada barrinha (0..1).
+    pub live: Option<Live>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Live {
+    pub t: f32,
+    pub eq: [f32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -251,14 +259,25 @@ pub fn collapsed_title_box(isl: Rect, s: f32, timer: bool) -> Rect {
 }
 
 /// Ilha fechada mostrando o Claude: selo, projeto, o que está fazendo.
-fn draw_claude_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, c: &ClaudeView) {
+fn draw_claude_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, c: &ClaudeView, live: Option<f32>) {
     let h = isl.h;
     let pad = (h - 22.0 * s) / 2.0;
     let ic = 22.0 * s;
     let icr = Rect::new(isl.x + pad, isl.y + pad, ic, ic);
     let col = if c.waiting { t.accent } else { CLAUDE_COLOR };
-    r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0, with_alpha(col, a));
-    r.icon(if c.waiting { G_BELL } else { G_STAR }, icr, 11.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a));
+    // selo respirando; o sino balança de vez em quando
+    let (pulse, wiggle) = match live {
+        Some(lt) if c.waiting => (1.0, if (lt % 2.0) < 0.5 { (lt * 40.0).sin() * 1.5 * s } else { 0.0 }),
+        Some(lt) => (1.0 + 0.07 * (lt * 3.0).sin(), 0.0),
+        None => (1.0, 0.0),
+    };
+    if live.is_some() && !c.waiting {
+        // halo suave atrás do selo
+        let k = 0.5 + 0.5 * (live.unwrap_or(0.0) * 3.0).sin();
+        r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0 + 2.5 * s * k, with_alpha(col, a * 0.18 * k));
+    }
+    r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0 * pulse, with_alpha(col, a));
+    r.icon(if c.waiting { G_BELL } else { G_STAR }, Rect::new(icr.x + wiggle, icr.y, icr.w, icr.h), 11.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a));
     // direita: "+N" com outras conversas, senão três pontinhos
     let right_w = if c.others > 0 { 26.0 * s } else { 22.0 * s };
     let rr = Rect::new(isl.x + isl.w - pad - right_w, isl.y, right_w, h);
@@ -267,7 +286,15 @@ fn draw_claude_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, c: &
     } else {
         for i in 0..3 {
             let d = 3.0 * s;
-            r.circle(rr.x + rr.w - (i as f32) * (d * 2.4) - d, isl.y + h / 2.0, d / 2.0 + 0.4 * s, with_alpha(col, a * (0.45 + 0.25 * i as f32)));
+            // onda passando pelos pontinhos (da esquerda para a direita)
+            let (k, lift) = match live {
+                Some(lt) => {
+                    let w = ((lt * 5.0 - (2 - i) as f32 * 0.8).sin() * 0.5 + 0.5).powf(2.0);
+                    (0.35 + 0.65 * w, w * 2.5 * s)
+                }
+                None => (0.45 + 0.25 * i as f32, 0.0),
+            };
+            r.circle(rr.x + rr.w - (i as f32) * (d * 2.4) - d, isl.y + h / 2.0 - lift, d / 2.0 + 0.4 * s, with_alpha(col, a * k));
         }
     }
     let x = icr.x + ic + 10.0 * s;
@@ -414,10 +441,21 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     let cm = if f.claude.is_some() { f.claude_mix.clamp(0.0, 1.0) } else { 0.0 };
     if a_small * cm > 0.0 {
         if let Some(c) = f.claude {
-            draw_claude_pill(r, t, isl, s, a_small * cm, &c);
+            // entra subindo de baixo
+            let dy = if f.live.is_some() { (1.0 - cm) * 10.0 * s } else { 0.0 };
+            r.push_clip(isl);
+            draw_claude_pill(r, t, Rect::new(isl.x, isl.y + dy, isl.w, isl.h), s, a_small * cm, &c, f.live.map(|l| l.t));
+            r.pop_clip();
         }
     }
     let a_small = a_small * (1.0 - cm);
+    let shell = isl;
+    // a música sai subindo quando é a vez do Claude
+    let isl = if f.live.is_some() && cm > 0.0 { Rect::new(isl.x, isl.y - cm * 10.0 * s, isl.w, isl.h) } else { isl };
+    let clipped = cm > 0.0;
+    if clipped {
+        r.push_clip(shell);
+    }
     if a_small > 0.0 {
         let h = isl.h;
         let pad = (h - 22.0 * s) / 2.0;
@@ -457,8 +495,12 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     let col = if f.focus.running { accent } else { t.dim };
                     r.text(&mmss_u(f.focus.left), tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
                 } else {
-                    // três barrinhas estáticas: altas tocando, baixas pausado
-                    let heights: [f32; 3] = if m.playing { [10.0, 16.0, 7.0] } else { [4.0, 4.0, 4.0] };
+                    // três barrinhas: no ritmo do som (animações ligadas) ou paradas
+                    let heights: [f32; 3] = match f.live {
+                        Some(l) if m.playing => [4.0 + l.eq[0] * 12.0, 4.0 + l.eq[1] * 14.0, 4.0 + l.eq[2] * 11.0],
+                        _ if m.playing => [10.0, 16.0, 7.0],
+                        _ => [4.0, 4.0, 4.0],
+                    };
                     let bw = 3.0 * s;
                     let gap = 3.0 * s;
                     let x0 = isl.x + isl.w - pad - (bw * 3.0 + gap * 2.0) - 2.0 * s;
@@ -483,6 +525,10 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             None => {}
         }
     }
+    if clipped {
+        r.pop_clip();
+    }
+    let isl = shell;
 
     // ---------- pop-up ----------
     if a_osd > 0.0 {

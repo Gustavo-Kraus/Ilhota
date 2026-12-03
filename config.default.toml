@@ -94,6 +94,9 @@ hide_for_apps = ""
 hover_delay_ms = 120
 leave_delay_ms = 250
 animation_ms = 260
+# Ilha fechada viva: equalizador no ritmo do som, Claude pulsando, transições.
+# Gasta um pouco de CPU só enquanto algo toca ou o Claude trabalha.
+animations = true
 
 # Esconde quando um app/jogo está em tela cheia.
 hide_in_fullscreen = true

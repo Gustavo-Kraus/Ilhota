@@ -28,6 +28,10 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   Ctrl+T/Ctrl+W/Ctrl+Tab (abas), clique do meio abre pasta em aba nova,
   Alt+Enter (propriedades).
   Busca nas subpastas (Enter na caixa de busca) e Acesso rápido igual ao do Windows.
+- Ilha fechada viva: as barrinhas dançam no ritmo do som que está saindo, o selo do
+  Claude respira, os pontinhos fazem onda e a troca música ↔ Claude desliza. Só roda
+  enquanto algo toca ou o Claude trabalha (desligue em Comportamento → "Animações na
+  ilha fechada").
 - Avisos do Claude Code: "terminou", "pede permissão", "espera você" aparecem na ilha
   (clique abre o Claude). Ligue com hooks no `~/.claude/settings.json`:
   `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"C:/Users/<você>/AppData/Local/Programs/Ilhota/ilhota.exe","args":["--claude-hook"],"async":true}]}],"Notification":[...mesmo...]}}`

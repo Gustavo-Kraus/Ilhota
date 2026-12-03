@@ -160,6 +160,8 @@ pub struct Config {
     /// Tempo depois que o ponteiro sai antes de fechar (ms).
     pub leave_delay_ms: u32,
     pub animation_ms: u32,
+    /// Ilha fechada viva: equalizador no ritmo do som, Claude pulsando, transições.
+    pub animations: bool,
     pub hide_in_fullscreen: bool,
     /// O que fazer em tela cheia (com `hide_in_fullscreen` ligado).
     pub fullscreen_mode: FullscreenMode,
@@ -225,6 +227,7 @@ impl Default for Config {
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,
+            animations: true,
             hide_in_fullscreen: true,
             fullscreen_mode: FullscreenMode::Strip,
             auto_hide: false,
