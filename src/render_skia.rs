@@ -143,8 +143,14 @@ impl Renderer {
 
     /// Fonte pedida, se existir; senão a sans-serif do sistema (Noto Sans no KDE).
     pub fn set_font(&mut self, font: &str) {
-        let has = self.fonts.db().faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(font)));
-        self.family = has.then(|| font.to_string());
+        // a pedida; senão a do Plasma (Noto Sans) e outras comuns; nunca a monoespaçada
+        let db = self.fonts.db();
+        // fonte variável (um arquivo só) não tem negrito de verdade aqui: prefere quem tem
+        let is = |f: &cosmic_text::fontdb::FaceInfo, name: &str| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+        let name_of = |name: &str| db.faces().find(|f| is(f, name)).and_then(|f| f.families.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(n, _)| n.clone()));
+        let has_bold = |name: &str| db.faces().any(|f| is(f, name) && f.weight.0 == 700);
+        let list = [font, "Noto Sans", "Inter", "Cantarell", "DejaVu Sans", "Liberation Sans", "Arial", "Ubuntu"];
+        self.family = list.iter().find(|n| has_bold(n)).or_else(|| list.iter().find(|n| name_of(n).is_some())).and_then(|n| name_of(n));
         self.layouts.clear();
     }
 
@@ -361,7 +367,7 @@ impl Renderer {
                 Some(f) => Family::Name(f.as_str()),
                 None => Family::SansSerif,
             });
-            let attrs = attrs.weight(if bold { Weight::SEMIBOLD } else { Weight::NORMAL });
+            let attrs = attrs.weight(if bold { Weight::BOLD } else { Weight::NORMAL });
             buf.set_text(&mut self.fonts, s, attrs, Shaping::Advanced);
             buf.shape_until_scroll(&mut self.fonts, false);
             self.layouts.insert(key.clone(), buf);
@@ -656,7 +662,7 @@ fn icon_names(glyph: char) -> &'static [&'static str] {
         0xE774 => &["globe", "applications-internet", "internet-services"],
         0xE77F => &["edit-paste"],
         0xE783 => &["dialog-error"],
-        0xE787 => &["view-calendar", "office-calendar", "view-calendar-day"],
+        0xE787 => &["view-calendar", "office-calendar", "view-calendar-day", "x-office-calendar", "calendar"],
         0xE7B8 => &["package", "folder-open"],
         0xE7BA => &["dialog-warning"],
         0xE7C3 => &["document-new", "text-x-generic"],

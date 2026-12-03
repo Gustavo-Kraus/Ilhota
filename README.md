@@ -1,6 +1,7 @@
 # Ilhota
 
-Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
+Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust. Também roda no
+Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
 
 - Música tocando em qualquer app: capa, título, artista, anterior / play-pause / próxima,
   barra de progresso clicável e título rolando na ilha fechada
@@ -146,6 +147,35 @@ Publicar uma versão: suba o `version` do `Cargo.toml`, faça commit e
 `git tag v0.2.0 && git push origin v0.2.0` — o GitHub Actions
 (`.github/workflows/release.yml`) testa, compila e publica `ilhota.exe` +
 `ilhota.exe.sha256`.
+
+## Linux
+
+Funciona no KDE Plasma (Wayland) e em compositores com `layer-shell` (Hyprland, Sway…).
+É o mesmo desenho do Windows, com o que já existe por lá:
+
+- Música de qualquer player MPRIS (Spotify, Firefox, Chromium, VLC, Elisa…): capa,
+  título, anterior / play-pause / próxima, barra de progresso clicável
+- Aba Hoje (clima), aba Letra (LRCLIB), CPU / RAM / bateria, relógio e o rostinho
+- Atualiza sozinha pelos Releases (`ilhota-linux-x86_64` + `.sha256`)
+
+Ainda só no Windows: Bluetooth/rede, notificações, prateleira, celular, explorador,
+pop-ups de volume e o painel de configurações. No Linux a engrenagem abre o
+`~/.config/ilhota/config.toml` no editor; salvou, recarregou.
+
+Instalar (sem root; no Arch, para compilar: `sudo pacman -S --needed rust base-devel`):
+
+```bash
+cargo build --release
+./target/release/ilhota --install
+```
+
+Copia para `~/.local/bin/ilhota`, cria o atalho no menu e no início da sessão
+(`~/.config/autostart`) e abre. `ilhota --uninstall` desfaz (a configuração fica).
+Ou baixe o `ilhota-linux-x86_64` do [último release](https://github.com/Gustavo-Kraus/Ilhota/releases/latest),
+`chmod +x` e rode com `--install`.
+
+Para testar: `ilhota --window` abre numa janela comum (compositor sem layer-shell),
+`ilhota --snapshot <pasta>` salva PNGs, `ILHOTA_DEBUG=1` mostra quadros por segundo.
 
 ## Rodar sem instalar
 

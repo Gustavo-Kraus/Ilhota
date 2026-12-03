@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code, unused_imports, unused_variables, unused_mut))]
 //! Ilhota — notch / ilha dinâmica leve para Windows e Linux (KDE Plasma).
 //!
 //! Os módulos comuns (desenho da ilha, rostinho, atividades, lançador, celular...)

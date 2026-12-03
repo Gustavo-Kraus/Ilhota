@@ -1,0 +1,104 @@
+//! Instalação no Linux, sem root: tudo dentro da pasta do usuário.
+//!
+//! - executável em ~/.local/bin/ilhota
+//! - atalho no menu (~/.local/share/applications) e no início da sessão (~/.config/autostart)
+//! - uma Ilhota por vez: o PID fica em ~/.local/share/ilhota/pid
+
+use std::path::{Path, PathBuf};
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+fn data_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")).join("ilhota")
+}
+
+fn bin_path() -> PathBuf {
+    home().join(".local/bin/ilhota")
+}
+
+fn autostart_path() -> PathBuf {
+    crate::platform::config_dir().parent().map(Path::to_path_buf).unwrap_or_else(|| home().join(".config")).join("autostart/ilhota.desktop")
+}
+
+fn menu_path() -> PathBuf {
+    data_dir().parent().map(Path::to_path_buf).unwrap_or_default().join("applications/ilhota.desktop")
+}
+
+fn pid_path() -> PathBuf {
+    data_dir().join("pid")
+}
+
+fn desktop_entry(exe: &Path) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Ilhota\nComment=Ilha dinâmica no topo da tela\nExec={}\nIcon=media-playback-start\nTerminal=false\nCategories=Utility;\nX-KDE-autostart-after=panel\n",
+        exe.display()
+    )
+}
+
+/// PID da Ilhota que está rodando agora (se for mesmo ela).
+fn running_pid() -> Option<i32> {
+    let pid: i32 = std::fs::read_to_string(pid_path()).ok()?.trim().parse().ok()?;
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    (pid != std::process::id() as i32 && comm.trim().starts_with("ilhota")).then_some(pid)
+}
+
+fn stop_running() {
+    if let Some(pid) = running_pid() {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if running_pid().is_none() {
+                break;
+            }
+        }
+    }
+}
+
+/// Começo do app: se já tem outra rodando, sai. Senão marca o PID.
+pub fn claim_single_instance() -> bool {
+    if running_pid().is_some() {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(pid_path(), std::process::id().to_string());
+    true
+}
+
+/// `ilhota --install`: copia, cria os atalhos, fecha a antiga e abre a nova.
+pub fn install() -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dest = bin_path();
+    std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+    if me.canonicalize().ok() != dest.canonicalize().ok() {
+        // copia ao lado e renomeia: troca mesmo com a antiga rodando
+        let tmp = dest.with_extension("novo");
+        std::fs::copy(&me, &tmp).map_err(|e| format!("copiar para {}: {e}", dest.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    }
+    for p in [autostart_path(), menu_path()] {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        std::fs::write(&p, desktop_entry(&dest)).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    stop_running();
+    let _ = std::fs::remove_dir_all(crate::update::staging_dir());
+    std::process::Command::new(&dest).spawn().map_err(|e| e.to_string())?;
+    println!("Ilhota instalada em {} e abrindo. Ela abre sozinha quando você entra no Plasma.", dest.display());
+    Ok(())
+}
+
+/// `ilhota --uninstall`: fecha e apaga executável e atalhos (a configuração fica).
+pub fn uninstall() {
+    stop_running();
+    for p in [bin_path(), autostart_path(), menu_path(), pid_path()] {
+        let _ = std::fs::remove_file(p);
+    }
+    println!("Ilhota removida. A configuração continua em {}.", crate::platform::config_dir().display());
+}

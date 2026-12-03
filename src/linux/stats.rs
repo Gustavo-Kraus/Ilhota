@@ -1,0 +1,62 @@
+//! CPU, memória e bateria lidos de /proc e /sys.
+
+use crate::stats::{Battery, Snapshot};
+
+#[derive(Default)]
+pub struct Sampler {
+    last: Option<(u64, u64)>, // (ocioso, total)
+    pub current: Snapshot,
+}
+
+impl Sampler {
+    pub fn sample(&mut self) {
+        if let Some((idle, total)) = cpu_times() {
+            if let Some((li, lt)) = self.last {
+                let dt = total.saturating_sub(lt);
+                if dt > 0 {
+                    self.current.cpu = (1.0 - idle.saturating_sub(li) as f32 / dt as f32).clamp(0.0, 1.0);
+                }
+            }
+            self.last = Some((idle, total));
+        }
+        if let Some((total_kb, avail_kb)) = mem() {
+            let used = total_kb.saturating_sub(avail_kb);
+            self.current.ram = used as f32 / total_kb.max(1) as f32;
+            self.current.ram_used_gb = used as f32 / 1048576.0;
+            self.current.ram_total_gb = total_kb as f32 / 1048576.0;
+        }
+        self.current.battery = battery();
+    }
+}
+
+fn cpu_times() -> Option<(u64, u64)> {
+    let s = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = s.lines().next()?;
+    let v: Vec<u64> = line.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    if v.len() < 4 {
+        return None;
+    }
+    let idle = v[3] + v.get(4).copied().unwrap_or(0); // idle + iowait
+    Some((idle, v.iter().take(8).sum()))
+}
+
+fn mem() -> Option<(u64, u64)> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |name: &str| s.lines().find(|l| l.starts_with(name)).and_then(|l| l.split_whitespace().nth(1)).and_then(|n| n.parse::<u64>().ok());
+    Some((field("MemTotal:")?, field("MemAvailable:")?))
+}
+
+fn battery() -> Option<Battery> {
+    for e in std::fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
+        let p = e.path();
+        let kind = std::fs::read_to_string(p.join("type")).unwrap_or_default();
+        if kind.trim() != "Battery" || std::fs::read_to_string(p.join("scope")).is_ok_and(|s| s.trim() == "Device") {
+            continue; // mouse/fone sem fio aparecem aqui também
+        }
+        let pct: u8 = std::fs::read_to_string(p.join("capacity")).ok()?.trim().parse().ok()?;
+        let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
+        let st = status.trim();
+        return Some(Battery { percent: pct.min(100), charging: st == "Charging" || st == "Full" || st == "Not charging" });
+    }
+    None
+}

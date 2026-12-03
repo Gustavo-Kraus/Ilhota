@@ -185,7 +185,6 @@ fn run(auto: Arc<AtomicBool>, rx: Receiver<Cmd>, events: Arc<Mutex<Vec<Event>>>,
     }
 }
 
-#[cfg(windows)]
 fn check_and_download() -> Result<Option<(Release, PathBuf)>, String> {
     let ua = [("User-Agent", "Ilhota"), ("Accept", "application/vnd.github+json")];
     let r = crate::http::get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), &ua)?;
@@ -212,14 +211,15 @@ fn check_and_download() -> Result<Option<(Release, PathBuf)>, String> {
     }
     let dir = staging_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("ilhota-{}.exe", rel.tag.trim_start_matches('v')));
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let path = dir.join(format!("ilhota-{}{ext}", rel.tag.trim_start_matches('v')));
     std::fs::write(&path, &exe.body).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
     Ok(Some((rel, path)))
-}
-
-#[cfg(not(windows))]
-fn check_and_download() -> Result<Option<(Release, PathBuf)>, String> {
-    Ok(None) // Linux: mesmo fluxo com o cliente HTTP de lá
 }
 
 /// Roda o executável novo com `--install` (ele fecha esta Ilhota e troca).
