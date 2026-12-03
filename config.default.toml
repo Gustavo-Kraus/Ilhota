@@ -86,11 +86,6 @@ explorer_hotkey = "Alt+X"
 # Abre sozinha quando o Windows inicia.
 start_with_windows = true
 
-# Barra de tarefas da Ilhota no lugar da do Windows. A original fica em "ocultar
-# automaticamente" (encostar na borda de baixo mostra ela, com a bandeja).
-# Desligar ou fechar a Ilhota devolve tudo como estava.
-taskbar = false
-taskbar_center = true
 # Esconde a ilha quando um destes apps está na frente (nomes separados por vírgula).
 hide_for_apps = ""
 
@@ -114,23 +109,6 @@ foreground = "#FFFFFF"
 secondary  = "#9A9AA0"
 accent     = "#5AC8FA"
 track      = "#FFFFFF26"
-
-# Barra de tarefas da Ilhota (quando taskbar = true).
-[bar]
-floating = false     # solta da borda, com cantos arredondados
-height = 48
-icon_size = 24
-opacity = 0.94       # fundo: 0 transparente, 1 sólido
-radius = 14          # cantos (solta)
-margin = 8           # distância das bordas (solta)
-background = ""      # "" = mesma cor da ilha; ou "#RRGGBB"
-labels = false       # nome do app ao lado do ícone
-search = true        # botão Pesquisar
-music = true
-focus = true
-quick = true         # rede, volume, notificações
-tray = true          # botão da bandeja do Windows (^)
-date = true
 
 [modules]
 media   = true

@@ -151,10 +151,6 @@ pub struct Config {
     pub explorer_hotkey: String,
     /// Abre sozinha quando o Windows inicia.
     pub start_with_windows: bool,
-    /// Barra de tarefas da Ilhota no lugar da do Windows (a original fica em ocultar automaticamente).
-    pub taskbar: bool,
-    /// Ícones da barra no centro (como o Windows 11) ou à esquerda.
-    pub taskbar_center: bool,
     /// Esconde a ilha quando um destes apps está na frente ("vlc.exe, obs64").
     pub hide_for_apps: String,
     /// Tempo com o ponteiro parado em cima antes de abrir (ms).
@@ -170,8 +166,6 @@ pub struct Config {
     pub font_family: String,
     pub colors: Colors,
     pub modules: Modules,
-    /// Aparência e partes da barra de tarefas da Ilhota.
-    pub bar: BarCfg,
 }
 
 impl Default for Config {
@@ -224,8 +218,6 @@ impl Default for Config {
             api_port: 47821,
             explorer_hotkey: "Alt+X".into(),
             start_with_windows: true,
-            taskbar: false,
-            taskbar_center: true,
             hide_for_apps: String::new(),
             hover_delay_ms: 120,
             leave_delay_ms: 250,
@@ -236,7 +228,6 @@ impl Default for Config {
             font_family: "Segoe UI Variable Text".into(),
             colors: Colors::default(),
             modules: Modules::default(),
-            bar: BarCfg::default(),
         }
     }
 }
@@ -270,39 +261,6 @@ pub fn load() -> (Config, Option<String>) {
 }
 
 /// `#RRGGBB` ou `#RRGGBBAA` → (r, g, b, a) em 0..1.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(default)]
-pub struct BarCfg {
-    /// Solta da borda, com cantos arredondados (senão encostada, de ponta a ponta).
-    pub floating: bool,
-    pub height: f32,
-    pub icon_size: f32,
-    /// Opacidade do fundo (0 = transparente, 1 = sólido).
-    pub opacity: f32,
-    /// Cantos (modo solto).
-    pub radius: f32,
-    /// Distância das bordas (modo solto).
-    pub margin: f32,
-    /// Cor do fundo ("" = cor de fundo da ilha).
-    pub background: String,
-    /// Nome do app ao lado do ícone (apps abertos).
-    pub labels: bool,
-    pub search: bool,
-    pub music: bool,
-    pub focus: bool,
-    pub quick: bool,
-    /// Botão da bandeja do Windows (^).
-    pub tray: bool,
-    /// Data embaixo da hora.
-    pub date: bool,
-}
-
-impl Default for BarCfg {
-    fn default() -> Self {
-        BarCfg { floating: false, height: 48.0, icon_size: 24.0, opacity: 0.94, radius: 14.0, margin: 8.0, background: String::new(), labels: false, search: true, music: true, focus: true, quick: true, tray: true, date: true }
-    }
-}
-
 pub fn parse_color(s: &str) -> [f32; 4] {
     let h = s.trim().trim_start_matches('#');
     let byte = |i: usize| u8::from_str_radix(h.get(i..i + 2).unwrap_or("ff"), 16).unwrap_or(255) as f32 / 255.0;

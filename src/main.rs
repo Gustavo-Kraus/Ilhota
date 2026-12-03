@@ -20,8 +20,6 @@ mod stats;
 mod settings;
 mod sys;
 mod claude;
-mod taskbar;
-mod winbar;
 mod tray;
 mod api;
 mod ui;
@@ -41,7 +39,7 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFil
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_B, VK_LWIN, VK_N, VK_S, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
 use windows::Win32::UI::Shell::{ShellExecuteW, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -177,8 +175,6 @@ struct App {
     autostart: bool,
     /// Jogo em tela cheia na frente: a ilha vira a faixa de FPS.
     game: Option<Game>,
-    /// Barra de tarefas da Ilhota (quando ligada).
-    bar: Option<taskbar::Bar>,
     // título rolando
     marquee_start: Option<Instant>,
     marquee_len: f32, // largura do texto + espaço (px)
@@ -403,7 +399,6 @@ impl App {
     }
 
     fn focus_tick(&mut self) {
-        self.paint_bar();
         if self.focus_left() == Some(0) {
             self.focus_end = None;
             self.focus_paused = None;
@@ -734,15 +729,6 @@ impl App {
 
     /// Troca uma chave: aplica já e agenda salvar no arquivo.
     fn apply_setting(&mut self, key: &'static str, val: serde_json::Value) {
-        if winbar::is_win(key) {
-            if key == "win.autohide" && self.bar.is_some() {
-                self.show_notice(ui::G_INFO, "Barra de tarefas".into(), "Com a barra da Ilhota ligada, a do Windows fica oculta".into(), self.tab);
-            } else if let Err(e) = winbar::set(key, &val) {
-                self.show_notice(ui::G_INFO, "Barra de tarefas".into(), e, self.tab);
-            }
-            self.paint();
-            return;
-        }
         let Some(new) = settings::set(&self.cfg, key, val) else { return };
         if !self.pending_save.contains(&key) {
             self.pending_save.push(key);
@@ -1071,9 +1057,16 @@ impl App {
     }
 
     fn reload_config(&mut self) {
+        // mudanças do painel ainda não salvas vão primeiro para o arquivo; senão o
+        // recarregamento desfaria o que acabou de ser ligado
+        self.save_settings();
         let (cfg, err) = config::load();
         if let Some(e) = err {
             eprintln!("config: {e}");
+        }
+        // a pasta também tem outros arquivos (log, token): nada mudou, nada faz
+        if serde_json::to_value(&cfg).ok() == serde_json::to_value(&self.cfg).ok() {
+            return;
         }
         self.apply_config(cfg);
     }
@@ -1103,7 +1096,6 @@ impl App {
             self.request_lyrics();
         }
         self.update_lyrics_mix();
-        self.update_taskbar();
         let hotkey_changed = self.hotkey_text != self.cfg.explorer_hotkey;
         if self.autostart != self.cfg.start_with_windows {
             self.autostart = self.cfg.start_with_windows;
@@ -1287,102 +1279,6 @@ impl App {
         }
     }
 
-    // ---------- barra de tarefas ----------
-
-    fn update_taskbar(&mut self) {
-        if self.cfg.taskbar && self.bar.is_none() {
-            self.bar = taskbar::Bar::create(Some(bar_proc), &self.cfg.bar);
-            self.paint_bar();
-        } else if !self.cfg.taskbar {
-            if let Some(mut b) = self.bar.take() {
-                b.destroy();
-            }
-        } else {
-            if let Some(b) = self.bar.as_mut() {
-                b.set_geometry(&self.cfg.bar);
-            }
-            self.paint_bar();
-        }
-    }
-
-    fn paint_bar(&mut self) {
-        if self.bar.is_none() {
-            return;
-        }
-        let music_label = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))).map(|m| (label(m), m.playing));
-        let focus = { let f = self.focus_view(); f.active.then_some((f.left, f.running)) };
-        let info = taskbar::Info {
-            accent: self.theme.accent,
-            fg: self.theme.fg,
-            dim: self.theme.dim,
-            music: music_label.as_ref().map(|(l, p)| (l.as_str(), *p)),
-            focus,
-            clock: clock(),
-            center: self.cfg.taskbar_center,
-            wifi: self.sys_state.net.wlan,
-            battery: self.sampler.current.battery.map(|b| (b.percent, b.charging)),
-            island_bg: self.theme.bg,
-            cfg: &self.cfg.bar,
-        };
-        if let Some(b) = self.bar.as_mut() {
-            if !b.hidden_for_fullscreen {
-                b.paint(&info);
-            }
-        }
-    }
-
-    fn bar_event(&mut self, msg: u32, x: f32, y: f32) {
-        let Some(b) = self.bar.as_mut() else { return };
-        let hit = b.hit(x, y);
-        match msg {
-            WM_MOUSEMOVE => {
-                b.track_mouse();
-                if hit != b.hover {
-                    b.hover = hit;
-                    self.paint_bar();
-                }
-            }
-            WM_MOUSELEAVE => {
-                b.left();
-                self.paint_bar();
-            }
-            WM_LBUTTONUP => match hit {
-                Some(taskbar::Hit::Start) => taskbar::press(&[VK_LWIN]),
-                Some(taskbar::Hit::Quick) => taskbar::press(&[VK_LWIN, VK_A]),
-                Some(taskbar::Hit::Clock) => taskbar::press(&[VK_LWIN, VK_N]),
-                Some(taskbar::Hit::Search) => taskbar::press(&[VK_LWIN, VK_S]),
-                // Win+B: foco na bandeja (mostra a barra do Windows escondida)
-                Some(taskbar::Hit::Tray) => taskbar::press(&[VK_LWIN, VK_B]),
-                Some(taskbar::Hit::PlayPause) => self.media.send(Cmd::TogglePlay),
-                Some(taskbar::Hit::Music) => {
-                    self.tab = Tab::Media;
-                    self.animate_to(1.0);
-                }
-                Some(taskbar::Hit::Focus) => self.toggle_focus(),
-                Some(taskbar::Hit::Item(i)) => b.click_item(i),
-                None => {}
-            },
-            WM_MBUTTONUP => {
-                if let Some(taskbar::Hit::Item(i)) = hit {
-                    b.middle_item(i);
-                }
-            }
-            WM_RBUTTONUP => {
-                if let Some(taskbar::Hit::Item(i)) = hit {
-                    b.menu_item(i, x as i32, y as i32);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn bar_windows_changed(&mut self) {
-        if let Some(b) = self.bar.as_mut() {
-            b.refresh_items();
-        }
-        self.paint_bar();
-    }
-
     // ---------- modo jogo (faixa de FPS) ----------
 
     fn enter_game(&mut self) {
@@ -1455,7 +1351,6 @@ impl App {
         if !self.animating() {
             self.paint();
         }
-        self.paint_bar();
     }
 
     fn request_lyrics(&mut self) {
@@ -2147,7 +2042,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 T_MINUTE => {
                     a.schedule_minute();
-                    a.paint_bar();
                     if !a.animating() {
                         a.paint();
                     }
@@ -2207,7 +2101,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_FOREGROUND => {
             with_app(|a| {
                 a.check_fullscreen();
-                a.paint_bar();
                 // jogos costumam virar tela cheia logo depois de ganhar o foco
                 SetTimer(hwnd, T_FG_RECHECK, 1500, None);
             });
@@ -2260,11 +2153,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DESTROY => {
             HOOK_ON.store(false, Ordering::Relaxed);
             with_app(|a| {
-                if let Some(mut b) = a.bar.take() {
-                    b.destroy(); // devolve a barra do Windows
-                }
-            });
-            with_app(|a| {
                 if !a.kb_hook.is_invalid() {
                     let _ = UnhookWindowsHookEx(a.kb_hook);
                 }
@@ -2281,57 +2169,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
     }
     LRESULT(0)
-}
-
-unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let xy = || ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
-    match msg {
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_MOUSEMOVE | WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_MOUSELEAVE => {
-            let (x, y) = xy();
-            with_app(|a| a.bar_event(msg, x, y));
-            return LRESULT(0);
-        }
-        taskbar::WM_APPBAR => {
-            match wp.0 as u32 {
-                // ABN_POSCHANGED: outra appbar mudou → recalcula o lugar
-                1 => {
-                    with_app(|a| {
-                        if let Some(b) = a.bar.as_mut() {
-                            b.reposition();
-                        }
-                        a.paint_bar();
-                    });
-                }
-                // ABN_FULLSCREENAPP: um app em tela cheia → a barra sai da frente
-                2 => {
-                    let full = lp.0 != 0;
-                    with_app(|a| {
-                        if let Some(b) = a.bar.as_mut() {
-                            b.hidden_for_fullscreen = full;
-                            let _ = ShowWindow(b.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
-                        }
-                        if !full {
-                            a.paint_bar();
-                        }
-                    });
-                }
-                _ => {}
-            }
-            return LRESULT(0);
-        }
-        _ => {}
-    }
-    // janelas abriram/fecharam/trocaram de título (gancho do shell)
-    let shell = with_app(|a| a.bar.as_ref().map(|b| b.shell_msg())).flatten();
-    if shell == Some(msg) && msg != 0 {
-        let code = wp.0 as u32 & 0x7fff;
-        if matches!(code, 1 | 2 | 4 | 6) {
-            with_app(|a| a.bar_windows_changed());
-        }
-        return LRESULT(0);
-    }
-    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 unsafe extern "system" fn shadow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2381,11 +2218,10 @@ fn snapshot(dir: &str) -> Result<()> {
     }
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
     let set_a = settings::View { cat: 1, ..Default::default() };
-    let set_c = settings::View { cat: 7, ..Default::default() };
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 19] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 18] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -2404,11 +2240,10 @@ fn snapshot(dir: &str) -> Result<()> {
         ("16-config-tamanho", &island, 1.0, true, None),
         ("17-config-aparencia", &island, 1.0, true, None),
         ("18-novo-evento", &island, 1.0, true, None),
-        ("19-config-barra", &island, 1.0, true, None),
     ];
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
-        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("19-");
+        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-");
         let (w, h) = window_size(cfg, s, big);
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
@@ -2440,7 +2275,7 @@ fn snapshot(dir: &str) -> Result<()> {
             lyrics_mix: if name.starts_with("12-") { 1.0 } else { 0.0 },
             focus: if name.starts_with("13-") { ui::Focus { left: 17 * 60 + 42, running: true, active: true } } else { ui::Focus { left: 25 * 60, running: false, active: false } },
             settings_mix: if big { 1.0 } else { 0.0 },
-            settings: if name.starts_with("17-") { &set_b } else if name.starts_with("19-") { &set_c } else { &set_a },
+            settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
         };
         // fundo de "papel de parede" + sombra + ilha, tudo no mesmo PNG
@@ -2487,37 +2322,6 @@ fn main() -> Result<()> {
     }
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
         return media::debug(args.get(2).map(|s| s.as_str()));
-    }
-    if args.get(1).map(|s| s.as_str()) == Some("--bar-snapshot") {
-        // ilhota --bar-snapshot saida.png [chave=valor ...]  (ex.: bar.floating=true)
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-        let (mut cfg, _) = config::load();
-        cfg.bar = config::BarCfg::default();
-        for kv in args.iter().skip(3) {
-            if let Some((k, v)) = kv.split_once('=') {
-                let val = serde_json::from_str(v).unwrap_or(serde_json::Value::from(v));
-                if let Some(c) = settings::set(&cfg, Box::leak(k.to_string().into_boxed_str()), val) {
-                    cfg = c;
-                }
-            }
-        }
-        let theme = Theme::from(&cfg);
-        let info = taskbar::Info {
-            accent: theme.accent,
-            fg: theme.fg,
-            dim: theme.dim,
-            music: Some(("Música de teste · Artista", true)),
-            focus: Some((17 * 60 + 42, true)),
-            clock: (14, 37, 3, 12, 3),
-            center: cfg.taskbar_center,
-            wifi: false,
-            battery: None,
-            island_bg: theme.bg,
-            cfg: &cfg.bar,
-        };
-        let out = args.get(2).cloned().unwrap_or_else(|| "barra.png".into());
-        taskbar::Bar::snapshot(&cfg.bar, &info, 1600.0, 1.25, &out)?;
-        return Ok(());
     }
     if args.get(1).map(|s| s.as_str()) == Some("--claude-hook") {
         // chamado pelos hooks do Claude Code: sempre sai com 0 (nunca trava o Claude)
@@ -2734,7 +2538,6 @@ fn main() -> Result<()> {
             hotkey_text: String::new(),
             autostart: true,
             game: None,
-            bar: None,
             marquee_start: None,
             marquee_len: 0.0,
             tracking: false,
@@ -2753,8 +2556,6 @@ fn main() -> Result<()> {
             a.hotkey_text = a.cfg.explorer_hotkey.clone();
             a.update_hotkey();
             install::set_autostart(a.cfg.start_with_windows);
-            taskbar::restore_after_crash();
-            a.update_taskbar();
             a.paint();
             a.schedule_minute();
             a.check_fullscreen();

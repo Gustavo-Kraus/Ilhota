@@ -44,7 +44,7 @@ pub struct Item {
     pub kind: Kind,
 }
 
-pub const CATS: [&str; 9] = ["Aparência", "Tamanho", "Comportamento", "Música", "Pop-ups", "Módulos", "Clima e agenda", "Barra de tarefas", "Avançado"];
+pub const CATS: [&str; 8] = ["Aparência", "Tamanho", "Comportamento", "Música", "Pop-ups", "Módulos", "Clima e agenda", "Avançado"];
 
 const fn sl(min: f32, max: f32, step: f32) -> Kind {
     Kind::Slider { min, max, step }
@@ -53,9 +53,6 @@ const fn sl(min: f32, max: f32, step: f32) -> Kind {
 const MODE: &[(&str, &str)] = &[("island", "Ilha"), ("notch", "Notch")];
 const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", "Windows")];
 const FULLSCREEN: &[(&str, &str)] = &[("strip", "Faixa de FPS"), ("hide", "Esconder")];
-const WIN_ALIGN: &[(&str, &str)] = &[("0", "Esquerda"), ("1", "Centro")];
-const WIN_SEARCH: &[(&str, &str)] = &[("0", "Oculta"), ("1", "Ícone"), ("2", "Caixa")];
-const WIN_COMBINE: &[(&str, &str)] = &[("0", "Sempre"), ("1", "Se cheia"), ("2", "Nunca")];
 
 pub const ITEMS: &[Item] = &[
     // Aparência
@@ -130,38 +127,12 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "calendar_reminder_repeat_min", label: "Repetir o aviso a cada (min)", kind: sl(0.0, 15.0, 1.0) },
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
-    Item { cat: 8, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
-    Item { cat: 8, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
-    Item { cat: 8, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
-    Item { cat: 8, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },
-    // Barra de tarefas: as do Windows ("win.*", direto no sistema) e a da Ilhota
-    Item { cat: 7, key: "win.align", label: "Ícones do Windows", kind: Kind::Choice(WIN_ALIGN) },
-    Item { cat: 7, key: "win.autohide", label: "Ocultar automaticamente", kind: Kind::Toggle },
-    Item { cat: 7, key: "win.search", label: "Pesquisa", kind: Kind::Choice(WIN_SEARCH) },
-    Item { cat: 7, key: "win.taskview", label: "Botão Visão de tarefas", kind: Kind::Toggle },
-    Item { cat: 7, key: "win.widgets", label: "Botão Widgets", kind: Kind::Toggle },
-    Item { cat: 7, key: "win.combine", label: "Agrupar janelas", kind: Kind::Choice(WIN_COMBINE) },
-    Item { cat: 7, key: "win.seconds", label: "Segundos no relógio", kind: Kind::Toggle },
-    Item { cat: 7, key: "win.accent", label: "Cor de destaque na barra", kind: Kind::Toggle },
-    Item { cat: 7, key: "win.transparency", label: "Transparência", kind: Kind::Toggle },
-    Item { cat: 7, key: "taskbar", label: "Usar a barra da Ilhota", kind: Kind::Toggle },
-    Item { cat: 7, key: "taskbar_center", label: "Barra da Ilhota: centro", kind: Kind::Toggle },
-    Item { cat: 7, key: "bar.floating", label: "Barra solta (flutuante)", kind: Kind::Toggle },
-    Item { cat: 7, key: "bar.height", label: "Altura", kind: sl(32.0, 72.0, 1.0) },
-    Item { cat: 7, key: "bar.icon_size", label: "Tamanho dos ícones", kind: sl(16.0, 40.0, 1.0) },
-    Item { cat: 7, key: "bar.opacity", label: "Opacidade do fundo", kind: sl(0.0, 1.0, 0.01) },
-    Item { cat: 7, key: "bar.radius", label: "Cantos (solta)", kind: sl(0.0, 36.0, 1.0) },
-    Item { cat: 7, key: "bar.margin", label: "Distância da borda (solta)", kind: sl(0.0, 40.0, 1.0) },
-    Item { cat: 7, key: "bar.background", label: "Cor do fundo", kind: Kind::Color },
-    Item { cat: 7, key: "bar.labels", label: "Nome dos apps", kind: Kind::Toggle },
-    Item { cat: 7, key: "bar.search", label: "Botão Pesquisar", kind: Kind::Toggle },
-    Item { cat: 7, key: "bar.music", label: "Música na barra", kind: Kind::Toggle },
-    Item { cat: 7, key: "bar.focus", label: "Timer na barra", kind: Kind::Toggle },
-    Item { cat: 7, key: "bar.quick", label: "Rede e volume", kind: Kind::Toggle },
-    Item { cat: 7, key: "bar.tray", label: "Botão da bandeja (^)", kind: Kind::Toggle },
-    Item { cat: 7, key: "bar.date", label: "Data no relógio", kind: Kind::Toggle },
-    Item { cat: 8, key: "", label: "Arquivo de configuração", kind: Kind::Button(Btn::OpenFile) },
-    Item { cat: 8, key: "", label: "Restaurar o padrão", kind: Kind::Button(Btn::Defaults) },
+    Item { cat: 7, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
+    Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
+    Item { cat: 7, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
+    Item { cat: 7, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },
+    Item { cat: 7, key: "", label: "Arquivo de configuração", kind: Kind::Button(Btn::OpenFile) },
+    Item { cat: 7, key: "", label: "Restaurar o padrão", kind: Kind::Button(Btn::Defaults) },
 ];
 
 /// Chaves que guardam inteiros (u32/u16) no Config.
@@ -174,9 +145,6 @@ fn pointer(key: &str) -> String {
 }
 
 pub fn get(cfg: &Config, key: &str) -> Value {
-    if crate::winbar::is_win(key) {
-        return crate::winbar::get(key);
-    }
     serde_json::to_value(cfg).ok().and_then(|v| v.pointer(&pointer(key)).cloned()).unwrap_or(Value::Null)
 }
 
