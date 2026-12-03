@@ -20,6 +20,8 @@ pub enum Tab {
     Shelf,
     /// Atividades ao vivo (API local, `--run`).
     Activity,
+    /// Celular (KDE Connect).
+    Phone,
     Settings,
 }
 
@@ -58,6 +60,15 @@ pub struct Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    PhonePair,
+    PhoneAccept,
+    PhoneReject,
+    PhoneUnpair,
+    PhoneMute,
+    PhoneFind,
+    PhoneReply(u8),
+    PhoneDismiss(u8),
+    PhoneSend,
     /// Resultado do lançador.
     LaunchItem(u8),
     /// Botão de uma atividade: (atividade, botão).
@@ -217,6 +228,16 @@ pub struct Frame<'a> {
     pub spotify: Option<SpotView<'a>>,
     pub activities: &'a [crate::activity::Activity],
     pub launcher: Option<&'a crate::launcher::State>,
+    pub phone: Option<PhoneView<'a>>,
+}
+
+/// Aba Celular.
+#[derive(Clone, Copy)]
+pub struct PhoneView<'a> {
+    pub devices: &'a [crate::phone::Device],
+    pub my_name: &'a str,
+    /// Respondendo: (índice da notificação, texto, cursor).
+    pub reply: Option<(usize, &'a str, usize)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -455,6 +476,8 @@ pub const G_MIC: char = '\u{E720}';
 pub const G_CAM: char = '\u{E714}';
 pub const G_CODE: char = '\u{E943}';
 pub const G_ACTIVITY: char = '\u{E9D9}';
+pub const G_PHONE: char = '\u{E8EA}';
+pub const G_CALL: char = '\u{E717}';
 pub const G_RENDER: char = '\u{E714}';
 pub const G_SYNC: char = '\u{E895}';
 pub const G_HEART: char = '\u{EB51}';
@@ -782,6 +805,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Notifs => draw_notifs(r, f, &ctx, body, &mut hits),
             Tab::Shelf => draw_shelf(r, f, &ctx, body, &mut hits),
             Tab::Activity => draw_activity(r, f, &ctx, body, &mut hits),
+            Tab::Phone => draw_phone(r, f, &ctx, body, &mut hits),
             Tab::Settings => {}
         }
 
@@ -837,6 +861,10 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 }
                 let col = if f.tab == *tb { fg } else { dim };
                 r.icon(*g, br, 12.0 * s, col);
+                let phone_alert = f.phone.is_some_and(|p| p.devices.iter().any(|d| d.ringing.is_some() || d.pairing.is_some()));
+                if *tb == Tab::Phone && phone_alert && f.tab != Tab::Phone {
+                    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
+                }
                 if *tb == Tab::Activity && f.tab != Tab::Activity {
                     r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
                 }
@@ -1385,6 +1413,163 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
     hits
 }
 
+fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let Some(pv) = f.phone else { return };
+    let push = |rect: Rect, act: Action, hits: &mut Vec<(Rect, Action)>| {
+        if c.live {
+            hits.push((rect, act));
+        }
+    };
+    // botão em pílula; devolve a borda esquerda
+    let button = |r: &mut Renderer, right: f32, cy: f32, label: &str, act: Action, strong: bool, hits: &mut Vec<(Rect, Action)>| -> f32 {
+        let bw = r.text_width(label, 11.0 * s, true) + 20.0 * s;
+        let br = Rect::new(right - bw, cy - 12.0 * s, bw, 24.0 * s);
+        let hot = c.hovered == Some(act);
+        let fill = if strong || hot { c.accent } else { t.track };
+        r.round_rect(br, 12.0 * s, with_alpha(fill, a * if strong || hot { 1.0 } else { 2.2 }));
+        r.text(label, br, 11.0 * s, if strong || hot { [0.0, 0.0, 0.0, a] } else { fg }, Align::Center, true);
+        if c.live {
+            hits.push((br, act));
+        }
+        br.x - 6.0 * s
+    };
+    let dev = pv.devices.iter().find(|d| d.connected && (d.pairing.is_some() || d.ringing.is_some())).or_else(|| pv.devices.iter().find(|d| d.connected)).or_else(|| pv.devices.first());
+    let Some(d) = dev else {
+        r.text("Procurando o celular…", Rect::new(body.x, body.y + body.h * 0.18, body.w, 20.0 * s), 13.5 * s, fg, Align::Center, true);
+        r.text("Abra o app KDE Connect no Android (mesma rede Wi-Fi).", Rect::new(body.x, body.y + body.h * 0.18 + 22.0 * s, body.w, 18.0 * s), 11.5 * s, dim, Align::Center, false);
+        r.text(&format!("Este PC aparece lá como \"{}\".", pv.my_name), Rect::new(body.x, body.y + body.h * 0.18 + 40.0 * s, body.w, 18.0 * s), 11.5 * s, dim, Align::Center, false);
+        let cx = body.x + body.w / 2.0;
+        let lbl = "Procurar de novo";
+        let bw = r.text_width(lbl, 11.0 * s, true) + 20.0 * s;
+        button(r, cx + bw / 2.0, body.y + body.h * 0.18 + 76.0 * s, lbl, Action::PhoneFind, false, hits);
+        return;
+    };
+    // cabeçalho do aparelho
+    let hh = 34.0 * s;
+    let ic = 28.0 * s;
+    let icy = body.y + hh / 2.0;
+    r.circle(body.x + ic / 2.0, icy, ic / 2.0, with_alpha(if d.connected { c.accent } else { t.track }, a * if d.connected { 1.0 } else { 2.2 }));
+    r.icon(G_PHONE, Rect::new(body.x, icy - ic / 2.0, ic, ic), 13.0 * s, if d.connected { [0.0, 0.0, 0.0, a] } else { fg });
+    let status = if !d.connected {
+        "Fora de alcance".to_string()
+    } else if !d.paired {
+        "Não pareado".to_string()
+    } else {
+        (match d.battery {
+            Some((p, true)) => format!("Conectado · {p}% carregando"),
+            Some((p, false)) => format!("Conectado · {p}%"),
+            None => "Conectado".to_string(),
+        }) + &match d.notifs.len() {
+            0 => String::new(),
+            1 => " · 1 notificação".to_string(),
+            n => format!(" · {n} notificações"),
+        }
+    };
+    let mut right = body.x + body.w;
+    if let Some(who) = &d.ringing {
+        right = button(r, right, icy, "Silenciar", Action::PhoneMute, true, hits);
+        let _ = who;
+    } else if let Some(p) = &d.pairing {
+        if p.incoming {
+            right = button(r, right, icy, "Recusar", Action::PhoneReject, false, hits);
+            right = button(r, right, icy, "Aceitar", Action::PhoneAccept, true, hits);
+        }
+        let label = if p.incoming { format!("Código {}", p.code) } else { format!("Código {} · confirme no celular", p.code) };
+        let w = r.text_width(&label, 11.5 * s, true) + 6.0 * s;
+        r.text(&label, Rect::new(right - w, body.y, w, hh), 11.5 * s, fg, Align::Right, true);
+        right -= w + 8.0 * s;
+    } else if d.connected && !d.paired {
+        right = button(r, right, icy, "Parear", Action::PhonePair, true, hits);
+    } else if d.paired {
+        let lbl = "Desparear";
+        let w = r.text_width(lbl, 10.5 * s, false) + 12.0 * s;
+        let br = Rect::new(right - w, icy - 10.0 * s, w, 20.0 * s);
+        let hot = c.hovered == Some(Action::PhoneUnpair);
+        r.text(lbl, br, 10.5 * s, if hot { fg } else { dim }, Align::Center, false);
+        push(br, Action::PhoneUnpair, hits);
+        right = br.x - 6.0 * s;
+    }
+    let tx = body.x + ic + 10.0 * s;
+    let tw = (right - tx).max(0.0);
+    let title = match &d.ringing {
+        Some(who) => format!("{who} ligando"),
+        None => d.name.clone(),
+    };
+    r.text(&title, Rect::new(tx, body.y, tw, 18.0 * s), 13.0 * s, fg, Align::Left, true);
+    r.text(&status, Rect::new(tx, body.y + 17.0 * s, tw, 16.0 * s), 11.0 * s, dim, Align::Left, false);
+
+    // notificações
+    let top = body.y + hh + 4.0 * s;
+    let area_h = body.y + body.h - top;
+    if !d.paired {
+        let msg = if d.connected { "Pareie para ver as notificações e ligações do celular aqui" } else { "" };
+        r.text(msg, Rect::new(body.x, top + 16.0 * s, body.w, 18.0 * s), 11.5 * s, dim, Align::Center, false);
+        return;
+    }
+    if d.notifs.is_empty() {
+        let msg = if d.connected { "Sem notificações. (No celular: KDE Connect › este PC › Notificações, e permita o acesso.)" } else { "" };
+        r.text(msg, Rect::new(body.x, top + 16.0 * s, body.w, 18.0 * s), 11.0 * s, dim, Align::Center, false);
+        return;
+    }
+    let rh = 29.0 * s;
+    let rows = ((area_h / rh).floor() as usize).max(1);
+    for (i, n) in d.notifs.iter().take(rows).enumerate() {
+        let row = Rect::new(body.x, top + i as f32 * rh, body.w, rh - 4.0 * s);
+        if let Some((ri, text, caret)) = pv.reply.filter(|(ri, _, _)| *ri == i) {
+            let _ = ri;
+            r.round_rect(row, 10.0 * s, with_alpha(t.track, a * 2.0));
+            let right = button(r, row.x + row.w - 6.0 * s, row.y + row.h / 2.0, "Enviar", Action::PhoneSend, true, hits);
+            let label = format!("{}: ", if n.title.is_empty() { &n.app } else { &n.title });
+            let lw = r.text_width(&label, 11.5 * s, true).min(row.w * 0.35);
+            r.text(&label, Rect::new(row.x + 10.0 * s, row.y, lw, row.h), 11.5 * s, dim, Align::Left, true);
+            let inner = Rect::new(row.x + 12.0 * s + lw, row.y, (right - row.x - 18.0 * s - lw).max(0.0), row.h);
+            let before: String = text.chars().take(caret).collect();
+            let bw = r.text_width(&before, 12.0 * s, false);
+            let shift = (bw - inner.w + 4.0 * s).max(0.0);
+            r.push_clip(inner);
+            if text.is_empty() {
+                r.text("Escreva a resposta…", inner, 12.0 * s, dim, Align::Left, false);
+            } else {
+                r.text_raw(text, inner.x - shift, inner.y, inner.h, 12.0 * s, fg, false);
+            }
+            r.round_rect(Rect::new(inner.x - shift + bw, inner.y + 9.0 * s, 1.5 * s, inner.h - 18.0 * s), 0.0, with_alpha(c.accent, a));
+            r.pop_clip();
+            continue;
+        }
+        let dismiss = Action::PhoneDismiss(i as u8);
+        let reply = Action::PhoneReply(i as u8);
+        let hot = c.hovered == Some(dismiss) || c.hovered == Some(reply);
+        if hot {
+            r.round_rect(row, 10.0 * s, with_alpha(t.track, a));
+        }
+        let mut right = row.x + row.w - 6.0 * s;
+        if n.clearable {
+            let xr = Rect::new(right - 20.0 * s, row.y + (row.h - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s);
+            r.icon('\u{E711}', xr, 8.0 * s, if c.hovered == Some(dismiss) { fg } else { dim });
+            push(xr, dismiss, hits);
+            right = xr.x - 6.0 * s;
+        }
+        if n.reply_id.is_some() {
+            right = button(r, right, row.y + row.h / 2.0, "Responder", reply, false, hits);
+        }
+        let app_w = r.text_width(&n.app, 10.5 * s, false).min(110.0 * s);
+        r.text(&n.app, Rect::new(row.x + 8.0 * s, row.y, app_w, row.h), 10.5 * s, dim, Align::Left, false);
+        let tx = row.x + 16.0 * s + app_w;
+        let line = if n.text.is_empty() { n.title.clone() } else if n.title.is_empty() { n.text.clone() } else { format!("{}  {}", n.title, n.text) };
+        let tw = (right - tx - 4.0 * s).max(0.0);
+        let title_w = r.text_width(&n.title, 12.0 * s, true).min(tw);
+        r.text(&n.title, Rect::new(tx, row.y, title_w, row.h), 12.0 * s, fg, Align::Left, true);
+        if !n.text.is_empty() && tw > title_w + 20.0 * s {
+            r.text(&n.text, Rect::new(tx + title_w + 8.0 * s, row.y, tw - title_w - 8.0 * s, row.h), 11.5 * s, dim, Align::Left, false);
+        }
+        let _ = line;
+    }
+}
+
 fn draw_notifs(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let (t, a) = (c.t, c.a);
@@ -1464,6 +1649,7 @@ pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
         (Tab::Controls, G_CONTROLS, cfg.modules.bluetooth || cfg.modules.network || cfg.modules.focus),
         (Tab::Notifs, G_BELL, cfg.modules.notifications),
         (Tab::Shelf, G_SHELF, cfg.shelf),
+        (Tab::Phone, G_PHONE, cfg.phone),
         (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()

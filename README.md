@@ -86,6 +86,14 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   depois `{"id":"render","state":"done"}` (ou `failed`, `end`); cliques nos botões
   em `GET /activity/clicks?id=render`. Pela linha de comando:
   `ilhota.exe --activity render --title Render --progress 40` … `--done`.
+- Celular (Android, pelo app **KDE Connect**, protocolo aberto): notificações do
+  celular aparecem na ilha (responder WhatsApp/Telegram direto dela), chamada
+  tocando com botão de silenciar, bateria do celular junto das outras e "tocar o
+  celular" para achar. Vem desligado porque escuta na rede local: Configurações ›
+  Módulos › Celular (KDE Connect) (o Windows pergunta pelo firewall uma vez; permita em rede
+  privada). No celular: instale o KDE Connect, abra, toque no PC e em Parear; na
+  ilha aparece o mesmo código dos dois lados — confira e aceite. Para as
+  notificações, o app pede o acesso a notificações do Android.
 - API local para scripts: `POST http://127.0.0.1:47821/notify {"title","body","icon"}`
   ou `ilhota.exe --notify "título" "detalhe" check`.
 - CPU, RAM, bateria e relógio

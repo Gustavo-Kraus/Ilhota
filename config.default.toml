@@ -64,6 +64,10 @@ privacy_dots = true
 notice_privacy = true
 # Prateleira: solte arquivos na ilha para guardar e arraste depois para onde quiser.
 shelf = true
+# Celular (app KDE Connect no Android, mesma rede Wi-Fi): notificações, ligações,
+# bateria e responder mensagens. Escuta a rede local na porta 1716.
+phone = false
+phone_notices = true
 # Downloads (pasta Downloads) e cópias do Explorer em andamento na ilha fechada.
 transfers = true
 # Aviso quando um download ou cópia termina.

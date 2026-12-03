@@ -19,6 +19,7 @@ mod shelf;
 mod transfer;
 mod gcal;
 mod gputemp;
+mod phone;
 mod http;
 mod icon;
 mod install;
@@ -71,6 +72,8 @@ const HOTKEY_LAUNCHER: i32 = 2;
 /// O índice do lançador terminou de montar.
 const WM_LAUNCH_INDEX: u32 = WM_APP + 68;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+/// Algo mudou no celular (KDE Connect).
+const WM_PHONE: u32 = WM_APP + 69;
 
 const T_HOVER: usize = 2;
 const T_LEAVE: usize = 3;
@@ -243,6 +246,12 @@ struct App {
     launcher_key_text: String,
     /// Últimos textos copiados (só na memória).
     clips: Vec<String>,
+    /// Celular (KDE Connect): serviço, cópia do estado e resposta sendo escrita.
+    phone: Option<phone::Phone>,
+    phone_devs: Vec<phone::Device>,
+    phone_name: String,
+    /// (aparelho, id da resposta, índice da notificação, texto, cursor)
+    phone_reply: Option<(String, String, usize, String, usize)>,
     /// Atalho registrado agora (para saber quando a config mudou).
     hotkey_text: String,
     autostart: bool,
@@ -422,6 +431,12 @@ impl App {
         let spot_next = self.spot.next.clone();
         let spot_on = self.spot.connected && now.as_ref().is_some_and(|m| m.app.to_lowercase().contains("spotify"));
         let shelf_view = self.shelf_view();
+        let mut bats = self.bat_list.clone();
+        for d in self.phone_devs.iter().filter(|d| d.connected && d.paired) {
+            if let Some((p, _)) = d.battery {
+                bats.push(battery::Dev { name: d.name.clone(), pct: p.clamp(0, 100) as u8, kind: battery::Kind::Other });
+            }
+        }
         {
             let cv = claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o });
             let tv = transfer_view.as_ref().map(|(gl, n, p, d, c, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, copy: *c, others: *o });
@@ -471,6 +486,7 @@ impl App {
             settings: &self.set_view,
             compose: self.compose.as_ref(),
             launcher: self.launcher.as_ref(),
+            phone: self.cfg.phone.then(|| ui::PhoneView { devices: &self.phone_devs, my_name: &self.phone_name, reply: self.phone_reply.as_ref().map(|(_, _, i, t, c)| (*i, t.as_str(), *c)) }),
             claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
             claude_mix: self.claude_mix.value,
             live: self.live_on.then(|| ui::Live { t: self.live_start.elapsed().as_secs_f32(), eq: self.eq }),
@@ -480,7 +496,7 @@ impl App {
             shelf_hover: self.shelf_hover,
             pill_timer,
             quick,
-            batteries: &self.bat_list,
+            batteries: &bats,
             activities: &self.act_list,
             spotify: spot_on.then(|| ui::SpotView { liked: self.spot.liked, next: spot_next.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) }),
         };
@@ -770,7 +786,7 @@ impl App {
     }
 
     fn typing(&self) -> bool {
-        self.set_view.editing.is_some() || self.compose.as_ref().is_some_and(|c| c.editing) || self.launcher.is_some()
+        self.set_view.editing.is_some() || self.compose.as_ref().is_some_and(|c| c.editing) || self.launcher.is_some() || self.phone_reply.is_some()
     }
 
     // ---------- novo evento / Meet ----------
@@ -1075,6 +1091,18 @@ impl App {
     }
 
     fn key_char(&mut self, ch: u32) {
+        if let Some(r) = self.phone_reply.as_mut() {
+            match ch {
+                0x1B => {
+                    self.phone_reply = None;
+                    self.end_keyboard();
+                }
+                0x0D => self.phone_send(),
+                _ => edit_char(&mut r.3, &mut r.4, ch),
+            }
+            self.paint();
+            return;
+        }
         if self.launcher.is_some() {
             self.launcher_char(ch);
             return;
@@ -1142,6 +1170,23 @@ impl App {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
         if self.launcher.is_some() {
             return self.launcher_key(vk);
+        }
+        if let Some(r) = self.phone_reply.as_mut() {
+            let n = r.3.chars().count();
+            match vk {
+                v if v == VK_LEFT.0 => r.4 = r.4.saturating_sub(1),
+                v if v == VK_RIGHT.0 => r.4 = (r.4 + 1).min(n),
+                v if v == VK_HOME.0 => r.4 = 0,
+                v if v == VK_END.0 => r.4 = n,
+                v if v == VK_DELETE.0 && r.4 < n => {
+                    let mut v: Vec<char> = r.3.chars().collect();
+                    v.remove(r.4);
+                    r.3 = v.into_iter().collect();
+                }
+                _ => return false,
+            }
+            self.paint();
+            return true;
         }
         let target = match self.compose.as_mut().filter(|c| c.editing) {
             Some(c) => Some((&mut c.title, &mut c.caret)),
@@ -1347,6 +1392,105 @@ impl App {
         } else {
             "Conectar".into()
         };
+    }
+
+    // ---------- celular (KDE Connect) ----------
+
+    /// Liga ou desliga o serviço conforme a config.
+    fn update_phone(&mut self) {
+        if !self.cfg.phone {
+            if self.phone.take().is_some() {
+                log("celular: desligado");
+            }
+            self.phone_devs.clear();
+            self.phone_reply = None;
+            return;
+        }
+        if self.phone.is_some() {
+            return;
+        }
+        let hwnd = self.hwnd.0 as isize;
+        let dir = config::dir();
+        let d2 = dir.clone();
+        let store = phone::Storage {
+            load: Box::new(move |k| std::fs::read_to_string(dir.join(k)).ok()),
+            save: Box::new(move |k, v| {
+                let _ = std::fs::create_dir_all(&d2);
+                let _ = std::fs::write(d2.join(k), v);
+            }),
+            load_secret: Box::new(|k| gcal::load_secret(k)),
+            save_secret: Box::new(|k, v| gcal::save_secret(k, v)),
+        };
+        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Ilhota".into());
+        let notify = Box::new(move || unsafe {
+            let _ = PostMessageW(HWND(hwnd as _), WM_PHONE, WPARAM(0), LPARAM(0));
+        });
+        match phone::start(&name, store, notify) {
+            Ok(p) => {
+                self.phone_name = p.state.lock().unwrap().my_name.clone();
+                log(&format!("celular: ligado como \"{}\"", self.phone_name));
+                self.phone = Some(p);
+                self.phone_changed();
+            }
+            Err(e) => {
+                log(&format!("celular: não ligou: {e}"));
+                self.show_notice(ui::G_WARN, "Celular não ligou".into(), e, self.tab);
+            }
+        }
+    }
+
+    /// O aparelho mostrado na aba (o que pede atenção, senão o conectado).
+    fn phone_current(&self) -> Option<&phone::Device> {
+        let d = &self.phone_devs;
+        d.iter().find(|d| d.connected && (d.pairing.is_some() || d.ringing.is_some())).or_else(|| d.iter().find(|d| d.connected)).or_else(|| d.first())
+    }
+
+    fn phone_changed(&mut self) {
+        let Some(p) = &self.phone else { return };
+        let (devs, events) = {
+            let mut st = p.state.lock().unwrap();
+            (st.devices.clone(), std::mem::take(&mut st.events))
+        };
+        self.phone_devs = devs;
+        for e in events {
+            use phone::Event as E;
+            let (glyph, title, sub, long) = match e {
+                E::Notif { app, title, text, .. } => {
+                    if !self.cfg.phone_notices {
+                        continue;
+                    }
+                    let t = if title.is_empty() { app.clone() } else { title };
+                    (ui::G_PHONE, t, if text.is_empty() { app } else { text }, false)
+                }
+                E::Ringing { who } => (ui::G_CALL, format!("{who} ligando"), "Celular · aba Celular silencia".into(), true),
+                E::Missed { who } => (ui::G_CALL, "Ligação perdida".into(), who, false),
+                E::PairRequest { device, code } => (ui::G_PHONE, format!("{device} quer parear"), format!("Código {code} · confirme na aba Celular"), true),
+                E::Paired { device } => (ui::G_CHECK, "Celular pareado".into(), device, false),
+                E::Unpaired { device } => (ui::G_INFO, "Pareamento desfeito".into(), device, false),
+                E::Ping { device } => (ui::G_PHONE, "Ping".into(), device, false),
+                E::LowBattery { device, pct } => (ui::G_BATTERY, "Bateria fraca".into(), format!("{device} · {pct}%"), false),
+            };
+            log(&format!("celular: {title} | {}", sub.chars().take(60).collect::<String>()));
+            self.show_notice(glyph, title, sub, Tab::Phone);
+            if long {
+                unsafe { SetTimer(self.hwnd, T_OSD, (self.cfg.notice_ms * 3).max(8000), None) };
+            }
+        }
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    fn phone_send(&mut self) {
+        let Some((dev, rid, _, text, _)) = self.phone_reply.take() else { return };
+        self.end_keyboard();
+        if !text.trim().is_empty() {
+            if let Some(p) = &self.phone {
+                p.send(phone::Cmd::Reply { device: dev, reply_id: rid, text: text.trim().to_string() });
+            }
+            self.show_notice(ui::G_CHECK, "Resposta enviada".into(), text.chars().take(60).collect(), Tab::Phone);
+        }
+        self.paint();
     }
 
     // ---------- lançador ----------
@@ -1961,6 +2105,7 @@ impl App {
         if cfg.google_client_id != self.cfg.google_client_id || cfg.google_client_secret != self.cfg.google_client_secret {
             self.cal.send(gcal::Cmd::Configure(cfg.google_client_id.clone(), cfg.google_client_secret.clone()));
         }
+        let phone_toggled = cfg.phone != self.cfg.phone;
         let lyrics_turned_on = cfg.lyrics && !self.cfg.lyrics;
         if !cfg.lyrics {
             self.lyrics_now = None;
@@ -1984,6 +2129,9 @@ impl App {
         if hotkey_changed {
             self.hotkey_text = hotkeys_key(&self.cfg);
             self.update_hotkey();
+        }
+        if phone_toggled {
+            self.update_phone();
         }
         self.check_fullscreen();
         self.paint();
@@ -2377,7 +2525,7 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, T_HOVER);
         }
-        if self.settings_open() || self.compose.is_some() || self.launcher.is_some() {
+        if self.settings_open() || self.compose.is_some() || self.launcher.is_some() || self.phone_reply.is_some() {
             self.paint(); // painel/formulário fica aberto até fechar
             return;
         }
@@ -2603,6 +2751,43 @@ impl App {
             }
             Action::ShelfAll => {}
             Action::QuickTimer => self.toggle_timer(),
+            Action::PhoneFind => {
+                if let Some(p) = &self.phone {
+                    p.send(phone::Cmd::Announce);
+                }
+            }
+            Action::PhonePair | Action::PhoneAccept | Action::PhoneReject | Action::PhoneUnpair | Action::PhoneMute => {
+                let Some(d) = self.phone_current() else { return };
+                let id = d.id.clone();
+                if let Some(p) = &self.phone {
+                    p.send(match a {
+                        Action::PhonePair => phone::Cmd::Pair(id),
+                        Action::PhoneAccept => phone::Cmd::Accept(id),
+                        Action::PhoneReject => phone::Cmd::Reject(id),
+                        Action::PhoneUnpair => phone::Cmd::Unpair(id),
+                        _ => phone::Cmd::Mute(id),
+                    });
+                }
+            }
+            Action::PhoneDismiss(i) => {
+                if let Some(d) = self.phone_current() {
+                    if let Some(n) = d.notifs.get(i as usize) {
+                        let (dev, id) = (d.id.clone(), n.id.clone());
+                        if let Some(p) = &self.phone {
+                            p.send(phone::Cmd::Dismiss { device: dev, id });
+                        }
+                    }
+                }
+            }
+            Action::PhoneReply(i) => {
+                if let Some(d) = self.phone_current() {
+                    if let Some(rid) = d.notifs.get(i as usize).and_then(|n| n.reply_id.clone()) {
+                        self.phone_reply = Some((d.id.clone(), rid, i as usize, String::new(), 0));
+                        self.begin_keyboard();
+                    }
+                }
+            }
+            Action::PhoneSend => self.phone_send(),
             Action::LaunchItem(i) => {
                 if let Some(l) = self.launcher.as_mut() {
                     l.sel = i as usize;
@@ -3106,6 +3291,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LAUNCH_INDEX => {
             with_app(|a| a.launcher_search());
         }
+        WM_PHONE => {
+            with_app(|a| a.phone_changed());
+        }
         WM_CLIPBOARDUPDATE => {
             with_app(|a| a.clipboard_changed());
         }
@@ -3368,7 +3556,8 @@ fn snapshot(dir: &str) -> Result<()> {
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 29] = [
+    let island_phone = Config { phone: true, ..island.clone() };
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 30] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -3398,7 +3587,22 @@ fn snapshot(dir: &str) -> Result<()> {
         ("27-atividade", &island, 0.0, true, None),
         ("28-atividades", &island, 1.0, true, None),
         ("29-lancador", &island, 1.0, true, None),
+        ("30-celular", &island_phone, 1.0, true, None),
     ];
+    let phone_demo = vec![phone::Device {
+        id: "x".into(),
+        name: "Galaxy S23".into(),
+        connected: true,
+        paired: true,
+        battery: Some((76, false)),
+        pairing: None,
+        ringing: None,
+        notifs: vec![
+            phone::Notif { id: "1".into(), app: "WhatsApp".into(), title: "Mãe".into(), text: "Vem jantar hoje?".into(), reply_id: Some("r".into()), clearable: true },
+            phone::Notif { id: "2".into(), app: "Gmail".into(), title: "Fatura de dezembro".into(), text: "Sua fatura chegou".into(), reply_id: None, clearable: true },
+            phone::Notif { id: "3".into(), app: "Instagram".into(), title: "joao.silva".into(), text: "curtiu sua foto".into(), reply_id: None, clearable: true },
+        ],
+    }];
     let launch_demo = {
         let idx = launcher::Index { apps: vec![launcher::Entry::new("Spotify".into(), "x".into(), false), launcher::Entry::new("Speedtest".into(), "y".into(), false)], files: vec![launcher::Entry::new("specs-ilhota.pdf".into(), "C:/Users/voce/Documents/specs-ilhota.pdf".into(), false)] };
         let q = "sp".to_string();
@@ -3444,7 +3648,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("30-") { Tab::Phone } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") { Tab::Controls } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -3466,6 +3670,7 @@ fn snapshot(dir: &str) -> Result<()> {
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
             launcher: if name.starts_with("29-") { Some(&launch_demo) } else { None },
+            phone: name.starts_with("30-").then(|| ui::PhoneView { devices: &phone_demo, my_name: "PC-do-Gustavo", reply: None }),
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
             claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") || name.starts_with("25-") || name.starts_with("27-") { 1.0 } else { 0.0 },
             live: Some(ui::Live { t: 0.45, eq: [0.55, 0.9, 0.35] }),
@@ -3826,6 +4031,10 @@ fn main() -> Result<()> {
             indexer: launcher_sys::Indexer::default(),
             launcher_key_text: String::new(),
             clips: Vec::new(),
+            phone: None,
+            phone_devs: Vec::new(),
+            phone_name: String::new(),
+            phone_reply: None,
             hotkey_text: String::new(),
             autostart: true,
             game: None,
@@ -3845,6 +4054,7 @@ fn main() -> Result<()> {
             a.layout();
             a.update_hook();
             a.hotkey_text = hotkeys_key(&a.cfg);
+            a.update_phone();
             if a.cfg.launcher_clipboard {
                 let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(a.hwnd);
             }

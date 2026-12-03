@@ -139,6 +139,10 @@ pub struct Config {
     pub notice_privacy: bool,
     /// Prateleira de arquivos: solte arquivos na ilha e arraste depois.
     pub shelf: bool,
+    /// Celular pelo KDE Connect (notificações, ligações, bateria). Escuta a rede local.
+    pub phone: bool,
+    /// Aviso na ilha quando chega notificação ou ligação do celular.
+    pub phone_notices: bool,
     /// Downloads e cópias em andamento na ilha fechada.
     pub transfers: bool,
     /// Aviso quando um download ou cópia termina.
@@ -247,6 +251,8 @@ impl Default for Config {
             privacy_dots: true,
             notice_privacy: true,
             shelf: true,
+            phone: false,
+            phone_notices: true,
             transfers: true,
             notice_transfers: true,
             battery_notices: true,

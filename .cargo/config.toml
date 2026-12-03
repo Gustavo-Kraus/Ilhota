@@ -1,0 +1,4 @@
+# windows-gnu sem C/dlltool: o getrandom (usado pela criptografia do celular)
+# usa a função antiga do Windows (advapi32), que liga sem dlltool.
+[target.x86_64-pc-windows-gnu]
+rustflags = ['--cfg', 'getrandom_backend="windows_legacy"']

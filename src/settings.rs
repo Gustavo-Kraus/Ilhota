@@ -124,6 +124,8 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "timer_minutes", label: "Timer rápido (min)", kind: sl(1.0, 120.0, 1.0) },
     Item { cat: 5, key: "privacy_dots", label: "Pontinhos de câmera e microfone", kind: Kind::Toggle },
     Item { cat: 5, key: "shelf", label: "Prateleira de arquivos", kind: Kind::Toggle },
+    Item { cat: 5, key: "phone", label: "Celular (KDE Connect)", kind: Kind::Toggle },
+    Item { cat: 5, key: "phone_notices", label: "Avisos do celular", kind: Kind::Toggle },
     Item { cat: 5, key: "transfers", label: "Progresso de downloads e cópias", kind: Kind::Toggle },
     // Módulos
     Item { cat: 5, key: "modules.system", label: "CPU e RAM", kind: Kind::Toggle },
