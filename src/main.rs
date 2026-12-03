@@ -30,6 +30,8 @@ mod sys;
 mod claude;
 mod tray;
 mod activity;
+mod launcher;
+mod launcher_sys;
 mod api;
 mod ui;
 mod weather;
@@ -64,6 +66,10 @@ const WM_CONFIG_CHANGED: u32 = WM_APP + 4;
 /// wparam = tecla virtual de volume capturada pelo gancho.
 const WM_VOLKEY: u32 = WM_APP + 5;
 const HOTKEY_EXPLORER: i32 = 1;
+const HOTKEY_LAUNCHER: i32 = 2;
+/// O índice do lançador terminou de montar.
+const WM_LAUNCH_INDEX: u32 = WM_APP + 68;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 
 const T_HOVER: usize = 2;
 const T_LEAVE: usize = 3;
@@ -229,6 +235,13 @@ struct App {
     claude_notice: bool,
     pending_save: Vec<&'static str>,
     compose: Option<ui::Compose>,
+    /// Lançador aberto (Alt+Espaço).
+    launcher: Option<launcher::State>,
+    indexer: launcher_sys::Indexer,
+    /// Atalho do lançador que conseguiu registrar.
+    launcher_key_text: String,
+    /// Últimos textos copiados (só na memória).
+    clips: Vec<String>,
     /// Atalho registrado agora (para saber quando a config mudou).
     hotkey_text: String,
     autostart: bool,
@@ -450,6 +463,7 @@ impl App {
             settings_mix: self.set_mix.value,
             settings: &self.set_view,
             compose: self.compose.as_ref(),
+            launcher: self.launcher.as_ref(),
             claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
             claude_mix: self.claude_mix.value,
             live: self.live_on.then(|| ui::Live { t: self.live_start.elapsed().as_secs_f32(), eq: self.eq }),
@@ -749,7 +763,7 @@ impl App {
     }
 
     fn typing(&self) -> bool {
-        self.set_view.editing.is_some() || self.compose.as_ref().is_some_and(|c| c.editing)
+        self.set_view.editing.is_some() || self.compose.as_ref().is_some_and(|c| c.editing) || self.launcher.is_some()
     }
 
     // ---------- novo evento / Meet ----------
@@ -1054,6 +1068,10 @@ impl App {
     }
 
     fn key_char(&mut self, ch: u32) {
+        if self.launcher.is_some() {
+            self.launcher_char(ch);
+            return;
+        }
         if let Some(c) = self.compose.as_mut().filter(|c| c.editing) {
             match ch {
                 0x0D => self.compose_submit(),
@@ -1115,6 +1133,9 @@ impl App {
 
     fn key_down(&mut self, vk: u16) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
+        if self.launcher.is_some() {
+            return self.launcher_key(vk);
+        }
         let target = match self.compose.as_mut().filter(|c| c.editing) {
             Some(c) => Some((&mut c.title, &mut c.caret)),
             None => self.set_view.editing.as_mut().map(|(_, t, c)| (t, c)),
@@ -1319,6 +1340,206 @@ impl App {
         } else {
             "Conectar".into()
         };
+    }
+
+    // ---------- lançador ----------
+
+    fn toggle_launcher(&mut self) {
+        if self.launcher.is_some() {
+            self.close_launcher();
+        } else {
+            self.open_launcher();
+        }
+    }
+
+    fn open_launcher(&mut self) {
+        if self.hidden || self.game.is_some() {
+            return;
+        }
+        if self.settings_open() {
+            self.end_edit(true);
+        }
+        if self.compose.take().is_some() {
+            self.end_keyboard();
+        }
+        self.launcher = Some(launcher::State::default());
+        self.launcher_search();
+        if !self.set_big {
+            self.set_big = true;
+            self.layout();
+        }
+        if self.set_mix.go(1.0) {
+            self.start_anim();
+        }
+        self.animate_to(1.0);
+        self.begin_keyboard();
+        let hwnd = self.hwnd.0 as isize;
+        self.indexer.refresh(move || unsafe {
+            let _ = PostMessageW(HWND(hwnd as _), WM_LAUNCH_INDEX, WPARAM(0), LPARAM(0));
+        });
+    }
+
+    fn close_launcher(&mut self) {
+        if self.launcher.take().is_none() {
+            return;
+        }
+        self.end_keyboard();
+        self.r.remove_prefix("lnch:");
+        if self.tab == Tab::Settings {
+            self.tab = Tab::Media;
+        }
+        if self.set_mix.go(0.0) {
+            self.start_anim();
+        }
+        self.animate_to(0.0);
+    }
+
+    /// Refaz a lista de resultados (texto mudou ou o índice ficou pronto).
+    fn launcher_search(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let idx = self.indexer.index.lock().unwrap();
+        let empty = launcher::Index::default();
+        let index = idx.as_ref().map(|(i, _)| i).unwrap_or(&empty);
+        let clips: &[String] = if self.cfg.launcher_clipboard { &self.clips } else { &[] };
+        l.results = launcher::search(&l.query, index, clips);
+        drop(idx);
+        l.sel = l.sel.min(l.results.len().saturating_sub(1));
+        // ícones dos programas e arquivos que vão aparecer
+        let targets: Vec<String> = l.results.iter().filter(|i| matches!(i.kind, launcher::Kind::App | launcher::Kind::File | launcher::Kind::Folder)).map(|i| i.target.clone()).collect();
+        let size = (24.0 * self.scale()).round() as i32;
+        for t in targets {
+            let key = ui::launcher_icon_key(&t);
+            if !self.r.has_image(&key) {
+                match launcher_sys::icon(&t, size.max(16)) {
+                    Some(bmp) => {
+                        self.r.add_hbitmap(&key, bmp);
+                    }
+                    None => self.r.add_marker(&key),
+                }
+            }
+        }
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    fn launcher_char(&mut self, ch: u32) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        match ch {
+            0x1B => return self.close_launcher(),
+            0x0D => return self.launcher_run(false),
+            0x0A => return self.launcher_run(true), // Ctrl+Enter
+            0x7F => {
+                // Ctrl+Backspace: apaga a palavra
+                let v: Vec<char> = l.query.chars().collect();
+                let mut i = l.caret;
+                while i > 0 && v[i - 1] == ' ' {
+                    i -= 1;
+                }
+                while i > 0 && v[i - 1] != ' ' {
+                    i -= 1;
+                }
+                l.query = v[..i].iter().chain(v[l.caret..].iter()).collect();
+                l.caret = i;
+            }
+            0x01 => {
+                // Ctrl+A: limpa
+                l.query.clear();
+                l.caret = 0;
+            }
+            _ => edit_char(&mut l.query, &mut l.caret, ch),
+        }
+        l.sel = 0;
+        self.launcher_search();
+    }
+
+    fn launcher_key(&mut self, vk: u16) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_TAB, VK_UP};
+        let Some(l) = self.launcher.as_mut() else { return false };
+        let n = l.query.chars().count();
+        let count = l.results.len();
+        match vk {
+            v if v == VK_DOWN.0 || v == VK_TAB.0 => l.sel = if count == 0 { 0 } else { (l.sel + 1) % count },
+            v if v == VK_UP.0 => l.sel = if count == 0 { 0 } else { (l.sel + count - 1) % count },
+            v if v == VK_LEFT.0 => l.caret = l.caret.saturating_sub(1),
+            v if v == VK_RIGHT.0 => l.caret = (l.caret + 1).min(n),
+            v if v == VK_HOME.0 => l.caret = 0,
+            v if v == VK_END.0 => l.caret = n,
+            v if v == VK_DELETE.0 => {
+                if l.caret < n {
+                    let mut v: Vec<char> = l.query.chars().collect();
+                    v.remove(l.caret);
+                    l.query = v.into_iter().collect();
+                    l.sel = 0;
+                    self.launcher_search();
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+        self.paint();
+        true
+    }
+
+    /// Enter: abre/roda o resultado escolhido. `alt` (Ctrl+Enter): mostra na pasta.
+    fn launcher_run(&mut self, alt: bool) {
+        use launcher::{Cmd, Kind};
+        use media::Cmd as Cmd_;
+        let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
+        self.close_launcher();
+        log(&format!("lançador: {:?} {}", std::mem::discriminant(&item.kind), item.title));
+        match item.kind {
+            Kind::App => launcher_sys::open(&item.target),
+            Kind::File | Kind::Folder if alt => launcher_sys::reveal(&item.target),
+            Kind::File | Kind::Folder => launcher_sys::open(&item.target),
+            Kind::Answer | Kind::Clip => {
+                set_clipboard(&item.target);
+                let shown: String = item.target.chars().take(60).collect();
+                self.show_notice(ui::G_COPY, "Copiado".into(), shown, self.tab);
+            }
+            Kind::Web => launcher_sys::open(&launcher::web_url(&self.cfg.launcher_search_url, &item.target)),
+            Kind::Command(c) => match c {
+                Cmd::Timer(0) => self.toggle_timer(),
+                Cmd::Timer(m) => {
+                    self.timer_min = m;
+                    self.timer_end = None;
+                    self.timer_paused = None;
+                    self.toggle_timer();
+                }
+                Cmd::Focus => self.toggle_focus(),
+                Cmd::Stopwatch => self.toggle_stopwatch(),
+                Cmd::PlayPause => self.media.send(Cmd_::TogglePlay),
+                Cmd::Next => self.media.send(Cmd_::Next),
+                Cmd::Prev => self.media.send(Cmd_::Prev),
+                Cmd::Settings => self.open_settings(),
+                Cmd::Explorer => explorer::toggle(self.theme.accent),
+                Cmd::Shelf => {
+                    self.tab = Tab::Shelf;
+                    self.animate_to(1.0);
+                }
+                Cmd::Lock => {
+                    let _ = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).spawn();
+                }
+            },
+        }
+    }
+
+    /// Algo foi copiado: guarda o texto (respeita quem pede para não guardar,
+    /// como gerenciadores de senha).
+    fn clipboard_changed(&mut self) {
+        if !self.cfg.launcher_clipboard {
+            return;
+        }
+        if clipboard_private() {
+            return;
+        }
+        let Some(t) = clipboard_text() else { return };
+        if t.trim().is_empty() || t.len() > 20_000 {
+            return;
+        }
+        self.clips.retain(|c| *c != t);
+        self.clips.insert(0, t);
+        self.clips.truncate(30);
     }
 
     // ---------- atividades ao vivo ----------
@@ -1746,7 +1967,7 @@ impl App {
             self.request_lyrics();
         }
         self.update_lyrics_mix();
-        let hotkey_changed = self.hotkey_text != self.cfg.explorer_hotkey;
+        let hotkey_changed = self.hotkey_text != hotkeys_key(&self.cfg);
         if self.autostart != self.cfg.start_with_windows {
             self.autostart = self.cfg.start_with_windows;
             install::set_autostart(self.autostart);
@@ -1754,17 +1975,46 @@ impl App {
         self.layout();
         self.update_hook();
         if hotkey_changed {
-            self.hotkey_text = self.cfg.explorer_hotkey.clone();
+            self.hotkey_text = hotkeys_key(&self.cfg);
             self.update_hotkey();
         }
         self.check_fullscreen();
         self.paint();
     }
 
-    /// Registra o atalho global do explorador (Alt+X por padrão).
+    /// Registra os atalhos globais: explorador (Alt+X) e lançador (Alt+Espaço).
     fn update_hotkey(&mut self) {
         unsafe {
             let _ = UnregisterHotKey(self.hwnd, HOTKEY_EXPLORER);
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHER);
+        }
+        // Alt+Espaço é o padrão, mas o PowerToys Run também usa: tenta os vizinhos
+        let wanted = self.cfg.launcher_hotkey.trim().to_string();
+        let mut tries = vec![wanted.clone()];
+        if wanted.eq_ignore_ascii_case("Alt+Space") {
+            tries.extend(["Win+Alt+Space".to_string(), "Ctrl+Alt+Space".to_string()]);
+        }
+        let mut got = None;
+        for k in tries.iter().filter(|k| !k.is_empty()) {
+            if let Some((mods, vk)) = parse_hotkey(k) {
+                if unsafe { RegisterHotKey(self.hwnd, HOTKEY_LAUNCHER, mods | MOD_NOREPEAT, vk as u32).is_ok() } {
+                    got = Some(k.clone());
+                    break;
+                }
+            }
+        }
+        self.launcher_key_text = got.clone().unwrap_or_default();
+        match got {
+            Some(k) if k != wanted => {
+                log(&format!("lançador: {wanted} já está em uso (PowerToys?); usando {k}"));
+                self.show_notice(ui::G_INFO, format!("Lançador: {}", key_label(&k)), format!("{} já é de outro programa", key_label(&wanted)), self.tab);
+            }
+            Some(k) => log(&format!("lançador: atalho {k}")),
+            None if !wanted.is_empty() => {
+                log(&format!("lançador: atalho {wanted} já está em uso"));
+                self.show_notice(ui::G_WARN, format!("Atalho {} já está em uso", key_label(&wanted)), "Escolha outro em Configurações → Avançado".into(), self.tab);
+            }
+            None => {}
         }
         let Some((mods, vk)) = parse_hotkey(&self.cfg.explorer_hotkey) else { return };
         let ok = unsafe { RegisterHotKey(self.hwnd, HOTKEY_EXPLORER, mods | MOD_NOREPEAT, vk as u32).is_ok() };
@@ -2097,7 +2347,7 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, T_HOVER);
         }
-        if self.settings_open() || self.compose.is_some() {
+        if self.settings_open() || self.compose.is_some() || self.launcher.is_some() {
             self.paint(); // painel/formulário fica aberto até fechar
             return;
         }
@@ -2323,6 +2573,12 @@ impl App {
             }
             Action::ShelfAll => {}
             Action::QuickTimer => self.toggle_timer(),
+            Action::LaunchItem(i) => {
+                if let Some(l) = self.launcher.as_mut() {
+                    l.sel = i as usize;
+                }
+                self.launcher_run(false);
+            }
             Action::ActButton(i, b) => {
                 if let Some(act) = self.act_list.get(i as usize) {
                     if let Some(btn) = act.buttons.get(b as usize) {
@@ -2538,6 +2794,16 @@ struct Game {
 }
 
 /// "Alt+X", "Ctrl+Shift+E", "Win+F1" → (modificadores, tecla virtual).
+/// "Win+Alt+Space" → "Win+Alt+Espaço" (para mostrar).
+fn key_label(k: &str) -> String {
+    k.split('+').map(|p| if p.trim().eq_ignore_ascii_case("space") { "Espaço" } else { p.trim() }).collect::<Vec<_>>().join("+")
+}
+
+/// Os dois atalhos juntos (para saber se mudou algum).
+fn hotkeys_key(cfg: &Config) -> String {
+    format!("{}|{}", cfg.explorer_hotkey, cfg.launcher_hotkey)
+}
+
 fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u16)> {
     let mut mods = HOT_KEY_MODIFIERS(0);
     let mut key = None;
@@ -2663,6 +2929,17 @@ fn set_clipboard(text: &str) {
 }
 
 /// Texto da área de transferência (Ctrl+V nos campos de texto).
+/// O que foi copiado pediu para ficar fora de históricos (senhas etc.).
+fn clipboard_private() -> bool {
+    use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    unsafe {
+        let ex = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let no_hist = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        let no_cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+        (ex != 0 && IsClipboardFormatAvailable(ex).is_ok()) || (no_hist != 0 && IsClipboardFormatAvailable(no_hist).is_ok()) || (no_cloud != 0 && IsClipboardFormatAvailable(no_cloud).is_ok())
+    }
+}
+
 fn clipboard_text() -> Option<String> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
@@ -2721,6 +2998,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KILLFOCUS => {
             with_app(|a| {
+                // clicou fora: o lançador fecha (como o do Windows)
+                if a.launcher.is_some() {
+                    a.close_launcher();
+                }
                 a.end_edit(true);
                 if let Some(c) = a.compose.as_mut() {
                     c.editing = false;
@@ -2781,6 +3062,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         install::WM_QUIT_APP => {
             let _ = DestroyWindow(hwnd);
+        }
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_LAUNCHER => {
+            with_app(|a| a.toggle_launcher());
+        }
+        WM_LAUNCH_INDEX => {
+            with_app(|a| a.launcher_search());
+        }
+        WM_CLIPBOARDUPDATE => {
+            with_app(|a| a.clipboard_changed());
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_EXPLORER => {
             let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
@@ -3041,7 +3331,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 28] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 29] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -3070,7 +3360,13 @@ fn snapshot(dir: &str) -> Result<()> {
         ("26-timer-sem-musica", &island, 0.0, false, None),
         ("27-atividade", &island, 0.0, true, None),
         ("28-atividades", &island, 1.0, true, None),
+        ("29-lancador", &island, 1.0, true, None),
     ];
+    let launch_demo = {
+        let idx = launcher::Index { apps: vec![launcher::Entry::new("Spotify".into(), "x".into(), false), launcher::Entry::new("Speedtest".into(), "y".into(), false)], files: vec![launcher::Entry::new("specs-ilhota.pdf".into(), "C:/Users/voce/Documents/specs-ilhota.pdf".into(), false)] };
+        let q = "sp".to_string();
+        launcher::State { results: launcher::search(&q, &idx, &[]), caret: 2, query: q, sel: 0 }
+    };
     let act_demo = {
         let mut st = activity::Store::default();
         for j in [
@@ -3086,7 +3382,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
-        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-");
+        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-");
         let (w, h) = window_size(cfg, s, big);
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
@@ -3132,6 +3428,7 @@ fn snapshot(dir: &str) -> Result<()> {
             settings_mix: if big { 1.0 } else { 0.0 },
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
+            launcher: if name.starts_with("29-") { Some(&launch_demo) } else { None },
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
             claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") || name.starts_with("25-") || name.starts_with("27-") { 1.0 } else { 0.0 },
             live: Some(ui::Live { t: 0.45, eq: [0.55, 0.9, 0.35] }),
@@ -3487,6 +3784,10 @@ fn main() -> Result<()> {
             claude_notice: false,
             pending_save: Vec::new(),
             compose: None,
+            launcher: None,
+            indexer: launcher_sys::Indexer::default(),
+            launcher_key_text: String::new(),
+            clips: Vec::new(),
             hotkey_text: String::new(),
             autostart: true,
             game: None,
@@ -3505,7 +3806,10 @@ fn main() -> Result<()> {
         with_app(|a| {
             a.layout();
             a.update_hook();
-            a.hotkey_text = a.cfg.explorer_hotkey.clone();
+            a.hotkey_text = hotkeys_key(&a.cfg);
+            if a.cfg.launcher_clipboard {
+                let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(a.hwnd);
+            }
             a.update_hotkey();
             install::set_autostart(a.cfg.start_with_windows);
             a.paint();

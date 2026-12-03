@@ -109,6 +109,11 @@ api_port = 47821
 
 # Explorador de arquivos: atalho para abrir/fechar ("Alt+X", "Ctrl+Shift+E"...).
 explorer_hotkey = "Alt+X"
+# Lançador: programas, arquivos, contas, conversões, área de transferência, comandos.
+launcher_hotkey = "Alt+Space"
+# Lembra (só na memória, nunca no disco) os últimos textos copiados.
+launcher_clipboard = true
+launcher_search_url = "https://www.google.com/search?q={q}"
 
 # Abre sozinha quando o Windows inicia.
 start_with_windows = true

@@ -58,6 +58,8 @@ pub struct Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Resultado do lançador.
+    LaunchItem(u8),
     /// Botão de uma atividade: (atividade, botão).
     ActButton(u16, u8),
     ActDismiss(u16),
@@ -214,6 +216,7 @@ pub struct Frame<'a> {
     pub batteries: &'a [crate::battery::Dev],
     pub spotify: Option<SpotView<'a>>,
     pub activities: &'a [crate::activity::Activity],
+    pub launcher: Option<&'a crate::launcher::State>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -754,9 +757,10 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     if f.settings_mix > 0.0 {
         let a = ((f.settings_mix - 0.5) / 0.5).clamp(0.0, 1.0) * ((p - 0.55) / 0.45).clamp(0.0, 1.0);
         if a > 0.0 {
-            let mut h = match f.compose {
-                Some(cp) => crate::compose::draw(r, t, accent, isl, a, cp, f.hovered, a > 0.9),
-                None => crate::settings::draw(r, cfg, t, isl, a, f.settings, f.hovered, a > 0.9),
+            let mut h = match (f.launcher, f.compose) {
+                (Some(l), _) => draw_launcher(r, t, accent, isl, a, l, f.hovered, a > 0.9),
+                (None, Some(cp)) => crate::compose::draw(r, t, accent, isl, a, cp, f.hovered, a > 0.9),
+                (None, None) => crate::settings::draw(r, cfg, t, isl, a, f.settings, f.hovered, a > 0.9),
             };
             hits.append(&mut h);
         }
@@ -1286,6 +1290,99 @@ fn draw_activity(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
     if n > rows {
         r.text(&format!("+{} rodando", n - rows), Rect::new(body.x, body.y + body.h - 14.0 * s, body.w, 14.0 * s), 10.5 * s, dim, Align::Right, false);
     }
+}
+
+/// Chave da imagem do ícone de um resultado do lançador.
+pub fn launcher_icon_key(target: &str) -> String {
+    format!("lnch:{target}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, l: &crate::launcher::State, hovered: Option<Action>, live: bool) -> Vec<(Rect, Action)> {
+    use crate::launcher::{Cmd, Kind};
+    let s = r.scale;
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let acc = with_alpha(accent, a);
+    let mut hits = Vec::new();
+    let pad = 16.0 * s;
+    // caixa de busca
+    let sb = Rect::new(isl.x + pad, isl.y + pad, isl.w - pad * 2.0, 46.0 * s);
+    r.round_rect(sb, 14.0 * s, with_alpha(t.track, a * 1.6));
+    r.icon('\u{E721}', Rect::new(sb.x + 8.0 * s, sb.y, 30.0 * s, sb.h), 14.0 * s, dim);
+    let inner = Rect::new(sb.x + 42.0 * s, sb.y, sb.w - 54.0 * s, sb.h);
+    let size = 16.0 * s;
+    if l.query.is_empty() {
+        r.text("Programas, arquivos, contas, comandos…", inner, size, dim, Align::Left, false);
+        r.round_rect(Rect::new(inner.x, inner.y + 13.0 * s, 1.5 * s, inner.h - 26.0 * s), 0.0, acc);
+    } else {
+        let before: String = l.query.chars().take(l.caret).collect();
+        let tw = r.text_width(&before, size, false);
+        let shift = (tw - inner.w + 4.0 * s).max(0.0);
+        r.push_clip(inner);
+        r.text_raw(&l.query, inner.x - shift, inner.y, inner.h, size, fg, false);
+        r.round_rect(Rect::new(inner.x - shift + tw, inner.y + 13.0 * s, 1.5 * s, inner.h - 26.0 * s), 0.0, acc);
+        r.pop_clip();
+    }
+    // resultados
+    let top = sb.y + sb.h + 10.0 * s;
+    let rh = 38.0 * s;
+    if l.results.is_empty() {
+        let msg = if l.query.is_empty() { "Digite para procurar. Também faz contas (2+2), conversões (10 km em mi) e comandos (timer 5)." } else { "Nada encontrado" };
+        r.text(msg, Rect::new(sb.x, top + 30.0 * s, sb.w, 20.0 * s), 12.0 * s, dim, Align::Center, false);
+    }
+    for (i, it) in l.results.iter().enumerate() {
+        let row = Rect::new(sb.x, top + i as f32 * rh, sb.w, rh - 4.0 * s);
+        if row.y + row.h > isl.y + isl.h - 30.0 * s {
+            break;
+        }
+        let act = Action::LaunchItem(i as u8);
+        let sel = i == l.sel;
+        if sel || hovered == Some(act) {
+            r.round_rect(row, 10.0 * s, with_alpha(t.track, a * if sel { 1.8 } else { 1.0 }));
+        }
+        let ic = 24.0 * s;
+        let ir = Rect::new(row.x + 8.0 * s, row.y + (row.h - ic) / 2.0, ic, ic);
+        let key = launcher_icon_key(&it.target);
+        if matches!(it.kind, Kind::App | Kind::File | Kind::Folder) && r.has_image(&key) {
+            r.draw_image(&key, ir, a);
+        } else {
+            let g = match &it.kind {
+                Kind::App => '\u{E737}',
+                Kind::File => '\u{E7C3}',
+                Kind::Folder => '\u{E8B7}',
+                Kind::Answer => '\u{E8EF}',
+                Kind::Clip => '\u{E77F}',
+                Kind::Web => '\u{E774}',
+                Kind::Command(c) => match c {
+                    Cmd::Timer(_) => G_HOURGLASS,
+                    Cmd::Focus => G_TIMER,
+                    Cmd::Stopwatch => G_STOPWATCH,
+                    Cmd::PlayPause | Cmd::Next | Cmd::Prev => G_MUSIC,
+                    Cmd::Settings => G_SETTINGS,
+                    Cmd::Explorer => '\u{E8B7}',
+                    Cmd::Shelf => G_SHELF,
+                    Cmd::Lock => '\u{E72E}',
+                },
+            };
+            r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });
+            r.icon(g, ir, 11.0 * s, if sel { [0.0, 0.0, 0.0, a] } else { fg });
+        }
+        let tx = ir.x + ic + 12.0 * s;
+        let sub_w = if it.sub.is_empty() { 0.0 } else { (r.text_width(&it.sub, 11.0 * s, false) + 8.0 * s).min(row.w * 0.42) };
+        let title_w = (row.x + row.w - 10.0 * s - sub_w - tx).max(0.0);
+        let big = matches!(it.kind, Kind::Answer);
+        r.text(&it.title, Rect::new(tx, row.y, title_w, row.h), if big { 15.0 * s } else { 13.0 * s }, fg, Align::Left, big || sel);
+        if sub_w > 0.0 {
+            r.text(&it.sub, Rect::new(row.x + row.w - 10.0 * s - sub_w, row.y, sub_w, row.h), 11.0 * s, dim, Align::Right, false);
+        }
+        if live {
+            hits.push((row, act));
+        }
+    }
+    let hint = Rect::new(sb.x, isl.y + isl.h - 26.0 * s, sb.w, 18.0 * s);
+    r.text("Enter abre  ·  Ctrl+Enter mostra na pasta  ·  ↑↓ escolhe  ·  Esc fecha", hint, 10.5 * s, dim, Align::Center, false);
+    hits
 }
 
 fn draw_notifs(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {

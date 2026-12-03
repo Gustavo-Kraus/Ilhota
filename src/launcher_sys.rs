@@ -1,0 +1,149 @@
+//! Parte do lançador que depende do sistema: lista de programas, pastas a
+//! indexar, abrir resultados e ícones. No Windows os programas vêm de
+//! `shell:AppsFolder` (a mesma lista do menu Iniciar: atalhos e apps da Loja).
+//! No Linux vai ler os `.desktop` (a interface é a mesma).
+
+use crate::launcher::{Entry, Index};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Índice montado numa thread; `None` enquanto monta.
+#[derive(Clone, Default)]
+pub struct Indexer {
+    pub index: Arc<Mutex<Option<(Index, Instant)>>>,
+    busy: Arc<Mutex<bool>>,
+}
+
+impl Indexer {
+    /// Monta (ou remonta, se tem mais de 10 min) numa thread; `done` roda no fim.
+    pub fn refresh(&self, done: impl FnOnce() + Send + 'static) {
+        let fresh = self.index.lock().unwrap().as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() < 600);
+        if fresh {
+            return;
+        }
+        {
+            let mut b = self.busy.lock().unwrap();
+            if *b {
+                return;
+            }
+            *b = true;
+        }
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("indice".into()).spawn(move || {
+            let t0 = Instant::now();
+            let idx = Index { apps: apps(), files: crate::launcher::walk(&file_roots(), 5, 30_000) };
+            crate::log(&format!("lançador: {} programas, {} arquivos em {} ms", idx.apps.len(), idx.files.len(), t0.elapsed().as_millis()));
+            *me.index.lock().unwrap() = Some((idx, Instant::now()));
+            *me.busy.lock().unwrap() = false;
+            done();
+        });
+    }
+}
+
+#[cfg(windows)]
+pub fn apps() -> Vec<Entry> {
+    use windows::core::{w, PWSTR};
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::*;
+    let mut out = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None) else { return out };
+        let Ok(en) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
+        let take = |p: windows::core::Result<PWSTR>| -> Option<String> {
+            let p = p.ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as _));
+            s
+        };
+        loop {
+            let mut items: [Option<IShellItem>; 1] = [None];
+            let mut got = 0u32;
+            if en.Next(&mut items, Some(&mut got)).is_err() || got == 0 {
+                break;
+            }
+            let Some(it) = items[0].take() else { break };
+            let Some(name) = take(it.GetDisplayName(SIGDN_NORMALDISPLAY)) else { continue };
+            let Some(id) = take(it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)) else { continue };
+            let low = name.to_lowercase();
+            // desinstaladores, ajuda e "leia-me" não são o que se procura
+            if ["uninstall", "desinstalar", "readme", "leia-me", "help", "ajuda", "release notes"].iter().any(|k| low.contains(k)) {
+                continue;
+            }
+            out.push(Entry::new(name, format!("shell:AppsFolder\\{id}"), false));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn apps() -> Vec<Entry> {
+    Vec::new() // Linux: ler /usr/share/applications e ~/.local/share/applications
+}
+
+/// Pastas pessoais onde procurar arquivos.
+pub fn file_roots() -> Vec<PathBuf> {
+    let home = PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default());
+    let mut roots: Vec<PathBuf> = ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Área de Trabalho", "Documentos", "Imagens", "Vídeos", "Músicas"].iter().map(|d| home.join(d)).filter(|p| p.is_dir()).collect();
+    #[cfg(windows)]
+    for (_, p) in crate::explorer::fs::onedrive_roots() {
+        for d in ["Desktop", "Documents", "Área de Trabalho", "Documentos", "Imagens", "Pictures"] {
+            let q = p.join(d);
+            if q.is_dir() && !roots.contains(&q) {
+                roots.push(q);
+            }
+        }
+    }
+    roots
+}
+
+/// Abre um programa, arquivo, pasta ou URL.
+pub fn open(target: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+/// Mostra o arquivo selecionado na pasta (Ctrl+Enter).
+pub fn reveal(path: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{path}")).spawn();
+    }
+    #[cfg(not(windows))]
+    if let Some(p) = std::path::Path::new(path).parent() {
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    }
+}
+
+/// Ícone de um resultado (programa ou arquivo), já no tamanho pedido.
+#[cfg(windows)]
+pub fn icon(target: &str, size: i32) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    crate::explorer::shell::thumbnail(std::path::Path::new(target), size, false)
+}
+
+#[cfg(test)]
+mod live {
+    #[test]
+    #[ignore]
+    fn index() {
+        let t = std::time::Instant::now();
+        let a = super::apps();
+        println!("{} programas em {} ms", a.len(), t.elapsed().as_millis());
+        let idx = crate::launcher::Index { apps: a, files: crate::launcher::walk(&super::file_roots(), 5, 30_000) };
+        println!("{} arquivos em {} ms", idx.files.len(), t.elapsed().as_millis());
+        for q in ["spot", "discord", "code", "ilhota", "2+2", "10 km em mi"] {
+            let r = crate::launcher::search(q, &idx, &[]);
+            println!("{q:>12}: {:?}", r.iter().take(3).map(|i| (&i.title, &i.target)).collect::<Vec<_>>());
+        }
+    }
+}

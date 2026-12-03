@@ -176,6 +176,12 @@ pub struct Config {
     pub api_port: u16,
     /// Atalho do explorador de arquivos ("Alt+X", "Ctrl+Shift+E", "Win+E"...). Vazio = sem atalho.
     pub explorer_hotkey: String,
+    /// Lançador (busca de programas, arquivos, contas...). Vazio = sem atalho.
+    pub launcher_hotkey: String,
+    /// Guarda (só na memória) os últimos textos copiados para o lançador.
+    pub launcher_clipboard: bool,
+    /// Busca na web do lançador; `{q}` vira o texto.
+    pub launcher_search_url: String,
     /// Abre sozinha quando o Windows inicia.
     pub start_with_windows: bool,
     /// Esconde a ilha quando um destes apps está na frente ("vlc.exe, obs64").
@@ -262,6 +268,9 @@ impl Default for Config {
             api_enabled: true,
             api_port: 47821,
             explorer_hotkey: "Alt+X".into(),
+            launcher_hotkey: "Alt+Space".into(),
+            launcher_clipboard: true,
+            launcher_search_url: "https://www.google.com/search?q={q}".into(),
             start_with_windows: true,
             hide_for_apps: String::new(),
             hover_delay_ms: 120,

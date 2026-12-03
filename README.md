@@ -68,6 +68,12 @@ Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust.
   Configurações › Tamanho › Posição na tela / Travar.
 - Jogos em tela cheia: a ilha vira uma faixa fina com FPS, CPU e GPU (FPS precisa de
   permissão uma vez: Configurações › Comportamento › Leitura de FPS), ou some.
+- Lançador (Alt+Espaço; se o PowerToys Run já usa, fica Win+Alt+Espaço): busca
+  programas (menu Iniciar e apps da Loja) e arquivos das pastas pessoais, faz contas
+  (`2+3*4`, `20% de 150`), converte (`10 km em mi`, `100 f em c`, `2 gb em mb`),
+  mostra o histórico do copiar (só na memória; ignora o que gerenciadores de senha
+  marcam como privado) e roda comandos (`timer 10`, `foco`, `próxima`, `config`,
+  `bloquear`). Enter abre, Ctrl+Enter mostra na pasta, Esc fecha.
 - Atividades ao vivo: qualquer programa ou script mostra na ilha o que está fazendo,
   com barra de progresso, botões e aviso no fim (aba Atividades aparece enquanto há
   alguma). O jeito mais fácil é rodar o comando pela Ilhota:
