@@ -970,7 +970,8 @@ pub fn pins_from(s: &str) -> Vec<Entry> {
         .filter(|p| !p.is_empty())
         .map(|p| {
             let pb = PathBuf::from(p);
-            let name = pb.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string());
+            // nome = último pedaço (aceita \ e / nos dois sistemas)
+            let name = p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).unwrap_or(p).to_string();
             Entry::new(name, p.to_string(), pb.is_dir())
         })
         .collect()
