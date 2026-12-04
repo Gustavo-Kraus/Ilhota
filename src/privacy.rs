@@ -66,10 +66,18 @@ fn scan() -> InUse {
 fn in_use(cap: &str) -> Vec<String> {
     let base = format!(r"{STORE}\{cap}");
     let mut out = Vec::new();
+    let mut running: Option<std::collections::HashSet<String>> = None;
     for app in subkeys(&base) {
         if app == "NonPackaged" {
             for exe in subkeys(&format!(r"{base}\NonPackaged")) {
                 if active(&format!(r"{base}\NonPackaged\{exe}")) {
+                    // o Windows às vezes não marca o fim (app fechou travado):
+                    // só conta se o programa ainda está aberto
+                    let file = exe.rsplit('#').next().unwrap_or(&exe).to_lowercase();
+                    let set = running.get_or_insert_with(running_exes);
+                    if !set.is_empty() && !set.contains(&file) {
+                        continue;
+                    }
                     out.push(pretty(&exe));
                 }
             }
@@ -79,6 +87,24 @@ fn in_use(cap: &str) -> Vec<String> {
     }
     out.sort();
     out.dedup();
+    out
+}
+
+/// Nomes (minúsculas) dos .exe abertos agora. Vazio se não deu para listar.
+fn running_exes() -> std::collections::HashSet<String> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut out = std::collections::HashSet::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            out.insert(String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase());
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+    }
     out
 }
 

@@ -3465,7 +3465,7 @@ fn fetch_translation(from: &str, to: &str, text: &str) -> std::result::Result<St
 /// Apps que usam o microfone para chamada (navegadores: Meet, Teams web...).
 fn is_call_app(name: &str) -> bool {
     let n = name.to_lowercase();
-    ["teams", "zoom", "discord", "slack", "skype", "webex", "whatsapp", "telegram", "signal", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "meet", "facetime", "lync"].iter().any(|k| n.contains(k))
+    ["teams", "zoom", "slack", "skype", "webex", "whatsapp", "telegram", "signal", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "meet", "facetime", "lync"].iter().any(|k| n.contains(k))
 }
 
 /// Nome bonito do app da chamada.
