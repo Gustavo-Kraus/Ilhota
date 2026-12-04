@@ -973,22 +973,37 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let fg = with_alpha(t.fg, a_big);
         let dim = with_alpha(t.dim, a_big);
         let mut x = body.x;
-        let n_tabs = visible_tabs(cfg, !f.activities.is_empty()).len() as f32;
-        let tabs_room = if n_tabs > 1.0 { n_tabs * (tab_btn(cfg) + 3.0) * s + 8.0 * s } else { 0.0 };
+        // abas primeiro: se ocupariam mais de 60% do rodapé, os botões encolhem
+        let tabs = visible_tabs(cfg, !f.activities.is_empty());
+        let gap = 3.0 * s;
+        let nt = tabs.len() as f32;
+        let tsz = if tabs.len() > 1 {
+            let fit = (body.w * 0.6 - (nt - 1.0) * gap) / nt;
+            (tab_btn(cfg) * s).min(fit).max(20.0 * s)
+        } else {
+            tab_btn(cfg) * s
+        };
+        let tabs_w = if tabs.len() > 1 { nt * tsz + (nt - 1.0) * gap } else { 0.0 };
+        let tx0 = body.x + body.w - tabs_w;
+        // tudo que fica à esquerda termina antes deste ponto
+        let limit = tx0 - if tabs_w > 0.0 { 10.0 * s } else { 0.0 };
         if cfg.modules.system {
             let mut meters = vec![("CPU", f.stats.cpu), ("RAM", f.stats.ram)];
             if let Some(g) = f.stats.gpu {
                 meters.push(("GPU", g));
             }
-            // com barra se couber; senão só "CPU 23%"
-            let room = body.w - tabs_room;
-            let full = meters.len() as f32 * (104.0 + 10.0) * s <= room;
+            // com barra se couber; senão só "CPU 23%"; o que não cabe some
+            let full = meters.len() as f32 * (104.0 + 10.0) * s <= limit - body.x;
+            let mw = if full { 104.0 * s } else { 66.0 * s };
             for (label, val) in meters {
+                if x + mw > limit {
+                    break;
+                }
                 x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, accent, a_big, x, fy, fh, label, val) };
                 x += 10.0 * s;
             }
         }
-        if cfg.modules.battery && x + 76.0 * s < body.x + body.w - tabs_room {
+        if cfg.modules.battery && x + 76.0 * s <= limit {
             if let Some(b) = f.stats.battery {
                 if b.charging {
                     r.icon(G_PLUG, Rect::new(x, fy, 14.0 * s, fh), 11.0 * s, with_alpha(accent, a_big));
@@ -1002,11 +1017,6 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             }
         }
 
-        let tabs = visible_tabs(cfg, !f.activities.is_empty());
-        let tsz = tab_btn(cfg) * s;
-        let gap = 3.0 * s;
-        let tabs_w = if tabs.len() > 1 { tabs.len() as f32 * tsz + (tabs.len() - 1) as f32 * gap } else { 0.0 };
-        let tx0 = body.x + body.w - tabs_w;
         if tabs.len() > 1 {
             for (i, (tb, g)) in tabs.iter().enumerate() {
                 let bx = tx0 + i as f32 * (tsz + gap);
@@ -1040,7 +1050,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         if cfg.modules.clock && !(f.tab == Tab::Media && media.is_none()) {
             let (hh, mm, ..) = f.clock;
             let w = 50.0 * s;
-            let cx = tx0 - (if tabs_w > 0.0 { 10.0 * s } else { 0.0 }) - w;
+            let cx = limit - w;
             if cx > x {
                 r.text(&format!("{hh:02}:{mm:02}"), Rect::new(cx, fy, w, fh), 12.0 * s, fg, Align::Right, true);
             }
