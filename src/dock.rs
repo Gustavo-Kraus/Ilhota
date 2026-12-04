@@ -424,6 +424,10 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
     if let Some((i, playing, title)) = p.player {
         if let Some(rc) = rects.get(i) {
             let (pill, btn) = player_rects(*rc, s, w);
+            // ponte invisível do disco até a pílula: o mouse não "cai" pelo vão transparente
+            let bridge_x = pill.x.min(rc.x);
+            let bridge_r = (pill.x + pill.w).max(rc.x + rc.w);
+            r.round_rect(Rect::new(bridge_x, pill.y, bridge_r - bridge_x, (rc.y + rc.h) - pill.y), 0.0, [0.0, 0.0, 0.0, 1.0 / 255.0]);
             r.shadow(&Shape { rect: pill, top_r: pill.h / 2.0, bottom_r: pill.h / 2.0, ear_r: 0.0 }, 8.0 * s, 0.3);
             r.round_rect(pill, pill.h / 2.0, [0.08, 0.08, 0.10, 0.92]);
             let short: String = if title.chars().count() > 22 { title.chars().take(20).collect::<String>() + "…" } else { title.to_string() };

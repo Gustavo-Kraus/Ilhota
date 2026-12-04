@@ -1526,7 +1526,9 @@ impl Dock {
         let rc = self.rects.get(i)?;
         let (pill, btn) = dock::player_rects(*rc, self.scale, self.size.0 as f32);
         let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-        if !inside(&pill) && !(x >= pill.x && x < pill.x + pill.w && y >= pill.y + pill.h && y < rc.y) {
+        // a pílula e o vão até o disco (a mesma ponte que o desenho cobre)
+        let (bl, br) = (pill.x.min(rc.x), (pill.x + pill.w).max(rc.x + rc.w));
+        if !inside(&pill) && !(x >= bl && x < br && y >= pill.y && y < rc.y + rc.h) {
             return None;
         }
         Some(btn.iter().position(inside))
@@ -2815,6 +2817,13 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_MOUSELEAVE => {
             with(|d| {
                 if d.drag.as_ref().is_some_and(|x| x.active) {
+                    return;
+                }
+                // ainda em cima do mini player (ex.: borda da pílula): não fecha
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                if d.player_hit((pt.x - d.pos.0) as f32, (pt.y - d.pos.1) as f32).is_some() {
+                    track_leave(hwnd);
                     return;
                 }
                 d.mouse = None;
