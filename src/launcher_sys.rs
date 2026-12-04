@@ -123,6 +123,35 @@ pub fn cloud_roots() -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Arquivos abertos há pouco no Windows (a pasta Recentes), mais novo primeiro.
+#[cfg(windows)]
+pub fn recent_files(n: usize) -> Vec<crate::launcher::Item> {
+    use crate::launcher::{Item, Kind};
+    let Ok(appdata) = std::env::var("APPDATA") else { return Vec::new() };
+    let dir = PathBuf::from(appdata).join("Microsoft\\Windows\\Recent");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter()
+        .filter_map(|(_, p)| {
+            let title = p.file_stem()?.to_string_lossy().to_string();
+            // sem extensão no nome: costuma ser pasta
+            let kind = if title.contains('.') { Kind::File } else { Kind::Folder };
+            Some(Item { kind, title, sub: "Recente".into(), target: p.display().to_string() })
+        })
+        .take(n)
+        .collect()
+}
+
+#[cfg(not(windows))]
+pub fn recent_files(_n: usize) -> Vec<crate::launcher::Item> {
+    Vec::new()
+}
+
 pub fn file_roots() -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default());
     let mut roots: Vec<PathBuf> = ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Área de Trabalho", "Documentos", "Imagens", "Vídeos", "Músicas"].iter().map(|d| home.join(d)).filter(|p| p.is_dir()).collect();

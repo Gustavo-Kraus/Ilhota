@@ -176,6 +176,16 @@ pub struct Config {
     pub lyrics_in_island: bool,
     pub collapsed_lyrics_width: f32,
     pub focus_minutes: u32,
+    /// Pomodoro: depois do foco vem a pausa (curta; a cada N ciclos, longa).
+    pub pomodoro: bool,
+    pub short_break_min: u32,
+    pub long_break_min: u32,
+    /// Ciclos de foco até a pausa longa.
+    pub pomodoro_cycles: u32,
+    /// A pausa começa sozinha quando o foco acaba.
+    pub break_auto_start: bool,
+    /// Durante o foco, só avisos importantes (chamada, lembrete, agenda, timer).
+    pub focus_silence: bool,
     /// Aviso "chuva em ~15 min" (precisa de `weather_city`).
     pub rain_alert: bool,
     /// Aba Notas (lista de tarefas com lembrete).
@@ -194,6 +204,10 @@ pub struct Config {
     pub quick_capture: bool,
     /// Velocidade da rede com a ilha aberta (rodapé e bloco de rede).
     pub net_speed: bool,
+    /// Aviso "Entrar" N minutos antes de reuniões com link (Meet, Teams, Zoom). 0 = não.
+    pub meeting_join_min: u32,
+    /// Download concluído vai também para a Prateleira.
+    pub downloads_to_shelf: bool,
     /// Cor de destaque segue o app em foco (lista em `app_colors`).
     pub app_accent: bool,
     /// "app=#RRGGBB" separados por vírgula (nome do .exe, sem .exe).
@@ -226,6 +240,10 @@ pub struct Config {
     pub launcher_hotkey: String,
     /// Guarda (só na memória) os últimos textos copiados para o lançador.
     pub launcher_clipboard: bool,
+    /// Lançador aprende: o que você mais abre sobe na busca (fica em `lancador.json`).
+    pub launcher_learn: bool,
+    /// Com a busca vazia: mais usados e arquivos recentes do Windows.
+    pub launcher_recent: bool,
     /// Busca na web do lançador; `{q}` vira o texto.
     pub launcher_search_url: String,
     /// Abre sozinha quando o Windows inicia.
@@ -246,11 +264,27 @@ pub struct Config {
     /// Quadros por segundo das animações (limitado à taxa do monitor).
     pub fps: u32,
     pub hide_in_fullscreen: bool,
+    /// Vídeo em tela cheia (navegador, player): a ilha fica só o rostinho e só
+    /// cresce para avisos (Claude terminou, download pronto...).
+    pub video_face: bool,
+    /// Apps de vídeo (nome do .exe, sem .exe, separados por vírgula).
+    pub video_apps: String,
     /// O que fazer em tela cheia (com `hide_in_fullscreen` ligado).
     pub fullscreen_mode: FullscreenMode,
     /// Onde fica a faixa de FPS: "top-left", "top", "top-right",
     /// "bottom-left", "bottom" ou "bottom-right".
     pub strip_position: String,
+    /// O que a faixa do jogo mostra.
+    pub strip_cpu: bool,
+    /// Uso e temperatura da placa de vídeo.
+    pub strip_gpu: bool,
+    pub strip_ram: bool,
+    /// Memória de vídeo (NVIDIA).
+    pub strip_vram: bool,
+    /// 1% low: média dos piores quadros (mostra engasgos).
+    pub strip_low: bool,
+    /// Gráfico do tempo de cada quadro.
+    pub strip_graph: bool,
     /// Só aparece quando o ponteiro encosta na borda superior.
     pub auto_hide: bool,
     pub font_family: String,
@@ -320,11 +354,19 @@ impl Default for Config {
             lyrics_in_island: true,
             collapsed_lyrics_width: 380.0,
             focus_minutes: 25,
+            pomodoro: true,
+            short_break_min: 5,
+            long_break_min: 15,
+            pomodoro_cycles: 4,
+            break_auto_start: true,
+            focus_silence: true,
             rain_alert: true,
             notes: true,
             break_reminder: true,
             break_minutes: 50,
             meeting_mode: true,
+            meeting_join_min: 2,
+            downloads_to_shelf: false,
             charge_animation: true,
             event_countdown_min: 15,
             quick_capture: true,
@@ -346,6 +388,8 @@ impl Default for Config {
             explorer_hotkey: "Alt+X".into(),
             launcher_hotkey: "Alt+Space".into(),
             launcher_clipboard: true,
+            launcher_learn: true,
+            launcher_recent: true,
             launcher_search_url: "https://www.google.com/search?q={q}".into(),
             start_with_windows: true,
             auto_update: true,
@@ -357,8 +401,16 @@ impl Default for Config {
             face: true,
             fps: 60,
             hide_in_fullscreen: true,
+            video_face: true,
+            video_apps: "chrome, msedge, firefox, brave, opera, vivaldi, vlc, mpc-hc64, mpc-be64, potplayermini64, mpv, wmplayer, video.ui, microsoft.media.player, netflix, primevideo, disneyplus, stremio, plex, kodi".into(),
             fullscreen_mode: FullscreenMode::Strip,
             strip_position: "top-left".into(),
+            strip_cpu: true,
+            strip_gpu: true,
+            strip_ram: true,
+            strip_vram: true,
+            strip_low: true,
+            strip_graph: true,
             auto_hide: false,
             font_family: "Segoe UI Variable Text".into(),
             colors: Colors::default(),

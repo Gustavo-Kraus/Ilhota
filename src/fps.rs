@@ -82,7 +82,7 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
         return;
     }
     let ts = h.TimeStamp;
-    let window = ts_freq() * 2;
+    let window = ts_freq() * 5; // 5 s: dá para o 1% low
     if let Ok(mut l) = last_seen().lock() {
         l.insert(h.ProcessId, std::time::Instant::now());
     }
@@ -191,6 +191,69 @@ impl Fps {
         let newest = *q.back()?;
         let n = q.iter().filter(|t| newest - **t < freq).count();
         (n > 0).then_some(n as f32)
+    }
+}
+
+/// FPS do último segundo, 1% low (média dos piores 1% quadros dos últimos 5 s)
+/// e o tempo dos últimos quadros (ms), do mais velho para o mais novo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub fps: f32,
+    pub low1: Option<f32>,
+    pub frames: Vec<f32>,
+}
+
+/// Conta a partir dos instantes dos quadros (em ticks de `freq` por segundo).
+pub fn stats_from(q: &[i64], freq: i64, n_frames: usize) -> Option<Stats> {
+    let newest = *q.last()?;
+    let fps = q.iter().filter(|t| newest - **t < freq).count() as f32;
+    if fps <= 0.0 {
+        return None;
+    }
+    let ms: Vec<f32> = q.windows(2).map(|w| (w[1] - w[0]) as f32 * 1000.0 / freq as f32).filter(|v| *v > 0.0).collect();
+    let low1 = (ms.len() >= 30).then(|| {
+        let mut sorted = ms.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let k = (sorted.len() / 100).max(1);
+        let avg = sorted[..k].iter().sum::<f32>() / k as f32;
+        (1000.0 / avg).min(fps)
+    });
+    let frames = ms[ms.len().saturating_sub(n_frames)..].to_vec();
+    Some(Stats { fps, low1, frames })
+}
+
+impl Fps {
+    /// Tudo da faixa de uma vez (None = parou de desenhar).
+    pub fn stats(&self, pid: u32, n_frames: usize) -> Option<Stats> {
+        if last_seen().lock().ok()?.get(&pid).map_or(true, |t| t.elapsed().as_secs() >= 3) {
+            return None;
+        }
+        let map = presents().lock().ok()?;
+        let q: Vec<i64> = map.get(&pid)?.iter().copied().collect();
+        drop(map);
+        stats_from(&q, ts_freq(), n_frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stats_low_and_frames() {
+        // 1000 ticks/s; 5 s a 100 FPS (10 ms) com um engasgo de 50 ms a cada segundo
+        let mut q = Vec::new();
+        let mut t = 0i64;
+        for i in 0..500 {
+            t += if i % 100 == 50 { 50 } else { 10 };
+            q.push(t);
+        }
+        let s = super::stats_from(&q, 1000, 40).unwrap();
+        assert!((95.0..=100.0).contains(&s.fps), "{}", s.fps);
+        // piores 1% = os 4-5 engasgos de 50 ms → 20 FPS
+        assert_eq!(s.low1.map(|v| v.round()), Some(20.0));
+        assert_eq!(s.frames.len(), 40);
+        assert!(s.frames.iter().all(|v| *v == 10.0 || *v == 50.0));
+        assert_eq!(super::stats_from(&q[..10], 1000, 40).unwrap().low1, None);
+        assert_eq!(super::stats_from(&[], 1000, 40), None);
     }
 }
 

@@ -104,6 +104,15 @@ collapsed_lyrics_width = 380
 
 # Timer de foco (aba Controles): clique começa/pausa, botão direito zera.
 focus_minutes = 25
+# Pomodoro: depois do foco vem a pausa curta; a cada N ciclos, a longa
+pomodoro = true
+short_break_min = 5
+long_break_min = 15
+pomodoro_cycles = 4
+# a pausa começa sozinha quando o foco acaba
+break_auto_start = true
+# durante o foco, só avisos importantes (chamada, lembrete, agenda, timer)
+focus_silence = true
 
 # Aba Notas: tarefas rápidas com lembrete (salvas em notas.json, ao lado do config).
 notes = true
@@ -128,6 +137,10 @@ quick_capture = true
 
 # Velocidade da rede (só medida com a ilha aberta).
 net_speed = true
+# aviso "Entrar" N minutos antes de reuniões com link (Meet, Teams, Zoom); 0 = não
+meeting_join_min = 2
+# download concluído vai também para a Prateleira
+downloads_to_shelf = false
 
 # Cor de destaque seguindo o app em foco. Nome do .exe = cor.
 app_accent = false
@@ -163,6 +176,10 @@ explorer_hotkey = "Alt+X"
 launcher_hotkey = "Alt+Space"
 # Lembra (só na memória, nunca no disco) os últimos textos copiados.
 launcher_clipboard = true
+# o que você mais abre sobe na busca (guardado em lancador.json)
+launcher_learn = true
+# busca vazia: mais usados e arquivos recentes do Windows
+launcher_recent = true
 launcher_search_url = "https://www.google.com/search?q={q}"
 
 # Abre sozinha quando o Windows inicia.
@@ -189,10 +206,20 @@ fps = 60
 
 # Esconde quando um app/jogo está em tela cheia.
 hide_in_fullscreen = true
+# vídeo em tela cheia (navegador, player): só o rostinho; cresce só para avisos
+video_face = true
+video_apps = "chrome, msedge, firefox, brave, opera, vivaldi, vlc, mpc-hc64, mpc-be64, potplayermini64, mpv, wmplayer, video.ui, microsoft.media.player, netflix, primevideo, disneyplus, stremio, plex, kodi"
 # Em tela cheia: "strip" = faixa fina com FPS/CPU/GPU/RAM; "hide" = some.
 fullscreen_mode = "strip"
 # Canto da faixa de FPS: "top-left", "top", "top-right", "bottom-left", "bottom", "bottom-right".
 strip_position = "top-left"
+# o que a faixa mostra: 1% low, gráfico dos quadros, CPU, GPU (uso e °C), VRAM, RAM
+strip_low = true
+strip_graph = true
+strip_cpu = true
+strip_gpu = true
+strip_vram = true
+strip_ram = true
 # Fica escondida até o ponteiro encostar na borda superior.
 auto_hide = false
 

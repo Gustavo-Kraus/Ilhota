@@ -107,6 +107,10 @@ pub struct Focus {
     pub running: bool,
     /// Começou (rodando ou pausado).
     pub active: bool,
+    /// É a pausa do Pomodoro (verde).
+    pub brk: bool,
+    /// Ciclos de foco já feitos.
+    pub done: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +166,8 @@ pub enum Action {
     CalNew,
     /// Clique num evento da aba Hoje: abre para editar.
     CalEdit(u8),
+    /// Entrar na reunião do evento N (abre o link).
+    CalJoin(u8),
     ComposeDelete,
     CalMeetNow,
     ComposeTitle,
@@ -307,6 +313,8 @@ pub struct Frame<'a> {
     pub notes: Option<NotesView<'a>>,
     /// Selo da ilha fechada: reunião em andamento ou evento chegando.
     pub badge: Option<Badge<'a>>,
+    /// Evento da agenda (índice) que já dá para entrar: botão "Entrar".
+    pub join: Option<u8>,
     /// Chamada em andamento (microfone em uso por app de reunião).
     pub call: Option<CallView<'a>>,
     /// Velocidade da rede (bytes/s: baixando, enviando); medida só com a ilha aberta.
@@ -851,7 +859,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     r.text(b.text, tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
                 } else if timer {
                     let tr = Rect::new(isl.x + isl.w - pad - 46.0 * s, isl.y, 46.0 * s, h);
-                    let col = if f.pill_timer.running { accent } else { t.dim };
+                    let col = if f.pill_timer.brk { GREEN } else if f.pill_timer.running { accent } else { t.dim };
                     r.text(&mmss_u(f.pill_timer.left), tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
                 } else if let (false, Some(v)) = (m.playing, f.face) {
                     // música pausada: no lugar das barrinhas paradas, o rostinho
@@ -882,7 +890,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 r.text(b.text, Rect::new(x0 + 20.0 * s, isl.y, tw + 2.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
             }
             None if f.pill_timer.active => {
-                let col = if f.pill_timer.running { accent } else { t.dim };
+                let col = if f.pill_timer.brk { GREEN } else if f.pill_timer.running { accent } else { t.dim };
                 let tw = 70.0 * s;
                 let x0 = isl.x + (isl.w - tw) / 2.0;
                 r.icon(G_TIMER, Rect::new(x0, isl.y, 18.0 * s, isl.h), 12.0 * s, with_alpha(col, a_small));
@@ -1379,10 +1387,13 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
             format!("{} restando", mmss_u(fo.left))
         } else if fo.active {
             format!("Pausado · {}", mmss_u(fo.left))
+        } else if fo.done > 0 {
+            format!("{} min · {} feitos", f.cfg.focus_minutes, fo.done)
         } else {
             format!("{} min", f.cfg.focus_minutes)
         };
-        tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_TIMER, fo.running, "Foco", &sub, Action::ToggleFocus, hits)));
+        let name = if fo.brk { "Pausa" } else { "Foco" };
+        tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_TIMER, fo.running, name, &sub, Action::ToggleFocus, hits)));
     }
     {
         let q = f.quick;
@@ -1852,6 +1863,8 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Lock => '\u{E72E}',
                     Cmd::Capture => G_CAPTURE,
                     Cmd::Profile(_) => G_CONTROLS,
+                    Cmd::Join => G_CAM,
+                    Cmd::Remind(..) => G_BELL,
                 },
             };
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });
@@ -2273,6 +2286,20 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         for (i, e) in cal.events.iter().take(rows).enumerate() {
             let y = area.y + i as f32 * row_h;
             let tw = 52.0 * s;
+            let mut title_w = area.w - 52.0 * s;
+            if f.join == Some(i as u8) {
+                // botão Entrar (antes da linha: o clique nele não abre a edição)
+                let bw = 58.0 * s;
+                let br = Rect::new(area.x + area.w - bw, y - 1.0 * s, bw, 20.0 * s);
+                let act = Action::CalJoin(i as u8);
+                let hot = c.hovered == Some(act);
+                r.round_rect(br, 10.0 * s, with_alpha(GREEN, a * if hot { 1.0 } else { 0.85 }));
+                r.text("Entrar", br, 11.0 * s, [0.0, 0.0, 0.0, a], Align::Center, true);
+                if c.live {
+                    hits.push((br, act));
+                }
+                title_w -= bw + 6.0 * s;
+            }
             if e.start > 0 {
                 // clique abre para editar
                 let rr = Rect::new(area.x - 6.0 * s, y - 2.0 * s, area.w + 6.0 * s, row_h - 1.0 * s);
@@ -2285,7 +2312,7 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
                 }
             }
             r.text(&e.time, Rect::new(area.x, y, tw, 17.0 * s), 12.0 * s, with_alpha(c.accent, a), Align::Left, true);
-            r.text(&e.title, Rect::new(area.x + tw, y, area.w - tw, 17.0 * s), 12.5 * s, fg, Align::Left, false);
+            r.text(&e.title, Rect::new(area.x + tw, y, title_w, 17.0 * s), 12.5 * s, fg, Align::Left, false);
             if !e.day.is_empty() {
                 r.text(&e.day, Rect::new(area.x + tw, y + 15.0 * s, area.w - tw, 14.0 * s), 10.5 * s, dim, Align::Left, false);
             }
@@ -2306,6 +2333,14 @@ pub struct StripExtra {
     pub low: Vec<(String, u8)>,
     /// Aviso que chegou durante o jogo (timer, build...).
     pub msg: Option<String>,
+    /// Uso da GPU pela NVML (quando o contador do Windows não tem).
+    pub gpu_util: Option<f32>,
+    /// Memória de vídeo (usada, total) em bytes.
+    pub vram: Option<(u64, u64)>,
+    /// 1% low (FPS).
+    pub low1: Option<f32>,
+    /// Tempo dos últimos quadros (ms), para o gráfico.
+    pub frames: Vec<f32>,
 }
 
 pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, st: &Snapshot, ex: &StripExtra) -> Rect {
@@ -2315,19 +2350,42 @@ pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, 
     if let Some(m) = &ex.msg {
         parts.push((m.chars().take(60).collect(), t.accent));
     }
+    // depois de qual parte entra o gráfico dos quadros
+    let mut graph_after: Option<usize> = None;
     if let Some(f) = fps {
         parts.push((f.to_string(), t.accent));
+        if cfg.strip_low {
+            if let Some(l) = ex.low1 {
+                parts.push((format!("1% {l:.0}"), t.dim));
+            }
+        }
+        if cfg.strip_graph && ex.frames.len() >= 4 {
+            graph_after = Some(parts.len() - 1);
+        }
     }
     let pct = |v: f32| format!("{:.0}%", v * 100.0);
     let warn = |v: f32| if v > 0.9 { [1.0, 0.42, 0.38, 1.0] } else { t.fg };
-    parts.push((format!("CPU {}", pct(st.cpu)), warn(st.cpu)));
-    match (st.gpu, ex.gpu_temp) {
-        (Some(g), Some(tc)) => parts.push((format!("GPU {} {tc}°", pct(g)), if tc >= 83 { red } else { warn(g) })),
-        (Some(g), None) => parts.push((format!("GPU {}", pct(g)), warn(g))),
-        (None, Some(tc)) => parts.push((format!("GPU {tc}°"), if tc >= 83 { red } else { t.fg })),
-        (None, None) => {}
+    if cfg.strip_cpu {
+        parts.push((format!("CPU {}", pct(st.cpu)), warn(st.cpu)));
     }
-    parts.push((format!("RAM {}", pct(st.ram)), warn(st.ram)));
+    if cfg.strip_gpu {
+        match (st.gpu.or(ex.gpu_util), ex.gpu_temp) {
+            (Some(g), Some(tc)) => parts.push((format!("GPU {} {tc}°", pct(g)), if tc >= 83 { red } else { warn(g) })),
+            (Some(g), None) => parts.push((format!("GPU {}", pct(g)), warn(g))),
+            (None, Some(tc)) => parts.push((format!("GPU {tc}°"), if tc >= 83 { red } else { t.fg })),
+            (None, None) => {}
+        }
+    }
+    if cfg.strip_vram {
+        if let Some((used, total)) = ex.vram.filter(|(_, t)| *t > 0) {
+            let gb = |b: u64| format!("{:.1}", b as f64 / 1_073_741_824.0).replace('.', ",");
+            let v = used as f32 / total as f32;
+            parts.push((format!("VRAM {}/{} GB", gb(used), (total as f64 / 1_073_741_824.0).round()), warn(v)));
+        }
+    }
+    if cfg.strip_ram {
+        parts.push((format!("RAM {}", pct(st.ram)), warn(st.ram)));
+    }
     if let Some(talk) = ex.voice {
         parts.push(("Discord".into(), if talk { t.accent } else { t.dim }));
     }
@@ -2337,7 +2395,8 @@ pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, 
     let size = 11.5 * s;
     let gap = 14.0 * s;
     let widths: Vec<f32> = parts.iter().map(|(p, _)| r.text_width(p, size, true)).collect();
-    let total: f32 = widths.iter().sum::<f32>() + gap * (parts.len() as f32 - 1.0) + 24.0 * s;
+    let graph_w = if graph_after.is_some() { 56.0 * s } else { 0.0 };
+    let total: f32 = widths.iter().sum::<f32>() + gap * (parts.len() as f32 - 1.0) + 24.0 * s + if graph_w > 0.0 { graph_w + gap } else { 0.0 };
     let h = 22.0 * s;
     // a janela já foi para o canto pedido; aqui só alinha dentro dela
     let pos = cfg.strip_position.as_str();
@@ -2347,11 +2406,34 @@ pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, 
     let rect = Rect::new(x.round(), y.round(), total.round(), h);
     r.round_rect(rect, h / 2.0, [0.0, 0.0, 0.0, 0.72]);
     let mut x = rect.x + 12.0 * s;
-    for ((p, col), w) in parts.iter().zip(widths) {
+    for (i, ((p, col), w)) in parts.iter().zip(widths).enumerate() {
         r.text(p, Rect::new(x, rect.y, w + 2.0, h), size, *col, Align::Left, true);
         x += w + gap;
+        if graph_after == Some(i) {
+            draw_frame_graph(r, t, Rect::new(x, rect.y + 5.0 * s, graph_w, h - 10.0 * s), &ex.frames);
+            x += graph_w + gap;
+        }
     }
     rect
+}
+
+/// Barrinhas do tempo de cada quadro: altas = quadro demorado; engasgos em vermelho.
+fn draw_frame_graph(r: &mut Renderer, t: &Theme, area: Rect, frames: &[f32]) {
+    let s = r.scale;
+    let n = frames.len().max(1);
+    let mut sorted = frames.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = sorted[sorted.len() / 2].max(0.1);
+    // escala: o dobro da mediana enche a altura (engasgos passam do topo e ficam cortados)
+    let top = median * 2.0;
+    let bw = area.w / n as f32;
+    r.round_rect(Rect::new(area.x, area.y + area.h - 1.0 * s, area.w, 1.0 * s), 0.0, with_alpha(t.dim, 0.35));
+    for (i, ms) in frames.iter().enumerate() {
+        let hh = (area.h * (ms / top)).clamp(1.0 * s, area.h);
+        let spike = *ms > median * 1.8;
+        let col = if spike { [1.0, 0.42, 0.38, 1.0] } else { with_alpha(t.accent, 0.85) };
+        r.round_rect(Rect::new(area.x + i as f32 * bw, area.y + area.h - hh, (bw - 0.6 * s).max(0.8 * s), hh), 0.0, col);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

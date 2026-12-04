@@ -37,6 +37,32 @@ pub struct Event {
     pub end: i64,
     /// Já tem link do Google Meet.
     pub meet: bool,
+    /// Endereço para entrar na reunião (Meet, Teams, Zoom...). Vazio = sem link.
+    pub link: String,
+}
+
+/// Link para entrar: Meet do Google, a videochamada da conferência ou um link de
+/// Teams/Zoom/Webex no local ou na descrição.
+pub fn meeting_link(e: &serde_json::Value) -> String {
+    if let Some(l) = e.get("hangoutLink").and_then(|v| v.as_str()) {
+        return l.to_string();
+    }
+    if let Some(eps) = e.pointer("/conferenceData/entryPoints").and_then(|v| v.as_array()) {
+        if let Some(u) = eps.iter().find(|p| p.get("entryPointType").and_then(|v| v.as_str()) == Some("video")).and_then(|p| p.get("uri")).and_then(|v| v.as_str()) {
+            return u.to_string();
+        }
+    }
+    const HOSTS: &[&str] = &["teams.microsoft.com/l/meetup-join", "teams.live.com/meet", "zoom.us/j/", "zoom.us/my/", "webex.com/meet", ".webex.com/", "meet.google.com/", "whereby.com/", "meet.jit.si/"];
+    for k in ["location", "description"] {
+        let Some(t) = e.get(k).and_then(|v| v.as_str()) else { continue };
+        for (i, _) in t.match_indices("https://") {
+            let url: String = t[i..].chars().take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '<' | '>' | ')' | ']')).collect();
+            if HOSTS.iter().any(|h| url.contains(h)) {
+                return url;
+            }
+        }
+    }
+    String::new()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -601,9 +627,10 @@ fn events(token: &str) -> Result<Vec<Event>, String> {
                 continue;
             }
             let meet = e.get("hangoutLink").is_some() || e.get("conferenceData").is_some();
-            out.push(Event { id, title, time: dt.get(11..16).unwrap_or("").to_string(), day: day_label(dt), start: unix, end, meet });
+            let link = meeting_link(e);
+            out.push(Event { id, title, time: dt.get(11..16).unwrap_or("").to_string(), day: day_label(dt), start: unix, end, meet, link });
         } else if let Some(d) = start.and_then(|s| s.get("date")).and_then(|v| v.as_str()) {
-            out.push(Event { id, title, time: "dia todo".into(), day: day_label(d), start: 0, end: 0, meet: false });
+            out.push(Event { id, title, time: "dia todo".into(), day: day_label(d), start: 0, end: 0, meet: false, link: String::new() });
         }
     }
     Ok(out)
@@ -611,6 +638,15 @@ fn events(token: &str) -> Result<Vec<Event>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn meeting_links() {
+        let j = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        assert_eq!(super::meeting_link(&j(r#"{"hangoutLink":"https://meet.google.com/abc-defg-hij"}"#)), "https://meet.google.com/abc-defg-hij");
+        assert_eq!(super::meeting_link(&j(r#"{"conferenceData":{"entryPoints":[{"entryPointType":"phone","uri":"tel:+55"},{"entryPointType":"video","uri":"https://zoom.us/j/123"}]}}"#)), "https://zoom.us/j/123");
+        assert_eq!(super::meeting_link(&j(r#"{"description":"Entre: <a href=\"https://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=y\">aqui</a>"}"#)), "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=y");
+        assert_eq!(super::meeting_link(&j(r#"{"location":"Sala 3","description":"veja https://example.com/x"}"#)), "");
+    }
+
     use super::*;
 
     #[test]

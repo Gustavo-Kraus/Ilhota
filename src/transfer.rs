@@ -37,7 +37,7 @@ pub struct Transfer {
 }
 
 pub enum Finished {
-    Download(String),
+    Download(PathBuf),
     Copy,
 }
 
@@ -106,7 +106,8 @@ impl Watch {
             if !now_seen.contains_key(&path) {
                 // sumiu o temporário: terminou se o arquivo final apareceu
                 if let Some(final_name) = finished_name(&path, &s.name) {
-                    done.push(Finished::Download(final_name));
+                    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    done.push(Finished::Download(dir.join(final_name)));
                 }
             }
         }

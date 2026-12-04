@@ -191,6 +191,10 @@ struct App {
     focus_end: Option<Instant>,
     /// Segundos restantes quando pausado.
     focus_paused: Option<u32>,
+    /// Pomodoro: o timer da vez é a pausa.
+    focus_break: bool,
+    /// Ciclos de foco concluídos (para a pausa longa).
+    focus_done: u32,
     // painel de configurações
     set_view: settings::View,
     set_mix: Tween,
@@ -203,6 +207,12 @@ struct App {
     mv: Option<MoveDrag>,
     /// O aviso na tela é do Claude (clique abre a janela dele).
     claude_notice: bool,
+    /// Vídeo em tela cheia: ilha fechada vira só o rostinho.
+    video: bool,
+    /// Uso do lançador e recentes do Windows.
+    learn: launcher::Learn,
+    /// O aviso na tela abre isto ao ser clicado (link da reunião, download pronto).
+    notice_open: Option<String>,
     pending_save: Vec<&'static str>,
     compose: Option<ui::Compose>,
     /// Lançador aberto (Alt+Espaço).
@@ -388,8 +398,9 @@ impl App {
 
     fn paint(&mut self) {
         if let Some(g) = &self.game {
+            let fst = g.fps.as_ref().and_then(|f| f.stats(g.pid, 40));
             let label = match (&g.fps, g.err) {
-                (Some(f), _) => Some(f.fps(g.pid).map(|v| format!("{v:.0} FPS")).unwrap_or_else(|| "— FPS".into())),
+                (Some(_), _) => Some(fst.as_ref().map(|v| format!("{:.0} FPS", v.fps)).unwrap_or_else(|| "— FPS".into())),
                 (None, Some(fps::Error::AccessDenied)) => None, // sem permissão: só CPU/GPU/RAM
                 _ => None,
             };
@@ -399,6 +410,10 @@ impl App {
                 voice: g.voice,
                 low: if self.cfg.battery_notices { self.bat_list.iter().filter(|b| b.pct <= 15).map(|b| (b.name.clone(), b.pct)).collect() } else { Vec::new() },
                 msg: g.msg.as_ref().map(|(m, _)| m.clone()),
+                gpu_util: g.gpu_util,
+                vram: g.vram,
+                low1: fst.as_ref().and_then(|v| v.low1),
+                frames: fst.map(|v| v.frames).unwrap_or_default(),
             };
             self.r.begin();
             ui::draw_strip(&mut self.r, &self.cfg, &self.theme, label.as_deref(), &st, &ex);
@@ -491,15 +506,25 @@ impl App {
             self.face.set_mood(face::mood_for(&inputs), now);
             self.face.view(now)
         });
+        // vídeo em tela cheia com a ilha fechada: só o rostinho, pílula pequena
+        let face_only = self.video && self.open.to < 0.5 && self.set_mix.value <= 0.0;
+        let face_cfg;
+        let cfg_view: &Config = if face_only {
+            face_cfg = Config { collapsed_width: 64.0, modules: config::Modules { clock: false, ..self.cfg.modules.clone() }, ..self.cfg.clone() };
+            &face_cfg
+        } else {
+            &self.cfg
+        };
+        let (media_mix, claude_view, transfer_view, pill_timer, badge) = if face_only { (0.0, None, None, ui::Focus::default(), None) } else { (self.mix.value.max(self.claude_mix.value), claude_view, transfer_view, pill_timer, badge) };
         let frame = ui::Frame {
-            cfg: &self.cfg,
+            cfg: cfg_view,
             theme: &self.theme,
             progress: self.open.value,
             // largura: o Claude precisa do espaço da ilha com música
-            media_mix: self.mix.value.max(self.claude_mix.value),
+            media_mix,
             media_w: self.fit_w.value,
             peek_only,
-            media: now.as_ref(),
+            media: if face_only { None } else { now.as_ref() },
             stats: &stats,
             sys: &self.sys_state,
             tab: self.tab,
@@ -518,7 +543,7 @@ impl App {
             weather: self.weather_now.as_ref(),
             cal: &self.cal_state,
             lyrics: self.lyrics_now.as_ref(),
-            lyrics_mix: self.lyrics_mix.value,
+            lyrics_mix: if face_only { 0.0 } else { self.lyrics_mix.value },
             focus: self.focus_view(),
             settings_mix: self.set_mix.value,
             settings: &self.set_view,
@@ -526,7 +551,7 @@ impl App {
             launcher: self.launcher.as_ref(),
             phone: self.cfg.phone.then(|| ui::PhoneView { devices: &self.phone_devs, my_name: &self.phone_name, reply: self.phone_reply.as_ref().map(|(_, _, i, t, c)| (*i, t.as_str(), *c)) }),
             claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
-            claude_mix: self.claude_mix.value,
+            claude_mix: if face_only { 0.0 } else { self.claude_mix.value },
             live: self.live_on.then(|| ui::Live { t: self.live_start.elapsed().as_secs_f32(), eq: self.eq }),
             transfer: transfer_view.as_ref().map(|(gl, n, p, d, c, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, copy: *c, others: *o }),
             privacy: (self.cfg.privacy_dots && !self.in_use.cam.is_empty(), self.cfg.privacy_dots && !self.in_use.mic.is_empty()),
@@ -542,6 +567,7 @@ impl App {
             mixer: &self.mixer_rows,
             notes: self.cfg.notes.then(|| ui::NotesView { items: &self.notes.items, input: self.note_edit.as_ref().map(|(t, c)| (t.as_str(), *c)), now: notes::now_unix() }),
             badge: badge.as_ref().map(|(g, t, hot)| ui::Badge { glyph: *g, text: t, hot: *hot }),
+            join: self.join_index().map(|i| i as u8),
             call: self.call.as_ref().map(|(app, since)| ui::CallView { app, secs: since.elapsed().as_secs() as u32, mic_muted: self.mic_muted, cam: !self.in_use.cam.is_empty() }),
             net: if self.cfg.net_speed { self.net.rate } else { None },
         };
@@ -559,7 +585,11 @@ impl App {
         self.sr.begin();
         if self.cfg.shadow && !peek_only {
             let s = self.sr.scale;
-            let shape = ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value, self.size_mix.value);
+            let shape = if face_only {
+                ui::island_shape(cfg_view, s, self.sr.width as f32, self.open.value, 0.0, self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, 0.0, self.set_mix.value, self.size_mix.value)
+            } else {
+                ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value, self.size_mix.value)
+            };
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
             self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
         }
@@ -572,6 +602,9 @@ impl App {
 
     /// Precisa de quadros? Só com a ilha fechada à vista e algo se mexendo nela.
     fn live_wanted(&self) -> bool {
+        if self.video && self.open.value < 0.05 {
+            return self.face_visible() && self.face.animating(Instant::now());
+        }
         if !self.cfg.animations || self.hidden || self.game.is_some() || self.open.value > 0.05 || self.set_mix.value > 0.0 || self.osd.value > 0.5 {
             return false;
         }
@@ -582,6 +615,9 @@ impl App {
 
     /// O rostinho está à vista? (ilha fechada parada: relógio ou música pausada)
     fn face_visible(&self) -> bool {
+        if self.video {
+            return self.cfg.face && !self.hidden && self.open.value <= 0.05 && self.osd.value <= 0.5 && self.set_mix.value <= 0.0;
+        }
         if !self.cfg.face || self.hidden || self.game.is_some() || self.open.value > 0.05 || self.set_mix.value > 0.0 || self.osd.value > 0.5 || self.claude_mix.value > 0.01 || !self.transfers.is_empty() {
             return false;
         }
@@ -673,8 +709,8 @@ impl App {
 
     fn focus_view(&self) -> ui::Focus {
         match self.focus_left() {
-            Some(left) => ui::Focus { left, running: self.focus_end.is_some(), active: true },
-            None => ui::Focus { left: self.cfg.focus_minutes * 60, running: false, active: false },
+            Some(left) => ui::Focus { left, running: self.focus_end.is_some(), active: true, brk: self.focus_break, done: self.focus_done },
+            None => ui::Focus { left: self.cfg.focus_minutes * 60, running: false, active: false, brk: false, done: self.focus_done },
         }
     }
 
@@ -686,7 +722,8 @@ impl App {
                 let _ = KillTimer(self.hwnd, T_FOCUS);
             }
         } else {
-            let left = self.focus_paused.take().unwrap_or(self.cfg.focus_minutes.max(1) * 60);
+            let full = if self.focus_break { self.break_len() } else { self.cfg.focus_minutes.max(1) * 60 };
+            let left = self.focus_paused.take().unwrap_or(full);
             self.focus_total = self.focus_total.max(left);
             self.focus_end = Some(now + std::time::Duration::from_secs(left as u64));
             unsafe { SetTimer(self.hwnd, T_FOCUS, 1000, None) };
@@ -694,9 +731,18 @@ impl App {
         self.paint();
     }
 
+    /// Pausa do Pomodoro em segundos: longa a cada N ciclos.
+    fn break_len(&self) -> u32 {
+        let cycles = self.cfg.pomodoro_cycles.max(1);
+        let long = self.focus_done > 0 && self.focus_done % cycles == 0;
+        (if long { self.cfg.long_break_min } else { self.cfg.short_break_min }).max(1) * 60
+    }
+
     fn reset_focus(&mut self) {
         self.focus_end = None;
         self.focus_paused = None;
+        self.focus_break = false;
+        self.focus_done = 0;
         unsafe {
             let _ = KillTimer(self.hwnd, T_FOCUS);
         }
@@ -711,8 +757,26 @@ impl App {
                 let _ = KillTimer(self.hwnd, T_FOCUS);
                 let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
             }
+            if self.focus_break {
+                self.focus_break = false;
+                self.show_notice(ui::G_TIMER, "Pausa acabou".into(), "Clique em Foco para o próximo ciclo".into(), Tab::Controls);
+                return;
+            }
+            self.focus_done += 1;
             let mins = self.cfg.focus_minutes;
-            self.show_notice(ui::G_TIMER, "Foco concluído".into(), format!("{mins} minutos. Hora de uma pausa."), Tab::Controls);
+            if !self.cfg.pomodoro {
+                self.show_notice(ui::G_TIMER, "Foco concluído".into(), format!("{mins} minutos. Hora de uma pausa."), Tab::Controls);
+                return;
+            }
+            self.focus_break = true;
+            let b = self.break_len() / 60;
+            let cycles = self.cfg.pomodoro_cycles.max(1);
+            let n = (self.focus_done - 1) % cycles + 1;
+            let kind = if b >= self.cfg.long_break_min.max(1) && self.cfg.long_break_min != self.cfg.short_break_min { "longa" } else { "curta" };
+            self.show_notice(ui::G_TIMER, "Foco concluído".into(), format!("Ciclo {n} de {cycles} · pausa {kind} de {b} min"), Tab::Controls);
+            if self.cfg.break_auto_start {
+                self.toggle_focus();
+            }
             return;
         }
         if !self.animating() {
@@ -904,6 +968,13 @@ impl App {
                 self.compose = Some(ui::Compose { year, month, day, view_year: year, view_month: month, start_min, dur: 30, before, every, meet: true, ..Default::default() });
                 self.open_panel();
                 self.compose_focus();
+            }
+            Action::CalJoin(i) => {
+                if let Some(e) = self.cal_state.events.get(i as usize).filter(|e| !e.link.is_empty()) {
+                    log(&format!("reunião: entrando em {}", e.title));
+                    launcher_sys::open(&e.link);
+                    self.animate_to(0.0);
+                }
             }
             Action::CalEdit(i) => {
                 let Some(e) = self.cal_state.events.get(i as usize).cloned().filter(|e| e.start > 0) else { return };
@@ -1496,10 +1567,10 @@ impl App {
             return f;
         }
         if let Some(left) = self.timer_left() {
-            return ui::Focus { left, running: self.timer_end.is_some(), active: true };
+            return ui::Focus { left, running: self.timer_end.is_some(), active: true, ..Default::default() };
         }
         if let Some(v) = self.sw_secs() {
-            return ui::Focus { left: v, running: self.sw_start.is_some(), active: true };
+            return ui::Focus { left: v, running: self.sw_start.is_some(), active: true, ..Default::default() };
         }
         f
     }
@@ -1736,6 +1807,8 @@ impl App {
             self.end_keyboard();
         }
         self.launcher = Some(launcher::State::default());
+        self.learn.top = if self.cfg.launcher_recent && self.cfg.launcher_learn { 3 } else { 0 };
+        self.learn.recent = if self.cfg.launcher_recent { launcher_sys::recent_files(4) } else { Vec::new() };
         self.launcher_search();
         if !self.set_big {
             self.set_big = true;
@@ -1776,7 +1849,15 @@ impl App {
         let empty = launcher::Index::default();
         let index = idx.as_ref().map(|(i, _)| i).unwrap_or(&empty);
         let clips: &[String] = if self.cfg.launcher_clipboard { &self.clips } else { &[] };
-        l.results = launcher::search(&l.query, index, clips);
+        // aprender desligado: os recentes ainda aparecem, mas sem o peso do uso
+        let no_usage;
+        let learn = if self.cfg.launcher_learn {
+            &self.learn
+        } else {
+            no_usage = launcher::Learn { recent: self.learn.recent.clone(), ..Default::default() };
+            &no_usage
+        };
+        l.results = launcher::search_with(&l.query, index, clips, learn);
         drop(idx);
         if let Some(it) = extra {
             l.results.insert(0, it);
@@ -1867,6 +1948,11 @@ impl App {
         let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
         self.close_launcher();
         log(&format!("lançador: {:?} {}", std::mem::discriminant(&item.kind), item.title));
+        // recentes do Windows (.lnk) não contam: o atalho muda de nome a cada uso
+        if self.cfg.launcher_learn && item.sub != "Recente" {
+            self.learn.usage.record(&item, notes::now_unix());
+            self.learn.usage.save(&config::dir().join("lancador.json"));
+        }
         match item.kind {
             Kind::App => launcher_sys::open(&item.target),
             Kind::File | Kind::Folder if alt => launcher_sys::reveal(&item.target),
@@ -1899,6 +1985,23 @@ impl App {
                 }
                 Cmd::Capture => self.start_capture(),
                 Cmd::Profile(p) => self.set_profile(p),
+                Cmd::Remind(at, text) => {
+                    if self.notes.add(&text) {
+                        if let Some(n) = self.notes.items.first_mut() {
+                            n.remind_at = Some(at);
+                        }
+                        self.notes.save();
+                        log(&format!("lembrete: {text} em {} s", at - notes::now_unix()));
+                        self.show_notice(ui::G_BELL, "Lembrete criado".into(), format!("{text} · {}", item.sub), Tab::Notes);
+                    }
+                }
+                Cmd::Join => match self.join_index().and_then(|i| self.cal_state.events.get(i)).cloned() {
+                    Some(e) => {
+                        log(&format!("reunião: entrando em {}", e.title));
+                        launcher_sys::open(&e.link);
+                    }
+                    None => self.show_notice(ui::G_CAM, "Nenhuma reunião agora".into(), "Só as da agenda, com link, perto da hora".into(), Tab::Today),
+                },
                 Cmd::Lock => {
                     let _ = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).spawn();
                 }
@@ -2126,14 +2229,22 @@ impl App {
         self.transfers = list;
         for d in done {
             match &d {
-                transfer::Finished::Download(n) => log(&format!("transferência: download concluído {n}")),
+                transfer::Finished::Download(p) => log(&format!("transferência: download concluído {}", p.display())),
                 transfer::Finished::Copy => log("transferência: cópia concluída"),
             }
             if !self.cfg.notice_transfers {
                 continue;
             }
             match d {
-                transfer::Finished::Download(name) => self.show_notice(ui::G_DOWNLOAD, "Download concluído".into(), name, Tab::Media),
+                transfer::Finished::Download(path) => {
+                    if self.cfg.downloads_to_shelf && path.exists() {
+                        shelf::merge(&mut self.shelf_items, vec![path.clone()]);
+                        shelf::save(&self.shelf_items);
+                    }
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.show_notice(ui::G_DOWNLOAD, "Download concluído".into(), format!("{name} · clique para abrir"), Tab::Media);
+                    self.notice_open = Some(path.display().to_string());
+                }
                 transfer::Finished::Copy => self.show_notice(ui::G_COPY, "Cópia concluída".into(), String::new(), Tab::Media),
             }
         }
@@ -2472,6 +2583,12 @@ impl App {
 
     fn show_notice(&mut self, glyph: char, title: String, sub: String, tab: Tab) {
         let urgent = glyph == ui::G_CALL; // ligação no celular sempre aparece
+        // foco do Pomodoro: só o que importa (chamada, lembrete, agenda, timer, o que você pediu)
+        let focusing = self.cfg.focus_silence && self.focus_end.is_some() && !self.focus_break;
+        if focusing && ![ui::G_CALL, ui::G_TIMER, ui::G_BELL, ui::G_TODAY_PUB, ui::G_COPY, ui::G_CAPTURE, ui::G_CAM].contains(&glyph) {
+            log(&format!("aviso silenciado (foco): {title}"));
+            return;
+        }
         if !urgent && (self.cfg.profile == "jogo" || (self.cfg.quiet_in_games && self.game.is_some())) {
             log(&format!("aviso silenciado: {title}"));
             return;
@@ -2484,6 +2601,7 @@ impl App {
             return;
         }
         self.claude_notice = false;
+        self.notice_open = None;
         self.update_notice = None;
         {
             let low = title.to_lowercase();
@@ -2686,6 +2804,29 @@ impl App {
         let limit = self.cfg.event_countdown_min as i64 * 60;
         let left = self.cal_state.events.iter().filter(|e| e.start > now).map(|e| e.start - now).min()?;
         (left <= limit).then(|| (ui::G_TODAY_PUB, format!("{} min", (left + 59) / 60), false))
+    }
+
+    /// Evento com link que já dá para entrar: de 15 min antes até o fim.
+    fn join_index(&self) -> Option<usize> {
+        let now = gcal::now_unix();
+        self.cal_state.events.iter().position(|e| !e.link.is_empty() && e.start > 0 && now >= e.start - 15 * 60 && now < e.end.max(e.start + 60))
+    }
+
+    /// N min antes de uma reunião com link: aviso que entra com um clique.
+    fn join_check(&mut self) {
+        let before = self.cfg.meeting_join_min as i64 * 60;
+        if before == 0 {
+            return;
+        }
+        let now = gcal::now_unix();
+        let Some(e) = self.cal_state.events.iter().find(|e| !e.link.is_empty() && e.start > 0 && now >= e.start - before && now < e.start + 5 * 60).cloned() else { return };
+        if !self.reminded.insert(format!("join:{}@{}", e.id, e.start)) {
+            return;
+        }
+        let left = ((e.start - now) as f32 / 60.0).round() as i64;
+        let when = if left <= 0 { "Começando agora".to_string() } else { format!("Em {left} min") };
+        self.show_notice(ui::G_CAM, format!("Entrar: {}", e.title), format!("{when} · clique para entrar"), Tab::Today);
+        self.notice_open = Some(e.link.clone());
     }
 
     /// Microfone em uso por um app de chamada = reunião.
@@ -2926,8 +3067,20 @@ impl App {
     }
 
     fn check_fullscreen(&mut self) {
-        let full = self.cfg.hide_in_fullscreen && is_fullscreen(self.hwnd, self.shadow_hwnd);
+        let fs = is_fullscreen(self.hwnd, self.shadow_hwnd);
         let rule = foreground_app_hidden(&self.cfg.hide_for_apps);
+        // vídeo em tela cheia: nem faixa nem some; fica o rostinho
+        let video = self.cfg.video_face && fs && !rule && foreground_app_hidden(&self.cfg.video_apps);
+        if video != self.video {
+            self.video = video;
+            log(if video { "tela cheia: vídeo (só o rostinho)" } else { "tela cheia: saiu do vídeo" });
+            if video {
+                self.stop_marquee();
+                self.animate_to(0.0);
+            }
+            self.paint();
+        }
+        let full = self.cfg.hide_in_fullscreen && fs && !video;
         let strip = full && !rule && self.cfg.fullscreen_mode == config::FullscreenMode::Strip;
         if strip {
             self.enter_game();
@@ -2967,7 +3120,7 @@ impl App {
         self.game = None;
         let nvml = gputemp::Nvml::open();
         let gpu_temp = nvml.as_ref().and_then(|n| n.temp());
-        self.game = Some(Game { pid, fps, err, nvml, gpu_temp, voice: None, msg: None, ticks: 0 });
+        self.game = Some(Game { pid, fps, err, nvml, gpu_temp, gpu_util: None, vram: None, voice: None, msg: None, ticks: 0 });
         unsafe {
             // o clique passa direto para o jogo
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
@@ -3002,8 +3155,14 @@ impl App {
             g.msg = None;
             dirty = true;
         }
+        // gráfico dos quadros: redesenha a cada passo (4x por segundo)
+        if self.cfg.strip_graph && g.fps.is_some() {
+            dirty = true;
+        }
         if g.ticks % 4 == 0 {
             g.gpu_temp = g.nvml.as_ref().and_then(|n| n.temp());
+            g.gpu_util = g.nvml.as_ref().and_then(|n| n.util());
+            g.vram = if self.cfg.strip_vram { g.nvml.as_ref().and_then(|n| n.vram()) } else { None };
             self.sampler.sample();
             dirty = true;
         }
@@ -3096,7 +3255,9 @@ impl App {
             self.hovering = true;
             unsafe {
                 let _ = KillTimer(self.hwnd, T_LEAVE);
-                SetTimer(self.hwnd, T_HOVER, self.cfg.hover_delay_ms.max(1), None);
+                if !self.video {
+                    SetTimer(self.hwnd, T_HOVER, self.cfg.hover_delay_ms.max(1), None);
+                }
             }
             self.start_marquee();
             if self.cfg.auto_hide && self.open.value < 0.01 {
@@ -3273,6 +3434,16 @@ impl App {
                 }
                 return;
             }
+            // aviso com destino (reunião, download): abre
+            if self.notice_open.is_some() && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
+                if let Some(t) = self.notice_open.take() {
+                    launcher_sys::open(&t);
+                }
+                if self.osd.go(0.0) {
+                    self.start_anim();
+                }
+                return;
+            }
             // clique no aviso do Claude: abre a janela dele
             if self.claude_notice && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
                 self.claude_notice = false;
@@ -3302,6 +3473,7 @@ impl App {
             a,
             Action::CalNew
                 | Action::CalEdit(_)
+                | Action::CalJoin(_)
                 | Action::ComposeDelete
                 | Action::CalMeetNow
                 | Action::ComposeTitle
@@ -3740,6 +3912,8 @@ struct Game {
     err: Option<fps::Error>,
     nvml: Option<gputemp::Nvml>,
     gpu_temp: Option<u32>,
+    gpu_util: Option<f32>,
+    vram: Option<(u64, u64)>,
     /// Em chamada no Discord: `Some(alguém falando agora)`.
     voice: Option<bool>,
     /// Aviso que chegou durante o jogo, até quando fica.
@@ -4090,6 +4264,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.schedule_minute();
                     a.break_check();
                     a.notes_due();
+                    a.join_check();
                     a.bat_minutes += 1;
                     if a.bat_minutes % 5 == 0 {
                         a.batteries.refresh(0);
@@ -4299,7 +4474,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0, rain_in: Some(15) };
     let mut cal_st = gcal::CalState { configured: true, connected: true, ..Default::default() };
     for (t, title, day) in [("15:00", "Reunião de planejamento", ""), ("18:30", "Academia", ""), ("09:00", "Dentista", "amanhã")] {
-        cal_st.events.push(gcal::Event { id: title.into(), title: title.into(), time: t.into(), day: day.into(), start: 0, end: 0, meet: false });
+        cal_st.events.push(gcal::Event { id: title.into(), title: title.into(), time: t.into(), day: day.into(), start: 0, end: 0, meet: false, link: String::new() });
     }
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
     let set_a = settings::View { cat: 1, ..Default::default() };
@@ -4307,6 +4482,8 @@ fn snapshot(dir: &str) -> Result<()> {
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false, ..Default::default() };
     let island_phone = Config { phone: true, ..island.clone() };
+    // vídeo em tela cheia: só o rostinho (o que a ilha usa no lugar do config)
+    let video_cfg = Config { collapsed_width: 64.0, modules: config::Modules { clock: false, ..island.modules.clone() }, ..island.clone() };
     let mixer_demo = vec![
         ui::MixerRow { name: "Sistema".into(), volume: 0.64, muted: false },
         ui::MixerRow { name: "Spotify".into(), volume: 0.8, muted: false },
@@ -4322,7 +4499,7 @@ fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 42] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 44] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -4365,6 +4542,8 @@ fn snapshot(dir: &str) -> Result<()> {
         ("40-carregando", &island, 0.0, false, None),
         ("41-rede", &island, 1.0, true, None),
         ("42-editar-evento", &island, 1.0, true, None),
+        ("43-entrar-reuniao", &island, 1.0, true, None),
+        ("44-video-rostinho", &video_cfg, 0.0, false, None),
     ];
     let compose_edit = {
         let mut c = compose_demo.clone();
@@ -4438,7 +4617,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -4455,7 +4634,7 @@ fn snapshot(dir: &str) -> Result<()> {
             cal: &cal_st,
             lyrics: Some(&ly),
             lyrics_mix: if name.starts_with("12-") { 1.0 } else { 0.0 },
-            focus: if name.starts_with("13-") { ui::Focus { left: 17 * 60 + 42, running: true, active: true } } else { ui::Focus { left: 25 * 60, running: false, active: false } },
+            focus: if name.starts_with("13-") { ui::Focus { left: 17 * 60 + 42, running: true, active: true, ..Default::default() } } else { ui::Focus { left: 25 * 60, running: false, active: false, ..Default::default() } },
             settings_mix: if big { 1.0 } else { 0.0 },
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else if name.starts_with("42-") { Some(&compose_edit) } else { None },
@@ -4478,7 +4657,7 @@ fn snapshot(dir: &str) -> Result<()> {
             privacy: if name.starts_with("21-") { (false, true) } else if name.starts_with("22-") { (true, true) } else { (false, false) },
             shelf: &shelf_items,
             shelf_hover: name.starts_with("24-"),
-            pill_timer: if name.starts_with("26-") { ui::Focus { left: 272, running: true, active: true } } else { ui::Focus::default() },
+            pill_timer: if name.starts_with("26-") { ui::Focus { left: 272, running: true, active: true, ..Default::default() } } else { ui::Focus::default() },
             quick: if name.starts_with("9-") { ui::Quick { timer: Some((true, 272)), timer_min: 5, sw: Some((false, 83)) } } else { ui::Quick { timer: None, timer_min: 5, sw: None } },
             batteries: &bat_demo,
             activities: if name.starts_with("28-") { &act_demo } else { &[] },
@@ -4488,6 +4667,7 @@ fn snapshot(dir: &str) -> Result<()> {
                 "32-" => Some(face::Mood::Happy),
                 "33-" => Some(face::Mood::Surprised),
                 "34-" => Some(face::Mood::Sleepy),
+                "44-" => Some(face::Mood::Neutral),
                 _ => None,
             }
             .map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: if m == face::Mood::Neutral { 0.5 } else { 0.0 } }),
@@ -4495,6 +4675,7 @@ fn snapshot(dir: &str) -> Result<()> {
             mixer: &mixer_demo,
             notes: name.starts_with("36-").then(|| ui::NotesView { items: &notes_demo, input: None, now: 0 }),
             badge: if name.starts_with("37-") || name.starts_with("38-") { Some(ui::Badge { glyph: ui::G_MIC, text: "12:34", hot: true }) } else if name.starts_with("39-") { Some(ui::Badge { glyph: ui::G_TODAY_PUB, text: "10 min", hot: false }) } else { None },
+            join: name.starts_with("43-").then_some(0),
             call: (name.starts_with("37-") || name.starts_with("38-")).then_some(ui::CallView { app: "Teams", secs: 754, mic_muted: false, cam: true }),
             net: (name.starts_with("41-") || name.starts_with("9-")).then_some((1.3 * 1024.0 * 1024.0, 48.0 * 1024.0)),
         };
@@ -4526,7 +4707,8 @@ fn strip_snapshot(out: &str) -> Result<()> {
     let st = stats::Snapshot { cpu: 0.41, ram: 0.63, gpu: Some(0.93), ..Default::default() };
     r.begin();
     r.round_rect(render::Rect::new(0.0, 0.0, 1100.0, 60.0), 0.0, [0.25, 0.32, 0.22, 1.0]);
-    let ex = ui::StripExtra { gpu_temp: Some(71), voice: Some(true), low: vec![("HS80".into(), 12)], msg: Some("Build terminou · 2:13".into()) };
+    let frames: Vec<f32> = (0..40).map(|i| if i % 13 == 7 { 19.0 } else { 6.9 + (i % 5) as f32 * 0.3 }).collect();
+    let ex = ui::StripExtra { gpu_temp: Some(71), voice: Some(true), low: vec![("HS80".into(), 12)], msg: Some("Build terminou · 2:13".into()), gpu_util: None, vram: Some((6_550_000_000, 12_884_901_888)), low1: Some(58.0), frames };
     ui::draw_strip(&mut r, &cfg, &theme, Some("144 FPS"), &st, &ex);
     r.save_png(out)
 }
@@ -4832,6 +5014,8 @@ fn main() -> Result<()> {
             focus_total: 0,
             focus_end: None,
             focus_paused: None,
+            focus_break: false,
+            focus_done: 0,
             set_view: settings::View::default(),
             set_mix: Tween::new(0.0, false),
             size_mix: Tween::new(0.0, true),
@@ -4839,6 +5023,9 @@ fn main() -> Result<()> {
             dragging: None,
             mv: None,
             claude_notice: false,
+            video: false,
+            learn: launcher::Learn { usage: launcher::Usage::load(&config::dir().join("lancador.json")), ..Default::default() },
+            notice_open: None,
             pending_save: Vec::new(),
             compose: None,
             launcher: None,

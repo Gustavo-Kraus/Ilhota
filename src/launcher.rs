@@ -6,7 +6,10 @@
 //! qualquer sistema. Quem lista os programas e arquivos e abre as coisas é
 //! `launcher_sys` (Windows hoje; Linux depois, com os `.desktop`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
 
 /// Quantos resultados cabem na lista.
 pub const MAX_RESULTS: usize = 8;
@@ -26,6 +29,10 @@ pub enum Cmd {
     Capture,
     /// "normal", "trabalho" ou "jogo".
     Profile(&'static str),
+    /// Entrar na reunião que está começando.
+    Join,
+    /// Lembrete: (instante Unix, texto).
+    Remind(i64, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -612,11 +619,107 @@ fn sites(q: &str) -> Vec<Item> {
     out
 }
 
+// ---------- lembretes ----------
+
+/// "lembrar 15min ligar cliente", "lembrete 14:30 reunião", "lembrar amanhã 9h
+/// pagar conta", "lembrar 1h30 tirar o bolo". `now` em Unix, `local_min` = minutos
+/// desde a meia-noite local. Devolve (instante, texto, quando em texto).
+pub fn reminder(q: &str, now: i64, local_min: u32) -> Option<(i64, String, String)> {
+    // compara em minúsculas; o texto do lembrete sai como foi escrito
+    let mut orig: Vec<&str> = q.split_whitespace().collect();
+    let first = orig.first()?.trim_end_matches(':').to_lowercase();
+    if !["lembrar", "lembra", "lembrete", "lembre", "remind", "lembrar-me", "lembre-me"].contains(&first.as_str()) {
+        return None;
+    }
+    orig.remove(0);
+    if orig.first().is_some_and(|w| w.eq_ignore_ascii_case("me")) {
+        orig.remove(0);
+    }
+    let lowered: Vec<String> = orig.iter().map(|w| w.to_lowercase()).collect();
+    let words: Vec<&str> = lowered.iter().map(String::as_str).collect();
+    let day0 = now - now.rem_euclid(60) - local_min as i64 * 60; // meia-noite local
+    let hhmm = |m: i64| format!("{:02}:{:02}", (m / 60) % 24, m % 60);
+    // "14:30", "14h", "14h30", "9"
+    let clock = |w: &str| -> Option<i64> {
+        let w = w.trim_end_matches(',');
+        let (h, m) = if let Some((h, m)) = w.split_once(':') { (h, m) } else if let Some((h, m)) = w.split_once('h') { (h, m) } else { (w, "") };
+        let h: i64 = h.parse().ok()?;
+        let m: i64 = if m.is_empty() { 0 } else { m.parse().ok()? };
+        ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 60 + m)
+    };
+    // "15", "15min", "15m", "2h", "1h30", "15 min"
+    let relative = |w: &str, next: Option<&&str>| -> Option<(i64, usize)> {
+        let w = w.trim_end_matches(',');
+        let digits: String = w.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let n: i64 = digits.parse().ok()?;
+        let unit = &w[digits.len()..];
+        let unit_next = next.map(|n| n.trim_end_matches(',')).filter(|n| ["min", "mins", "minuto", "minutos", "m", "h", "hora", "horas"].contains(n));
+        let (unit, used) = if unit.is_empty() { (unit_next.unwrap_or("min"), if unit_next.is_some() { 2 } else { 1 }) } else { (unit, 1) };
+        let mins = match unit {
+            "m" | "min" | "mins" | "minuto" | "minutos" => n,
+            "h" | "hora" | "horas" => n * 60,
+            u if u.starts_with('h') => n * 60 + u[1..].trim_end_matches("min").parse::<i64>().ok().filter(|m| *m < 60)?,
+            _ => return None,
+        };
+        (1..=7 * 24 * 60).contains(&mins).then_some((mins, used))
+    };
+    let mut i = 0;
+    let skip = |i: &mut usize, words: &[&str], list: &[&str]| {
+        if words.get(*i).is_some_and(|w| list.contains(w)) {
+            *i += 1;
+        }
+    };
+    let (at, when);
+    if words.first().is_some_and(|w| ["amanha", "amanhã", "amanhã,"].contains(w)) {
+        i = 1;
+        skip(&mut i, &words, &["as", "às", "a", "à"]);
+        let m = words.get(i).and_then(|w| clock(w));
+        if m.is_some() {
+            i += 1;
+        }
+        let m = m.unwrap_or(9 * 60);
+        at = day0 + 86_400 + m * 60;
+        when = format!("amanhã às {}", hhmm(m));
+    } else if words.first().is_some_and(|w| ["as", "às", "a", "à"].contains(w)) || words.first().is_some_and(|w| w.contains(':')) {
+        skip(&mut i, &words, &["as", "às", "a", "à"]);
+        let m = clock(words.get(i)?)?;
+        i += 1;
+        let today = day0 + m * 60;
+        if today > now {
+            at = today;
+            when = format!("hoje às {}", hhmm(m));
+        } else {
+            at = today + 86_400;
+            when = format!("amanhã às {}", hhmm(m));
+        }
+    } else {
+        skip(&mut i, &words, &["em", "daqui", "daqui a"]);
+        let (mins, used) = relative(words.get(i)?, words.get(i + 1))?;
+        i += used;
+        at = now + mins * 60;
+        let lm = (local_min as i64 + mins) % (24 * 60);
+        let span = if mins < 60 { format!("{mins} min") } else if mins % 60 == 0 { format!("{} h", mins / 60) } else { format!("{} h {} min", mins / 60, mins % 60) };
+        when = format!("em {span} · {}", hhmm(lm));
+    }
+    skip(&mut i, &words, &["de", "para", "pra", "que", "-", "—", ":"]);
+    let text = orig[i.min(orig.len())..].join(" ");
+    let text = if text.trim().is_empty() { "Lembrete".to_string() } else { text };
+    Some((at, text, when))
+}
+
+fn reminder_item(q: &str) -> Option<Item> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let (.., local_min) = crate::gcal::unix_to_local(now);
+    let (at, text, when) = reminder(q, now, local_min)?;
+    Some(Item { kind: Kind::Command(Cmd::Remind(at, text.clone())), title: format!("Lembrar: {text}"), sub: when, target: String::new() })
+}
+
 // ---------- comandos ----------
 
 /// Comandos da ilha: (palavras, título, comando).
 fn commands(q: &str) -> Vec<Item> {
     let mut out = Vec::new();
+
     // "timer 5", "timer 10m", "t 25"
     let mut parts = q.split_whitespace();
     let first = parts.next().unwrap_or("");
@@ -637,6 +740,7 @@ fn commands(q: &str) -> Vec<Item> {
         (&["prateleira", "shelf"], "Prateleira", "Arquivos guardados na ilha", Cmd::Shelf),
         (&["bloquear", "lock"], "Bloquear o computador", "", Cmd::Lock),
         (&["captura", "capturar", "print", "recorte", "screenshot"], "Capturar a tela", "Recorte que vai para a Prateleira", Cmd::Capture),
+        (&["entrar", "reuniao", "join", "chamada"], "Entrar na reunião", "A que está começando (Meet, Teams, Zoom)", Cmd::Join),
     ];
     if ["perfil", "profile", "modo"].contains(&first) {
         let want = parts.next().unwrap_or("");
@@ -659,13 +763,130 @@ fn commands(q: &str) -> Vec<Item> {
 }
 
 /// Os resultados para `query`, melhores primeiro.
+// ---------- o que você mais abre ----------
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Use {
+    pub title: String,
+    /// 0 programa, 1 arquivo, 2 pasta, 3 site.
+    pub kind: u8,
+    pub count: u32,
+    /// Última vez (segundos Unix).
+    pub last: i64,
+}
+
+/// Contagem do que foi aberto pelo lançador (fica em `lancador.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub items: HashMap<String, Use>,
+}
+
+/// Mais usado + recente: vale mais. Uma semana sem abrir já pesa menos.
+pub fn frecency(count: u32, age_secs: i64) -> f32 {
+    let day = 86_400;
+    let w = if age_secs < day { 1.0 } else if age_secs < 7 * day { 0.7 } else if age_secs < 30 * day { 0.4 } else { 0.15 };
+    count.min(30) as f32 * w
+}
+
+impl Usage {
+    pub fn load(path: &std::path::Path) -> Usage {
+        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &std::path::Path) {
+        if let Ok(t) = serde_json::to_string(self) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, t).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    /// Abriu: conta. Só programas, arquivos, pastas e sites.
+    pub fn record(&mut self, it: &Item, now: i64) {
+        let kind = match it.kind {
+            Kind::App => 0,
+            Kind::File => 1,
+            Kind::Folder => 2,
+            Kind::Site => 3,
+            _ => return,
+        };
+        let u = self.items.entry(it.target.clone()).or_default();
+        u.title = it.title.clone();
+        u.kind = kind;
+        u.count += 1;
+        u.last = now;
+        // não cresce para sempre: some o que tem menos peso
+        if self.items.len() > 300 {
+            let mut v: Vec<(String, f32)> = self.items.iter().map(|(k, u)| (k.clone(), frecency(u.count, now - u.last))).collect();
+            v.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (k, _) in v.into_iter().take(50) {
+                self.items.remove(&k);
+            }
+        }
+    }
+
+    /// Pontos a mais na busca (até 240).
+    pub fn bonus(&self, target: &str, now: i64) -> i32 {
+        self.items.get(target).map_or(0, |u| (frecency(u.count, now - u.last) * 12.0).min(240.0) as i32)
+    }
+
+    /// Os N com mais peso, como resultados.
+    pub fn top(&self, n: usize, now: i64) -> Vec<Item> {
+        let mut v: Vec<(&String, &Use)> = self.items.iter().collect();
+        v.sort_by(|a, b| frecency(b.1.count, now - b.1.last).total_cmp(&frecency(a.1.count, now - a.1.last)).then_with(|| b.1.last.cmp(&a.1.last)));
+        v.into_iter()
+            .take(n)
+            .map(|(t, u)| {
+                let kind = match u.kind {
+                    0 => Kind::App,
+                    1 => Kind::File,
+                    2 => Kind::Folder,
+                    _ => Kind::Site,
+                };
+                Item { kind, title: u.title.clone(), sub: "Mais usado".into(), target: t.clone() }
+            })
+            .collect()
+    }
+}
+
+/// O que deixa a busca pessoal: uso e arquivos abertos há pouco no Windows.
+#[derive(Clone, Debug, Default)]
+pub struct Learn {
+    pub usage: Usage,
+    /// Arquivos recentes do sistema (mais novo primeiro).
+    pub recent: Vec<Item>,
+    /// Quantos mais usados aparecem com a busca vazia.
+    pub top: usize,
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 pub fn search(query: &str, idx: &Index, clips: &[String]) -> Vec<Item> {
+    search_with(query, idx, clips, &Learn::default())
+}
+
+pub fn search_with(query: &str, idx: &Index, clips: &[String], learn: &Learn) -> Vec<Item> {
     let raw = query.trim();
     let q = fold(raw);
-    let mut out = Vec::new();
+    let mut out: Vec<Item> = Vec::new();
+    let now = now_secs();
     if q.is_empty() {
-        // sem texto: o histórico da área de transferência
-        for c in clips.iter().take(MAX_RESULTS) {
+        // sem texto: o que você mais abre, os recentes do Windows e o que copiou
+        for it in learn.usage.top(learn.top, now).into_iter().chain(learn.recent.iter().cloned()) {
+            if out.len() >= 6 {
+                break;
+            }
+            if !out.iter().any(|o| o.target == it.target) {
+                out.push(it);
+            }
+        }
+        for c in clips.iter() {
+            if out.len() >= MAX_RESULTS {
+                break;
+            }
             out.push(clip_item(c));
         }
         return out;
@@ -677,6 +898,10 @@ pub fn search(query: &str, idx: &Index, clips: &[String]) -> Vec<Item> {
         out.push(Item { kind: Kind::Answer, title: format!("= {t}"), sub: "Enter copia o resultado".into(), target: t });
     }
     out.extend(sites(&q));
+    if let Some(it) = reminder_item(raw) {
+        out.push(it); // "lembrar ..." não mistura com o resto
+        return out;
+    }
     out.extend(commands(&q));
     let mut scored: Vec<(i32, &Entry, bool)> = Vec::new();
     for e in &idx.apps {
@@ -704,6 +929,11 @@ pub fn search(query: &str, idx: &Index, clips: &[String]) -> Vec<Item> {
             if let Some(sc) = words_score(&words, e) {
                 scored.push((sc, e, false));
             }
+        }
+    }
+    if !learn.usage.items.is_empty() {
+        for x in scored.iter_mut() {
+            x.0 += learn.usage.bonus(&x.1.target, now);
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
@@ -807,6 +1037,49 @@ pub fn walk(roots: &[PathBuf], depth: usize, max: usize) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learns_from_use() {
+        let f = |name: &str, target: &str| Entry::new(name.into(), target.into(), false);
+        let idx = Index { apps: Vec::new(), files: vec![f("Relatório Vendas.pbix", r"C:\a\Relatório Vendas.pbix"), f("Relatório Estoque.pbix", r"C:\a\Relatório Estoque.pbix")] };
+        let first = |l: &Learn| search_with("relatorio", &idx, &[], l)[0].title.clone();
+        let mut l = Learn { top: 3, ..Default::default() };
+        // sem uso: o nome mais curto
+        assert_eq!(first(&l), "Relatório Vendas.pbix");
+        let now = now_secs();
+        let est = Item { kind: Kind::File, title: "Relatório Estoque.pbix".into(), sub: String::new(), target: r"C:\a\Relatório Estoque.pbix".into() };
+        l.usage.record(&est, now);
+        l.usage.record(&est, now);
+        assert_eq!(first(&l), "Relatório Estoque.pbix");
+        // busca vazia: mais usados, depois recentes, depois o que copiou
+        l.recent = vec![Item { kind: Kind::File, title: "notas.txt".into(), sub: "Recente".into(), target: r"C:\r\notas.txt.lnk".into() }];
+        let r = search_with("", &idx, &["copiado".into()], &l);
+        assert_eq!(r.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Relatório Estoque.pbix", "notas.txt", "copiado"]);
+        // comandos e respostas não contam
+        l.usage.record(&Item { kind: Kind::Answer, title: "= 4".into(), sub: String::new(), target: "4".into() }, now);
+        assert_eq!(l.usage.items.len(), 1);
+        assert!(frecency(10, 0) > frecency(10, 10 * 86_400));
+    }
+
+    #[test]
+    fn reminders() {
+        // agora: 10:00 local (e uns segundos); meia-noite = agora - segundos - 10 h
+        let now = 1_000_000;
+        let day0 = now - now % 60 - 600 * 60;
+        let r = |q: &str| reminder(q, now, 600);
+        assert_eq!(r("lembrar 15min ligar cliente"), Some((now + 900, "ligar cliente".into(), "em 15 min · 10:15".into())));
+        assert_eq!(r("lembrar 15 min ligar"), Some((now + 900, "ligar".into(), "em 15 min · 10:15".into())));
+        assert_eq!(r("lembrar em 2h pagar"), Some((now + 7200, "pagar".into(), "em 2 h · 12:00".into())));
+        assert_eq!(r("lembrar 1h30 tirar o bolo").map(|x| x.0), Some(now + 90 * 60));
+        assert_eq!(r("lembrete 14:30 reunião"), Some((day0 + 870 * 60, "reunião".into(), "hoje às 14:30".into())));
+        assert_eq!(r("lembrar às 9h pão"), Some((day0 + 86_400 + 540 * 60, "pão".into(), "amanhã às 09:00".into())));
+        assert_eq!(r("lembrar amanhã pagar conta"), Some((day0 + 86_400 + 540 * 60, "pagar conta".into(), "amanhã às 09:00".into())));
+        assert_eq!(r("lembrar amanha às 18:15 academia").map(|x| x.0), Some(day0 + 86_400 + (18 * 60 + 15) * 60));
+        assert_eq!(r("lembrar 10 de beber água").map(|x| x.1), Some("beber água".into()));
+        assert_eq!(r("lembrar 5").map(|x| x.1), Some("Lembrete".into()));
+        assert_eq!(r("lembrar ligar cliente"), None);
+        assert_eq!(r("timer 5"), None);
+    }
 
     #[test]
     fn extension_and_words() {

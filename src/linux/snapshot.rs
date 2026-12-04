@@ -53,7 +53,7 @@ pub fn run(dir: &str) -> Result<(), String> {
         let mut r = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = with_song.then_some(&song);
         let (mw, sw) = ui::fit_widths(&mut r, cfg, media, false, None, None);
-        let focus = ui::Focus { left: 25 * 60, running: false, active: false };
+        let focus = ui::Focus { left: 25 * 60, running: false, active: false, ..Default::default() };
         let frame = ui::Frame {
             cfg,
             theme: &theme,
@@ -104,6 +104,7 @@ pub fn run(dir: &str) -> Result<(), String> {
             mixer: &[],
             notes: None,
             badge: None,
+            join: None,
             call: None,
             net: None,
         };

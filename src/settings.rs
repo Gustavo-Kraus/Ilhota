@@ -98,6 +98,14 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "hide_in_fullscreen", label: "Mudar em tela cheia (jogos)", kind: Kind::Toggle },
     Item { cat: 2, key: "fullscreen_mode", label: "Em tela cheia", kind: Kind::Choice(FULLSCREEN) },
     Item { cat: 2, key: "strip_position", label: "Posição da faixa de FPS", kind: Kind::Choice(STRIP_POS) },
+    Item { cat: 2, key: "video_face", label: "Vídeo em tela cheia: só o rostinho", kind: Kind::Toggle },
+    Item { cat: 2, key: "video_apps", label: "Apps de vídeo", kind: Kind::Text { secret: false } },
+    Item { cat: 2, key: "strip_low", label: "Faixa: 1% low", kind: Kind::Toggle },
+    Item { cat: 2, key: "strip_graph", label: "Faixa: gráfico dos quadros", kind: Kind::Toggle },
+    Item { cat: 2, key: "strip_cpu", label: "Faixa: CPU", kind: Kind::Toggle },
+    Item { cat: 2, key: "strip_gpu", label: "Faixa: GPU (uso e °C)", kind: Kind::Toggle },
+    Item { cat: 2, key: "strip_vram", label: "Faixa: memória de vídeo", kind: Kind::Toggle },
+    Item { cat: 2, key: "strip_ram", label: "Faixa: RAM", kind: Kind::Toggle },
     Item { cat: 2, key: "", label: "Leitura de FPS (uma vez)", kind: Kind::Button(Btn::FpsPermission) },
     Item { cat: 2, key: "auto_hide", label: "Esconder até o mouse encostar no topo", kind: Kind::Toggle },
     Item { cat: 2, key: "hide_for_apps", label: "Esconder com estes apps na frente", kind: Kind::Text { secret: false } },
@@ -144,6 +152,12 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "modules.network", label: "Rede", kind: Kind::Toggle },
     Item { cat: 5, key: "modules.focus", label: "Timer de foco", kind: Kind::Toggle },
     Item { cat: 5, key: "focus_minutes", label: "Minutos de foco", kind: sl(5.0, 120.0, 5.0) },
+    Item { cat: 5, key: "pomodoro", label: "Pomodoro (pausas depois do foco)", kind: Kind::Toggle },
+    Item { cat: 5, key: "short_break_min", label: "Pausa curta (min)", kind: sl(1.0, 30.0, 1.0) },
+    Item { cat: 5, key: "long_break_min", label: "Pausa longa (min)", kind: sl(5.0, 60.0, 5.0) },
+    Item { cat: 5, key: "pomodoro_cycles", label: "Ciclos até a pausa longa", kind: sl(2.0, 8.0, 1.0) },
+    Item { cat: 5, key: "break_auto_start", label: "Pausa começa sozinha", kind: Kind::Toggle },
+    Item { cat: 5, key: "focus_silence", label: "Silenciar avisos durante o foco", kind: Kind::Toggle },
     Item { cat: 5, key: "modules.notifications", label: "Notificações", kind: Kind::Toggle },
     Item { cat: 5, key: "notes", label: "Aba Notas", kind: Kind::Toggle },
     Item { cat: 5, key: "break_reminder", label: "Lembrete de pausa", kind: Kind::Toggle },
@@ -154,6 +168,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "charge_animation", label: "Animação ao carregar", kind: Kind::Toggle },
     Item { cat: 5, key: "quick_capture", label: "Captura de tela na Prateleira", kind: Kind::Toggle },
     Item { cat: 5, key: "net_speed", label: "Velocidade da rede", kind: Kind::Toggle },
+    Item { cat: 5, key: "downloads_to_shelf", label: "Downloads prontos na Prateleira", kind: Kind::Toggle },
     Item { cat: 5, key: "currency", label: "Lançador: cotação de moedas", kind: Kind::Toggle },
     Item { cat: 5, key: "translate", label: "Lançador: tradução (MyMemory)", kind: Kind::Toggle },
     // Clima e agenda
@@ -163,6 +178,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "google_client_secret", label: "Google: chave secreta", kind: Kind::Text { secret: true } },
     Item { cat: 6, key: "calendar_reminder_min", label: "Aviso antes do evento (min)", kind: sl(0.0, 60.0, 5.0) },
     Item { cat: 6, key: "calendar_reminder_repeat_min", label: "Repetir o aviso a cada (min)", kind: sl(0.0, 15.0, 1.0) },
+    Item { cat: 6, key: "meeting_join_min", label: "Aviso Entrar na reunião (min antes)", kind: sl(0.0, 15.0, 1.0) },
     Item { cat: 6, key: "event_countdown_min", label: "Contagem na ilha antes do evento (min)", kind: sl(0.0, 60.0, 5.0) },
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
@@ -171,6 +187,8 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "launcher_hotkey", label: "Atalho do lançador", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "launcher_clipboard", label: "Histórico do copiar (lançador)", kind: Kind::Toggle },
+    Item { cat: 7, key: "launcher_learn", label: "Lançador aprende o que você abre", kind: Kind::Toggle },
+    Item { cat: 7, key: "launcher_recent", label: "Lançador: recentes com a busca vazia", kind: Kind::Toggle },
     Item { cat: 7, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
     Item { cat: 7, key: "github_repos", label: "GitHub: repositórios (dono/repo)", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "github_token", label: "GitHub: token (opcional)", kind: Kind::Text { secret: true } },
@@ -181,7 +199,7 @@ pub const ITEMS: &[Item] = &[
 
 /// Chaves que guardam inteiros (u32/u16) no Config.
 fn is_int(key: &str) -> bool {
-    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "break_minutes" | "event_countdown_min" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
+    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "short_break_min" | "long_break_min" | "pomodoro_cycles" | "break_minutes" | "event_countdown_min" | "meeting_join_min" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
 }
 
 fn pointer(key: &str) -> String {

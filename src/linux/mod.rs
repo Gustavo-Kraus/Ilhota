@@ -514,7 +514,7 @@ impl App {
         });
         let live_t = self.live_start.elapsed().as_secs_f32();
         let live = self.live_wanted().then(|| ui::Live { t: live_t, eq: fake_eq(live_t) });
-        let focus = ui::Focus { left: self.cfg.focus_minutes * 60, running: false, active: false };
+        let focus = ui::Focus { left: self.cfg.focus_minutes * 60, running: false, active: false, ..Default::default() };
         let frame = ui::Frame {
             cfg: &self.cfg,
             theme: &self.theme,
@@ -565,6 +565,7 @@ impl App {
             mixer: &[],
             notes: None,
             badge: None,
+            join: None,
             call: None,
             net: None,
         };
