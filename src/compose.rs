@@ -67,7 +67,7 @@ pub fn draw(r: &mut Renderer, t: &Theme, accent: [f32; 4], isl: Rect, a: f32, c:
 
     // cabeçalho
     let head = Rect::new(isl.x + pad, isl.y + 10.0 * s, isl.w - pad * 2.0, 36.0 * s);
-    r.text("Novo evento", head, 15.0 * s, fg, Align::Left, true);
+    r.text(if c.edit_id.is_some() { "Editar evento" } else { "Novo evento" }, head, 15.0 * s, fg, Align::Left, true);
     let close = Rect::new(head.x + head.w - 30.0 * s, head.y + (head.h - 30.0 * s) / 2.0, 30.0 * s, 30.0 * s);
     if hovered == Some(Action::ComposeCancel) {
         r.circle(close.x + 15.0 * s, close.y + 15.0 * s, 15.0 * s, with_alpha(t.track, a));
@@ -239,8 +239,21 @@ pub fn draw(r: &mut Renderer, t: &Theme, accent: [f32; 4], isl: Rect, a: f32, c:
     let cancel = Rect::new(create.x - bw - 8.0 * s, fy, bw, fh);
     chip(r, cancel, "Cancelar", false, hovered == Some(Action::ComposeCancel));
     push(cancel, Action::ComposeCancel);
+    let mut hint_end = cancel.x;
+    if c.edit_id.is_some() {
+        let del = Rect::new(cancel.x - bw - 8.0 * s, fy, bw, fh);
+        let hot = hovered == Some(Action::ComposeDelete);
+        let red = [1.0, 0.36, 0.33, 1.0];
+        r.round_rect(del, fh / 2.0, with_alpha(red, a * if c.confirm_delete { 0.9 } else if hot { 0.35 } else { 0.2 }));
+        r.text(if c.confirm_delete { "Apagar mesmo?" } else { "Apagar" }, del, 12.0 * s, if c.confirm_delete { black } else { with_alpha(red, a) }, Align::Center, true);
+        if !c.busy {
+            push(del, Action::ComposeDelete);
+        }
+        hint_end = del.x;
+    }
     let start = gcal::local_date_to_unix(c.year, c.month, c.day, c.start_min);
-    let in_past = start < gcal::now_unix() - 60;
+    // editando, um evento que já começou ainda pode mudar (ex.: estender)
+    let in_past = c.edit_id.is_none() && start < gcal::now_unix() - 60;
     let ready = !c.title.trim().is_empty() && !c.busy && !in_past;
     let hint = if in_past {
         "Esse horário já passou"
@@ -250,10 +263,16 @@ pub fn draw(r: &mut Renderer, t: &Theme, accent: [f32; 4], isl: Rect, a: f32, c:
         ""
     };
     if !hint.is_empty() {
-        r.text(hint, Rect::new(mr.x + mr.w, fy, cancel.x - mr.x - mr.w - 8.0 * s, fh), 11.0 * s, dim, Align::Right, false);
+        r.text(hint, Rect::new(mr.x + mr.w, fy, (hint_end - mr.x - mr.w - 8.0 * s).max(0.0), fh), 11.0 * s, dim, Align::Right, false);
     }
     r.round_rect(create, fh / 2.0, with_alpha(accent, a * if ready { if hovered == Some(Action::ComposeCreate) { 1.0 } else { 0.9 } } else { 0.3 }));
-    r.text(if c.busy { "Criando…" } else { "Criar" }, create, 12.5 * s, black, Align::Center, true);
+    let label = match (c.edit_id.is_some(), c.busy) {
+        (true, true) => "Salvando…",
+        (true, false) => "Salvar",
+        (false, true) => "Criando…",
+        (false, false) => "Criar",
+    };
+    r.text(label, create, 12.5 * s, black, Align::Center, true);
     if ready {
         push(create, Action::ComposeCreate);
     }

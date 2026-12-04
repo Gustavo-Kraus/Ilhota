@@ -92,6 +92,12 @@ pub struct Compose {
     pub every: u32,
     pub meet: bool,
     pub busy: bool,
+    /// Editando um evento que já existe (id no Google); `None` = novo.
+    pub edit_id: Option<String>,
+    /// O evento já tinha Meet (não cria outro).
+    pub had_meet: bool,
+    /// Clicou em Apagar uma vez: o próximo clique apaga.
+    pub confirm_delete: bool,
 }
 
 /// Estado do timer de foco para desenhar.
@@ -154,6 +160,9 @@ pub enum Action {
     SettingsText(u16),
     SettingsPreset(u16, u8),
     CalNew,
+    /// Clique num evento da aba Hoje: abre para editar.
+    CalEdit(u8),
+    ComposeDelete,
     CalMeetNow,
     ComposeTitle,
     /// Dia do mês mostrado no calendário.
@@ -1831,6 +1840,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                 Kind::Answer => '\u{E8EF}',
                 Kind::Clip => '\u{E77F}',
                 Kind::Web => '\u{E774}',
+                Kind::Site => '\u{E774}',
                 Kind::Command(c) => match c {
                     Cmd::Timer(_) => G_HOURGLASS,
                     Cmd::Focus => G_TIMER,
@@ -2263,6 +2273,17 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         for (i, e) in cal.events.iter().take(rows).enumerate() {
             let y = area.y + i as f32 * row_h;
             let tw = 52.0 * s;
+            if e.start > 0 {
+                // clique abre para editar
+                let rr = Rect::new(area.x - 6.0 * s, y - 2.0 * s, area.w + 6.0 * s, row_h - 1.0 * s);
+                let act = Action::CalEdit(i as u8);
+                if c.hovered == Some(act) {
+                    r.round_rect(rr, 8.0 * s, with_alpha(t.track, a));
+                }
+                if c.live {
+                    hits.push((rr, act));
+                }
+            }
             r.text(&e.time, Rect::new(area.x, y, tw, 17.0 * s), 12.0 * s, with_alpha(c.accent, a), Align::Left, true);
             r.text(&e.title, Rect::new(area.x + tw, y, area.w - tw, 17.0 * s), 12.5 * s, fg, Align::Left, false);
             if !e.day.is_empty() {

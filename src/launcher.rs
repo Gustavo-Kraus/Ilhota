@@ -40,6 +40,8 @@ pub enum Kind {
     Clip,
     Command(Cmd),
     Web,
+    /// Site conhecido (YouTube, Gmail...): `target` é o endereço.
+    Site,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -539,6 +541,50 @@ pub fn lang_name(code: &str) -> &'static str {
     LANGS.iter().find(|(c, _)| *c == code).map(|(_, n)| *n).unwrap_or("?")
 }
 
+// ---------- sites ----------
+
+/// (nomes que a pessoa digita, título, endereço, busca dentro do site com `{q}`).
+const SITES: &[(&[&str], &str, &str, &str)] = &[
+    (&["youtube", "yt"], "YouTube", "https://www.youtube.com", "https://www.youtube.com/results?search_query={q}"),
+    (&["gmail", "email"], "Gmail", "https://mail.google.com", "https://mail.google.com/mail/u/0/#search/{q}"),
+    (&["github"], "GitHub", "https://github.com", "https://github.com/search?q={q}"),
+    (&["whatsapp", "zap"], "WhatsApp Web", "https://web.whatsapp.com", ""),
+    (&["drive"], "Google Drive", "https://drive.google.com", "https://drive.google.com/drive/search?q={q}"),
+    (&["agenda", "calendar"], "Google Agenda", "https://calendar.google.com", ""),
+    (&["maps", "mapa"], "Google Maps", "https://www.google.com/maps", "https://www.google.com/maps/search/{q}"),
+    (&["netflix"], "Netflix", "https://www.netflix.com", "https://www.netflix.com/search?q={q}"),
+    (&["twitch"], "Twitch", "https://www.twitch.tv", "https://www.twitch.tv/search?term={q}"),
+    (&["chatgpt"], "ChatGPT", "https://chatgpt.com", ""),
+    (&["claude"], "Claude", "https://claude.ai", ""),
+    (&["instagram", "insta"], "Instagram", "https://www.instagram.com", ""),
+    (&["reddit"], "Reddit", "https://www.reddit.com", "https://www.reddit.com/search/?q={q}"),
+    (&["wikipedia", "wiki"], "Wikipédia", "https://pt.wikipedia.org", "https://pt.wikipedia.org/w/index.php?search={q}"),
+    (&["traducao", "translate"], "Google Tradutor", "https://translate.google.com", "https://translate.google.com/?sl=auto&tl=pt&text={q}"),
+];
+
+/// "you" → YouTube; "youtube gato" → buscar "gato" no YouTube.
+fn sites(q: &str) -> Vec<Item> {
+    let mut out = Vec::new();
+    let (first, rest) = match q.split_once(' ') {
+        Some((a, b)) => (a, b.trim()),
+        None => (q, ""),
+    };
+    if first.len() < 2 {
+        return out;
+    }
+    for (words, title, url, search) in SITES {
+        // o nome inteiro com busca, ou o começo do nome (3+ letras; "yt" exato)
+        let exact = words.iter().any(|w| *w == first);
+        let prefix = first.len() >= 3 && words.iter().any(|w| w.starts_with(first));
+        if rest.is_empty() && (exact || prefix) {
+            out.push(Item { kind: Kind::Site, title: title.to_string(), sub: "Abre no navegador".into(), target: url.to_string() });
+        } else if !rest.is_empty() && exact && !search.is_empty() {
+            out.push(Item { kind: Kind::Site, title: format!("Buscar \"{rest}\" no {title}"), sub: "Abre no navegador".into(), target: web_url(search, rest) });
+        }
+    }
+    out
+}
+
 // ---------- comandos ----------
 
 /// Comandos da ilha: (palavras, título, comando).
@@ -603,6 +649,7 @@ pub fn search(query: &str, idx: &Index, clips: &[String]) -> Vec<Item> {
         let t = number_text(v);
         out.push(Item { kind: Kind::Answer, title: format!("= {t}"), sub: "Enter copia o resultado".into(), target: t });
     }
+    out.extend(sites(&q));
     out.extend(commands(&q));
     let mut scored: Vec<(i32, &Entry, bool)> = Vec::new();
     for e in &idx.apps {
@@ -772,6 +819,19 @@ mod tests {
 #[cfg(test)]
 mod online_tests {
     use super::*;
+
+    #[test]
+    fn known_sites() {
+        let r = sites("you");
+        assert_eq!(r[0].title, "YouTube");
+        assert_eq!(r[0].target, "https://www.youtube.com");
+        let r = sites("youtube gato preto");
+        assert_eq!(r[0].target, "https://www.youtube.com/results?search_query=gato+preto");
+        assert!(sites("y").is_empty());
+        assert!(sites("xyzabc").is_empty());
+        let idx = Index::default();
+        assert_eq!(search("youtube", &idx, &[])[0].kind, Kind::Site);
+    }
 
     #[test]
     fn currency_parse() {

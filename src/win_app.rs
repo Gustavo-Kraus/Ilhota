@@ -749,12 +749,38 @@ impl App {
     // ---------- agenda ----------
 
     fn calendar_changed(&mut self) {
-        let (snapshot, created, open_link) = {
+        let (snapshot, created, open_link, edited) = {
             let mut g = self.cal.state.lock().unwrap();
             let created = g.created.take();
-            (g.clone(), created, g.open_link)
+            let edited = g.edited.take();
+            (g.clone(), created, g.open_link, edited)
         };
         self.cal_state = snapshot;
+        match edited {
+            Some(Ok((title, id, deleted))) => {
+                let mut sub = if deleted { "Evento apagado".to_string() } else { "Evento salvo".to_string() };
+                if let Some(c) = self.compose.take() {
+                    if deleted {
+                        self.event_reminders.remove(&id);
+                    } else {
+                        self.event_reminders.insert(id.clone(), (c.before, c.every));
+                        sub = format!("Evento salvo · {}", compose::reminder_label(c.before, c.every));
+                    }
+                    save_event_reminders(&self.event_reminders);
+                    self.end_keyboard();
+                    self.close_settings();
+                }
+                self.show_notice(if deleted { ui::G_CHECK } else { ui::G_TODAY_PUB }, title, sub, Tab::Today);
+            }
+            Some(Err(e)) => {
+                if let Some(cp) = self.compose.as_mut() {
+                    cp.busy = false;
+                    cp.confirm_delete = false;
+                }
+                self.show_notice(ui::G_WARN, "Não deu para mudar o evento".into(), e, Tab::Today);
+            }
+            None => {}
+        }
         match created {
             Some(Ok((title, link, id))) => {
                 let mut rem = String::new();
@@ -862,6 +888,50 @@ impl App {
                 self.open_panel();
                 self.compose_focus();
             }
+            Action::CalEdit(i) => {
+                let Some(e) = self.cal_state.events.get(i as usize).cloned().filter(|e| e.start > 0) else { return };
+                let (year, month, day, start_min) = gcal::unix_to_local(e.start);
+                let mins = ((e.end - e.start).max(0) / 60) as u32;
+                let dur = compose::DURS.iter().copied().min_by_key(|d| (*d as i64 - mins as i64).abs()).unwrap_or(30);
+                let default = (self.cfg.calendar_reminder_min, self.cfg.calendar_reminder_repeat_min);
+                let (before, every) = self.event_reminders.get(&e.id).copied().unwrap_or(default);
+                let before = compose::BEFORE.iter().copied().min_by_key(|b| (*b as i64 - before as i64).abs()).unwrap_or(10);
+                let every = compose::EVERY.iter().copied().min_by_key(|v| (*v as i64 - every as i64).abs()).unwrap_or(0);
+                let caret = e.title.chars().count();
+                self.compose = Some(ui::Compose {
+                    title: e.title.clone(),
+                    caret,
+                    year,
+                    month,
+                    day,
+                    view_year: year,
+                    view_month: month,
+                    start_min,
+                    dur,
+                    before,
+                    every,
+                    meet: e.meet,
+                    had_meet: e.meet,
+                    edit_id: Some(e.id.clone()),
+                    ..Default::default()
+                });
+                self.open_panel();
+            }
+            Action::ComposeDelete => {
+                if let Some(c) = self.compose.as_mut() {
+                    if let (Some(id), false) = (c.edit_id.clone(), c.busy) {
+                        if c.confirm_delete {
+                            c.busy = true;
+                            c.editing = false;
+                            let title = c.title.clone();
+                            self.end_keyboard();
+                            self.cal.send(gcal::Cmd::Delete(id, title));
+                        } else {
+                            c.confirm_delete = true;
+                        }
+                    }
+                }
+            }
             Action::CalMeetNow => {
                 let now = gcal::now_unix();
                 self.cal.send(gcal::Cmd::Create(gcal::NewEvent { title: "Reunião rápida".into(), start: now, end: now + 30 * 60, meet: true, open_link: true, before: 0 }));
@@ -940,14 +1010,21 @@ impl App {
         }
         c.busy = true;
         c.editing = false;
+        c.confirm_delete = false;
         let start = gcal::local_date_to_unix(c.year, c.month, c.day, c.start_min);
-        if start < gcal::now_unix() - 60 {
+        if c.edit_id.is_none() && start < gcal::now_unix() - 60 {
             c.busy = false;
             return;
         }
-        let ev = gcal::NewEvent { title: c.title.trim().to_string(), start, end: start + c.dur as i64 * 60, meet: c.meet, open_link: false, before: c.before };
+        // editando: só pede Meet novo se o evento ainda não tinha
+        let meet = c.meet && !(c.edit_id.is_some() && c.had_meet);
+        let ev = gcal::NewEvent { title: c.title.trim().to_string(), start, end: start + c.dur as i64 * 60, meet, open_link: false, before: c.before };
+        let edit = c.edit_id.clone();
         self.end_keyboard();
-        self.cal.send(gcal::Cmd::Create(ev));
+        match edit {
+            Some(id) => self.cal.send(gcal::Cmd::Update(id, ev)),
+            None => self.cal.send(gcal::Cmd::Create(ev)),
+        }
     }
 
     // ---------- configurações na ilha ----------
@@ -1783,6 +1860,7 @@ impl App {
                 self.show_notice(ui::G_COPY, "Copiado".into(), shown, self.tab);
             }
             Kind::Web => launcher_sys::open(&launcher::web_url(&self.cfg.launcher_search_url, &item.target)),
+            Kind::Site => launcher_sys::open(&item.target),
             Kind::Command(c) => match c {
                 Cmd::Timer(0) => self.toggle_timer(),
                 Cmd::Timer(m) => {
@@ -3206,6 +3284,8 @@ impl App {
         if matches!(
             a,
             Action::CalNew
+                | Action::CalEdit(_)
+                | Action::ComposeDelete
                 | Action::CalMeetNow
                 | Action::ComposeTitle
                 | Action::ComposeDay(_)
@@ -4202,13 +4282,13 @@ fn snapshot(dir: &str) -> Result<()> {
     let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0, rain_in: Some(15) };
     let mut cal_st = gcal::CalState { configured: true, connected: true, ..Default::default() };
     for (t, title, day) in [("15:00", "Reunião de planejamento", ""), ("18:30", "Academia", ""), ("09:00", "Dentista", "amanhã")] {
-        cal_st.events.push(gcal::Event { id: title.into(), title: title.into(), time: t.into(), day: day.into(), start: 0 });
+        cal_st.events.push(gcal::Event { id: title.into(), title: title.into(), time: t.into(), day: day.into(), start: 0, end: 0, meet: false });
     }
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
     let set_a = settings::View { cat: 1, ..Default::default() };
     let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
-    let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false };
+    let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false, ..Default::default() };
     let island_phone = Config { phone: true, ..island.clone() };
     let mixer_demo = vec![
         ui::MixerRow { name: "Sistema".into(), volume: 0.64, muted: false },
@@ -4225,7 +4305,7 @@ fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 41] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 42] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -4267,7 +4347,15 @@ fn snapshot(dir: &str) -> Result<()> {
         ("39-evento-chegando", &island, 0.0, true, None),
         ("40-carregando", &island, 0.0, false, None),
         ("41-rede", &island, 1.0, true, None),
+        ("42-editar-evento", &island, 1.0, true, None),
     ];
+    let compose_edit = {
+        let mut c = compose_demo.clone();
+        c.edit_id = Some("x".into());
+        c.title = "Reunião de equipe".into();
+        c.confirm_delete = true;
+        c
+    };
     let phone_demo = vec![phone::Device {
         id: "x".into(),
         name: "Galaxy S23".into(),
@@ -4302,7 +4390,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
-        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-");
+        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-") || name.starts_with("42-");
         let (w, h) = window_size(cfg, s, big);
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
@@ -4347,7 +4435,7 @@ fn snapshot(dir: &str) -> Result<()> {
             focus: if name.starts_with("13-") { ui::Focus { left: 17 * 60 + 42, running: true, active: true } } else { ui::Focus { left: 25 * 60, running: false, active: false } },
             settings_mix: if big { 1.0 } else { 0.0 },
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
-            compose: if name.starts_with("18-") { Some(&compose_demo) } else { None },
+            compose: if name.starts_with("18-") { Some(&compose_demo) } else if name.starts_with("42-") { Some(&compose_edit) } else { None },
             launcher: if name.starts_with("29-") { Some(&launch_demo) } else { None },
             phone: name.starts_with("30-").then(|| ui::PhoneView { devices: &phone_demo, my_name: "PC-do-Gustavo", reply: None }),
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),

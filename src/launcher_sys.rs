@@ -99,13 +99,20 @@ pub fn file_roots() -> Vec<PathBuf> {
 }
 
 /// Abre um programa, arquivo, pasta ou URL.
+/// Abre numa thread própria: o ShellExecute pode demorar (navegador acordando)
+/// e, na thread da janela, congelava a animação da ilha.
 pub fn open(target: &str) {
     #[cfg(windows)]
-    unsafe {
-        use windows::core::{w, HSTRING};
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+    {
+        let target = target.to_string();
+        let _ = std::thread::Builder::new().name("abrir".into()).spawn(move || unsafe {
+            use windows::core::{w, HSTRING};
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+        });
     }
     #[cfg(not(windows))]
     {

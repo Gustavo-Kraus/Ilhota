@@ -33,6 +33,10 @@ pub struct Event {
     pub day: String,
     /// Início em segundos Unix (0 para eventos de dia todo).
     pub start: i64,
+    /// Fim em segundos Unix (0 para eventos de dia todo).
+    pub end: i64,
+    /// Já tem link do Google Meet.
+    pub meet: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +49,8 @@ pub struct CalState {
     /// Resultado do último "criar evento": Ok((título, link do Meet)) ou Err(motivo).
     /// Ok((título, link do Meet, id do evento)).
     pub created: Option<Result<(String, Option<String>, String), String>>,
+    /// Resultado do último editar/apagar: Ok((título, id, apagado)) ou Err(motivo).
+    pub edited: Option<Result<(String, String, bool), String>>,
     /// Abrir o link do Meet no navegador quando ficar pronto.
     pub open_link: bool,
 }
@@ -66,6 +72,9 @@ pub enum Cmd {
     Refresh,
     Configure(String, String),
     Create(NewEvent),
+    /// Muda título, horário, aviso (e põe Meet se pedir) de um evento.
+    Update(String, NewEvent),
+    Delete(String, String),
 }
 
 #[derive(Clone)]
@@ -89,6 +98,7 @@ impl Calendar {
             st.lock().unwrap().connected = refresh.is_some();
             let mut first = true;
             let mut pending: Option<NewEvent> = None;
+            let mut edit: Option<(String, Option<NewEvent>, String)> = None;
             loop {
                 let cmd = if first {
                     first = false;
@@ -132,6 +142,8 @@ impl Calendar {
                         }
                     }
                     Ok(Cmd::Create(ne)) => pending = Some(ne),
+                    Ok(Cmd::Update(id, ne)) => edit = Some((id, Some(ne), String::new())),
+                    Ok(Cmd::Delete(id, title)) => edit = Some((id, None, title)),
                     Ok(Cmd::Refresh) | Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -145,6 +157,14 @@ impl Calendar {
                                 st.lock().unwrap().error = Some(e);
                             }
                         }
+                    }
+                    if let Some((eid, ne, title)) = edit.take() {
+                        let res = match (&access, ne) {
+                            (Some((at, _)), Some(ne)) => update(at, &eid, &ne).map(|_| (ne.title.clone(), eid.clone(), false)),
+                            (Some((at, _)), None) => delete(at, &eid).map(|_| (title, eid.clone(), true)),
+                            (None, _) => Err("Sem login no Google".into()),
+                        };
+                        st.lock().unwrap().edited = Some(res);
                     }
                     if let Some(ne) = pending.take() {
                         let res = match &access {
@@ -165,6 +185,9 @@ impl Calendar {
                             Err(e) => st.lock().unwrap().error = Some(e),
                         }
                     }
+                }
+                if edit.take().is_some() {
+                    st.lock().unwrap().edited = Some(Err("Conecte o Google Agenda primeiro".into()));
                 }
                 if let Some(_ne) = pending.take() {
                     st.lock().unwrap().created = Some(Err("Conecte o Google Agenda primeiro".into()));
@@ -302,6 +325,51 @@ fn friendly(msg: &str) -> String {
     } else {
         msg.chars().take(80).collect()
     }
+}
+
+/// Muda um evento (PATCH: o resto dele fica como está).
+fn update(token: &str, id: &str, ev: &NewEvent) -> Result<(), String> {
+    let overrides = if ev.before > 0 { serde_json::json!([{ "method": "popup", "minutes": ev.before }]) } else { serde_json::json!([]) };
+    let mut body = serde_json::json!({
+        "summary": ev.title,
+        "start": { "dateTime": rfc3339_utc(ev.start) },
+        "end": { "dateTime": rfc3339_utc(ev.end) },
+        "reminders": { "useDefault": false, "overrides": overrides },
+    });
+    if ev.meet {
+        body["conferenceData"] = serde_json::json!({
+            "createRequest": { "requestId": b64url(&random_bytes(12)), "conferenceSolutionKey": { "type": "hangoutsMeet" } }
+        });
+    }
+    let auth = format!("Bearer {token}");
+    let url = format!("https://www.googleapis.com/calendar/v3/calendars/primary/events/{}?conferenceDataVersion=1", http::encode(id));
+    let r = http::request("PATCH", &url, &[("Authorization", &auth), ("Content-Type", "application/json; charset=utf-8")], body.to_string().as_bytes())?;
+    if !r.ok() {
+        let j = r.json();
+        return Err(friendly(j.as_ref().and_then(|j| j.pointer("/error/message")).and_then(|v| v.as_str()).unwrap_or("não deu para salvar o evento")));
+    }
+    Ok(())
+}
+
+fn delete(token: &str, id: &str) -> Result<(), String> {
+    let auth = format!("Bearer {token}");
+    let url = format!("https://www.googleapis.com/calendar/v3/calendars/primary/events/{}", http::encode(id));
+    let r = http::request("DELETE", &url, &[("Authorization", &auth)], &[])?;
+    // 410 = já tinha sido apagado
+    if !r.ok() && r.status != 410 {
+        let j = r.json();
+        return Err(friendly(j.as_ref().and_then(|j| j.pointer("/error/message")).and_then(|v| v.as_str()).unwrap_or("não deu para apagar o evento")));
+    }
+    Ok(())
+}
+
+/// Instante Unix → data e minutos locais (o inverso de `local_date_to_unix`).
+pub fn unix_to_local(t: i64) -> (i64, u32, u32, u32) {
+    let (y, m, d) = today();
+    let offset = days_from_civil(y, m, d) * 86_400 - local_to_unix(0, 0);
+    let local = t + offset;
+    let (yy, mm, dd) = civil(local.div_euclid(86_400));
+    (yy, mm, dd, (local.rem_euclid(86_400) / 60) as u32)
 }
 
 /// Cria o evento na agenda principal; com `meet`, pede um link do Google Meet.
@@ -532,9 +600,10 @@ fn events(token: &str) -> Result<Vec<Event>, String> {
             if end < now {
                 continue;
             }
-            out.push(Event { id, title, time: dt.get(11..16).unwrap_or("").to_string(), day: day_label(dt), start: unix });
+            let meet = e.get("hangoutLink").is_some() || e.get("conferenceData").is_some();
+            out.push(Event { id, title, time: dt.get(11..16).unwrap_or("").to_string(), day: day_label(dt), start: unix, end, meet });
         } else if let Some(d) = start.and_then(|s| s.get("date")).and_then(|v| v.as_str()) {
-            out.push(Event { id, title, time: "dia todo".into(), day: day_label(d), start: 0 });
+            out.push(Event { id, title, time: "dia todo".into(), day: day_label(d), start: 0, end: 0, meet: false });
         }
     }
     Ok(out)
@@ -543,6 +612,15 @@ fn events(token: &str) -> Result<Vec<Event>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_round_trip() {
+        let (y, m, d) = date_after(3);
+        let t = local_date_to_unix(y, m, d, 14 * 60 + 30);
+        assert_eq!(unix_to_local(t), (y, m, d, 14 * 60 + 30));
+        let t0 = local_date_to_unix(y, m, d, 0);
+        assert_eq!(unix_to_local(t0), (y, m, d, 0));
+    }
 
     #[test]
     fn dates() {
