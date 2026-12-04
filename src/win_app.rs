@@ -4663,6 +4663,10 @@ fn main() -> Result<()> {
         gcal::debug(&cfg.google_client_id, &cfg.google_client_secret);
         return Ok(());
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--fps-debug") {
+        fps::debug(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3));
+        return Ok(());
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--weather") {
         weather::debug(args.get(2).map(|s| s.as_str()).unwrap_or("São Paulo"));
         return Ok(());

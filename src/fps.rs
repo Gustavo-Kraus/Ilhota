@@ -23,20 +23,38 @@ fn presents() -> &'static Mutex<HashMap<u32, VecDeque<i64>>> {
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Diagnóstico (`--fps-debug`): quantos Present por (processo, swapchain, flags, sync).
+type DebugKey = (u32, u64, u32, u32);
+fn debug_counts() -> &'static Mutex<Option<HashMap<DebugKey, u32>>> {
+    static D: OnceLock<Mutex<Option<HashMap<DebugKey, u32>>>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(None))
+}
+
+/// DXGI_PRESENT_TEST: o jogo só pergunta se dá para mostrar; nada vai para a tela.
+const DXGI_PRESENT_TEST: u32 = 0x1;
+
+/// Ticks por segundo dos carimbos dos eventos (o Windows diz no cabeçalho da sessão).
+static TS_FREQ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn ts_freq() -> i64 {
+    match TS_FREQ.load(std::sync::atomic::Ordering::Relaxed) {
+        f if f > 0 => f,
+        _ => qpc_freq(),
+    }
+}
+
+/// Quando chegou o último quadro de cada processo (para saber se parou).
+fn last_seen() -> &'static Mutex<HashMap<u32, std::time::Instant>> {
+    static L: OnceLock<Mutex<HashMap<u32, std::time::Instant>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn qpc_freq() -> i64 {
     let mut f = 0i64;
     unsafe {
         let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f);
     }
     f.max(1)
-}
-
-fn qpc_now() -> i64 {
-    let mut t = 0i64;
-    unsafe {
-        let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut t);
-    }
-    t
 }
 
 unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
@@ -47,8 +65,27 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     if !is_present {
         return;
     }
+    // DXGI Present_Start: (swapchain *, Flags u32, SyncInterval u32)
+    let (chain, flags, sync) = if h.ProviderId == DXGI && r.UserDataLength >= 16 && !r.UserData.is_null() {
+        let d = std::slice::from_raw_parts(r.UserData as *const u8, r.UserDataLength as usize);
+        let ptr = if r.UserDataLength >= 16 { u64::from_le_bytes(d[0..8].try_into().unwrap_or([0; 8])) } else { 0 };
+        (ptr, u32::from_le_bytes(d[8..12].try_into().unwrap_or([0; 4])), u32::from_le_bytes(d[12..16].try_into().unwrap_or([0; 4])))
+    } else {
+        (0, 0, 0)
+    };
+    if let Ok(mut g) = debug_counts().lock() {
+        if let Some(m) = g.as_mut() {
+            *m.entry((h.ProcessId, chain, flags, sync)).or_default() += 1;
+        }
+    }
+    if flags & DXGI_PRESENT_TEST != 0 {
+        return;
+    }
     let ts = h.TimeStamp;
-    let window = qpc_freq() * 2;
+    let window = ts_freq() * 2;
+    if let Ok(mut l) = last_seen().lock() {
+        l.insert(h.ProcessId, std::time::Instant::now());
+    }
     if let Ok(mut map) = presents().lock() {
         let q = map.entry(h.ProcessId).or_default();
         q.push_back(ts);
@@ -124,9 +161,12 @@ impl Fps {
             let _ = std::thread::Builder::new().name("fps-etw".into()).spawn(|| {
                 let mut name: Vec<u16> = SESSION.encode_utf16().chain(std::iter::once(0)).collect();
                 let mut log = EVENT_TRACE_LOGFILEW { LoggerName: PWSTR(name.as_mut_ptr()), ..Default::default() };
-                log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                // RAW_TIMESTAMP: sem isso o Windows converte para hora do sistema e a conta
+                // do "último segundo" (em QPC) pegava ~2 s de quadros: FPS em dobro
+                log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
                 log.Anonymous2.EventRecordCallback = Some(on_event);
                 let h = OpenTraceW(&mut log);
+                TS_FREQ.store(log.LogfileHeader.PerfFreq, std::sync::atomic::Ordering::Relaxed);
                 if h.Value != u64::MAX {
                     // bloqueia até a sessão parar
                     let _ = ProcessTrace(&[h], None, None);
@@ -137,13 +177,19 @@ impl Fps {
         }
     }
 
-    /// Quadros por segundo do processo, no último segundo (None = nenhum quadro).
+    /// Quadros por segundo do processo (None = nenhum quadro recente).
+    ///
+    /// O Windows entrega os eventos em lotes (até ~1 s atrasados): conta o
+    /// segundo que termina no quadro mais novo recebido, não o que termina agora.
     pub fn fps(&self, pid: u32) -> Option<f32> {
-        let freq = qpc_freq();
-        let now = qpc_now();
+        let freq = ts_freq();
+        if last_seen().lock().ok()?.get(&pid).map_or(true, |t| t.elapsed().as_secs() >= 3) {
+            return None; // parou de desenhar
+        }
         let map = presents().lock().ok()?;
         let q = map.get(&pid)?;
-        let n = q.iter().filter(|t| now - **t <= freq).count();
+        let newest = *q.back()?;
+        let n = q.iter().filter(|t| newest - **t < freq).count();
         (n > 0).then_some(n as f32)
     }
 }
@@ -160,6 +206,43 @@ impl Drop for Fps {
 
 /// Pede a permissão uma vez (abre o pedido de administrador do Windows): coloca o
 /// usuário no grupo "Usuários de log de desempenho". Vale depois de sair e entrar.
+/// `ilhota --fps-debug [segundos]`: mostra quem está chamando Present e com o quê.
+pub fn debug(secs: u64) {
+    *debug_counts().lock().unwrap() = Some(HashMap::new());
+    let f = match Fps::start() {
+        Ok(f) => f,
+        Err(e) => {
+            println!("não deu para ler o FPS: {e:?}");
+            return;
+        }
+    };
+    std::thread::sleep(std::time::Duration::from_secs(secs.max(1)));
+    let counts = debug_counts().lock().unwrap().take().unwrap_or_default();
+    let mut rows: Vec<_> = counts.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    println!("relógio dos eventos: {} ticks/s (QPC: {})", ts_freq(), qpc_freq());
+    println!("Present por segundo ({secs} s), por processo / swapchain / flags / sync:");
+    for ((pid, chain, flags, sync), n) in rows.iter().take(15) {
+        println!("  pid {pid:>6}  swapchain {chain:#014x}  flags {flags:#x}  sync {sync}  → {:.1}/s", *n as f32 / secs as f32);
+    }
+    let mut pids: Vec<u32> = rows.iter().map(|r| r.0 .0).collect();
+    pids.sort();
+    pids.dedup();
+    for pid in pids {
+        if let Some(v) = f.fps(pid) {
+            println!("  FPS que a ilha mostraria para o pid {pid}: {v:.0}");
+            if v >= 20.0 {
+                // intervalos entre quadros (ms): mostra se vêm em pares
+                let map = presents().lock().unwrap();
+                let q: Vec<i64> = map.get(&pid).map(|q| q.iter().copied().collect()).unwrap_or_default();
+                let fr = ts_freq() as f64 / 1000.0;
+                let iv: Vec<String> = q.windows(2).rev().take(40).map(|w| format!("{:.1}", (w[1] - w[0]) as f64 / fr)).collect();
+                println!("    últimos intervalos (ms): {}", iv.join(" "));
+            }
+        }
+    }
+}
+
 pub fn request_permission() {
     let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
     let cmd = format!("-NoProfile -WindowStyle Hidden -Command \"Add-LocalGroupMember -SID 'S-1-5-32-559' -Member '{user}' -ErrorAction SilentlyContinue\"");
