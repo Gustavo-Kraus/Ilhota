@@ -364,6 +364,22 @@ impl App {
         }
     }
 
+    /// Onde a janela fica no modo jogo: no canto escolhido do monitor principal.
+    fn strip_origin(&self) -> (i32, i32) {
+        let pos = self.cfg.strip_position.as_str();
+        let (w, h) = (self.r.width, self.r.height);
+        let m = Self::primary_rect();
+        let x = if pos.ends_with("left") {
+            m.left
+        } else if pos.ends_with("right") {
+            m.right - w
+        } else {
+            self.win_x
+        };
+        let y = if pos.starts_with("bottom") { m.bottom - h } else { m.top };
+        (x, y)
+    }
+
     fn marquee_offset(&self) -> Option<f32> {
         let st = self.marquee_start?;
         let speed = self.cfg.marquee_speed.max(1.0) * self.r.scale;
@@ -386,9 +402,10 @@ impl App {
             };
             self.r.begin();
             ui::draw_strip(&mut self.r, &self.cfg, &self.theme, label.as_deref(), &st, &ex);
-            let _ = self.r.present(self.hwnd, self.win_x, self.win_y);
+            let (gx, gy) = self.strip_origin();
+            let _ = self.r.present(self.hwnd, gx, gy);
             self.sr.begin();
-            let _ = self.sr.present(self.shadow_hwnd, self.win_x, self.win_y);
+            let _ = self.sr.present(self.shadow_hwnd, gx, gy);
             self.hits.clear();
             return;
         }
@@ -4266,7 +4283,7 @@ fn snapshot(dir: &str) -> Result<()> {
     let mut st = stats::Snapshot { cpu: 0.23, ram: 0.61, ..Default::default() };
     st.battery = Some(stats::Battery { percent: 82, charging: false });
 
-    let island = Config::default();
+    let island = Config { mode: config::Mode::Island, ..Config::default() };
     let mut notch = Config::default();
     notch.mode = config::Mode::Notch;
     let mut sys_st = sys::State { bt: Some(true), wifi: None, notif_access: true, ..Default::default() };

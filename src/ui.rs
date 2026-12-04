@@ -2339,8 +2339,12 @@ pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, 
     let widths: Vec<f32> = parts.iter().map(|(p, _)| r.text_width(p, size, true)).collect();
     let total: f32 = widths.iter().sum::<f32>() + gap * (parts.len() as f32 - 1.0) + 24.0 * s;
     let h = 22.0 * s;
-    let y = if cfg.mode == Mode::Island { 4.0 * s } else { 0.0 };
-    let rect = Rect::new(((r.width as f32 - total) / 2.0).round(), y, total.round(), h);
+    // a janela já foi para o canto pedido; aqui só alinha dentro dela
+    let pos = cfg.strip_position.as_str();
+    let m = 8.0 * s;
+    let y = if pos.starts_with("bottom") { r.height as f32 - h - m } else if cfg.mode == Mode::Island || pos != "top" { 4.0 * s } else { 0.0 };
+    let x = if pos.ends_with("left") { m } else if pos.ends_with("right") { r.width as f32 - total - m } else { (r.width as f32 - total) / 2.0 };
+    let rect = Rect::new(x.round(), y.round(), total.round(), h);
     r.round_rect(rect, h / 2.0, [0.0, 0.0, 0.0, 0.72]);
     let mut x = rect.x + 12.0 * s;
     for ((p, col), w) in parts.iter().zip(widths) {

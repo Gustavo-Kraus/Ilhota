@@ -54,6 +54,7 @@ const fn sl(min: f32, max: f32, step: f32) -> Kind {
 const MODE: &[(&str, &str)] = &[("island", "Ilha"), ("notch", "Notch")];
 const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", "Windows")];
 const FULLSCREEN: &[(&str, &str)] = &[("strip", "Faixa de FPS"), ("hide", "Esconder")];
+const STRIP_POS: &[(&str, &str)] = &[("top-left", "↖"), ("top", "↑"), ("top-right", "↗"), ("bottom-left", "↙"), ("bottom", "↓"), ("bottom-right", "↘")];
 const PROFILE: &[(&str, &str)] = &[("normal", "Normal"), ("trabalho", "Trabalho"), ("jogo", "Jogo")];
 
 pub const ITEMS: &[Item] = &[
@@ -96,6 +97,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "fps", label: "Quadros por segundo", kind: sl(30.0, 240.0, 10.0) },
     Item { cat: 2, key: "hide_in_fullscreen", label: "Mudar em tela cheia (jogos)", kind: Kind::Toggle },
     Item { cat: 2, key: "fullscreen_mode", label: "Em tela cheia", kind: Kind::Choice(FULLSCREEN) },
+    Item { cat: 2, key: "strip_position", label: "Posição da faixa de FPS", kind: Kind::Choice(STRIP_POS) },
     Item { cat: 2, key: "", label: "Leitura de FPS (uma vez)", kind: Kind::Button(Btn::FpsPermission) },
     Item { cat: 2, key: "auto_hide", label: "Esconder até o mouse encostar no topo", kind: Kind::Toggle },
     Item { cat: 2, key: "hide_for_apps", label: "Esconder com estes apps na frente", kind: Kind::Text { secret: false } },

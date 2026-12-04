@@ -72,6 +72,8 @@ if (-not $Rapido -and $compilou) {
     # o .exe é de janela: Start-Process -Wait espera ele terminar
     $p = Start-Process -FilePath (Join-Path $raiz 'target\release\ilhota.exe') -ArgumentList @('--snapshot', "`"$pasta`"") -Wait -PassThru -WindowStyle Hidden
     $gerou = $p.ExitCode -eq 0 -and (Test-Path $pasta)
+    $p2 = Start-Process -FilePath (Join-Path $raiz 'target\release\ilhota.exe') -ArgumentList @('--strip-snapshot', "`"$(Join-Path $pasta 'faixa-fps.png')`"") -Wait -PassThru -WindowStyle Hidden
+    $gerou = $gerou -and $p2.ExitCode -eq 0
     $ref = Join-Path $raiz 'tests\imagens.sha256'
     $atual = @{}
     if ($gerou) {

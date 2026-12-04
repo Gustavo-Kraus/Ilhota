@@ -248,6 +248,9 @@ pub struct Config {
     pub hide_in_fullscreen: bool,
     /// O que fazer em tela cheia (com `hide_in_fullscreen` ligado).
     pub fullscreen_mode: FullscreenMode,
+    /// Onde fica a faixa de FPS: "top-left", "top", "top-right",
+    /// "bottom-left", "bottom" ou "bottom-right".
+    pub strip_position: String,
     /// Só aparece quando o ponteiro encosta na borda superior.
     pub auto_hide: bool,
     pub font_family: String,
@@ -258,7 +261,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            mode: Mode::Island,
+            mode: Mode::Notch,
             offset_y: 8.0,
             position_x: 0.5,
             lock_position: false,
@@ -355,6 +358,7 @@ impl Default for Config {
             fps: 60,
             hide_in_fullscreen: true,
             fullscreen_mode: FullscreenMode::Strip,
+            strip_position: "top-left".into(),
             auto_hide: false,
             font_family: "Segoe UI Variable Text".into(),
             colors: Colors::default(),
@@ -408,7 +412,7 @@ mod tests {
     #[test]
     fn default_file_parses() {
         let c: Config = toml::from_str(DEFAULT_FILE).expect("config padrão válida");
-        assert_eq!(c.mode, Mode::Island);
+        assert_eq!(c.mode, Mode::Notch);
     }
 
     #[test]

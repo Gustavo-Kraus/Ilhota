@@ -26,7 +26,7 @@ pub fn run(dir: &str) -> Result<(), String> {
     };
     let mut st = stats::Snapshot { cpu: 0.23, ram: 0.61, ram_used_gb: 9.8, ram_total_gb: 16.0, ..Default::default() };
     st.battery = Some(stats::Battery { percent: 82, charging: false });
-    let mut island = Config::default();
+    let mut island = Config { mode: config::Mode::Island, ..Config::default() };
     super::linux_defaults(&mut island);
     let mut notch = island.clone();
     notch.mode = config::Mode::Notch;
