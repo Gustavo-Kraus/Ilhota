@@ -548,6 +548,7 @@ impl App {
             compose: None,
             launcher: None,
             phone: None,
+            discord: None,
             claude: None,
             claude_mix: 0.0,
             live,

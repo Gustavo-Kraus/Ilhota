@@ -149,6 +149,11 @@ pub struct Config {
     pub shelf: bool,
     /// Celular pelo KDE Connect (notificações, ligações, bateria). Escuta a rede local.
     pub phone: bool,
+    /// Aba do Discord (call, quem fala, mutar/ensurdecer) pelo RPC do app.
+    pub discord: bool,
+    /// App do Discord criado em discord.com/developers.
+    pub discord_client_id: String,
+    pub discord_client_secret: String,
     /// Aviso na ilha quando chega notificação ou ligação do celular.
     pub phone_notices: bool,
     /// Downloads e cópias em andamento na ilha fechada.
@@ -219,6 +224,8 @@ pub struct Config {
     pub face_routine: bool,
     /// Dorme depois de N min sem mexer no PC (0 = nunca).
     pub face_sleep_min: u32,
+    /// Rostinho dança com a música no lugar das barrinhas.
+    pub face_music: bool,
     /// Chave da API do Claude (Anthropic) para "? pergunta" no lançador.
     pub claude_api_key: String,
     /// Modelo do Claude para as perguntas.
@@ -348,7 +355,7 @@ impl Default for Config {
             expanded_height: 184.0,
             list_width: 500.0,
             list_height: 290.0,
-            list_tabs: ["today", "controls", "notifs", "shelf", "activity", "phone", "notes"].iter().map(|s| s.to_string()).collect(),
+            list_tabs: ["today", "controls", "notifs", "shelf", "activity", "phone", "notes", "discord"].iter().map(|s| s.to_string()).collect(),
             tab_button_size: 30.0,
             corner_radius: 17.0,
             expanded_corner_radius: 30.0,
@@ -379,6 +386,9 @@ impl Default for Config {
             notice_privacy: true,
             shelf: true,
             phone: false,
+            discord: false,
+            discord_client_id: String::new(),
+            discord_client_secret: String::new(),
             phone_notices: true,
             transfers: true,
             notice_transfers: true,
@@ -417,6 +427,7 @@ impl Default for Config {
             layout_launch: true,
             face_routine: true,
             face_sleep_min: 10,
+            face_music: true,
             claude_api_key: String::new(),
             claude_model: "claude-opus-5-5".into(),
             meeting_mode: true,

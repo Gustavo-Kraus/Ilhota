@@ -93,6 +93,8 @@ pub struct View {
     pub blink: f32,
     /// -1 = esquerda, 1 = direita.
     pub look: f32,
+    /// 0..1: balançando no ritmo da música (sobe na batida e volta).
+    pub bob: f32,
 }
 
 const TWEEN: f32 = 0.22;
@@ -300,7 +302,93 @@ impl Face {
     }
 
     pub fn view(&self, now: Instant) -> View {
-        View { p: self.params(now), blink: self.blink(now), look: self.look(now) }
+        View { p: self.params(now), blink: self.blink(now), look: self.look(now), bob: 0.0 }
+    }
+}
+
+/// Rostinho dançando: acha as batidas no nível do som e mede o ritmo.
+/// Rápida e forte = festa, média = feliz, lenta ou baixinha = tristinho.
+pub struct Groove {
+    /// Média lenta do nível (para achar o "pico" de cada batida).
+    slow: f32,
+    /// Energia média dos últimos segundos.
+    energy: f32,
+    last_beat: f32,
+    beats: std::collections::VecDeque<f32>,
+    /// Desde quando está ouvindo.
+    start: Option<f32>,
+    /// Lado da cabeça (alterna a cada batida).
+    side: f32,
+}
+
+/// Janela para contar as batidas (s).
+const GROOVE_WIN: f32 = 8.0;
+
+impl Default for Groove {
+    fn default() -> Self {
+        Groove { slow: 0.0, energy: 0.0, last_beat: f32::NEG_INFINITY, beats: Default::default(), start: None, side: 1.0 }
+    }
+}
+
+impl Groove {
+    /// Esquece tudo (música parou).
+    pub fn reset(&mut self) {
+        *self = Groove::default();
+    }
+
+    /// Um quadro: `t` em segundos, `level` 0..1 (pico do som), `dt` desde o último.
+    /// Devolve true numa batida.
+    pub fn feed(&mut self, t: f32, level: f32, dt: f32) -> bool {
+        let dt = dt.clamp(0.001, 0.2);
+        self.start.get_or_insert(t);
+        let level = level.clamp(0.0, 1.0);
+        self.energy += (level - self.energy) * (dt / 3.0).min(1.0);
+        let beat = level > self.slow * 1.3 + 0.04 && t - self.last_beat > 0.28;
+        self.slow += (level - self.slow) * (dt / 0.6).min(1.0);
+        if beat {
+            self.last_beat = t;
+            self.side = -self.side;
+            self.beats.push_back(t);
+        }
+        while self.beats.front().is_some_and(|b| t - b > GROOVE_WIN) {
+            self.beats.pop_front();
+        }
+        beat
+    }
+
+    /// Batidas por minuto (aproximado), depois de ouvir um pouco.
+    pub fn bpm(&self, t: f32) -> Option<f32> {
+        let heard = t - self.start?;
+        if heard < 3.0 {
+            return None;
+        }
+        Some(self.beats.len() as f32 * 60.0 / heard.min(GROOVE_WIN))
+    }
+
+    /// Humor da música (None = quase silêncio ou ainda ouvindo).
+    pub fn mood(&self, t: f32) -> Option<Mood> {
+        let bpm = self.bpm(t)?;
+        if self.energy < 0.03 {
+            return None;
+        }
+        Some(if bpm >= 105.0 && self.energy > 0.2 {
+            Mood::Party
+        } else if bpm < 60.0 || self.energy < 0.09 {
+            Mood::Worried
+        } else {
+            Mood::Happy
+        })
+    }
+
+    /// 0..1: pulinho logo depois da batida.
+    pub fn bob(&self, t: f32) -> f32 {
+        let since = t - self.last_beat;
+        if since < 0.0 || !since.is_finite() { 0.0 } else { (-since * 7.0).exp() }
+    }
+
+    /// Para onde a cabeça pende (-1..1), alternando nas batidas.
+    pub fn sway(&self, t: f32) -> f32 {
+        self.side * 0.35 * (1.0 - self.bob(t) * 0.5)
     }
 }
 
@@ -401,5 +489,44 @@ mod tests {
         f.set_mood(Mood::Asleep, t0);
         f.tick(t0);
         assert!(f.next_wake(t0) >= Duration::from_secs(29));
+    }
+
+    /// Música sintética: pancada de `amp` a cada `period` s, `base` no resto.
+    fn play(g: &mut Groove, period: f32, amp: f32, base: f32, secs: f32) -> f32 {
+        let dt = 1.0 / 60.0;
+        let mut t = 0.0;
+        while t < secs {
+            let ph = t % period;
+            g.feed(t, if ph < 0.06 { amp } else { base }, dt);
+            t += dt;
+        }
+        t
+    }
+
+    #[test]
+    fn grooves() {
+        // rápida e forte (128 bpm): festa
+        let mut g = Groove::default();
+        let t = play(&mut g, 60.0 / 128.0, 0.9, 0.35, 10.0);
+        let bpm = g.bpm(t).unwrap();
+        assert!((110.0..145.0).contains(&bpm), "{bpm}");
+        assert_eq!(g.mood(t), Some(Mood::Party));
+        // média (90 bpm): feliz
+        let mut g = Groove::default();
+        let t = play(&mut g, 60.0 / 90.0, 0.6, 0.25, 10.0);
+        assert_eq!(g.mood(t), Some(Mood::Happy));
+        // lenta e baixinha (50 bpm): tristinho
+        let mut g = Groove::default();
+        let t = play(&mut g, 60.0 / 50.0, 0.3, 0.06, 10.0);
+        assert_eq!(g.mood(t), Some(Mood::Worried));
+        // silêncio: nada
+        let mut g = Groove::default();
+        let t = play(&mut g, 1.0, 0.0, 0.0, 6.0);
+        assert_eq!(g.mood(t), None);
+        // pulinho some depois da batida
+        let mut g = Groove::default();
+        g.feed(0.0, 0.0, 0.016);
+        assert!(g.feed(0.5, 0.8, 0.016));
+        assert!(g.bob(0.5) > 0.99 && g.bob(1.5) < 0.01);
     }
 }

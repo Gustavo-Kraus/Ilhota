@@ -15,6 +15,7 @@ mod battery;
 mod compose;
 mod config;
 mod countdown;
+mod discord;
 mod ask;
 mod face;
 mod football;

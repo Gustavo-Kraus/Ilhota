@@ -94,6 +94,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "animations", label: "Animações na ilha fechada", kind: Kind::Toggle },
     Item { cat: 2, key: "face", label: "Rostinho na ilha", kind: Kind::Toggle },
     Item { cat: 2, key: "face_routine", label: "Rostinho com rotina (dorme, comemora)", kind: Kind::Toggle },
+    Item { cat: 3, key: "face_music", label: "Rostinho dança com a música", kind: Kind::Toggle },
     Item { cat: 2, key: "face_sleep_min", label: "Dorme depois de (min parado, 0 = não)", kind: sl(0.0, 60.0, 5.0) },
     Item { cat: 2, key: "app_accent", label: "Cor segue o app em foco", kind: Kind::Toggle },
     Item { cat: 2, key: "fps", label: "Quadros por segundo", kind: sl(30.0, 240.0, 10.0) },
@@ -144,6 +145,9 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "privacy_dots", label: "Pontinhos de câmera e microfone", kind: Kind::Toggle },
     Item { cat: 5, key: "shelf", label: "Prateleira de arquivos", kind: Kind::Toggle },
     Item { cat: 5, key: "phone", label: "Celular (KDE Connect)", kind: Kind::Toggle },
+    Item { cat: 5, key: "discord", label: "Aba do Discord (call, mutar)", kind: Kind::Toggle },
+    Item { cat: 5, key: "discord_client_id", label: "Discord: Client ID do app", kind: Kind::Text { secret: false } },
+    Item { cat: 5, key: "discord_client_secret", label: "Discord: Client Secret", kind: Kind::Text { secret: true } },
     Item { cat: 5, key: "phone_notices", label: "Avisos do celular", kind: Kind::Toggle },
     Item { cat: 5, key: "transfers", label: "Progresso de downloads e cópias", kind: Kind::Toggle },
     // Módulos

@@ -20,7 +20,7 @@ expanded_height = 184
 # Abas com lista (Bluetooth, notificações, foco...) abrem maiores para o texto caber.
 list_width = 500
 list_height = 290
-list_tabs = ["today", "controls", "notifs", "shelf", "activity", "phone", "notes"]
+list_tabs = ["today", "controls", "notifs", "shelf", "activity", "phone", "notes", "discord"]
 tab_button_size = 30          # botões das abas no rodapé
 corner_radius = 17
 expanded_corner_radius = 30
@@ -73,6 +73,12 @@ shelf = true
 # bateria e responder mensagens. Escuta a rede local na porta 1716.
 phone = false
 phone_notices = true
+# aba do Discord: quem está na call, quem fala, mutar/ensurdecer (pelo app do Discord aberto).
+# Crie um app em https://discord.com/developers/applications, em OAuth2 adicione o
+# redirect http://127.0.0.1 e cole aqui o Client ID e o Client Secret.
+discord = false
+discord_client_id = ""
+discord_client_secret = ""
 # Downloads (pasta Downloads) e cópias do Explorer em andamento na ilha fechada.
 transfers = true
 # Aviso quando um download ou cópia termina.
@@ -243,6 +249,8 @@ face = true
 # e comemora quando um download termina, sai um gol ou o Claude acaba.
 face_routine = true
 face_sleep_min = 10
+# dança com a música no lugar das barrinhas: balança na batida, festa nas rápidas, tristinho nas lentas
+face_music = true
 # Quadros por segundo das animações (vai até a taxa do monitor: 60, 120, 144...).
 fps = 60
 

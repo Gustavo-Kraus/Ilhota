@@ -89,6 +89,14 @@ Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
   durante o jogo, aviso de começo, gol e fim. Contagens regressivas (`countdowns`) na
   aba Hoje e no resumo da manhã. Lembretes de água e 20-20-20 (não aparecem em jogo,
   vídeo, reunião nem foco). Rostinho com rotina: dorme com o PC parado e comemora.
+  Com música tocando, o rostinho dança no lugar das barrinhas: balança na batida, faz
+  festa nas rápidas e fica tristinho nas lentas (`face_music`).
+- Aba do Discord (Windows): quem está na call com você, quem está falando (anel verde),
+  quem está mutado, e botões Mutar/Ensurdecer; aviso se te mutarem por outro lugar. Usa
+  o RPC local do app do Discord aberto. Precisa de um app seu em
+  discord.com/developers (em OAuth2, adicione o redirect `http://127.0.0.1`): ligue em
+  Configurações › Módulos, cole Client ID e Secret, e clique em Conectar (o Discord
+  pede para autorizar uma vez). Teste: `ilhota.exe --discord`.
 - Atividades ao vivo: qualquer programa ou script mostra na ilha o que está fazendo,
   com barra de progresso, botões e aviso no fim (aba Atividades aparece enquanto há
   alguma). O jeito mais fácil é rodar o comando pela Ilhota:

@@ -214,6 +214,8 @@ struct App {
     claude_notice: bool,
     /// Placar do time.
     football: football::Handle,
+    discord: discord::Handle,
+    discord_st: discord::State,
     football_now: Option<football::Match>,
     /// A próxima captura vira texto (OCR).
     ocr_pending: bool,
@@ -298,6 +300,7 @@ struct App {
     hovering: bool,
     /// Rostinho da ilha fechada.
     face: face::Face,
+    groove: face::Groove,
     hovered: Option<Action>,
     hits: Vec<(render::Rect, Action)>,
     // posição
@@ -534,8 +537,21 @@ impl App {
             let now = Instant::now();
             let low = stats.battery.is_some_and(|b| !b.charging && b.percent <= 15);
             let inputs = face::Inputs { hovering: self.hovering && self.open.value < 0.5, focus: self.focus_end.is_some(), low_battery: low, hour: clock().0, routine: self.cfg.face_routine, idle_secs: idle_secs(), sleep_after: self.cfg.face_sleep_min * 60 };
-            self.face.set_mood(face::mood_for(&inputs), now);
-            self.face.view(now)
+            let t = self.live_start.elapsed().as_secs_f32();
+            let dancing = self.dancing();
+            let mood = match (dancing, self.groove.mood(t)) {
+                (true, Some(m)) if !inputs.hovering && !inputs.focus => m,
+                _ => face::mood_for(&inputs),
+            };
+            self.face.set_mood(mood, now);
+            let mut v = self.face.view(now);
+            if dancing && self.live_on {
+                v.bob = self.groove.bob(t);
+                if !inputs.hovering {
+                    v.look = self.groove.sway(t);
+                }
+            }
+            v
         });
         // vídeo em tela cheia com a ilha fechada: só o rostinho, pílula pequena
         let face_only = self.video && self.open.to < 0.5 && self.set_mix.value <= 0.0;
@@ -580,6 +596,7 @@ impl App {
             settings: &self.set_view,
             compose: self.compose.as_ref(),
             launcher: self.launcher.as_ref(),
+            discord: self.cfg.discord.then_some(&self.discord_st),
             phone: self.cfg.phone.then(|| ui::PhoneView { devices: &self.phone_devs, my_name: &self.phone_name, reply: self.phone_reply.as_ref().map(|(_, _, i, t, c)| (*i, t.as_str(), *c)) }),
             claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
             claude_mix: if face_only { 0.0 } else { self.claude_mix.value },
@@ -646,6 +663,11 @@ impl App {
         let music = self.mix.value > 0.5 && self.now.as_ref().is_some_and(|m| m.playing && ui::has_media(&self.cfg, Some(m)));
         let claude = self.claude_mix.value > 0.01 && !self.claude_sess.is_empty();
         music || claude || !self.transfers.is_empty() || !self.gh_running.is_empty() || !self.act_list.is_empty() || (self.face_visible() && self.face.animating(Instant::now()))
+    }
+
+    /// Música tocando e o rostinho dançando no lugar das barrinhas?
+    fn dancing(&self) -> bool {
+        self.cfg.face && self.cfg.face_music && self.now.as_ref().is_some_and(|m| m.playing && ui::has_media(&self.cfg, Some(m)))
     }
 
     /// O rostinho está à vista? (ilha fechada parada: relógio ou música pausada)
@@ -720,6 +742,11 @@ impl App {
         let base = [l, (l + r) * 0.5, r];
         // o mesmo jeito a 30 ou a 144 quadros por segundo
         let dt = self.live_last.elapsed().as_secs_f32().clamp(0.001, 0.1);
+        if self.dancing() {
+            self.groove.feed(t, l.max(r).sqrt(), dt);
+        } else {
+            self.groove.reset();
+        }
         self.live_last = Instant::now();
         let attack = 1.0 - 0.4f32.powf(dt * 30.0);
         for i in 0..3 {
@@ -1781,6 +1808,26 @@ impl App {
         }
     }
 
+    fn discord_changed(&mut self) {
+        let st = self.discord.snapshot();
+        let was = std::mem::replace(&mut self.discord_st, st);
+        // mutaram você pelo Discord (atalho, outro app): aviso rápido se a aba não está aberta
+        let now = &self.discord_st;
+        if self.cfg.discord && now.in_call() && was.in_call() && (now.mute != was.mute || now.deaf != was.deaf) && !(self.open.value > 0.5 && self.tab == Tab::Discord) {
+            let (title, glyph) = match (now.deaf, now.mute) {
+                (true, _) => ("Ensurdecido no Discord", ui::G_DEAF),
+                (false, true) => ("Mutado no Discord", ui::G_MIC_OFF),
+                _ => ("Microfone ligado no Discord", ui::G_MIC),
+            };
+            let sub = if now.channel.is_empty() { "Chamada privada".to_string() } else { now.channel.clone() };
+            self.show_notice(glyph, title.into(), sub, Tab::Discord);
+            return;
+        }
+        if self.cfg.discord {
+            self.paint();
+        }
+    }
+
     fn phone_changed(&mut self) {
         let Some(p) = &self.phone else { return };
         let (devs, events) = {
@@ -2594,6 +2641,10 @@ impl App {
             if cfg.weather_city.trim().is_empty() {
                 self.weather_now = None;
             }
+        }
+        if discord_keys(&cfg) != discord_keys(&self.cfg) {
+            let (id, secret) = discord_keys(&cfg);
+            self.discord.send(discord::Cmd::Config(id, secret));
         }
         if cfg.football_team != self.cfg.football_team || cfg.football_leagues != self.cfg.football_leagues {
             self.football.set(&cfg.football_team, &cfg.football_leagues);
@@ -4103,6 +4154,11 @@ impl App {
             }
             Action::ShelfAll => {}
             Action::QuickTimer => self.toggle_timer(),
+            Action::DiscordConnect => self.discord.send(discord::Cmd::Connect),
+            Action::DiscordMute => self.discord.send(discord::Cmd::ToggleMute),
+            Action::DiscordDeaf => self.discord.send(discord::Cmd::ToggleDeaf),
+            Action::DiscordForget => self.discord.send(discord::Cmd::Forget),
+            Action::DiscordPortal => open_uri(discord::PORTAL),
             Action::PhoneFind => {
                 if let Some(p) = &self.phone {
                     p.send(phone::Cmd::Announce);
@@ -4672,6 +4728,15 @@ fn clipboard_text() -> Option<String> {
     }
 }
 
+/// (Client ID, Secret) do Discord, vazios com a aba desligada.
+fn discord_keys(cfg: &Config) -> (String, String) {
+    if cfg.discord {
+        (cfg.discord_client_id.trim().to_string(), cfg.discord_client_secret.trim().to_string())
+    } else {
+        (String::new(), String::new())
+    }
+}
+
 fn open_uri(uri: &str) {
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL);
@@ -4784,6 +4849,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         football::WM_FOOTBALL => {
             with_app(|a| a.football_changed());
+        }
+        discord::WM_DISCORD => {
+            with_app(|a| a.discord_changed());
         }
         ocr::WM_OCR => {
             with_app(|a| a.ocr_done());
@@ -5135,6 +5203,22 @@ fn snapshot(dir: &str) -> Result<()> {
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false, ..Default::default() };
     let island_phone = Config { phone: true, ..island.clone() };
+    let island_discord = Config { discord: true, ..island.clone() };
+    let discord_demo = {
+        let m = |id: &str, name: &str, speaking: bool, muted: bool, deaf: bool| discord::Member { id: id.into(), name: name.into(), speaking, muted, deaf };
+        discord::State {
+            phase: discord::Phase::Ready,
+            me: "1".into(),
+            user: "Gustavo".into(),
+            channel_id: Some("c1".into()),
+            channel: "Geral".into(),
+            guild: "Amigos do CS".into(),
+            members: vec![m("1", "Gustavo", false, true, false), m("2", "Ana Clara", true, false, false), m("3", "bia", false, false, false), m("4", "Rafa_07", true, false, false), m("5", "João", false, true, true)],
+            mute: true,
+            deaf: false,
+            error: None,
+        }
+    };
     // vídeo em tela cheia: só o rostinho (o que a ilha usa no lugar do config)
     let video_cfg = Config { collapsed_width: 64.0, modules: config::Modules { clock: false, ..island.modules.clone() }, ..island.clone() };
     let mixer_demo = vec![
@@ -5152,7 +5236,7 @@ fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 50] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 52] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -5203,6 +5287,8 @@ fn snapshot(dir: &str) -> Result<()> {
         ("48-rosto-dormindo", &island, 0.0, false, None),
         ("49-rosto-festa", &island, 0.0, false, None),
         ("50-placar-fechada", &island, 0.0, false, None),
+        ("51-discord", &island_discord, 1.0, true, None),
+        ("52-rosto-dancando", &island, 0.0, true, None),
     ];
     let compose_edit = {
         let mut c = compose_demo.clone();
@@ -5288,7 +5374,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") || name.starts_with("47-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("51-") { Tab::Discord } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") || name.starts_with("47-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -5340,10 +5426,11 @@ fn snapshot(dir: &str) -> Result<()> {
                 "34-" => Some(face::Mood::Sleepy),
                 "44-" => Some(face::Mood::Neutral),
                 "48-" => Some(face::Mood::Asleep),
-                "49-" => Some(face::Mood::Party),
+                "49-" | "52-" => Some(face::Mood::Party),
                 _ => None,
             }
-            .map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: if m == face::Mood::Neutral { 0.5 } else { 0.0 } }),
+            .map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: if m == face::Mood::Neutral { 0.5 } else if name.starts_with("52-") { -0.35 } else { 0.0 }, bob: if name.starts_with("52-") { 0.7 } else { 0.0 } }),
+            discord: name.starts_with("51-").then_some(&discord_demo),
             size_mix: 0.0,
             mixer: &mixer_demo,
             notes: name.starts_with("36-").then(|| ui::NotesView { items: &notes_demo, input: None, now: 0 }),
@@ -5528,6 +5615,11 @@ fn main() -> Result<()> {
         gcal::debug(&cfg.google_client_id, &cfg.google_client_secret);
         return Ok(());
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--discord") {
+        let (cfg, _) = config::load();
+        discord::debug(&cfg.discord_client_id, &cfg.discord_client_secret);
+        return Ok(());
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--futebol") {
         let (cfg, _) = config::load();
         let team = args.get(2).cloned().unwrap_or(cfg.football_team);
@@ -5621,6 +5713,10 @@ fn main() -> Result<()> {
         let media = Media::start(hwnd.0 as isize);
         let sys_handle = sys::Sys::start(hwnd.0 as isize, cfg.modules.notifications);
         let weather_handle = weather::WeatherHandle::start(hwnd.0 as isize, cfg.weather_city.clone());
+        let discord_handle = {
+            let (id, secret) = discord_keys(&cfg);
+            discord::Handle::start(hwnd.0 as isize, &id, &secret)
+        };
         let football_handle = football::Handle::start(hwnd.0 as isize, cfg.football_team.clone(), cfg.football_leagues.clone());
         let cal_handle = gcal::Calendar::start(hwnd.0 as isize, cfg.google_client_id.clone(), cfg.google_client_secret.clone());
         let acts0 = activity::shared();
@@ -5717,6 +5813,8 @@ fn main() -> Result<()> {
             mv: None,
             claude_notice: false,
             football: football_handle,
+            discord: discord_handle,
+            discord_st: discord::State::default(),
             football_now: None,
             ocr_pending: false,
             ocr_result: Default::default(),
@@ -5768,6 +5866,7 @@ fn main() -> Result<()> {
             tracking: false,
             hovering: false,
             face: face::Face::new(Instant::now()),
+            groove: face::Groove::default(),
             hovered: None,
             hits: Vec::new(),
             win_x: 0,

@@ -24,6 +24,8 @@ pub enum Tab {
     Phone,
     /// Notas e tarefas rápidas.
     Notes,
+    /// Call do Discord: quem está, quem fala, mutar/ensurdecer.
+    Discord,
     Settings,
 }
 
@@ -40,6 +42,7 @@ impl Tab {
             Tab::Activity => "activity",
             Tab::Phone => "phone",
             Tab::Notes => "notes",
+            Tab::Discord => "discord",
             Tab::Settings => "settings",
         }
     }
@@ -207,6 +210,12 @@ pub enum Action {
     Capture,
     /// Bloco da GPU: abre o Gerenciador de Tarefas.
     OpenTaskMgr,
+    /// Discord: conectar (autorizar no app), mutar, ensurdecer, abrir o portal, desconectar.
+    DiscordConnect,
+    DiscordMute,
+    DiscordDeaf,
+    DiscordPortal,
+    DiscordForget,
 }
 
 impl Action {
@@ -315,6 +324,8 @@ pub struct Frame<'a> {
     pub activities: &'a [crate::activity::Activity],
     pub launcher: Option<&'a crate::launcher::State>,
     pub phone: Option<PhoneView<'a>>,
+    /// Aba do Discord (`None` = desligada).
+    pub discord: Option<&'a crate::discord::State>,
     /// Rostinho da ilha fechada (`None` = desligado).
     pub face: Option<crate::face::View>,
     /// 0 = ilha aberta compacta, 1 = grande (aba com lista); animado.
@@ -367,6 +378,9 @@ pub const G_GPU: char = '\u{E7F4}';
 pub const G_GAME: char = '\u{E7FC}';
 /// Bola (globo): placar do time.
 pub const G_BALL: char = '\u{E909}';
+pub const G_HEADSET: char = '\u{E95B}';
+/// Alto-falante cortado (ensurdecido).
+pub const G_DEAF: char = '\u{E74F}';
 pub const G_COLOR: char = '\u{E790}';
 pub const G_SPEAKER: char = '\u{E7F5}';
 pub const G_WINDOWS: char = '\u{E737}';
@@ -680,6 +694,8 @@ pub fn draw_face(r: &mut Renderer, t: &Theme, cx: f32, cy: f32, s: f32, a: f32, 
     let p = &v.p;
     let col = |c: [f32; 3], k: f32| [c[0], c[1], c[2], a * k];
     let look = v.look * 1.6 * s;
+    // pulinho na batida
+    let cy = cy - v.bob * 2.4 * s;
     let ey = cy - 2.2 * s;
     let pill = (1.0 - p.eye_arc) * (1.0 - p.squint) * (1.0 - p.asleep);
     for side in [-1.0f32, 1.0] {
@@ -901,6 +917,9 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 } else if let (false, Some(v)) = (m.playing, f.face) {
                     // música pausada: no lugar das barrinhas paradas, o rostinho
                     draw_face(r, t, isl.x + isl.w - pad - 9.0 * s, isl.y + h / 2.0, s * 0.9, a_small, &v);
+                } else if let (true, Some(v)) = (f.cfg.face_music, f.face) {
+                    // tocando: o rostinho dança no ritmo
+                    draw_face(r, t, isl.x + isl.w - pad - 9.0 * s, isl.y + h / 2.0, s * 0.9, a_small, &v);
                 } else {
                     // três barrinhas: no ritmo do som (animações ligadas) ou paradas
                     let heights: [f32; 3] = match f.live {
@@ -1083,6 +1102,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Activity => draw_activity(r, f, &ctx, body, &mut hits),
             Tab::Phone => draw_phone(r, f, &ctx, body, &mut hits),
             Tab::Notes => draw_notes(r, f, &ctx, body, &mut hits),
+            Tab::Discord => draw_discord(r, f, &ctx, body, &mut hits),
             Tab::Settings => {}
         }
 
@@ -1992,6 +2012,155 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
     hits
 }
 
+fn draw_discord(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    use crate::discord::Phase;
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let Some(d) = f.discord else { return };
+    let blurple: Color = [0.35, 0.40, 0.95, 1.0];
+    // botão em pílula centralizado
+    let center_button = |r: &mut Renderer, cy: f32, label: &str, act: Action, hits: &mut Vec<(Rect, Action)>| {
+        let bw = r.text_width(label, 11.5 * s, true) + 26.0 * s;
+        let br = Rect::new(body.x + (body.w - bw) / 2.0, cy - 13.0 * s, bw, 26.0 * s);
+        let hot = c.hovered == Some(act);
+        r.round_rect(br, 13.0 * s, with_alpha(blurple, a * if hot { 1.0 } else { 0.85 }));
+        r.text(label, br, 11.5 * s, [1.0, 1.0, 1.0, a], Align::Center, true);
+        if c.live {
+            hits.push((br, act));
+        }
+    };
+    let line = |r: &mut Renderer, y: f32, text: &str, size: f32, col: Color, bold: bool| {
+        r.text(text, Rect::new(body.x, y, body.w, size + 6.0 * s), size, col, Align::Center, bold);
+    };
+    let top = body.y + body.h * 0.12;
+    let err = d.error.as_deref();
+    match d.phase {
+        Phase::Setup => {
+            line(r, top - 6.0 * s, "Conecte o Discord", 13.5 * s, fg, true);
+            line(r, top + 16.0 * s, "1. Crie um app no portal do Discord (Developers › New Application)", 11.0 * s, dim, false);
+            line(r, top + 32.0 * s, &format!("2. Em OAuth2, adicione o redirect {}", crate::discord::REDIRECT), 11.0 * s, dim, false);
+            line(r, top + 48.0 * s, "3. Cole o Client ID e o Client Secret em Configurações › Módulos", 11.0 * s, dim, false);
+            center_button(r, top + 84.0 * s, "Abrir o portal", Action::DiscordPortal, hits);
+            return;
+        }
+        Phase::NoDiscord => {
+            line(r, top + 4.0 * s, "Abra o Discord no PC", 13.5 * s, fg, true);
+            line(r, top + 26.0 * s, err.unwrap_or("A Ilhota conecta sozinha quando ele abrir."), 11.0 * s, dim, false);
+            return;
+        }
+        Phase::NeedAuth | Phase::Authorizing => {
+            let waiting = d.phase == Phase::Authorizing;
+            line(r, top - 2.0 * s, if waiting { "Aprove no Discord" } else { "Falta autorizar a Ilhota" }, 13.5 * s, fg, true);
+            let sub = if waiting { "Uma janelinha abriu no app do Discord: clique em Autorizar." } else { "O Discord vai pedir permissão para ler a call e mutar/ensurdecer." };
+            line(r, top + 20.0 * s, err.unwrap_or(sub), 11.0 * s, if err.is_some() { with_alpha(RED, a) } else { dim }, false);
+            if !waiting {
+                center_button(r, top + 56.0 * s, "Conectar", Action::DiscordConnect, hits);
+            }
+            return;
+        }
+        Phase::Ready => {}
+    }
+
+    // cabeçalho: call + botões de mutar e ensurdecer
+    let hh = 34.0 * s;
+    let icy = body.y + hh / 2.0;
+    let ic = 28.0 * s;
+    let mut right = body.x + body.w;
+    for (act, on, glyph_on, glyph_off, tip) in [(Action::DiscordDeaf, d.deaf, G_DEAF, G_HEADSET, if d.deaf { "Ensurdecido" } else { "Ensurdecer" }), (Action::DiscordMute, d.mute, G_MIC_OFF, G_MIC, if d.mute { "Mutado" } else { "Mutar" })] {
+        let bw = r.text_width(tip, 11.0 * s, true) + 38.0 * s;
+        let br = Rect::new(right - bw, icy - 13.0 * s, bw, 26.0 * s);
+        let hot = c.hovered == Some(act);
+        let fill = if on { RED } else if hot { c.accent } else { t.track };
+        r.round_rect(br, 13.0 * s, with_alpha(fill, a * if on || hot { 1.0 } else { 2.2 }));
+        let ink = if on || hot { [0.0, 0.0, 0.0, a] } else { fg };
+        r.icon(if on { glyph_on } else { glyph_off }, Rect::new(br.x + 6.0 * s, br.y, 20.0 * s, br.h), 12.0 * s, ink);
+        r.text(tip, Rect::new(br.x + 26.0 * s, br.y, br.w - 32.0 * s, br.h), 11.0 * s, ink, Align::Left, true);
+        if c.live {
+            hits.push((br, act));
+        }
+        right = br.x - 6.0 * s;
+    }
+    r.circle(body.x + ic / 2.0, icy, ic / 2.0, with_alpha(blurple, a));
+    r.icon(G_HEADSET, Rect::new(body.x, icy - ic / 2.0, ic, ic), 13.0 * s, [1.0, 1.0, 1.0, a]);
+    let tx = body.x + ic + 10.0 * s;
+    let tw = (right - tx).max(0.0);
+    if !d.in_call() {
+        r.text(if d.user.is_empty() { "Discord" } else { &d.user }, Rect::new(tx, body.y, tw, 18.0 * s), 13.0 * s, fg, Align::Left, true);
+        r.text("Conectado", Rect::new(tx, body.y + 17.0 * s, tw, 16.0 * s), 11.0 * s, dim, Align::Left, false);
+        line(r, body.y + hh + body.h * 0.14, "Você não está em nenhuma call", 12.5 * s, fg, true);
+        line(r, body.y + hh + body.h * 0.14 + 20.0 * s, "Entre num canal de voz e quem estiver lá aparece aqui.", 11.0 * s, dim, false);
+        let lbl = "Desconectar";
+        let w = r.text_width(lbl, 10.5 * s, false) + 12.0 * s;
+        let br = Rect::new(body.x + (body.w - w) / 2.0, body.y + body.h - 22.0 * s, w, 20.0 * s);
+        let hot = c.hovered == Some(Action::DiscordForget);
+        r.text(lbl, br, 10.5 * s, if hot { fg } else { dim }, Align::Center, false);
+        if c.live {
+            hits.push((br, Action::DiscordForget));
+        }
+        return;
+    }
+    let title = if d.channel.is_empty() { "Chamada privada" } else { d.channel.as_str() };
+    r.text(title, Rect::new(tx, body.y, tw, 18.0 * s), 13.0 * s, fg, Align::Left, true);
+    let n = d.members.len();
+    let mut sub = if d.guild.is_empty() { String::new() } else { format!("{} · ", d.guild) };
+    sub += &match n {
+        1 => "só você".to_string(),
+        n => format!("{n} pessoas"),
+    };
+    match d.speaking() {
+        0 => {}
+        1 => sub += " · 1 falando",
+        k => sub += &format!(" · {k} falando"),
+    }
+    r.text(&sub, Rect::new(tx, body.y + 17.0 * s, tw, 16.0 * s), 11.0 * s, dim, Align::Left, false);
+
+    // membros em duas colunas
+    let top = body.y + hh + 6.0 * s;
+    let rh = 30.0 * s;
+    let cols = if n > 3 { 2 } else { 1 };
+    let gap = 10.0 * s;
+    let cw = (body.w - gap * (cols as f32 - 1.0)) / cols as f32;
+    let rows = (((body.y + body.h - top) / rh).floor() as usize).max(1);
+    let cap = rows * cols;
+    for (i, m) in d.members.iter().take(cap).enumerate() {
+        let (col, row) = (i / rows, i % rows);
+        let (col, row) = if cols == 2 { (i % 2, i / 2) } else { (col, row) };
+        if row >= rows {
+            break;
+        }
+        let x = body.x + col as f32 * (cw + gap);
+        let y = top + row as f32 * rh;
+        let cell = Rect::new(x, y, cw, rh - 4.0 * s);
+        if m.speaking {
+            r.round_rect(cell, 10.0 * s, with_alpha(GREEN, a * 0.14));
+        }
+        let av = 22.0 * s;
+        let acx = cell.x + 4.0 * s + av / 2.0;
+        let acy = cell.y + cell.h / 2.0;
+        if m.speaking {
+            r.circle(acx, acy, av / 2.0 + 2.2 * s, with_alpha(GREEN, a));
+            r.circle(acx, acy, av / 2.0 + 0.6 * s, with_alpha(t.bg, a));
+        }
+        r.circle(acx, acy, av / 2.0, with_alpha(crate::discord::hue(&m.id), a));
+        r.text(&crate::discord::initials(&m.name), Rect::new(acx - av / 2.0, acy - av / 2.0, av, av), 9.5 * s, [1.0, 1.0, 1.0, a], Align::Center, true);
+        let mut nr = cell.x + cell.w - 6.0 * s;
+        for (on, g) in [(m.deaf, G_DEAF), (m.muted, G_MIC_OFF)] {
+            if on {
+                r.icon(g, Rect::new(nr - 16.0 * s, cell.y, 16.0 * s, cell.h), 11.0 * s, with_alpha(RED, a));
+                nr -= 18.0 * s;
+            }
+        }
+        let nx = acx + av / 2.0 + 8.0 * s;
+        let me = m.id == d.me;
+        r.text(&m.name, Rect::new(nx, cell.y, (nr - nx).max(0.0), cell.h), 12.0 * s, if m.speaking || me { fg } else { with_alpha(t.fg, a * 0.82) }, Align::Left, m.speaking || me);
+    }
+    if n > cap {
+        r.text(&format!("+{} na call", n - cap), Rect::new(body.x, body.y + body.h - 16.0 * s, body.w, 16.0 * s), 10.5 * s, dim, Align::Right, false);
+    }
+}
+
 fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let (t, a) = (c.t, c.a);
@@ -2230,6 +2399,7 @@ pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
         (Tab::Shelf, G_SHELF, cfg.shelf),
         (Tab::Phone, G_PHONE, cfg.phone),
         (Tab::Notes, G_NOTES, cfg.notes),
+        (Tab::Discord, G_HEADSET, cfg.discord),
         (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()
