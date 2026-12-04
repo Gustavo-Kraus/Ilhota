@@ -16,6 +16,7 @@ mod compose;
 mod config;
 mod countdown;
 mod discord;
+mod dock;
 mod ask;
 mod face;
 mod football;
@@ -51,6 +52,8 @@ mod ocr;
 mod layouts;
 #[cfg(windows)]
 mod games;
+#[cfg(windows)]
+mod dock_win;
 #[cfg(windows)]
 mod corsair;
 #[cfg(windows)]

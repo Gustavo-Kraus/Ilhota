@@ -22,10 +22,10 @@ pub struct Win {
 }
 
 /// Janela aberta agora.
-struct Live {
-    hwnd: HWND,
-    exe: String,
-    title: String,
+pub struct Live {
+    pub hwnd: HWND,
+    pub exe: String,
+    pub title: String,
 }
 
 fn path() -> PathBuf {
@@ -102,7 +102,8 @@ unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
     true.into()
 }
 
-fn live_windows() -> Vec<Live> {
+/// Janelas "de verdade" abertas (as da barra de tarefas), em ordem de cima para baixo.
+pub fn live_windows() -> Vec<Live> {
     let mut v: Vec<Live> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM(&mut v as *mut Vec<Live> as isize));

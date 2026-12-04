@@ -2635,6 +2635,7 @@ impl App {
     }
 
     fn apply_config(&mut self, cfg: Config) {
+        dock_win::configure(self.hwnd, &cfg);
         if cfg.spotify_client_id != self.cfg.spotify_client_id {
             self.spotify.send(spotify::Cmd::SetClient(cfg.spotify_client_id.clone()));
         }
@@ -4916,6 +4917,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         home::WM_HOME => {
             with_app(|a| a.home_changed());
         }
+        dock_win::WM_DOCK => {
+            with_app(|a| match wp.0 {
+                1 => a.open_launcher(),
+                _ => {
+                    a.open_settings();
+                    a.set_view.cat = 7;
+                    a.set_view.scroll = 0.0;
+                    a.paint();
+                }
+            });
+        }
         quotes::WM_QUOTES => {
             with_app(|a| a.quotes_changed());
         }
@@ -5200,6 +5212,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_DESTROY => {
+            dock_win::shutdown();
             HOOK_ON.store(false, Ordering::Relaxed);
             with_app(|a| {
                 if !a.kb_hook.is_invalid() {
@@ -5545,6 +5558,38 @@ BTC 275,5 mil  ▼7,9%"),
         ui::draw(&mut sr, &frame);
         sr.save_png(&format!("{dir}/{name}.png"))?;
     }
+    // dock: parada e com o mouse em cima de um app (lupa + nome)
+    {
+        let cfg = Config::default();
+        let theme = Theme::from(&cfg);
+        let m = dock::Metrics::from(&cfg, s);
+        let it = |kind: dock::Kind, name: &str, open: usize| dock::ViewItem { kind, name: name.into(), icon: None, open, hop: 0.0 };
+        let items = vec![
+            it(dock::Kind::Start, "", 0),
+            it(dock::Kind::App, "Explorador de Arquivos", 1),
+            it(dock::Kind::App, "Google Chrome", 2),
+            it(dock::Kind::App, "Visual Studio Code", 1),
+            it(dock::Kind::App, "Spotify", 0),
+            it(dock::Kind::Sep, "", 0),
+            it(dock::Kind::App, "Discord", 1),
+            it(dock::Kind::App, "Steam", 1),
+        ];
+        let kinds: Vec<dock::Kind> = items.iter().map(|i| i.kind).collect();
+        let (w, h) = (1400.0f32, m.window_h() + 20.0 * s);
+        for (name, mouse) in [("58-dock", None), ("59-dock-lupa", Some(3usize))] {
+            let mut dr = Renderer::new(w as i32, h as i32, s, &cfg.font_family)?;
+            let center = w / 2.0;
+            let flat = vec![1.0; kinds.len()];
+            let (r0, _) = dock::layout(&kinds, &flat, &m, center, h - m.margin);
+            let mx = mouse.map(|i| r0[i].x + r0[i].w * 0.62);
+            let scales = dock::targets(&kinds, &m, center, mx);
+            let p = dock::Paint { items: &items, scales: &scales, hover: mouse, pressed: None, bg: theme.bg, fg: theme.fg, accent: theme.accent, opacity: cfg.dock_opacity, labels: true, drop: 0.0 };
+            dr.begin();
+            dr.round_rect(render::Rect::new(0.0, 0.0, w, h), 0.0, [0.55, 0.6, 0.68, 1.0]);
+            dock::draw(&mut dr, &m, &p, w, h, center);
+            dr.save_png(&format!("{dir}/{name}.png"))?;
+        }
+    }
     Ok(())
 }
 
@@ -5824,6 +5869,7 @@ fn main() -> Result<()> {
         let github0 = github::GitHub::start(hwnd, github::parse_repos(&cfg.github_repos), cfg.github_token.clone(), cfg.github_status);
         let in_use0 = privacy_w.state.lock().unwrap().clone();
         shelf::ENABLED.store(cfg.shelf, std::sync::atomic::Ordering::Relaxed);
+        let cfg_dock = cfg.clone();
         let app = App {
             hwnd,
             shadow_hwnd,
@@ -5973,6 +6019,7 @@ fn main() -> Result<()> {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
+        dock_win::configure(hwnd, &cfg_dock);
         with_app(|a| {
             a.layout();
             a.update_hook();

@@ -45,7 +45,7 @@ pub struct Item {
     pub kind: Kind,
 }
 
-pub const CATS: [&str; 8] = ["Aparência", "Tamanho", "Comportamento", "Música", "Pop-ups", "Módulos", "Clima e agenda", "Avançado"];
+pub const CATS: [&str; 9] = ["Aparência", "Tamanho", "Comportamento", "Música", "Pop-ups", "Módulos", "Clima e agenda", "Dock", "Avançado"];
 
 const fn sl(min: f32, max: f32, step: f32) -> Kind {
     Kind::Slider { min, max, step }
@@ -55,6 +55,7 @@ const MODE: &[(&str, &str)] = &[("island", "Ilha"), ("notch", "Notch")];
 const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", "Windows")];
 const FULLSCREEN: &[(&str, &str)] = &[("strip", "Faixa de FPS"), ("hide", "Esconder")];
 const STRIP_POS: &[(&str, &str)] = &[("top-left", "↖"), ("top", "↑"), ("top-right", "↗"), ("bottom-left", "↙"), ("bottom", "↓"), ("bottom-right", "↘")];
+const DOCK_ALIGN: &[(&str, &str)] = &[("left", "Esquerda"), ("center", "Centro"), ("right", "Direita")];
 const PROFILE: &[(&str, &str)] = &[("normal", "Normal"), ("trabalho", "Trabalho"), ("jogo", "Jogo")];
 
 pub const ITEMS: &[Item] = &[
@@ -208,25 +209,40 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "event_countdown_min", label: "Contagem na ilha antes do evento (min)", kind: sl(0.0, 60.0, 5.0) },
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
-    Item { cat: 7, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
-    Item { cat: 7, key: "auto_update", label: "Atualizar sozinha", kind: Kind::Toggle },
-    Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "launcher_hotkey", label: "Atalho do lançador", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "ocr_hotkey", label: "Atalho: texto da tela (OCR)", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "color_hotkey", label: "Atalho: conta-gotas", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "audio_out_hotkey", label: "Atalho: trocar saída de som", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "audio_outputs", label: "Saídas que alternam (vazio = todas)", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "claude_api_key", label: "Claude: chave da API (? no lançador)", kind: Kind::Text { secret: true } },
-    Item { cat: 7, key: "claude_model", label: "Claude: modelo", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "launcher_clipboard", label: "Histórico do copiar (lançador)", kind: Kind::Toggle },
-    Item { cat: 7, key: "launcher_learn", label: "Lançador aprende o que você abre", kind: Kind::Toggle },
-    Item { cat: 7, key: "launcher_recent", label: "Lançador: recentes com a busca vazia", kind: Kind::Toggle },
-    Item { cat: 7, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
-    Item { cat: 7, key: "github_repos", label: "GitHub: repositórios (dono/repo)", kind: Kind::Text { secret: false } },
-    Item { cat: 7, key: "github_token", label: "GitHub: token (opcional)", kind: Kind::Text { secret: true } },
-    Item { cat: 7, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },
-    Item { cat: 7, key: "", label: "Arquivo de configuração", kind: Kind::Button(Btn::OpenFile) },
-    Item { cat: 7, key: "", label: "Restaurar o padrão", kind: Kind::Button(Btn::Defaults) },
+    // Dock
+    Item { cat: 7, key: "dock", label: "Dock embaixo (apps fixados e abertos)", kind: Kind::Toggle },
+    Item { cat: 7, key: "dock_align", label: "Posição", kind: Kind::Choice(DOCK_ALIGN) },
+    Item { cat: 7, key: "dock_icon_size", label: "Tamanho dos ícones", kind: sl(32.0, 80.0, 2.0) },
+    Item { cat: 7, key: "dock_magnify", label: "Ícone cresce com o mouse em cima", kind: Kind::Toggle },
+    Item { cat: 7, key: "dock_magnify_size", label: "Quanto cresce", kind: sl(1.1, 2.2, 0.1) },
+    Item { cat: 7, key: "dock_opacity", label: "Opacidade do fundo", kind: sl(0.2, 1.0, 0.05) },
+    Item { cat: 7, key: "dock_radius", label: "Cantos arredondados", kind: sl(0.0, 40.0, 1.0) },
+    Item { cat: 7, key: "dock_margin", label: "Distância da borda", kind: sl(0.0, 40.0, 1.0) },
+    Item { cat: 7, key: "dock_autohide", label: "Esconder sozinha (aparece com o mouse embaixo)", kind: Kind::Toggle },
+    Item { cat: 7, key: "dock_reserve", label: "Janelas maximizadas param em cima da dock", kind: Kind::Toggle },
+    Item { cat: 7, key: "dock_running", label: "Mostrar apps abertos não fixados", kind: Kind::Toggle },
+    Item { cat: 7, key: "dock_labels", label: "Nome do app ao passar o mouse", kind: Kind::Toggle },
+    Item { cat: 7, key: "dock_launcher", label: "Botão da Ilhota (lançador) no começo", kind: Kind::Toggle },
+    Item { cat: 7, key: "dock_apps", label: "Fixados (caminhos separados por |)", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
+    Item { cat: 8, key: "auto_update", label: "Atualizar sozinha", kind: Kind::Toggle },
+    Item { cat: 8, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "launcher_hotkey", label: "Atalho do lançador", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "ocr_hotkey", label: "Atalho: texto da tela (OCR)", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "color_hotkey", label: "Atalho: conta-gotas", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "audio_out_hotkey", label: "Atalho: trocar saída de som", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "audio_outputs", label: "Saídas que alternam (vazio = todas)", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "claude_api_key", label: "Claude: chave da API (? no lançador)", kind: Kind::Text { secret: true } },
+    Item { cat: 8, key: "claude_model", label: "Claude: modelo", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "launcher_clipboard", label: "Histórico do copiar (lançador)", kind: Kind::Toggle },
+    Item { cat: 8, key: "launcher_learn", label: "Lançador aprende o que você abre", kind: Kind::Toggle },
+    Item { cat: 8, key: "launcher_recent", label: "Lançador: recentes com a busca vazia", kind: Kind::Toggle },
+    Item { cat: 8, key: "api_enabled", label: "API local para scripts", kind: Kind::Toggle },
+    Item { cat: 8, key: "github_repos", label: "GitHub: repositórios (dono/repo)", kind: Kind::Text { secret: false } },
+    Item { cat: 8, key: "github_token", label: "GitHub: token (opcional)", kind: Kind::Text { secret: true } },
+    Item { cat: 8, key: "api_port", label: "Porta da API (reinicie)", kind: Kind::Number },
+    Item { cat: 8, key: "", label: "Arquivo de configuração", kind: Kind::Button(Btn::OpenFile) },
+    Item { cat: 8, key: "", label: "Restaurar o padrão", kind: Kind::Button(Btn::Defaults) },
 ];
 
 /// Chaves que guardam inteiros (u32/u16) no Config.

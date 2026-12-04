@@ -91,6 +91,14 @@ Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
   vídeo, reunião nem foco). Rostinho com rotina: dorme com o PC parado e comemora.
   Com música tocando, o rostinho dança no lugar das barrinhas: balança na batida, faz
   festa nas rápidas e fica tristinho nas lentas (`face_music`).
+- **Dock** (Windows): barra de apps flutuante embaixo, no centro, com cantos arredondados,
+  fundo translúcido no estilo da ilha e ícones que crescem quando o mouse passa (lupa).
+  Mostra os fixados e os apps abertos (pontinho embaixo), com divisória entre eles; o
+  primeiro botão abre o lançador. Clique abre o app, traz para frente, minimiza ou alterna
+  entre as janelas; botão do meio abre outra janela; botão direito: fixar/desafixar,
+  fechar, configurações. Reserva o espaço embaixo (janelas maximizadas param em cima),
+  some em tela cheia e pode esconder sozinha. Tudo em Configurações › Dock (tamanho,
+  lupa, opacidade, cantos, posição esquerda/centro/direita, fixados em `dock_apps`).
 - Downloads e atualizações de jogos da **Steam** e da **Epic** viram atividades na ilha:
   barra de progresso, velocidade e aviso "pronto para jogar" (`game_downloads`; a Epic
   não informa o progresso, então a conta é pelo tamanho da pasta). Teste: `ilhota.exe --jogos`.

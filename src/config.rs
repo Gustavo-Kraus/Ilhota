@@ -151,6 +151,28 @@ pub struct Config {
     pub phone: bool,
     /// Aba do Discord (call, quem fala, mutar/ensurdecer) pelo RPC do app.
     pub discord: bool,
+    /// Dock: barra de apps embaixo, no centro (estilo da ilha, lupa no hover).
+    pub dock: bool,
+    pub dock_icon_size: f32,
+    pub dock_magnify: bool,
+    /// Quanto o ícone embaixo do mouse cresce (1,6 = 60%).
+    pub dock_magnify_size: f32,
+    pub dock_radius: f32,
+    /// Distância da borda de baixo.
+    pub dock_margin: f32,
+    pub dock_opacity: f32,
+    /// "center", "left" ou "right".
+    pub dock_align: String,
+    pub dock_autohide: bool,
+    /// Reserva o espaço embaixo (janelas maximizadas param em cima da dock).
+    pub dock_reserve: bool,
+    /// Mostra também os apps abertos que não estão fixados.
+    pub dock_running: bool,
+    pub dock_labels: bool,
+    /// Botão da Ilhota (lançador) no começo da dock.
+    pub dock_launcher: bool,
+    /// Apps fixados (caminhos separados por |).
+    pub dock_apps: String,
     /// Home Assistant: endereço, token de longa duração, botões e campainha.
     pub ha_url: String,
     pub ha_token: String,
@@ -402,6 +424,20 @@ impl Default for Config {
             shelf: true,
             phone: false,
             discord: false,
+            dock: true,
+            dock_icon_size: 48.0,
+            dock_magnify: true,
+            dock_magnify_size: 1.6,
+            dock_radius: 22.0,
+            dock_margin: 8.0,
+            dock_opacity: 0.72,
+            dock_align: "center".into(),
+            dock_autohide: false,
+            dock_reserve: true,
+            dock_running: true,
+            dock_labels: true,
+            dock_launcher: true,
+            dock_apps: r"C:\Windows\explorer.exe".into(),
             ha_url: String::new(),
             ha_token: String::new(),
             ha_entities: String::new(),
