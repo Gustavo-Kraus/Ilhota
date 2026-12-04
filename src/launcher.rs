@@ -140,6 +140,33 @@ pub fn score(q: &str, key: &str) -> Option<i32> {
     None
 }
 
+/// "pbix", ".pbix", ".docx": parece uma extensão de arquivo (uma palavra curta).
+fn ext_query(q: &str) -> Option<&str> {
+    let x = q.strip_prefix('.').unwrap_or(q);
+    (2..=5).contains(&x.len()).then_some(x).filter(|x| x.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Várias palavras: cada uma tem de aparecer no nome ou nas pastas do caminho
+/// ("gointernet estoque", "ateky pbix"). Pelo menos uma precisa estar no nome.
+fn words_score(words: &[&str], e: &Entry) -> Option<i32> {
+    let mut path: Option<String> = None;
+    let mut in_name = 0;
+    let mut total = 0;
+    for w in words {
+        if let Some(sc) = score(w, &e.key).filter(|s| *s >= 500) {
+            in_name += 1;
+            total += sc;
+        } else {
+            let p = path.get_or_insert_with(|| fold(&e.target));
+            if !p.contains(w) {
+                return None;
+            }
+            total += 450;
+        }
+    }
+    (in_name > 0).then(|| total / words.len() as i32 - 50)
+}
+
 // ---------- contas ----------
 
 /// "2+3*4", "(1,5+2)^2", "sqrt 16", "20% de 150", "2pi".
@@ -657,9 +684,24 @@ pub fn search(query: &str, idx: &Index, clips: &[String]) -> Vec<Item> {
             scored.push((sc + 150, e, true)); // programas antes de arquivos
         }
     }
+    // "pbix" / ".pbix": arquivos com essa extensão vêm antes das pastas de mesmo nome
+    let ext = ext_query(&q);
+    let words: Vec<&str> = q.split_whitespace().collect();
     for e in &idx.files {
+        if let Some(ext) = ext {
+            if !e.dir && e.key.rsplit_once('.').is_some_and(|(_, x)| x == ext) {
+                scored.push((1010 - e.key.len().min(200) as i32 / 20, e, false));
+                continue;
+            }
+        }
         if let Some(sc) = score(&q, &e.key) {
             if sc >= 500 {
+                scored.push((sc, e, false));
+                continue;
+            }
+        }
+        if words.len() > 1 {
+            if let Some(sc) = words_score(&words, e) {
                 scored.push((sc, e, false));
             }
         }
@@ -765,6 +807,33 @@ pub fn walk(roots: &[PathBuf], depth: usize, max: usize) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_and_words() {
+        let f = |name: &str, target: &str, dir: bool| Entry::new(name.into(), target.into(), dir);
+        let idx = Index {
+            apps: Vec::new(),
+            files: vec![
+                f("PBIX", r"C:\S\Clientes\Ateky\PBIX", true),
+                f("Ateky - Estoque.pbix", r"C:\S\Clientes\Ateky\PBIX\Ateky - Estoque.pbix", false),
+                f("GOInternet - ESTOQUE.pbix", r"C:\S\Clientes\GOInternet\PBIX\GOInternet - ESTOQUE.pbix", false),
+                f("GOInternet - Main.pbix", r"C:\S\Clientes\GOInternet\PBIX\GOInternet - Main.pbix", false),
+                f("notas.txt", r"C:\S\notas.txt", false),
+            ],
+        };
+        let titles = |q: &str| search(q, &idx, &[]).into_iter().filter(|i| i.kind != Kind::Web).map(|i| i.title).collect::<Vec<_>>();
+        // extensão: só arquivos .pbix, antes da pasta PBIX
+        let t = titles("pbix");
+        assert!(t[0].ends_with(".pbix") && t[1].ends_with(".pbix") && t[2].ends_with(".pbix"), "{t:?}");
+        assert!(!t.iter().any(|x| x == "notas.txt"));
+        assert!(titles(".pbix")[0].ends_with(".pbix"));
+        // várias palavras
+        assert_eq!(titles("gointernet estoque").first().map(String::as_str), Some("GOInternet - ESTOQUE.pbix"));
+        // palavra no caminho (pasta Ateky) + palavra no nome
+        assert_eq!(titles("ateky estoque").first().map(String::as_str), Some("Ateky - Estoque.pbix"));
+        assert!(titles("goint main").contains(&"GOInternet - Main.pbix".to_string()));
+        assert!(titles("zzz estoque").is_empty());
+    }
 
     #[test]
     fn walk_finds_deep_files() {

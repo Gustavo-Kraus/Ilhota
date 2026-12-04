@@ -189,9 +189,10 @@ mod live {
         let idx = crate::launcher::Index { apps: a, files: super::all_files() };
         println!("{} arquivos em {} ms", idx.files.len(), t.elapsed().as_millis());
         println!("nuvem: {:?}", super::cloud_roots());
-        for q in ["spot", "discord", "code", "ilhota", "gointernet", "pbix", "2+2", "10 km em mi"] {
+        for q in ["spot", "discord", "code", "ilhota", "gointernet", "pbix", "gointernet estoque", "ateky financeiro", "you", "2+2"] {
+            let t = std::time::Instant::now();
             let r = crate::launcher::search(q, &idx, &[]);
-            println!("{q:>12}: {:?}", r.iter().take(3).map(|i| (&i.title, &i.target)).collect::<Vec<_>>());
+            println!("{q:>12} ({} µs): {:?}", t.elapsed().as_micros(), r.iter().take(3).map(|i| &i.title).collect::<Vec<_>>());
         }
     }
 }
