@@ -103,6 +103,9 @@ pub fn run(dir: &str) -> Result<(), String> {
             size_mix: if ui::is_list_tab(cfg, tab) { 1.0 } else { 0.0 },
             mixer: &[],
             notes: None,
+            badge: None,
+            call: None,
+            net: None,
         };
         r.begin();
         r.round_rect(Rect::new(0.0, 0.0, w as f32, h as f32), 0.0, [0.55, 0.6, 0.68, 1.0]);

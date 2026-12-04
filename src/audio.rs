@@ -430,3 +430,26 @@ mod tests {
         assert!(!path_matches(r"C:\Windows\explorer.exe", "Brave"));
     }
 }
+
+/// Microfone padrão (chamadas e geral): `Some(mudo)`. Com `toggle`, inverte antes.
+pub fn mic_mute(toggle: bool) -> Option<bool> {
+    use windows::Win32::Media::Audio::{eCapture, eCommunications};
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let main = en.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?;
+        let ep = main.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+        let muted = ep.GetMute().ok()?.as_bool();
+        if !toggle {
+            return Some(muted);
+        }
+        let want = !muted;
+        ep.SetMute(want, std::ptr::null()).ok()?;
+        // o padrão "geral" pode ser outro microfone: muda junto
+        if let Ok(other) = en.GetDefaultAudioEndpoint(eCapture, eConsole) {
+            if let Ok(ep2) = other.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                let _ = ep2.SetMute(want, std::ptr::null());
+            }
+        }
+        Some(want)
+    }
+}

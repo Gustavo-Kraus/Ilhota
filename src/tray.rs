@@ -16,6 +16,10 @@ pub const CMD_SETTINGS: usize = 16;
 pub const CMD_EXPLORER: usize = 17;
 pub const CMD_UPDATE: usize = 18;
 pub const CMD_CHECK_UPDATE: usize = 19;
+pub const CMD_PROFILE_NORMAL: usize = 20;
+pub const CMD_PROFILE_WORK: usize = 21;
+pub const CMD_PROFILE_GAME: usize = 22;
+pub const CMD_CAPTURE: usize = 23;
 
 thread_local! {
     static ICON: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -64,7 +68,7 @@ pub fn remove(hwnd: HWND) {
 /// Mostra o menu e devolve o comando escolhido (0 = nenhum).
 /// `update`: `None` = sem atualizador (cópia de desenvolvimento); `Some(None)` =
 /// procurar; `Some(Some(v))` = versão v baixada.
-pub fn menu(hwnd: HWND, calendar_connected: bool, update: Option<Option<&str>>) -> usize {
+pub fn menu(hwnd: HWND, calendar_connected: bool, update: Option<Option<&str>>, profile: &str) -> usize {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
         let item = |id: usize, text: PCWSTR| {
@@ -75,6 +79,12 @@ pub fn menu(hwnd: HWND, calendar_connected: bool, update: Option<Option<&str>>) 
         item(CMD_EDIT, w!("Editar arquivo de configuração"));
         item(CMD_FOLDER, w!("Abrir pasta da configuração"));
         item(CMD_RELOAD, w!("Recarregar"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        for (id, key, text) in [(CMD_PROFILE_NORMAL, "normal", w!("Perfil Normal")), (CMD_PROFILE_WORK, "trabalho", w!("Perfil Trabalho")), (CMD_PROFILE_GAME, "jogo", w!("Perfil Jogo"))] {
+            let flags = if profile == key { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(m, flags, id, text);
+        }
+        item(CMD_CAPTURE, w!("Capturar a tela"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         if calendar_connected {
             item(CMD_CAL_DISCONNECT, w!("Desconectar Google Agenda"));

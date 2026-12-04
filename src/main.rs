@@ -22,6 +22,7 @@ mod launcher;
 mod launcher_sys;
 mod lyrics;
 mod media;
+mod netspeed;
 mod notes;
 mod phone;
 #[allow(dead_code)]
@@ -36,6 +37,8 @@ mod weather;
 
 #[cfg(windows)]
 mod audio;
+#[cfg(windows)]
+mod capture;
 #[cfg(windows)]
 mod corsair;
 #[cfg(windows)]

@@ -564,6 +564,9 @@ impl App {
             size_mix: self.size_mix.value,
             mixer: &[],
             notes: None,
+            badge: None,
+            call: None,
+            net: None,
         };
 
         self.r.begin();

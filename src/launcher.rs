@@ -23,6 +23,9 @@ pub enum Cmd {
     Explorer,
     Shelf,
     Lock,
+    Capture,
+    /// "normal", "trabalho" ou "jogo".
+    Profile(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -425,6 +428,117 @@ pub fn convert(src: &str) -> Option<(String, String)> {
     Some((format!("{} {na}", number_text(num)), format!("{} {nb}", number_text(v))))
 }
 
+// ---------- moedas e tradução (online; quem busca é o app) ----------
+
+/// Código ISO de uma moeda escrita do jeito que a pessoa digita.
+pub fn currency_code(word: &str) -> Option<&'static str> {
+    let w = fold(word.trim()).replace('.', "");
+    let code = match w.as_str() {
+        "usd" | "us$" | "dolar" | "dolares" | "dollar" | "dollars" => "USD",
+        "brl" | "r$" | "real" | "reais" => "BRL",
+        "eur" | "euro" | "euros" | "€" => "EUR",
+        "gbp" | "libra" | "libras" | "£" => "GBP",
+        "jpy" | "iene" | "ienes" | "yen" | "¥" => "JPY",
+        "ars" | "peso argentino" | "pesos argentinos" => "ARS",
+        "cad" => "CAD",
+        "aud" => "AUD",
+        "chf" | "franco suico" | "francos suicos" => "CHF",
+        "cny" | "yuan" | "yuans" => "CNY",
+        "mxn" => "MXN",
+        "clp" => "CLP",
+        "uyu" => "UYU",
+        "pyg" | "guarani" | "guaranis" => "PYG",
+        "cop" => "COP",
+        "inr" => "INR",
+        "krw" => "KRW",
+        "btc" | "bitcoin" => return None,
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// "100 usd", "50 euros em reais", "r$ 20 em usd" → (valor, de, para).
+pub fn currency_query(src: &str) -> Option<(f64, &'static str, &'static str)> {
+    let s = fold(src.trim()).replace(',', ".");
+    let (left, right) = match [" em ", " para ", " to ", " in ", " -> "].iter().find_map(|sep| s.split_once(sep)) {
+        Some((l, r)) => (l.trim().to_string(), Some(r.trim().to_string())),
+        None => (s.clone(), None),
+    };
+    let start = left.find(|c: char| c.is_ascii_digit())?;
+    let end = left[start..].find(|c: char| !(c.is_ascii_digit() || c == '.')).map(|e| start + e).unwrap_or(left.len());
+    let num: f64 = left[start..end].parse().ok()?;
+    let unit = format!("{} {}", &left[..start], &left[end..]);
+    let from = currency_code(unit.trim())?;
+    let to = match right {
+        Some(r) => currency_code(&r)?,
+        None if from == "BRL" => "USD",
+        None => "BRL",
+    };
+    (from != to).then_some((num, from, to))
+}
+
+/// Resposta com a cotação; `rates` = quanto 1 USD vale em cada moeda.
+pub fn currency_answer(num: f64, from: &str, to: &str, rates: &std::collections::HashMap<String, f64>) -> Option<Item> {
+    let rf = if from == "USD" { 1.0 } else { *rates.get(from)? };
+    let rt = if to == "USD" { 1.0 } else { *rates.get(to)? };
+    let v = num / rf * rt;
+    let v = (v * 100.0).round() / 100.0;
+    let one = ((rt / rf) * 10000.0).round() / 10000.0;
+    Some(Item {
+        kind: Kind::Answer,
+        title: format!("{} {to}", money_text(v)),
+        sub: format!("{} {from} · 1 {from} = {} {to} · Enter copia", money_text(num), number_text(one)),
+        target: money_text(v),
+    })
+}
+
+/// 1234.5 → "1.234,50".
+pub fn money_text(v: f64) -> String {
+    let neg = v < 0.0;
+    let cents = (v.abs() * 100.0).round() as u64;
+    let int = (cents / 100).to_string();
+    let mut grouped = String::new();
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            grouped.push('.');
+        }
+        grouped.push(ch);
+    }
+    format!("{}{grouped},{:02}", if neg { "-" } else { "" }, cents % 100)
+}
+
+pub const LANGS: &[(&str, &str)] = &[("en", "inglês"), ("pt", "português"), ("es", "espanhol"), ("fr", "francês"), ("de", "alemão"), ("it", "italiano"), ("ja", "japonês"), ("ko", "coreano"), ("zh", "chinês"), ("ru", "russo")];
+
+/// "en: bom dia" → ("pt", "en", "bom dia"); "traduzir hello" → ("en", "pt", "hello").
+pub fn translate_query(src: &str) -> Option<(&'static str, &'static str, String)> {
+    let raw = src.trim();
+    if let Some((head, text)) = raw.split_once(':') {
+        let head = head.trim().to_lowercase();
+        if let Some((code, _)) = LANGS.iter().find(|(c, _)| *c == head) {
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let from = if *code == "pt" { "en" } else { "pt" };
+            return Some((from, code, text.to_string()));
+        }
+    }
+    let low = fold(raw);
+    for pre in ["traduzir ", "traduz ", "translate "] {
+        if let Some(rest) = low.strip_prefix(pre) {
+            let text = raw[raw.len() - rest.len()..].trim();
+            if !text.is_empty() {
+                return Some(("en", "pt", text.to_string()));
+            }
+        }
+    }
+    None
+}
+
+pub fn lang_name(code: &str) -> &'static str {
+    LANGS.iter().find(|(c, _)| *c == code).map(|(_, n)| *n).unwrap_or("?")
+}
+
 // ---------- comandos ----------
 
 /// Comandos da ilha: (palavras, título, comando).
@@ -449,7 +563,17 @@ fn commands(q: &str) -> Vec<Item> {
         (&["explorador", "arquivos", "explorer"], "Explorador de arquivos", "", Cmd::Explorer),
         (&["prateleira", "shelf"], "Prateleira", "Arquivos guardados na ilha", Cmd::Shelf),
         (&["bloquear", "lock"], "Bloquear o computador", "", Cmd::Lock),
+        (&["captura", "capturar", "print", "recorte", "screenshot"], "Capturar a tela", "Recorte que vai para a Prateleira", Cmd::Capture),
     ];
+    if ["perfil", "profile", "modo"].contains(&first) {
+        let want = parts.next().unwrap_or("");
+        for (key, title, sub) in [("normal", "Perfil Normal", "Todas as abas e avisos"), ("trabalho", "Perfil Trabalho", "Abas de trabalho"), ("jogo", "Perfil Jogo", "Poucas abas, avisos quietos")] {
+            if want.is_empty() || key.starts_with(want) {
+                out.push(Item { kind: Kind::Command(Cmd::Profile(key)), title: title.into(), sub: sub.into(), target: String::new() });
+            }
+        }
+        return out;
+    }
     for (words, title, sub, cmd) in list {
         if *cmd == Cmd::Timer(0) && !out.is_empty() {
             continue;
@@ -642,5 +766,38 @@ mod tests {
         let r = search("", &idx, &["copiado".into()]);
         assert_eq!(r[0].kind, Kind::Clip);
         assert_eq!(web_url("https://www.google.com/search?q={q}", "olá mundo"), "https://www.google.com/search?q=ol%C3%A1+mundo");
+    }
+}
+
+#[cfg(test)]
+mod online_tests {
+    use super::*;
+
+    #[test]
+    fn currency_parse() {
+        assert_eq!(currency_query("100 usd"), Some((100.0, "USD", "BRL")));
+        assert_eq!(currency_query("50 euros em reais"), Some((50.0, "EUR", "BRL")));
+        assert_eq!(currency_query("r$ 20 em usd"), Some((20.0, "BRL", "USD")));
+        assert_eq!(currency_query("20 reais"), Some((20.0, "BRL", "USD")));
+        assert_eq!(currency_query("10 km em m"), None);
+        assert_eq!(currency_query("100 usd em usd"), None);
+    }
+
+    #[test]
+    fn currency_math() {
+        let mut r = std::collections::HashMap::new();
+        r.insert("BRL".to_string(), 5.0);
+        r.insert("EUR".to_string(), 0.5);
+        assert_eq!(currency_answer(10.0, "USD", "BRL", &r).unwrap().title, "50,00 BRL");
+        assert_eq!(currency_answer(10.0, "EUR", "BRL", &r).unwrap().title, "100,00 BRL");
+        assert_eq!(money_text(1234.5), "1.234,50");
+    }
+
+    #[test]
+    fn translate_parse() {
+        assert_eq!(translate_query("en: bom dia"), Some(("pt", "en", "bom dia".to_string())));
+        assert_eq!(translate_query("pt: good morning"), Some(("en", "pt", "good morning".to_string())));
+        assert_eq!(translate_query("traduzir Hello there"), Some(("en", "pt", "Hello there".to_string())));
+        assert_eq!(translate_query("http://x"), None);
     }
 }

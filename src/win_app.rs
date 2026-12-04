@@ -54,6 +54,7 @@ const T_TRANSFER: usize = 17;
 const T_QUICK: usize = 18;
 const T_ACTIVITY: usize = 19;
 const T_FACE: usize = 20;
+const T_CALL: usize = 21; // 1 s durante uma chamada (tempo na ilha fechada)
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
 const CLAUDE_SHOW_MS: u32 = 4500;
@@ -226,6 +227,17 @@ struct App {
     active_since: Option<Instant>,
     /// Último aviso de chuva (um por chuva, no máximo a cada 3 h).
     rain_alerted: Option<Instant>,
+    /// Velocidade da rede (lida só com a ilha aberta).
+    net: netspeed::Meter,
+    /// Chamada em andamento: (app, desde quando).
+    call: Option<(String, Instant)>,
+    mic_muted: bool,
+    /// Carregador na última leitura (para animar ao ligar).
+    ac_online: Option<bool>,
+    /// Captura pedida: esperando a imagem chegar na área de transferência.
+    capture_pending: Option<Instant>,
+    /// Lançador: cotações e traduções buscadas na internet.
+    online: std::sync::Arc<std::sync::Mutex<Online>>,
     /// Atualização pelos Releases do GitHub (só na cópia instalada).
     updater: Option<update::Updater>,
     /// O aviso na tela é o de atualização pronta: clicar instala.
@@ -415,6 +427,7 @@ impl App {
             (None, None) => None,
         };
         let pill_timer = self.pill_timer();
+        let badge = self.badge();
         let quick = self.quick_view();
         let spot_next = self.spot.next.clone();
         let spot_on = self.spot.connected && now.as_ref().is_some_and(|m| m.app.to_lowercase().contains("spotify"));
@@ -428,7 +441,7 @@ impl App {
         {
             let cv = claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o });
             let tv = transfer_view.as_ref().map(|(gl, n, p, d, c, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, copy: *c, others: *o });
-            let timer = pill_timer.active;
+            let timer = pill_timer.active || badge.is_some();
             let (mw, sw) = ui::fit_widths(&mut self.r, &self.cfg, now.as_ref(), timer, cv, tv);
             let had_music = now.as_ref().is_some_and(|m| ui::has_media(&self.cfg, Some(m)));
             let target = if had_music { mw + (sw - mw) * self.claude_mix.value.clamp(0.0, 1.0) } else { sw };
@@ -507,6 +520,9 @@ impl App {
             size_mix: self.size_mix.value,
             mixer: &self.mixer_rows,
             notes: self.cfg.notes.then(|| ui::NotesView { items: &self.notes.items, input: self.note_edit.as_ref().map(|(t, c)| (t.as_str(), *c)), now: notes::now_unix() }),
+            badge: badge.as_ref().map(|(g, t, hot)| ui::Badge { glyph: *g, text: t, hot: *hot }),
+            call: self.call.as_ref().map(|(app, since)| ui::CallView { app, secs: since.elapsed().as_secs() as u32, mic_muted: self.mic_muted, cam: !self.in_use.cam.is_empty() }),
+            net: if self.cfg.net_speed { self.net.rate } else { None },
         };
         self.r.begin();
         self.hits = ui::draw(&mut self.r, &frame);
@@ -1655,6 +1671,8 @@ impl App {
 
     /// Refaz a lista de resultados (texto mudou ou o índice ficou pronto).
     fn launcher_search(&mut self) {
+        let query = self.launcher.as_ref().map(|l| l.query.clone()).unwrap_or_default();
+        let extra = self.online_item(&query);
         let Some(l) = self.launcher.as_mut() else { return };
         let idx = self.indexer.index.lock().unwrap();
         let empty = launcher::Index::default();
@@ -1662,6 +1680,10 @@ impl App {
         let clips: &[String] = if self.cfg.launcher_clipboard { &self.clips } else { &[] };
         l.results = launcher::search(&l.query, index, clips);
         drop(idx);
+        if let Some(it) = extra {
+            l.results.insert(0, it);
+            l.results.truncate(launcher::MAX_RESULTS);
+        }
         l.sel = l.sel.min(l.results.len().saturating_sub(1));
         // ícones dos programas e arquivos que vão aparecer
         let targets: Vec<String> = l.results.iter().filter(|i| matches!(i.kind, launcher::Kind::App | launcher::Kind::File | launcher::Kind::Folder)).map(|i| i.target.clone()).collect();
@@ -1776,6 +1798,8 @@ impl App {
                     self.tab = Tab::Shelf;
                     self.animate_to(1.0);
                 }
+                Cmd::Capture => self.start_capture(),
+                Cmd::Profile(p) => self.set_profile(p),
                 Cmd::Lock => {
                     let _ = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).spawn();
                 }
@@ -1786,6 +1810,22 @@ impl App {
     /// Algo foi copiado: guarda o texto (respeita quem pede para não guardar,
     /// como gerenciadores de senha).
     fn clipboard_changed(&mut self) {
+        if let Some(t) = self.capture_pending {
+            if t.elapsed() > std::time::Duration::from_secs(180) {
+                self.capture_pending = None;
+            } else {
+                let st = unsafe { GetLocalTime() };
+                let stamp = format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                if let Some(p) = capture::save_clipboard_image(&stamp) {
+                    self.capture_pending = None;
+                    log(&format!("captura: {}", p.display()));
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    shelf::merge(&mut self.shelf_items, vec![p]);
+                    shelf::save(&self.shelf_items);
+                    self.show_notice(ui::G_CAPTURE, "Captura na Prateleira".into(), name, Tab::Shelf);
+                }
+            }
+        }
         if !self.cfg.launcher_clipboard {
             return;
         }
@@ -1892,6 +1932,7 @@ impl App {
             log(&format!("privacidade: câmera {:?} · microfone {:?}", now.cam, now.mic));
         }
         self.in_use = now;
+        self.update_call();
         if !self.animating() {
             self.paint();
         }
@@ -2121,6 +2162,7 @@ impl App {
             unsafe {
                 if self.open.to < 0.5 {
                     let _ = KillTimer(self.hwnd, T_TICK);
+                    self.net.reset();
                 }
             }
             if self.set_big && self.set_mix.value <= 0.0 {
@@ -2142,7 +2184,7 @@ impl App {
         let Some(m) = self.now.as_ref().filter(|m| ui::has_media(&self.cfg, Some(m))) else { return };
         let s = self.r.scale;
         let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, 0.0, 1.0, self.music_w, 0.0, false, 0.0, 0.0, 0.0);
-        let boxw = ui::collapsed_title_box(shape.rect, s, self.pill_timer().active).w;
+        let boxw = ui::collapsed_title_box(shape.rect, s, self.pill_timer().active || self.badge().is_some()).w;
         let text = label(m);
         let tw = self.r.text_width(&text, ui::COLLAPSED_TITLE_SIZE * s, true);
         if tw <= boxw {
@@ -2224,6 +2266,8 @@ impl App {
             self.tab = Tab::Media;
         }
         self.cfg = cfg;
+        self.update_app_accent();
+        self.update_call();
         if lyrics_turned_on {
             self.request_lyrics();
         }
@@ -2311,6 +2355,7 @@ impl App {
             OsdKind::Volume | OsdKind::AppVolume => self.cfg.osd_volume,
             OsdKind::Brightness => self.cfg.osd_brightness,
             OsdKind::Notice => true,
+            OsdKind::Charge => self.cfg.charge_animation,
         };
         if !enabled || self.hidden {
             return;
@@ -2322,7 +2367,11 @@ impl App {
         if self.osd.go(1.0) {
             self.start_anim();
         }
-        let ms = if kind == OsdKind::Notice { self.cfg.notice_ms } else { self.cfg.osd_ms };
+        let ms = match kind {
+            OsdKind::Notice => self.cfg.notice_ms,
+            OsdKind::Charge => self.cfg.osd_ms.max(2600),
+            _ => self.cfg.osd_ms,
+        };
         unsafe { SetTimer(self.hwnd, T_OSD, ms.max(200), None) };
         if changed && !self.animating() {
             self.paint();
@@ -2330,6 +2379,11 @@ impl App {
     }
 
     fn show_notice(&mut self, glyph: char, title: String, sub: String, tab: Tab) {
+        let urgent = glyph == ui::G_CALL; // ligação no celular sempre aparece
+        if !urgent && (self.cfg.profile == "jogo" || (self.cfg.quiet_in_games && self.game.is_some())) {
+            log(&format!("aviso silenciado: {title}"));
+            return;
+        }
         // no jogo a ilha é só a faixa: o aviso aparece nela por uns segundos
         if let Some(g) = self.game.as_mut() {
             let _ = glyph;
@@ -2523,6 +2577,192 @@ impl App {
             self.face.react(face::Mood::Sleepy, 12.0, now);
             self.show_notice(ui::G_EYE, "Hora de uma pausa".into(), format!("{mins} min direto · olhe para longe por 20 s"), Tab::Media);
         }
+    }
+
+    // ---------- reunião, carregador, captura, cor por app, perfis ----------
+
+    /// Selo da ilha fechada: chamada (vermelho) > timer > evento chegando.
+    fn badge(&self) -> Option<(char, String, bool)> {
+        if let Some((_, since)) = &self.call {
+            let g = if self.mic_muted { ui::G_MIC_OFF } else { ui::G_MIC };
+            return Some((g, mmss_u32(since.elapsed().as_secs() as u32), true));
+        }
+        if self.pill_timer().active || self.cfg.event_countdown_min == 0 {
+            return None;
+        }
+        let now = gcal::now_unix();
+        let limit = self.cfg.event_countdown_min as i64 * 60;
+        let left = self.cal_state.events.iter().filter(|e| e.start > now).map(|e| e.start - now).min()?;
+        (left <= limit).then(|| (ui::G_TODAY_PUB, format!("{} min", (left + 59) / 60), false))
+    }
+
+    /// Microfone em uso por um app de chamada = reunião.
+    fn update_call(&mut self) {
+        let app = if self.cfg.meeting_mode { self.in_use.mic.iter().find(|a| is_call_app(a)).cloned() } else { None };
+        match (app, self.call.is_some()) {
+            (Some(a), false) => {
+                log(&format!("chamada: começou ({a})"));
+                self.call = Some((call_name(&a), Instant::now()));
+                self.mic_muted = audio::mic_mute(false).unwrap_or(false);
+                unsafe { SetTimer(self.hwnd, T_CALL, 1000, None) };
+            }
+            (None, true) => {
+                if let Some((a, since)) = self.call.take() {
+                    log(&format!("chamada: terminou ({a}, {})", mmss_u32(since.elapsed().as_secs() as u32)));
+                }
+                unsafe {
+                    let _ = KillTimer(self.hwnd, T_CALL);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Mudou a energia: ligar o carregador anima a carga.
+    fn power_changed(&mut self) {
+        use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut st = SYSTEM_POWER_STATUS::default();
+        if unsafe { GetSystemPowerStatus(&mut st) }.is_err() {
+            return;
+        }
+        let has_battery = st.BatteryFlag != 128 && st.BatteryFlag != 255 && st.BatteryLifePercent <= 100;
+        let ac = st.ACLineStatus == 1;
+        let was = self.ac_online.replace(ac);
+        if has_battery && ac && was == Some(false) && !self.hidden && self.game.is_none() {
+            self.sampler.sample();
+            self.show_osd(OsdKind::Charge, st.BatteryLifePercent as f32 / 100.0, false);
+        }
+    }
+
+    /// Recorte do Windows; a imagem vem pela área de transferência.
+    fn start_capture(&mut self) {
+        if !self.cfg.quick_capture {
+            return;
+        }
+        if !self.cfg.launcher_clipboard {
+            unsafe {
+                let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(self.hwnd);
+            }
+        }
+        self.capture_pending = Some(Instant::now());
+        self.animate_to(0.0);
+        open_uri("ms-screenclip:");
+    }
+
+    /// Cor de destaque do app em foco (ou a do config).
+    fn update_app_accent(&mut self) {
+        let base = Theme::from(&self.cfg).accent;
+        let col = if self.cfg.app_accent {
+            unsafe {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+                foreground_exe(pid).and_then(|exe| app_color(&self.cfg.app_colors, &exe))
+            }
+        } else {
+            None
+        };
+        let new = col.unwrap_or(base);
+        if new != self.theme.accent {
+            self.theme.accent = new;
+            if !self.animating() {
+                self.paint();
+            }
+        }
+    }
+
+    fn set_profile(&mut self, p: &str) {
+        let (title, sub) = match p {
+            "trabalho" => ("Perfil Trabalho", "Abas de trabalho"),
+            "jogo" => ("Perfil Jogo", "Poucas abas e avisos quietos"),
+            _ => ("Perfil Normal", "Todas as abas e avisos"),
+        };
+        // aviso antes de trocar (no perfil Jogo ele já sairia quieto)
+        self.show_notice(ui::G_CHECK, title.into(), sub.into(), Tab::Media);
+        self.cfg.profile = p.to_string();
+        if let Err(e) = settings::save(&self.cfg, &["profile"]) {
+            eprintln!("salvar perfil: {e}");
+        }
+        if self.tab != Tab::Settings && !ui::visible_tabs(&self.cfg, !self.act_list.is_empty()).iter().any(|(t, _)| *t == self.tab) {
+            self.tab = Tab::Media;
+        }
+        self.paint();
+    }
+
+    /// Resposta online do lançador (moeda ou tradução): pronta, ou "buscando…"
+    /// enquanto uma thread pega na internet e pede outra busca ao terminar.
+    fn online_item(&mut self, q: &str) -> Option<launcher::Item> {
+        let wait = |title: &str, sub: String| launcher::Item { kind: launcher::Kind::Answer, title: title.into(), sub, target: String::new() };
+        let hwnd = self.hwnd.0 as isize;
+        let notify = move || unsafe {
+            let _ = PostMessageW(HWND(hwnd as _), WM_LAUNCH_INDEX, WPARAM(0), LPARAM(0));
+        };
+        if self.cfg.currency {
+            if let Some((num, from, to)) = launcher::currency_query(q) {
+                let mut o = self.online.lock().unwrap();
+                if let Some((rates, at)) = &o.rates {
+                    if at.elapsed() < std::time::Duration::from_secs(6 * 3600) {
+                        return Some(launcher::currency_answer(num, from, to, rates).unwrap_or_else(|| wait("Sem cotação para essa moeda", format!("{from} → {to}"))));
+                    }
+                }
+                if let Some(e) = &o.rates_err {
+                    if e.1.elapsed() < std::time::Duration::from_secs(60) {
+                        return Some(wait("Não deu para buscar a cotação", e.0.clone()));
+                    }
+                }
+                if !o.rates_busy {
+                    o.rates_busy = true;
+                    let online = self.online.clone();
+                    std::thread::spawn(move || {
+                        let res = fetch_rates();
+                        let mut o = online.lock().unwrap();
+                        o.rates_busy = false;
+                        match res {
+                            Ok(r) => o.rates = Some((r, Instant::now())),
+                            Err(e) => o.rates_err = Some((e, Instant::now())),
+                        }
+                        drop(o);
+                        notify();
+                    });
+                }
+                return Some(wait("Buscando cotação…", format!("{} {from} → {to}", launcher::money_text(num))));
+            }
+        }
+        if self.cfg.translate {
+            if let Some((from, to, text)) = launcher::translate_query(q) {
+                let key = format!("{from}|{to}|{text}");
+                let langs = format!("{} → {}", launcher::lang_name(from), launcher::lang_name(to));
+                let mut o = self.online.lock().unwrap();
+                if let Some(res) = o.translations.get(&key) {
+                    return Some(match res {
+                        Ok(t) => launcher::Item { kind: launcher::Kind::Answer, title: t.clone(), sub: format!("{langs} · Enter copia"), target: t.clone() },
+                        Err(e) => wait("Não deu para traduzir", e.clone()),
+                    });
+                }
+                o.latest = key.clone();
+                if o.busy.insert(key.clone()) {
+                    let online = self.online.clone();
+                    std::thread::spawn(move || {
+                        // espera parar de digitar; se o texto mudou, desiste
+                        std::thread::sleep(std::time::Duration::from_millis(650));
+                        if online.lock().unwrap().latest != key {
+                            online.lock().unwrap().busy.remove(&key);
+                            return;
+                        }
+                        let res = fetch_translation(from, to, &text);
+                        let mut o = online.lock().unwrap();
+                        o.busy.remove(&key);
+                        if o.translations.len() > 200 {
+                            o.translations.clear();
+                        }
+                        o.translations.insert(key, res);
+                        drop(o);
+                        notify();
+                    });
+                }
+                return Some(wait("Traduzindo…", langs));
+            }
+        }
+        None
     }
 
     /// Lembretes das notas que venceram.
@@ -2982,6 +3222,13 @@ impl App {
                 self.notes.save();
                 self.paint();
             }
+            Action::MicMute => {
+                if let Some(m) = audio::mic_mute(true) {
+                    self.mic_muted = m;
+                }
+                self.paint();
+            }
+            Action::Capture => self.start_capture(),
             Action::NoteClearDone => {
                 self.notes.items.retain(|n| !n.done);
                 self.notes.save();
@@ -3181,6 +3428,63 @@ fn claude_in_front() -> bool {
         GetWindowThreadProcessId(fg, Some(&mut pid));
         foreground_exe(pid).as_deref() == Some("claude")
     }
+}
+
+/// Respostas online do lançador.
+#[derive(Default)]
+struct Online {
+    /// Quanto 1 USD vale em cada moeda, e quando buscou.
+    rates: Option<(std::collections::HashMap<String, f64>, Instant)>,
+    rates_busy: bool,
+    rates_err: Option<(String, Instant)>,
+    /// "de|para|texto" → tradução.
+    translations: std::collections::HashMap<String, std::result::Result<String, String>>,
+    /// Última tradução pedida (as outras threads desistem).
+    latest: String,
+    busy: std::collections::HashSet<String>,
+}
+
+fn fetch_rates() -> std::result::Result<std::collections::HashMap<String, f64>, String> {
+    let r = http::get("https://open.er-api.com/v6/latest/USD", &[])?;
+    let j = r.json().ok_or("resposta inválida")?;
+    let rates = j.get("rates").and_then(|v| v.as_object()).ok_or("sem cotações")?;
+    Ok(rates.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect())
+}
+
+fn fetch_translation(from: &str, to: &str, text: &str) -> std::result::Result<String, String> {
+    let url = format!("https://api.mymemory.translated.net/get?q={}&langpair={from}%7C{to}", http::encode(text));
+    let r = http::get(&url, &[])?;
+    let j = r.json().ok_or("resposta inválida")?;
+    let t = j.pointer("/responseData/translatedText").and_then(|v| v.as_str()).ok_or("sem tradução")?;
+    if t.trim().is_empty() || t.contains("MYMEMORY WARNING") {
+        return Err("limite do serviço de tradução".into());
+    }
+    Ok(t.to_string())
+}
+
+/// Apps que usam o microfone para chamada (navegadores: Meet, Teams web...).
+fn is_call_app(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["teams", "zoom", "discord", "slack", "skype", "webex", "whatsapp", "telegram", "signal", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "meet", "facetime", "lync"].iter().any(|k| n.contains(k))
+}
+
+/// Nome bonito do app da chamada.
+fn call_name(name: &str) -> String {
+    let n = name.to_lowercase();
+    let known = [("teams", "Teams"), ("zoom", "Zoom"), ("discord", "Discord"), ("slack", "Slack"), ("whatsapp", "WhatsApp"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("brave", "Brave"), ("telegram", "Telegram"), ("webex", "Webex"), ("skype", "Skype")];
+    if let Some((_, pretty)) = known.iter().find(|(k, _)| n.contains(k)) {
+        return pretty.to_string();
+    }
+    let mut c = name.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// "spotify=#1DB954, discord=#5865F2" → cor do `exe` (sem .exe, minúsculas).
+fn app_color(list: &str, exe: &str) -> Option<render::Color> {
+    list.split([',', ';']).find_map(|pair| {
+        let (name, col) = pair.split_once('=')?;
+        (name.trim().trim_end_matches(".exe").eq_ignore_ascii_case(exe)).then(|| config::parse_color(col.trim()))
+    })
 }
 
 fn foreground_exe(pid: u32) -> Option<String> {
@@ -3531,6 +3835,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_UPDATE => {
             with_app(|a| a.update_changed());
         }
+        0x0218 /* WM_POWERBROADCAST */ if wp.0 == 0x000A /* PBT_APMPOWERSTATUSCHANGE */ => {
+            with_app(|a| a.power_changed());
+        }
         WM_CLIPBOARDUPDATE => {
             with_app(|a| a.clipboard_changed());
         }
@@ -3596,6 +3903,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if a.tab == Tab::Controls && a.open.value > 0.5 {
                         a.refresh_mixer();
                     }
+                    if a.cfg.net_speed && a.open.value > 0.5 {
+                        a.net.sample();
+                    }
                     if !a.animating() {
                         a.paint();
                     }
@@ -3609,6 +3919,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_QUICK => a.quick_tick(),
                 T_ACTIVITY => a.activity_tick(),
                 T_FACE => a.face_tick(),
+                T_CALL => {
+                    if a.call.is_none() {
+                        let _ = KillTimer(hwnd, T_CALL);
+                    } else {
+                        if a.open.value > 0.5 {
+                            a.mic_muted = audio::mic_mute(false).unwrap_or(a.mic_muted);
+                        }
+                        if !a.animating() {
+                            a.paint();
+                        }
+                    }
+                }
                 T_MINUTE => {
                     a.schedule_minute();
                     a.break_check();
@@ -3680,6 +4002,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_FOREGROUND => {
             with_app(|a| {
                 a.check_fullscreen();
+                a.update_app_accent();
                 // jogos costumam virar tela cheia logo depois de ganhar o foco
                 SetTimer(hwnd, T_FG_RECHECK, 1500, None);
             });
@@ -3698,7 +4021,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
                 let connected = with_app(|a| a.cal_state.connected).unwrap_or(false);
                 let upd: Option<Option<String>> = with_app(|a| a.updater.as_ref().map(|u| u.ready.lock().unwrap().as_ref().map(|(v, _)| v.clone()))).flatten();
-                match tray::menu(hwnd, connected, upd.as_ref().map(|o| o.as_deref())) {
+                let profile = with_app(|a| a.cfg.profile.clone()).unwrap_or_default();
+                match tray::menu(hwnd, connected, upd.as_ref().map(|o| o.as_deref()), &profile) {
+                    tray::CMD_PROFILE_NORMAL => {
+                        with_app(|a| a.set_profile("normal"));
+                    }
+                    tray::CMD_PROFILE_WORK => {
+                        with_app(|a| a.set_profile("trabalho"));
+                    }
+                    tray::CMD_PROFILE_GAME => {
+                        with_app(|a| a.set_profile("jogo"));
+                    }
+                    tray::CMD_CAPTURE => {
+                        with_app(|a| a.start_capture());
+                    }
                     tray::CMD_UPDATE => {
                         let p = with_app(|a| a.updater.as_ref().and_then(|u| u.ready.lock().unwrap().as_ref().map(|(_, p)| p.clone()))).flatten();
                         if let Some(p) = p {
@@ -3830,7 +4166,7 @@ fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 36] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 41] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -3867,6 +4203,11 @@ fn snapshot(dir: &str) -> Result<()> {
         ("34-rosto-sono", &island, 0.0, false, None),
         ("35-controles-mixer", &island, 1.0, true, None),
         ("36-notas", &island, 1.0, false, None),
+        ("37-reuniao-fechada", &island, 0.0, false, None),
+        ("38-reuniao-aberta", &island, 1.0, true, None),
+        ("39-evento-chegando", &island, 0.0, true, None),
+        ("40-carregando", &island, 0.0, false, None),
+        ("41-rede", &island, 1.0, true, None),
     ];
     let phone_demo = vec![phone::Device {
         id: "x".into(),
@@ -3927,14 +4268,14 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("30-") { Tab::Phone } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
             hovered: if p == 1.0 { Some(Action::TogglePlay) } else { None },
             marquee,
-            osd: if name.starts_with("8-") || name.starts_with("11-") { 1.0 } else { 0.0 },
-            osd_kind: if name.starts_with("11-") { OsdKind::Notice } else { OsdKind::Volume },
+            osd: if name.starts_with("8-") || name.starts_with("11-") || name.starts_with("40-") { 1.0 } else { 0.0 },
+            osd_kind: if name.starts_with("11-") { OsdKind::Notice } else if name.starts_with("40-") { OsdKind::Charge } else { OsdKind::Volume },
             osd_value: 0.64,
             osd_muted: false,
             osd_glyph: ui::G_BT,
@@ -3983,6 +4324,9 @@ fn snapshot(dir: &str) -> Result<()> {
             size_mix: 0.0,
             mixer: &mixer_demo,
             notes: name.starts_with("36-").then(|| ui::NotesView { items: &notes_demo, input: None, now: 0 }),
+            badge: if name.starts_with("37-") || name.starts_with("38-") { Some(ui::Badge { glyph: ui::G_MIC, text: "12:34", hot: true }) } else if name.starts_with("39-") { Some(ui::Badge { glyph: ui::G_TODAY_PUB, text: "10 min", hot: false }) } else { None },
+            call: (name.starts_with("37-") || name.starts_with("38-")).then_some(ui::CallView { app: "Teams", secs: 754, mic_muted: false, cam: true }),
+            net: (name.starts_with("41-") || name.starts_with("9-")).then_some((1.3 * 1024.0 * 1024.0, 48.0 * 1024.0)),
         };
         let mut frame = frame;
         frame.size_mix = if ui::is_list_tab(cfg, frame.tab) { 1.0 } else { 0.0 };
@@ -4337,6 +4681,12 @@ fn main() -> Result<()> {
             note_edit: None,
             active_since: None,
             rain_alerted: None,
+            net: netspeed::Meter::default(),
+            call: None,
+            mic_muted: false,
+            ac_online: None,
+            capture_pending: None,
+            online: Default::default(),
             updater: None,
             update_notice: None,
             hotkey_text: String::new(),
@@ -4371,6 +4721,9 @@ fn main() -> Result<()> {
                 let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(a.hwnd);
             }
             a.update_hotkey();
+            a.power_changed();
+            a.update_call();
+            a.update_app_accent();
             install::set_autostart(a.cfg.start_with_windows);
             a.paint();
             a.schedule_minute();

@@ -183,6 +183,33 @@ pub struct Config {
     /// Lembrete de pausa depois de tanto tempo usando o PC sem parar.
     pub break_reminder: bool,
     pub break_minutes: u32,
+    /// Modo reunião: com o microfone em uso por um app de chamada, a ilha mostra
+    /// o tempo da chamada e um botão para mutar o microfone.
+    pub meeting_mode: bool,
+    /// Animação ao ligar o carregador (raio e barra enchendo).
+    pub charge_animation: bool,
+    /// Ilha fechada mostra "10 min" quando um evento da agenda começa em até N min (0 = não).
+    pub event_countdown_min: u32,
+    /// Botão Capturar na Prateleira (recorte do Windows; a imagem fica na Prateleira).
+    pub quick_capture: bool,
+    /// Velocidade da rede com a ilha aberta (rodapé e bloco de rede).
+    pub net_speed: bool,
+    /// Cor de destaque segue o app em foco (lista em `app_colors`).
+    pub app_accent: bool,
+    /// "app=#RRGGBB" separados por vírgula (nome do .exe, sem .exe).
+    pub app_colors: String,
+    /// Perfil: "normal", "trabalho" ou "jogo".
+    pub profile: String,
+    /// Abas do perfil Trabalho (vazio = todas).
+    pub profile_work_tabs: Vec<String>,
+    /// Abas do perfil Jogo (vazio = todas). No perfil Jogo os avisos ficam quietos.
+    pub profile_game_tabs: Vec<String>,
+    /// Sem avisos enquanto um jogo está em tela cheia (chamadas ainda aparecem).
+    pub quiet_in_games: bool,
+    /// Lançador: converter moedas ("100 usd") com cotação do dia (open.er-api.com).
+    pub currency: bool,
+    /// Lançador: traduzir ("en: bom dia") pelo MyMemory. O texto vai para o serviço.
+    pub translate: bool,
     pub google_client_id: String,
     pub google_client_secret: String,
     /// Aviso na ilha N minutos antes de um evento (0 = sem aviso).
@@ -294,6 +321,19 @@ impl Default for Config {
             notes: true,
             break_reminder: true,
             break_minutes: 50,
+            meeting_mode: true,
+            charge_animation: true,
+            event_countdown_min: 15,
+            quick_capture: true,
+            net_speed: true,
+            app_accent: false,
+            app_colors: "spotify=#1DB954, discord=#5865F2, code=#3B9EFF, teams=#7B83EB, ms-teams=#7B83EB, zoom=#2D8CFF, chrome=#FBBC04, firefox=#FF7139, msedge=#2FB5E9, steam=#66C0F4, whatsapp=#25D366, slack=#E01E5A, obsidian=#A88BFA, figma=#F24E1E, telegram=#2AABEE".into(),
+            profile: "normal".into(),
+            profile_work_tabs: ["media", "today", "controls", "notifs", "shelf", "notes"].iter().map(|s| s.to_string()).collect(),
+            profile_game_tabs: ["media", "controls", "phone"].iter().map(|s| s.to_string()).collect(),
+            quiet_in_games: true,
+            currency: true,
+            translate: true,
             google_client_id: String::new(),
             google_client_secret: String::new(),
             calendar_reminder_min: 10,

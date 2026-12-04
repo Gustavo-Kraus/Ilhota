@@ -177,6 +177,10 @@ pub enum Action {
     NoteRemind(u8),
     NoteRemove(u8),
     NoteClearDone,
+    /// Barra da chamada: liga/desliga o microfone.
+    MicMute,
+    /// Prateleira: captura de tela (recorte do Windows).
+    Capture,
 }
 
 impl Action {
@@ -219,6 +223,8 @@ pub enum OsdKind {
     Brightness,
     /// Aviso com texto: aparelho conectou, notificação nova.
     Notice,
+    /// Carregador ligado: raio e barra enchendo até a porcentagem.
+    Charge,
 }
 
 pub struct Frame<'a> {
@@ -290,6 +296,43 @@ pub struct Frame<'a> {
     /// Mixer de volume (aba Controles): sistema primeiro, depois os apps com som.
     pub mixer: &'a [MixerRow],
     pub notes: Option<NotesView<'a>>,
+    /// Selo da ilha fechada: reunião em andamento ou evento chegando.
+    pub badge: Option<Badge<'a>>,
+    /// Chamada em andamento (microfone em uso por app de reunião).
+    pub call: Option<CallView<'a>>,
+    /// Velocidade da rede (bytes/s: baixando, enviando); medida só com a ilha aberta.
+    pub net: Option<(f64, f64)>,
+}
+
+/// Selo da ilha fechada: ícone e texto curto ("12:34", "10 min").
+#[derive(Clone, Copy, Debug)]
+pub struct Badge<'a> {
+    pub glyph: char,
+    pub text: &'a str,
+    /// Vermelho (chamada) em vez da cor de destaque.
+    pub hot: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CallView<'a> {
+    pub app: &'a str,
+    pub secs: u32,
+    pub mic_muted: bool,
+    pub cam: bool,
+}
+
+const RED: Color = [1.0, 0.36, 0.33, 1.0];
+const GREEN: Color = [0.19, 0.82, 0.35, 1.0];
+pub const G_MIC_OFF: char = '\u{EC54}';
+pub const G_CAPTURE: char = '\u{E7A8}';
+
+/// Curto para o rodapé: "1,2M", "40K".
+fn rate_short(b: f64) -> String {
+    if b >= 1024.0 * 1024.0 {
+        format!("{:.1}M", b / 1024.0 / 1024.0).replace('.', ",")
+    } else {
+        format!("{:.0}K", b / 1024.0)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -772,7 +815,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 }
 
                 // título: rolando (com clip) ou parado com reticências; ou a linha da letra
-                let timer = f.pill_timer.active;
+                let timer = f.pill_timer.active || f.badge.is_some();
                 let tb = collapsed_title_box(isl, s, timer);
                 let fg = with_alpha(t.fg, a_small * f.media_mix.clamp(0.0, 1.0));
                 let size = COLLAPSED_TITLE_SIZE * s;
@@ -793,7 +836,11 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     }
                 }
 
-                if timer {
+                if let Some(b) = f.badge {
+                    let tr = Rect::new(isl.x + isl.w - pad - 46.0 * s, isl.y, 46.0 * s, h);
+                    let col = if b.hot { RED } else { accent };
+                    r.text(b.text, tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
+                } else if timer {
                     let tr = Rect::new(isl.x + isl.w - pad - 46.0 * s, isl.y, 46.0 * s, h);
                     let col = if f.pill_timer.running { accent } else { t.dim };
                     r.text(&mmss_u(f.pill_timer.left), tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
@@ -816,6 +863,14 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                         r.round_rect(Rect::new(x, isl.y + (h - bh) / 2.0, bw, bh), bw / 2.0, with_alpha(accent, a_small));
                     }
                 }
+            }
+            None if f.badge.is_some() => {
+                let b = f.badge.unwrap();
+                let col = if b.hot { RED } else { accent };
+                let tw = r.text_width(b.text, 13.0 * s, true);
+                let x0 = isl.x + (isl.w - 20.0 * s - tw) / 2.0;
+                r.icon(b.glyph, Rect::new(x0, isl.y, 18.0 * s, isl.h), 12.0 * s, with_alpha(col, a_small));
+                r.text(b.text, Rect::new(x0 + 20.0 * s, isl.y, tw + 2.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
             }
             None if f.pill_timer.active => {
                 let col = if f.pill_timer.running { accent } else { t.dim };
@@ -914,12 +969,16 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 (OsdKind::Volume | OsdKind::AppVolume, true) => G_MUTE,
                 (OsdKind::AppVolume, false) => G_MUSIC,
                 (OsdKind::Brightness, _) => G_BRIGHT,
+                (OsdKind::Charge, _) => G_PLUG,
                 _ => G_VOLUME,
             };
-            r.icon(glyph, Rect::new(isl.x + pad, isl.y, 20.0 * s, h), 14.0 * s, fg);
+            let charge = f.osd_kind == OsdKind::Charge;
+            r.icon(glyph, Rect::new(isl.x + pad, isl.y, 20.0 * s, h), 14.0 * s, if charge { with_alpha(GREEN, a_osd) } else { fg });
             let pct_w = 36.0 * s;
-            let val = if f.osd_muted { 0.0 } else { f.osd_value.clamp(0.0, 1.0) };
-            r.text(&format!("{:.0}", val * 100.0), Rect::new(isl.x + isl.w - pad - pct_w, isl.y, pct_w, h), 12.5 * s, fg, Align::Right, true);
+            // carga: a barra enche junto com a abertura do pop-up
+            let val = if f.osd_muted { 0.0 } else if charge { f.osd_value.clamp(0.0, 1.0) * osd * osd } else { f.osd_value.clamp(0.0, 1.0) };
+            let shown = if charge { format!("{:.0}%", f.osd_value.clamp(0.0, 1.0) * 100.0) } else { format!("{:.0}", val * 100.0) };
+            r.text(&shown, Rect::new(isl.x + isl.w - pad - pct_w, isl.y, pct_w, h), 12.5 * s, fg, Align::Right, true);
             let bx = isl.x + pad + 20.0 * s + 10.0 * s;
             let bw = (isl.x + isl.w - pad - pct_w - 8.0 * s) - bx;
             let bh = 5.0 * s;
@@ -927,7 +986,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             if bw > bh {
                 r.round_rect(Rect::new(bx, by, bw, bh), bh / 2.0, with_alpha(t.track, a_osd));
                 if val > 0.0 {
-                    r.round_rect(Rect::new(bx, by, (bw * val).max(bh), bh), bh / 2.0, with_alpha(if f.osd_muted { t.dim } else { accent }, a_osd));
+                    r.round_rect(Rect::new(bx, by, (bw * val).max(bh), bh), bh / 2.0, with_alpha(if f.osd_muted { t.dim } else if charge { GREEN } else { accent }, a_osd));
                 }
             }
         }
@@ -987,7 +1046,31 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let tx0 = body.x + body.w - tabs_w;
         // tudo que fica à esquerda termina antes deste ponto
         let limit = tx0 - if tabs_w > 0.0 { 10.0 * s } else { 0.0 };
-        if cfg.modules.system {
+        if let Some(cv) = f.call {
+            // em chamada: app e tempo, botão do microfone, câmera
+            r.circle(x + 4.0 * s, fy + fh / 2.0, 4.0 * s, with_alpha(RED, a_big));
+            x += 14.0 * s;
+            let bs = fh.min(26.0 * s);
+            let label = format!("{} · {}", cv.app, mmss_u(cv.secs));
+            let lw = (r.text_width(&label, 11.5 * s, true) + 4.0 * s).min((limit - x - bs - 8.0 * s).max(0.0));
+            r.text(&label, Rect::new(x, fy, lw, fh), 11.5 * s, fg, Align::Left, true);
+            x += lw + 6.0 * s;
+            if x + bs <= limit {
+                let br = Rect::new(x, fy + (fh - bs) / 2.0, bs, bs);
+                let hot = f.hovered == Some(Action::MicMute);
+                let bg = if cv.mic_muted { with_alpha(RED, a_big * 0.3) } else { with_alpha(t.track, a_big * if hot { 1.6 } else { 1.0 }) };
+                r.round_rect(br, bs / 2.0, bg);
+                r.icon(if cv.mic_muted { G_MIC_OFF } else { G_MIC }, br, bs * 0.5, if cv.mic_muted { with_alpha(RED, a_big) } else { fg });
+                if a_big > 0.9 {
+                    hits.push((br, Action::MicMute));
+                }
+                x += bs + 6.0 * s;
+            }
+            if cv.cam && x + 16.0 * s <= limit {
+                r.icon(G_CAM, Rect::new(x, fy, 16.0 * s, fh), 11.0 * s, with_alpha(GREEN, a_big));
+                x += 20.0 * s;
+            }
+        } else if cfg.modules.system {
             let mut meters = vec![("CPU", f.stats.cpu), ("RAM", f.stats.ram)];
             if let Some(g) = f.stats.gpu {
                 meters.push(("GPU", g));
@@ -1001,6 +1084,14 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 }
                 x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, accent, a_big, x, fy, fh, label, val) };
                 x += 10.0 * s;
+            }
+        }
+        if let (Some((down, up)), None) = (f.net, f.call) {
+            let txt = format!("↓{} ↑{}", rate_short(down), rate_short(up));
+            let w = r.text_width(&txt, 11.0 * s, false) + 4.0 * s;
+            if x + w <= limit {
+                r.text(&txt, Rect::new(x, fy, w, fh), 11.0 * s, dim, Align::Left, false);
+                x += w + 10.0 * s;
             }
         }
         if cfg.modules.battery && x + 76.0 * s <= limit {
@@ -1249,24 +1340,27 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
     }
     if f.cfg.modules.network {
         let n = &st.net;
-        let net_sub = if !n.connected {
-            "Desconectado"
+        let net_sub: String = if !n.connected {
+            "Desconectado".into()
         } else if n.internet {
-            "Conectado"
+            match f.net {
+                Some((d, u)) => format!("↓{} ↑{}", rate_short(d), rate_short(u)),
+                None => "Conectado".into(),
+            }
         } else {
-            "Sem internet"
+            "Sem internet".into()
         };
         match st.wifi {
             Some(wifi_on) => {
                 let title = if n.wlan && wifi_on { n.name.clone() } else { "Wi-Fi".to_string() };
-                let sub = if !wifi_on { "Desligado".to_string() } else if n.wlan { net_sub.to_string() } else { "Ligado".to_string() };
+                let sub = if !wifi_on { "Desligado".to_string() } else if n.wlan { net_sub.clone() } else { "Ligado".to_string() };
                 tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_WIFI, wifi_on, &title, &sub, Action::ToggleWifi, hits)));
             }
             None => {
                 let title = if n.name.is_empty() { "Rede".to_string() } else { n.name.clone() };
                 let on = n.connected;
                 let glyph = if n.wlan { G_WIFI } else { G_ETH };
-                tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, glyph, on, &title, net_sub, Action::OpenNet, hits)));
+                tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, glyph, on, &title, &net_sub, Action::OpenNet, hits)));
             }
         }
     }
@@ -1496,6 +1590,11 @@ fn draw_transfer_pill(r: &mut Renderer, t: &Theme, isl: Rect, s: f32, a: f32, tv
     r.text(label, Rect::new(tx, isl.y, (dr.x - 8.0 * s - tx).max(0.0), h), COLLAPSED_TITLE_SIZE * s, with_alpha(t.fg, a), Align::Left, true);
 }
 
+/// Captura rápida: só no Windows (usa o recorte do sistema).
+fn cfg_capture(f: &Frame) -> bool {
+    cfg!(windows) && f.cfg.quick_capture
+}
+
 fn draw_shelf(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let (t, a) = (c.t, c.a);
@@ -1509,9 +1608,21 @@ fn draw_shelf(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         n => format!("Prateleira · {n} itens"),
     };
     r.text(&label, Rect::new(body.x, body.y, body.w * 0.5, head_h), 12.0 * s, fg, Align::Left, true);
+    let capw = if cfg_capture(f) { 82.0 * s } else { 0.0 };
+    if capw > 0.0 {
+        let kr = Rect::new(body.x + body.w - capw, body.y, capw, head_h);
+        let hot = c.hovered == Some(Action::Capture);
+        r.round_rect(kr, head_h / 2.0, with_alpha(t.track, a * if hot { 1.6 } else { 1.0 }));
+        r.icon(G_CAPTURE, Rect::new(kr.x + 8.0 * s, kr.y, 14.0 * s, head_h), 10.5 * s, fg);
+        r.text("Capturar", Rect::new(kr.x + 24.0 * s, kr.y, capw - 28.0 * s, head_h), 11.0 * s, fg, Align::Left, true);
+        if c.live {
+            hits.push((kr, Action::Capture));
+        }
+    }
+    let right = body.x + body.w - if capw > 0.0 { capw + 6.0 * s } else { 0.0 };
     if n > 0 {
         let cw = 56.0 * s;
-        let cr = Rect::new(body.x + body.w - cw, body.y, cw, head_h);
+        let cr = Rect::new(right - cw, body.y, cw, head_h);
         let hot = c.hovered == Some(Action::ShelfClear);
         if hot {
             r.round_rect(cr, head_h / 2.0, with_alpha(t.track, a));
@@ -1539,7 +1650,8 @@ fn draw_shelf(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         return;
     }
     if n == 0 {
-        r.text("Arraste arquivos até a ilha para guardar aqui", Rect::new(area.x, area.y + area.h * 0.3, area.w, 20.0 * s), 12.5 * s, fg, Align::Center, false);
+        let hint = if cfg_capture(f) { "Arraste arquivos até a ilha ou capture um pedaço da tela" } else { "Arraste arquivos até a ilha para guardar aqui" };
+        r.text(hint, Rect::new(area.x, area.y + area.h * 0.3, area.w, 20.0 * s), 12.5 * s, fg, Align::Center, false);
         r.text("Depois arraste daqui para qualquer pasta, e-mail ou conversa", Rect::new(area.x, area.y + area.h * 0.3 + 20.0 * s, area.w, 18.0 * s), 11.0 * s, dim, Align::Center, false);
         return;
     }
@@ -1728,6 +1840,8 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Explorer => '\u{E8B7}',
                     Cmd::Shelf => G_SHELF,
                     Cmd::Lock => '\u{E72E}',
+                    Cmd::Capture => G_CAPTURE,
+                    Cmd::Profile(_) => G_CONTROLS,
                 },
             };
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });
@@ -1991,9 +2105,19 @@ pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
         (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()
-    .filter(|(_, _, on)| *on)
+    .filter(|(tb, _, on)| *on && profile_allows(cfg, *tb))
     .map(|(tb, g, _)| (tb, g))
     .collect()
+}
+
+/// Perfil Trabalho/Jogo: só as abas da lista (música, atividades e configurações sempre).
+pub fn profile_allows(cfg: &Config, tb: Tab) -> bool {
+    let list = match cfg.profile.as_str() {
+        "trabalho" => &cfg.profile_work_tabs,
+        "jogo" => &cfg.profile_game_tabs,
+        _ => return true,
+    };
+    list.is_empty() || matches!(tb, Tab::Media | Tab::Settings | Tab::Activity) || list.iter().any(|k| k == tb.key())
 }
 
 fn draw_lyrics(r: &mut Renderer, f: &Frame, c: &Ctx, media: Option<&NowPlaying>, body: Rect, hits: &mut Vec<(Rect, Action)>) {

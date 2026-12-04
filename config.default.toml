@@ -113,6 +113,38 @@ notes = true
 break_reminder = true
 break_minutes = 50
 
+# Modo reunião: microfone em uso por Teams, Zoom, Meet (navegador), Discord...
+# A ilha fechada mostra o tempo da chamada; aberta, um botão para mutar o microfone.
+meeting_mode = true
+
+# Animação ao ligar o carregador (notebook).
+charge_animation = true
+
+# Ilha fechada mostra "10 min" quando um evento da agenda começa em até N min (0 = não).
+event_countdown_min = 15
+
+# Botão Capturar na Prateleira: recorte da tela que vai direto para a Prateleira.
+quick_capture = true
+
+# Velocidade da rede (só medida com a ilha aberta).
+net_speed = true
+
+# Cor de destaque seguindo o app em foco. Nome do .exe = cor.
+app_accent = false
+app_colors = "spotify=#1DB954, discord=#5865F2, code=#3B9EFF, teams=#7B83EB, ms-teams=#7B83EB, zoom=#2D8CFF, chrome=#FBBC04, firefox=#FF7139, msedge=#2FB5E9, steam=#66C0F4, whatsapp=#25D366, slack=#E01E5A, obsidian=#A88BFA, figma=#F24E1E, telegram=#2AABEE"
+
+# Perfis: "normal" (tudo), "trabalho" ou "jogo" (avisos quietos). Troque pela
+# bandeja, pelo lançador ("perfil jogo") ou nas configurações.
+profile = "normal"
+profile_work_tabs = ["media", "today", "controls", "notifs", "shelf", "notes"]
+profile_game_tabs = ["media", "controls", "phone"]
+quiet_in_games = true        # sem avisos com jogo em tela cheia (chamadas ainda aparecem)
+
+# Lançador: "100 usd" / "50 eur em brl" (cotação do dia, open.er-api.com) e
+# "en: bom dia" para traduzir (MyMemory; o texto é enviado ao serviço).
+currency = true
+translate = true
+
 # Google Agenda: crie um "ID do cliente OAuth" (app para computador) no Google Cloud
 # e cole aqui. Depois: ícone da bandeja → Conectar Google Agenda.
 google_client_id = ""

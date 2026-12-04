@@ -54,6 +54,7 @@ const fn sl(min: f32, max: f32, step: f32) -> Kind {
 const MODE: &[(&str, &str)] = &[("island", "Ilha"), ("notch", "Notch")];
 const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", "Windows")];
 const FULLSCREEN: &[(&str, &str)] = &[("strip", "Faixa de FPS"), ("hide", "Esconder")];
+const PROFILE: &[(&str, &str)] = &[("normal", "Normal"), ("trabalho", "Trabalho"), ("jogo", "Jogo")];
 
 pub const ITEMS: &[Item] = &[
     // Aparência
@@ -91,6 +92,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "animation_ms", label: "Duração da animação (ms)", kind: sl(80.0, 800.0, 10.0) },
     Item { cat: 2, key: "animations", label: "Animações na ilha fechada", kind: Kind::Toggle },
     Item { cat: 2, key: "face", label: "Rostinho na ilha", kind: Kind::Toggle },
+    Item { cat: 2, key: "app_accent", label: "Cor segue o app em foco", kind: Kind::Toggle },
     Item { cat: 2, key: "fps", label: "Quadros por segundo", kind: sl(30.0, 240.0, 10.0) },
     Item { cat: 2, key: "hide_in_fullscreen", label: "Mudar em tela cheia (jogos)", kind: Kind::Toggle },
     Item { cat: 2, key: "fullscreen_mode", label: "Em tela cheia", kind: Kind::Choice(FULLSCREEN) },
@@ -144,6 +146,14 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "notes", label: "Aba Notas", kind: Kind::Toggle },
     Item { cat: 5, key: "break_reminder", label: "Lembrete de pausa", kind: Kind::Toggle },
     Item { cat: 5, key: "break_minutes", label: "Pausa a cada (min)", kind: sl(15.0, 120.0, 5.0) },
+    Item { cat: 5, key: "profile", label: "Perfil", kind: Kind::Choice(PROFILE) },
+    Item { cat: 5, key: "quiet_in_games", label: "Sem avisos durante jogos", kind: Kind::Toggle },
+    Item { cat: 5, key: "meeting_mode", label: "Modo reunião (tempo e mudo)", kind: Kind::Toggle },
+    Item { cat: 5, key: "charge_animation", label: "Animação ao carregar", kind: Kind::Toggle },
+    Item { cat: 5, key: "quick_capture", label: "Captura de tela na Prateleira", kind: Kind::Toggle },
+    Item { cat: 5, key: "net_speed", label: "Velocidade da rede", kind: Kind::Toggle },
+    Item { cat: 5, key: "currency", label: "Lançador: cotação de moedas", kind: Kind::Toggle },
+    Item { cat: 5, key: "translate", label: "Lançador: tradução (MyMemory)", kind: Kind::Toggle },
     // Clima e agenda
     Item { cat: 6, key: "weather_city", label: "Cidade do clima", kind: Kind::Text { secret: false } },
     Item { cat: 6, key: "rain_alert", label: "Avisar quando a chuva estiver chegando", kind: Kind::Toggle },
@@ -151,6 +161,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 6, key: "google_client_secret", label: "Google: chave secreta", kind: Kind::Text { secret: true } },
     Item { cat: 6, key: "calendar_reminder_min", label: "Aviso antes do evento (min)", kind: sl(0.0, 60.0, 5.0) },
     Item { cat: 6, key: "calendar_reminder_repeat_min", label: "Repetir o aviso a cada (min)", kind: sl(0.0, 15.0, 1.0) },
+    Item { cat: 6, key: "event_countdown_min", label: "Contagem na ilha antes do evento (min)", kind: sl(0.0, 60.0, 5.0) },
     Item { cat: 6, key: "", label: "Google Agenda", kind: Kind::Button(Btn::Calendar) },
     // Avançado
     Item { cat: 7, key: "start_with_windows", label: "Iniciar com o Windows", kind: Kind::Toggle },
@@ -168,7 +179,7 @@ pub const ITEMS: &[Item] = &[
 
 /// Chaves que guardam inteiros (u32/u16) no Config.
 fn is_int(key: &str) -> bool {
-    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "break_minutes" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
+    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "break_minutes" | "event_countdown_min" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
 }
 
 fn pointer(key: &str) -> String {
