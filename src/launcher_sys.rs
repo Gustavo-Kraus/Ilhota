@@ -32,7 +32,7 @@ impl Indexer {
         let me = self.clone();
         let _ = std::thread::Builder::new().name("indice".into()).spawn(move || {
             let t0 = Instant::now();
-            let idx = Index { apps: apps(), files: crate::launcher::walk(&file_roots(), 5, 30_000) };
+            let idx = Index { apps: apps(), files: all_files() };
             crate::log(&format!("lançador: {} programas, {} arquivos em {} ms", idx.apps.len(), idx.files.len(), t0.elapsed().as_millis()));
             *me.index.lock().unwrap() = Some((idx, Instant::now()));
             *me.busy.lock().unwrap() = false;
@@ -83,6 +83,46 @@ pub fn apps() -> Vec<Entry> {
 }
 
 /// Pastas pessoais onde procurar arquivos.
+/// Pastas da máquina + nuvem (OneDrive inteiro e bibliotecas do SharePoint), cada
+/// lado com seu próprio limite, para a nuvem não ficar de fora por falta de vaga.
+pub fn all_files() -> Vec<Entry> {
+    let mut files = crate::launcher::walk(&file_roots(), 5, 30_000);
+    let mut seen: std::collections::HashSet<String> = files.iter().map(|e| e.target.clone()).collect();
+    for e in crate::launcher::walk(&cloud_roots(), 7, 40_000) {
+        if seen.insert(e.target.clone()) {
+            files.push(e);
+        }
+    }
+    files
+}
+
+/// OneDrive (pessoal e do trabalho) e bibliotecas sincronizadas do SharePoint/Teams.
+#[cfg(windows)]
+pub fn cloud_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = crate::explorer::fs::onedrive_roots().into_iter().map(|(_, p)| p).collect();
+    // pastas "OneDrive - Empresa" que o registro não lista mais (conta antiga, etc.)
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    if let Ok(rd) = std::fs::read_dir(&home) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if e.file_name().to_string_lossy().starts_with("OneDrive") && p.is_dir() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    for p in crate::explorer::fs::synced_libraries() {
+        if !roots.iter().any(|r| p.starts_with(r)) {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
+#[cfg(not(windows))]
+pub fn cloud_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 pub fn file_roots() -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default());
     let mut roots: Vec<PathBuf> = ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Área de Trabalho", "Documentos", "Imagens", "Vídeos", "Músicas"].iter().map(|d| home.join(d)).filter(|p| p.is_dir()).collect();
@@ -146,9 +186,10 @@ mod live {
         let t = std::time::Instant::now();
         let a = super::apps();
         println!("{} programas em {} ms", a.len(), t.elapsed().as_millis());
-        let idx = crate::launcher::Index { apps: a, files: crate::launcher::walk(&super::file_roots(), 5, 30_000) };
+        let idx = crate::launcher::Index { apps: a, files: super::all_files() };
         println!("{} arquivos em {} ms", idx.files.len(), t.elapsed().as_millis());
-        for q in ["spot", "discord", "code", "ilhota", "2+2", "10 km em mi"] {
+        println!("nuvem: {:?}", super::cloud_roots());
+        for q in ["spot", "discord", "code", "ilhota", "gointernet", "pbix", "2+2", "10 km em mi"] {
             let r = crate::launcher::search(q, &idx, &[]);
             println!("{q:>12}: {:?}", r.iter().take(3).map(|i| (&i.title, &i.target)).collect::<Vec<_>>());
         }

@@ -767,6 +767,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn walk_finds_deep_files() {
+        // como a biblioteca do SharePoint: Site/Clientes/X/PBIX/arquivo.pbix
+        let root = std::env::temp_dir().join(format!("ilhota-walk-{}", std::process::id()));
+        let deep = root.join("Site - Documentos").join("Clientes").join("GOInternet").join("PBIX");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("GOInternet - Main.pbix"), b"x").unwrap();
+        let files = walk(&[root.clone()], 7, 1000);
+        let idx = Index { apps: Vec::new(), files };
+        let r = search("gointernet", &idx, &[]);
+        assert!(r.iter().any(|i| i.title == "GOInternet - Main.pbix"), "{:?}", r.iter().map(|i| &i.title).collect::<Vec<_>>());
+        let shallow = walk(&[root.clone()], 3, 1000);
+        assert!(!shallow.iter().any(|e| e.name.ends_with(".pbix")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn math() {
         assert_eq!(calc("2+3*4"), Some(14.0));
         assert_eq!(calc("(1,5+2)^2"), Some(12.25));

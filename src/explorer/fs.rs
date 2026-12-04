@@ -63,6 +63,36 @@ fn reg_string(subkey: &str, value: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Bibliotecas do SharePoint/Teams sincronizadas pelo OneDrive (ficam fora da pasta
+/// do OneDrive, ex.: `%USERPROFILE%\empresa\Site - Documentos`).
+pub fn synced_libraries() -> Vec<PathBuf> {
+    use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+    let base = "Software\\SyncEngines\\Providers\\OneDrive";
+    let mut out: Vec<PathBuf> = Vec::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(base), 0, KEY_READ, &mut key).is_err() {
+            return out;
+        }
+        for i in 0..256u32 {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(key, i, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None).is_err() {
+                break;
+            }
+            let sub = String::from_utf16_lossy(&name[..len as usize]);
+            if let Some(m) = reg_string(&format!("{base}\\{sub}"), "MountPoint") {
+                let p = PathBuf::from(m);
+                if p.is_dir() && !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        let _ = RegCloseKey(key);
+    }
+    out
+}
+
 /// Contas do OneDrive (pessoal e corporativas), lidas de onde o próprio OneDrive grava.
 pub fn onedrive_roots() -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
