@@ -936,6 +936,30 @@ impl App {
 
     // ---------- agenda ----------
 
+    /// Próximos eventos para o calendário do relógio da dock.
+    fn push_agenda(&self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let list = self
+            .cal_state
+            .events
+            .iter()
+            .filter(|e| e.end == 0 || e.end > now)
+            .take(6)
+            .map(|e| dock_win::Agenda { title: e.title.clone(), when: if e.day.is_empty() { format!("hoje {}", e.time) } else { format!("{} {}", e.day, e.time) }, link: e.link.clone() })
+            .collect();
+        dock_win::set_agenda(list);
+    }
+
+    /// Roda do mouse em cima de um app da dock: volume daquele app.
+    fn dock_wheel(&mut self, delta: i32) {
+        let hint = dock_win::WHEEL_APP.lock().unwrap().clone();
+        let step = 0.02 * (delta as f32 / 120.0);
+        let Some(a) = self.audio.as_ref() else { return };
+        if let Some((v, m)) = a.change_app(&hint, step) {
+            self.show_osd(OsdKind::AppVolume, v, m);
+        }
+    }
+
     fn calendar_changed(&mut self) {
         let (snapshot, created, open_link, edited) = {
             let mut g = self.cal.state.lock().unwrap();
@@ -944,6 +968,7 @@ impl App {
             (g.clone(), created, g.open_link, edited)
         };
         self.cal_state = snapshot;
+        self.push_agenda();
         match edited {
             Some(Ok((title, id, deleted))) => {
                 let mut sub = if deleted { "Evento apagado".to_string() } else { "Evento salvo".to_string() };
@@ -2706,6 +2731,10 @@ impl App {
 
     fn apply_config(&mut self, cfg: Config) {
         dock_win::configure(self.hwnd, &cfg);
+        self.push_agenda();
+        if let Some(m) = self.now.as_ref() {
+            dock_win::set_media(&m.app, &m.title, m.art.clone(), m.art_id, m.playing);
+        }
         if cfg.spotify_client_id != self.cfg.spotify_client_id {
             self.spotify.send(spotify::Cmd::SetClient(cfg.spotify_client_id.clone()));
         }
@@ -3866,8 +3895,8 @@ impl App {
         }
         self.now = n;
         match self.now.as_ref() {
-            Some(m) => dock_win::set_media(&m.app, m.art.clone(), m.art_id, m.playing),
-            None => dock_win::set_media("", None, 0, false),
+            Some(m) => dock_win::set_media(&m.app, &m.title, m.art.clone(), m.art_id, m.playing),
+            None => dock_win::set_media("", "", None, 0, false),
         }
         let target = if ui::has_media(&self.cfg, self.now.as_ref()) { 1.0 } else { 0.0 };
         if self.mix.go(target) {
@@ -5013,7 +5042,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| match wp.0 {
                 1 => a.open_launcher(),
                 // a dock salvou os fixados: não perder na próxima vez que a ilha salvar
-                3 => a.cfg.dock_apps = config::load().0.dock_apps,
+                3 => {
+                    let c = config::load().0;
+                    a.cfg.dock_apps = c.dock_apps;
+                    a.cfg.dock_groups = c.dock_groups;
+                }
+                // mini player / menu da dock
+                4 => a.media.send(media::Cmd::TogglePlay),
+                5 => a.media.send(media::Cmd::Next),
+                6 => a.media.send(media::Cmd::Prev),
+                // roda do mouse em cima de um app: volume dele
+                7 => a.dock_wheel(lp.0 as i32),
                 n if n > 100 => dock_win::open_nth(n - 100),
                 _ => {
                     a.open_settings();
@@ -5698,10 +5737,11 @@ BTC 275,5 mil  ▼7,9%"),
             items
         };
         let (w, h) = (1400.0f32, m.window_h() + 20.0 * s);
-        for name in ["58-dock", "59-dock-lupa", "60-dock-musica", "61-dock-claro-arrastando"] {
+        for name in ["58-dock", "59-dock-lupa", "60-dock-musica", "61-dock-claro-arrastando", "62-dock-extras"] {
             let mut items = base();
             let mut hover = None;
             let mut drag = None;
+            let mut player = None;
             let (mut bg, mut fg, mut opacity, mut highlight) = dock::theme_colors("ilha", theme.bg, theme.fg, cfg.dock_opacity, None);
             match name {
                 "59-dock-lupa" => hover = Some(3usize),
@@ -5720,6 +5760,24 @@ BTC 275,5 mil  ▼7,9%"),
                     (bg, fg, opacity, highlight) = dock::theme_colors("claro", theme.bg, theme.fg, cfg.dock_opacity, None);
                     drag = Some((5usize, 0.0, 0.0, true));
                 }
+                "62-dock-extras" => {
+                    // grupo, disco com mini player, lixeira, bandeja e relógio
+                    items[1].minis = vec!["a".into(), "Steam".into(), "Code".into()];
+                    items[4].cover = Some(0.7);
+                    items.push(it(dock::Kind::Sep, "", 0));
+                    items.push(it(dock::Kind::Trash, "Lixeira", 0));
+                    items.push(it(dock::Kind::Tray, "Bandeja e atalhos", 0));
+                    let mut c = it(dock::Kind::Clock, "", 0);
+                    c.text = dock_win::clock_text(18, 42, 4, 4, 12, None);
+                    items.push(c);
+                    hover = Some(4usize);
+                    player = Some((4usize, true, "Blinding Lights"));
+                    let col = {
+                        let mut tr = Renderer::new(8, 8, 1.0, &cfg.font_family)?;
+                        tr.art_color(7, &art)
+                    };
+                    (bg, fg, opacity, highlight) = dock::theme_colors("musica", theme.bg, theme.fg, cfg.dock_opacity, col);
+                }
                 _ => {}
             }
             let kinds: Vec<dock::Kind> = items.iter().map(|i| i.kind).collect();
@@ -5734,7 +5792,7 @@ BTC 275,5 mil  ▼7,9%"),
                 d.1 = r0[5].x + r0[5].w / 2.0 + 30.0 * s;
                 d.2 = r0[5].y - m.icon * 1.2;
             }
-            let p = dock::Paint { items: &items, scales: &scales, hover, pressed: None, bg, fg, accent: theme.accent, opacity, highlight, labels: true, drop: 0.0, art: Some((7, &art)), drag, file_over: None, phase: 0.3 };
+            let p = dock::Paint { items: &items, scales: &scales, hover, pressed: None, bg, fg, accent: theme.accent, opacity, highlight, labels: true, drop: 0.0, art: Some((7, &art)), drag, file_over: None, phase: 0.3, reflect: true, player };
             dr.begin();
             dr.round_rect(render::Rect::new(0.0, 0.0, w, h), 0.0, [0.55, 0.6, 0.68, 1.0]);
             dock::draw(&mut dr, &m, &p, w, h, center);

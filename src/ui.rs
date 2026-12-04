@@ -879,7 +879,13 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     let notice = f.osd_kind == OsdKind::Notice;
     let shape = island_shape(cfg, s, r.width as f32, f.progress, f.media_mix, f.media_w, f.osd, notice, f.lyrics_mix, f.settings_mix, f.size_mix);
     let isl = shape.rect;
-    r.fill_shape(&shape, &Fill::Solid(t.bg));
+    // música tocando: a ilha pega a cor da capa (só no tema escuro)
+    let lum = t.bg[0] * 0.3 + t.bg[1] * 0.59 + t.bg[2] * 0.11;
+    let bg = match (art_col, media) {
+        (Some(c), Some(m)) if cfg.music_color && m.playing && lum < 0.35 => [c[0] * 0.34, c[1] * 0.34, c[2] * 0.34, t.bg[3]],
+        _ => t.bg,
+    };
+    r.fill_shape(&shape, &Fill::Solid(bg));
 
     let p = f.progress.clamp(0.0, 1.0);
     let a_closed = (1.0 - p * 2.5).clamp(0.0, 1.0);

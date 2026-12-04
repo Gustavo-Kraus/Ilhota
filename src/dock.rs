@@ -14,6 +14,12 @@ pub enum Kind {
     App,
     /// Divisória entre fixados e abertos.
     Sep,
+    /// Lixeira (soltar arquivos manda para ela).
+    Trash,
+    /// Botão da bandeja (seta para cima).
+    Tray,
+    /// Relógio (e bateria).
+    Clock,
 }
 
 #[derive(Clone, Debug)]
@@ -36,11 +42,15 @@ pub struct ViewItem {
     pub progress: Option<Option<f32>>,
     /// Capa da música no lugar do ícone, girada este ângulo (rad).
     pub cover: Option<f32>,
+    /// Grupo: ícones dos apps dentro (2×2).
+    pub minis: Vec<String>,
+    /// Texto do relógio ("18:42\nqui, 4 dez").
+    pub text: String,
 }
 
 impl ViewItem {
     pub fn new(kind: Kind, name: &str, icon: Option<String>) -> ViewItem {
-        ViewItem { kind, name: name.to_string(), icon, open: 0, hop: 0.0, appear: 1.0, focused: false, badge: 0, progress: None, cover: None }
+        ViewItem { kind, name: name.to_string(), icon, open: 0, hop: 0.0, appear: 1.0, focused: false, badge: 0, progress: None, cover: None, minis: Vec::new(), text: String::new() }
     }
 }
 
@@ -80,7 +90,7 @@ impl Metrics {
 
     /// Altura da janela: fundo + o quanto o ícone cresce + o nome em cima.
     pub fn window_h(&self) -> f32 {
-        self.margin + self.bar_h() + self.icon * (self.mag - 1.0) + 34.0 * self.scale + 16.0 * self.scale
+        self.margin + self.bar_h() + self.icon * (self.mag - 1.0) + 46.0 * self.scale + 16.0 * self.scale
     }
 
     /// Largura da janela para `n` posições (com folga para crescer).
@@ -89,8 +99,19 @@ impl Metrics {
         base + self.pad * 2.0 + self.icon * (self.mag - 1.0) * 3.2 + 260.0 * self.scale
     }
 
-    fn base_w(&self, k: Kind) -> f32 {
-        if k == Kind::Sep { self.sep } else { self.icon }
+    pub fn base_w(&self, k: Kind) -> f32 {
+        match k {
+            Kind::Sep => self.sep,
+            Kind::Clock => self.icon * 1.75,
+            Kind::Tray => self.icon * 0.5,
+            _ => self.icon,
+        }
+    }
+
+    /// Menor (`k` < 1) para caber na tela.
+    pub fn shrink(&self, k: f32) -> Metrics {
+        let k = k.clamp(0.4, 1.0);
+        Metrics { icon: self.icon * k, gap: self.gap * k, pad: self.pad * k, ..*self }
     }
 }
 
@@ -115,7 +136,7 @@ pub fn targets(kinds: &[Kind], m: &Metrics, center: f32, mouse_x: Option<f32>) -
             let cx = x + w / 2.0;
             x += w + m.gap;
             match (k, mouse_x) {
-                (Kind::Sep, _) | (_, None) => 1.0,
+                (Kind::Sep | Kind::Clock | Kind::Tray, _) | (_, None) => 1.0,
                 (_, Some(mx)) => grow((mx - cx).abs(), m.icon, m.mag),
             }
         })
@@ -130,7 +151,16 @@ pub fn layout(kinds: &[Kind], scales: &[f32], m: &Metrics, center: f32, bottom: 
 
 pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, center: f32, bottom: f32) -> (Vec<Rect>, Rect) {
     let a = |i: usize| appear.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0);
-    let widths: Vec<f32> = kinds.iter().zip(scales).enumerate().map(|(i, (k, s))| if *k == Kind::Sep { m.sep * a(i) } else { m.icon * s }).collect();
+    let widths: Vec<f32> = kinds
+        .iter()
+        .zip(scales)
+        .enumerate()
+        .map(|(i, (k, s))| match k {
+            Kind::Sep => m.sep * a(i),
+            Kind::Clock | Kind::Tray => m.base_w(*k) * a(i),
+            _ => m.icon * s,
+        })
+        .collect();
     let n_eff: f32 = (0..kinds.len()).map(a).sum();
     let total: f32 = widths.iter().sum::<f32>() + m.gap * (n_eff - 1.0).max(0.0);
     let left = center - total / 2.0;
@@ -142,7 +172,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .zip(kinds)
         .enumerate()
         .map(|(i, (w, k))| {
-            let h = if *k == Kind::Sep { m.icon } else { *w };
+            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Tray) { m.icon } else { *w };
             let r = Rect::new(x, base_y - h, *w, h);
             x += w + m.gap * a(i);
             r
@@ -185,6 +215,24 @@ pub struct Paint<'a> {
     pub file_over: Option<usize>,
     /// Segundos correndo (barra sem total anda).
     pub phase: f32,
+    /// Reflexo dos ícones na base.
+    pub reflect: bool,
+    /// Mini player em cima da posição `i`: (i, tocando, música).
+    pub player: Option<(usize, bool, &'a str)>,
+}
+
+/// Mini player em cima do ícone: a pílula e os botões ⏮ ⏯ ⏭.
+pub fn player_rects(rc: Rect, s: f32, win_w: f32) -> (Rect, [Rect; 3]) {
+    let bw = 34.0 * s;
+    let title = 150.0 * s;
+    let h = 38.0 * s;
+    let w = title + bw * 3.0 + 18.0 * s;
+    let x = (rc.x + rc.w / 2.0 - w / 2.0).clamp(4.0 * s, (win_w - w - 4.0 * s).max(4.0 * s));
+    let y = rc.y - h - 10.0 * s;
+    let pill = Rect::new(x, y, w, h);
+    let bx = x + title + 10.0 * s;
+    let b = |i: f32| Rect::new(bx + i * bw, y + (h - bw) / 2.0, bw, bw);
+    (pill, [b(0.0), b(1.0), b(2.0)])
 }
 
 const RED: Color = [0.93, 0.26, 0.24, 1.0];
@@ -204,6 +252,21 @@ fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f32) {
             let pill = Rect::new(ir.x + sz * 0.2, ir.y + sz * 0.4, sz * 0.6, sz * 0.2);
             r.round_rect(pill, pill.h / 2.0, with_alpha(p.accent, alpha));
             r.circle(pill.x + pill.w - pill.h * 0.5, pill.y + pill.h / 2.0, pill.h * 0.28, [0.0, 0.0, 0.0, 0.6 * alpha]);
+        }
+        return;
+    }
+    if !it.minis.is_empty() {
+        // grupo: quadradinho com até 4 ícones dentro
+        r.round_rect(ir, sz * 0.24, with_alpha(p.fg, 0.16 * alpha));
+        let g = sz * 0.08;
+        let cell = (sz - g * 3.0) / 2.0;
+        for (k, key) in it.minis.iter().take(4).enumerate() {
+            let cr = Rect::new(ir.x + g + (k % 2) as f32 * (cell + g), ir.y + g + (k / 2) as f32 * (cell + g), cell, cell);
+            if r.has_image(key) {
+                r.draw_image(key, cr, alpha);
+            } else {
+                r.round_rect(cr, cell * 0.25, with_alpha(tint(key), alpha));
+            }
         }
         return;
     }
@@ -268,7 +331,6 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
     let bottom = h - m.margin + p.drop;
     let (rects, bar) = layout_a(&kinds, p.scales, &appear, m, center, bottom);
     let s = m.scale;
-    let _ = w;
     // fundo: sombra suave + vidro no estilo da ilha
     let shape = Shape { rect: bar, top_r: m.radius, bottom_r: m.radius, ear_r: 0.0 };
     r.shadow(&shape, 14.0 * s, 0.32);
@@ -286,7 +348,24 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
                 let x = rc.x + rc.w / 2.0;
                 r.round_rect(Rect::new(x - 0.6 * s, bar.y + m.pad * 0.9, 1.2 * s, bar.h - m.pad * 1.8), 0.6 * s, with_alpha(p.fg, 0.22 * a));
             }
-            Kind::Start | Kind::App => {
+            Kind::Clock => {
+                // hora grande, dia pequeno embaixo
+                let mut lines = it.text.lines();
+                let time = lines.next().unwrap_or("");
+                let day = lines.next().unwrap_or("");
+                let top = Rect::new(rc.x, rc.y + rc.h * 0.12, rc.w, rc.h * 0.46);
+                r.text(time, top, m.icon * 0.34, with_alpha(p.fg, a), Align::Center, true);
+                r.text(day, Rect::new(rc.x, top.y + top.h, rc.w, rc.h * 0.32), m.icon * 0.22, with_alpha(p.fg, 0.75 * a), Align::Center, false);
+            }
+            Kind::Tray => {
+                // setinha para cima
+                let (cx, cy) = (rc.x + rc.w / 2.0, rc.y + rc.h / 2.0);
+                let k = m.icon * 0.13;
+                let col = with_alpha(p.fg, if p.hover == Some(i) { 0.95 } else { 0.7 } * a);
+                r.stroke_curve((cx - k, cy + k * 0.5), (cx - k * 0.5, cy), (cx, cy - k * 0.5), 2.0 * s, col);
+                r.stroke_curve((cx, cy - k * 0.5), (cx + k * 0.5, cy), (cx + k, cy + k * 0.5), 2.0 * s, col);
+            }
+            Kind::Start | Kind::App | Kind::Trash => {
                 let press = if p.pressed == Some(i) && dragging.is_none() { 0.92 } else { 1.0 };
                 let hop = it.hop * m.icon * 0.45;
                 let sz = rc.w * press;
@@ -297,6 +376,17 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
                 }
                 if dragging != Some(i) {
                     draw_icon(r, p, it, ir, a);
+                    // reflexo apagado na base, embaixo do ícone
+                    if p.reflect && it.cover.is_none() && it.minis.is_empty() && hop < 0.5 {
+                        if let Some(key) = it.icon.as_deref().filter(|k| r.has_image(k)) {
+                            let below = Rect::new(bar.x, ir.y + ir.h, bar.w, (bar.y + bar.h - (ir.y + ir.h)).max(0.0));
+                            if below.h > 1.0 {
+                                r.push_clip(below);
+                                r.draw_image_flip(key, ir, 0.22 * a);
+                                r.pop_clip();
+                            }
+                        }
+                    }
                 }
                 // embaixo: tracinho no app em foco, pontinho nos abertos
                 let dy = bar.y + bar.h - m.pad * 0.42;
@@ -330,9 +420,24 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
         }
     }
 
+    // mini player em cima do disco
+    if let Some((i, playing, title)) = p.player {
+        if let Some(rc) = rects.get(i) {
+            let (pill, btn) = player_rects(*rc, s, w);
+            r.shadow(&Shape { rect: pill, top_r: pill.h / 2.0, bottom_r: pill.h / 2.0, ear_r: 0.0 }, 8.0 * s, 0.3);
+            r.round_rect(pill, pill.h / 2.0, [0.08, 0.08, 0.10, 0.92]);
+            let short: String = if title.chars().count() > 22 { title.chars().take(20).collect::<String>() + "…" } else { title.to_string() };
+            r.text(&short, Rect::new(pill.x + 16.0 * s, pill.y, btn[0].x - pill.x - 18.0 * s, pill.h), 12.0 * s, [1.0, 1.0, 1.0, 0.95], Align::Left, true);
+            let glyphs = ['\u{E892}', if playing { '\u{E769}' } else { '\u{E768}' }, '\u{E893}'];
+            for (b, g) in btn.iter().zip(glyphs) {
+                r.icon(g, *b, 14.0 * s, [1.0, 1.0, 1.0, 1.0]);
+            }
+        }
+    }
+
     // nome do app em cima do ícone (como a ilha: pílula escura)
-    if let Some(i) = p.hover.filter(|_| p.labels && p.drag.is_none()) {
-        if let (Some(it), Some(rc)) = (p.items.get(i), rects.get(i)) {
+    if let Some(i) = p.hover.filter(|i| p.labels && p.drag.is_none() && p.player.map(|x| x.0) != Some(*i)) {
+        if let (Some(it), Some(rc)) = (p.items.get(i), rects.get(i).filter(|_| !p.items[i].name.is_empty() || p.items[i].kind == Kind::Start)) {
             let name = if it.kind == Kind::Start { "Ilhota" } else { it.name.as_str() };
             let fs = 12.5 * s;
             let tw = r.text_width(name, fs, true) + 24.0 * s;

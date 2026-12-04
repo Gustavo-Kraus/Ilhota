@@ -683,6 +683,18 @@ impl Renderer {
         }
     }
 
+    /// A imagem de cabeça para baixo (reflexo), espelhada na linha de baixo de `r`.
+    pub fn draw_image_flip(&mut self, key: &str, r: Rect, alpha: f32) {
+        let axis = r.y + r.h;
+        unsafe {
+            self.target.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: -1.0, M31: 0.0, M32: 2.0 * axis });
+        }
+        self.draw_image(key, r, alpha);
+        unsafe {
+            self.target.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
     /// Janela comum (não em camadas): termina o quadro e copia para o HDC do WM_PAINT.
     pub fn present_dc(&mut self, hdc: HDC) -> Result<()> {
         unsafe {

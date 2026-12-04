@@ -606,6 +606,18 @@ impl Renderer {
         let paint = tiny_skia::PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
         self.pix.draw_pixmap(0, 0, img.as_ref(), &paint, tr, self.mask.as_ref());
     }
+
+    /// A imagem de cabeça para baixo (reflexo), espelhada na linha de baixo de `r`.
+    pub fn draw_image_flip(&mut self, key: &str, r: Rect, alpha: f32) {
+        let Some(img) = self.images.get(key) else { return };
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        let k = (r.w / w).min(r.h / h);
+        let (dw, dh) = (w * k, h * k);
+        let axis = r.y + r.h;
+        let tr = Transform::from_row(k, 0.0, 0.0, k, r.x + (r.w - dw) / 2.0, r.y + (r.h - dh) / 2.0).post_concat(Transform::from_row(1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * axis));
+        let paint = tiny_skia::PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+        self.pix.draw_pixmap(0, 0, img.as_ref(), &paint, tr, self.mask.as_ref());
+    }
 }
 
 fn decode(bytes: &[u8]) -> Option<Pixmap> {

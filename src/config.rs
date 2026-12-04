@@ -189,6 +189,20 @@ pub struct Config {
     pub dock_hotkeys: bool,
     /// Esconde a barra de tarefas do Windows enquanto a dock está ligada.
     pub dock_hide_taskbar: bool,
+    /// Lixeira na ponta da dock (soltar arquivos manda para ela).
+    pub dock_trash: bool,
+    /// Botão da bandeja (configurações rápidas, notificações, ícones do Windows).
+    pub dock_tray: bool,
+    /// Relógio (e bateria) na ponta; clique abre o calendário.
+    pub dock_clock: bool,
+    /// Grupos de apps: "Trabalho = C:.exe, C:.exe; Jogos = ...".
+    pub dock_groups: String,
+    /// Reflexo dos ícones na base.
+    pub dock_reflection: bool,
+    /// Animação de abrir/minimizar saindo do ícone.
+    pub dock_genie: bool,
+    /// Com música tocando, a ilha e a dock pegam a cor da capa.
+    pub music_color: bool,
     /// Home Assistant: endereço, token de longa duração, botões e campainha.
     pub ha_url: String,
     pub ha_token: String,
@@ -462,6 +476,13 @@ impl Default for Config {
             dock_peek: true,
             dock_hotkeys: true,
             dock_hide_taskbar: true,
+            dock_trash: true,
+            dock_tray: true,
+            dock_clock: true,
+            dock_groups: String::new(),
+            dock_reflection: true,
+            dock_genie: true,
+            music_color: true,
             ha_url: String::new(),
             ha_token: String::new(),
             ha_entities: String::new(),

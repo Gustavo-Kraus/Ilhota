@@ -100,6 +100,17 @@ Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
   some em tela cheia e pode esconder sozinha. Tudo em Configurações › Dock (tamanho,
   lupa, opacidade, cantos, posição esquerda/centro/direita, fixados em `dock_apps`).
   - Esconde a barra de tarefas do Windows (e devolve igual ao desligar).
+  - Lixeira no fim (soltar arquivos manda para ela; ícone vazio/cheio; "Esvaziar" pergunta
+    pelo próprio Windows), botão da bandeja (configurações rápidas, notificações, ícones da
+    bandeja, Gerenciador de Tarefas) e relógio com bateria — clique abre um calendário com
+    os próximos eventos da agenda.
+  - Ações rápidas no botão direito (janela anônima nos navegadores, pastas no Explorer,
+    tocar/pular na música, abrir local do arquivo) e grupos de apps (`dock_groups`:
+    "Trabalho = code, chrome") que abrem juntos.
+  - Roda do mouse num app: volume dele (ou passa pelas janelas, se tiver várias).
+  - Reflexo dos ícones, encolhe sozinha quando não cabe, animação "gênio" ao abrir e
+    minimizar, mini player (⏮ ⏯ ⏭) em cima do disco da música e a ilha e a dock pegam a
+    cor da capa enquanto toca.
   - Vidro translúcido com desfoque de verdade por trás; temas ilha, escuro, claro, vidro e
     "cor da música".
   - Miniaturas das janelas ao parar o mouse; pilhas de Downloads/Documentos com os arquivos
