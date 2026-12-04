@@ -54,6 +54,7 @@ const T_TRANSFER: usize = 17;
 const T_QUICK: usize = 18;
 const T_ACTIVITY: usize = 19;
 const T_FACE: usize = 20;
+const T_CAPTURE: usize = 22; // tenta ler a captura de novo (o recorte demora a soltar a imagem)
 const T_CALL: usize = 21; // 1 s durante uma chamada (tempo na ilha fechada)
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
@@ -236,6 +237,9 @@ struct App {
     ac_online: Option<bool>,
     /// Captura pedida: esperando a imagem chegar na área de transferência.
     capture_pending: Option<Instant>,
+    capture_tries: u8,
+    /// Ticks seguidos com o mouse fora da ilha aberta (vigia do fechar).
+    outside_ticks: u8,
     /// Lançador: cotações e traduções buscadas na internet.
     online: std::sync::Arc<std::sync::Mutex<Online>>,
     /// Atualização pelos Releases do GitHub (só na cópia instalada).
@@ -1813,17 +1817,10 @@ impl App {
         if let Some(t) = self.capture_pending {
             if t.elapsed() > std::time::Duration::from_secs(180) {
                 self.capture_pending = None;
-            } else {
-                let st = unsafe { GetLocalTime() };
-                let stamp = format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-                if let Some(p) = capture::save_clipboard_image(&stamp) {
-                    self.capture_pending = None;
-                    log(&format!("captura: {}", p.display()));
-                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    shelf::merge(&mut self.shelf_items, vec![p]);
-                    shelf::save(&self.shelf_items);
-                    self.show_notice(ui::G_CAPTURE, "Captura na Prateleira".into(), name, Tab::Shelf);
-                }
+            } else if !self.try_capture() {
+                // o recorte às vezes avisa antes de a imagem estar pronta
+                self.capture_tries = 0;
+                unsafe { SetTimer(self.hwnd, T_CAPTURE, 300, None) };
             }
         }
         if !self.cfg.launcher_clipboard {
@@ -2647,6 +2644,57 @@ impl App {
         self.capture_pending = Some(Instant::now());
         self.animate_to(0.0);
         open_uri("ms-screenclip:");
+    }
+
+    /// Lê a imagem da captura e guarda na Prateleira. `false` = ainda não chegou.
+    fn try_capture(&mut self) -> bool {
+        if self.capture_pending.is_none() {
+            return true;
+        }
+        let st = unsafe { GetLocalTime() };
+        let stamp = format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        let Some(p) = capture::save_clipboard_image(&stamp) else { return false };
+        self.capture_pending = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, T_CAPTURE);
+        }
+        log(&format!("captura: {}", p.display()));
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        shelf::merge(&mut self.shelf_items, vec![p]);
+        shelf::save(&self.shelf_items);
+        self.show_notice(ui::G_CAPTURE, "Captura na Prateleira".into(), name, Tab::Shelf);
+        true
+    }
+
+    /// O Windows às vezes não avisa que o mouse saiu (depois de clicar e soltar
+    /// fora, por exemplo) e a ilha ficava aberta. Com ela aberta, confere a cada
+    /// segundo; dois seguidos com o mouse fora = saiu.
+    fn leave_watchdog(&mut self) {
+        let busy = self.open.to < 0.5 || self.mv.is_some() || self.dragging.is_some() || self.shelf_drag.is_some() || self.shelf_hover;
+        if busy || self.settings_open() || self.compose.is_some() || self.launcher.is_some() || self.phone_reply.is_some() || self.note_edit.is_some() {
+            self.outside_ticks = 0;
+            return;
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        let s = self.r.scale;
+        let shape = ui::island_shape(&self.cfg, s, self.r.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value, self.size_mix.value);
+        let r = shape.rect;
+        let m = 8.0 * s;
+        let (x, y) = ((p.x - self.win_x) as f32, (p.y - self.win_y) as f32);
+        let inside = x >= r.x - m && x <= r.x + r.w + m && y >= r.y - m && y <= r.y + r.h + m;
+        if inside {
+            self.outside_ticks = 0;
+            return;
+        }
+        self.outside_ticks += 1;
+        if self.outside_ticks >= 2 {
+            self.outside_ticks = 0;
+            log("vigia: mouse fora da ilha sem aviso do Windows, fechando");
+            self.mouse_leave();
+        }
     }
 
     /// Cor de destaque do app em foco (ou a do config).
@@ -3906,6 +3954,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if a.cfg.net_speed && a.open.value > 0.5 {
                         a.net.sample();
                     }
+                    a.leave_watchdog();
                     if !a.animating() {
                         a.paint();
                     }
@@ -3919,6 +3968,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_QUICK => a.quick_tick(),
                 T_ACTIVITY => a.activity_tick(),
                 T_FACE => a.face_tick(),
+                T_CAPTURE => {
+                    a.capture_tries += 1;
+                    if a.capture_pending.is_none() || a.try_capture() || a.capture_tries >= 20 {
+                        if a.capture_pending.is_some() && a.capture_tries >= 20 {
+                            log("captura: a imagem não chegou na área de transferência");
+                        }
+                        let _ = KillTimer(hwnd, T_CAPTURE);
+                    }
+                }
                 T_CALL => {
                     if a.call.is_none() {
                         let _ = KillTimer(hwnd, T_CALL);
@@ -4110,6 +4168,7 @@ unsafe extern "system" fn shadow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 /// `ilhota --snapshot <pasta>`: desenha alguns estados em PNG, sem janela.
 fn snapshot(dir: &str) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let _ = std::fs::create_dir_all(dir);
     let s = 1.5;
     let art = std::fs::read(format!("{dir}/capa.jpg")).ok().map(std::sync::Arc::new);
     let song = NowPlaying {
@@ -4686,6 +4745,8 @@ fn main() -> Result<()> {
             mic_muted: false,
             ac_online: None,
             capture_pending: None,
+            capture_tries: 0,
+            outside_ticks: 0,
             online: Default::default(),
             updater: None,
             update_notice: None,

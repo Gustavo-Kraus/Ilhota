@@ -13,28 +13,42 @@ pub fn dir() -> PathBuf {
     home.join("Pictures").join("Ilhota")
 }
 
-/// Imagem da área de transferência (CF_DIB) como um arquivo .bmp completo.
-fn clipboard_bmp() -> Option<Vec<u8>> {
+/// Bytes de um formato da área de transferência.
+fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    const CF_DIB: u32 = 8;
     unsafe {
-        IsClipboardFormatAvailable(CF_DIB).ok()?;
+        IsClipboardFormatAvailable(format).ok()?;
         OpenClipboard(None).ok()?;
         let out = (|| {
-            let h = GetClipboardData(CF_DIB).ok()?;
+            let h = GetClipboardData(format).ok()?;
             let g = windows::Win32::Foundation::HGLOBAL(h.0);
             let size = GlobalSize(g);
             let p = GlobalLock(g) as *const u8;
             if p.is_null() || size < 40 {
                 return None;
             }
-            let dib = std::slice::from_raw_parts(p, size).to_vec();
+            let bytes = std::slice::from_raw_parts(p, size).to_vec();
             let _ = GlobalUnlock(g);
-            Some(dib)
+            Some(bytes)
         })();
         let _ = CloseClipboard();
-        let dib = out?;
+        out
+    }
+}
+
+/// PNG pronto (o recorte do Windows 11 também coloca nesse formato).
+fn clipboard_png() -> Option<Vec<u8>> {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    let f = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    let b = clipboard_bytes(f)?;
+    b.starts_with(b"\x89PNG").then_some(b)
+}
+
+/// Imagem da área de transferência (CF_DIB ou CF_DIBV5) como um arquivo .bmp completo.
+fn clipboard_bmp() -> Option<Vec<u8>> {
+    let dib = clipboard_bytes(8 /* CF_DIB */).or_else(|| clipboard_bytes(17 /* CF_DIBV5 */))?;
+    {
         // cabeçalho do arquivo: onde começam os pixels = 14 + cabeçalho + máscaras + paleta
         let hdr = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
         let bits = u16::from_le_bytes(dib[14..16].try_into().ok()?) as usize;
@@ -85,10 +99,14 @@ fn bmp_to_png(bmp: &[u8], path: &std::path::Path) -> windows::core::Result<()> {
 
 /// Salva a imagem da área de transferência. `None` = não tem imagem lá.
 pub fn save_clipboard_image(stamp: &str) -> Option<PathBuf> {
-    let bmp = clipboard_bmp()?;
     let d = dir();
     std::fs::create_dir_all(&d).ok()?;
     let png = d.join(format!("Captura {stamp}.png"));
+    if let Some(bytes) = clipboard_png() {
+        std::fs::write(&png, bytes).ok()?;
+        return Some(png);
+    }
+    let bmp = clipboard_bmp()?;
     if bmp_to_png(&bmp, &png).is_ok() {
         return Some(png);
     }
@@ -97,4 +115,20 @@ pub fn save_clipboard_image(stamp: &str) -> Option<PathBuf> {
     let alt = d.join(format!("Captura {stamp}.bmp"));
     std::fs::write(&alt, bmp).ok()?;
     Some(alt)
+}
+
+#[cfg(test)]
+mod live {
+    /// Precisa de uma imagem na área de transferência antes.
+    #[test]
+    #[ignore]
+    fn clipboard_to_file() {
+        let p = super::save_clipboard_image("teste-automatico");
+        println!("captura = {p:?}");
+        if let Some(p) = p {
+            let b = std::fs::read(&p).unwrap();
+            println!("bytes = {} · png = {}", b.len(), b.starts_with(b"\x89PNG"));
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
