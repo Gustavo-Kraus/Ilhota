@@ -452,10 +452,19 @@ impl Renderer {
     /// Texto com quebra de linha dentro de `r` (centralizado na horizontal, a partir
     /// do topo); o que não cabe termina em reticências.
     pub fn text_wrap(&mut self, s: &str, r: Rect, size: f32, col: Color, bold: bool) {
+        self.text_wrap_at(s, r, size, col, bold, Align::Center);
+    }
+
+    /// Texto em várias linhas alinhado à esquerda (resposta do Claude).
+    pub fn text_wrap_left(&mut self, s: &str, r: Rect, size: f32, col: Color, bold: bool) {
+        self.text_wrap_at(s, r, size, col, bold, Align::Left);
+    }
+
+    fn text_wrap_at(&mut self, s: &str, r: Rect, size: f32, col: Color, bold: bool, align: Align) {
         if s.is_empty() {
             return;
         }
-        let Some(f) = self.format(size, false, Align::Center, bold) else { return };
+        let Some(f) = self.format(size, false, align, bold) else { return };
         let w: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             if let Ok(layout) = self.dwrite.CreateTextLayout(&w, &f, r.w, r.h) {

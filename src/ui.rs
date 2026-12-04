@@ -332,6 +332,12 @@ pub struct Frame<'a> {
     pub call: Option<CallView<'a>>,
     /// Velocidade da rede (bytes/s: baixando, enviando); medida só com a ilha aberta.
     pub net: Option<(f64, f64)>,
+    /// Conta-gotas: a cor no ícone do aviso.
+    pub swatch: Option<Color>,
+    /// "Férias em 12 dias" (aba Hoje).
+    pub countdown: Option<&'a str>,
+    /// "FLA 1 × 0 PAL · 67'" (aba Hoje).
+    pub football: Option<&'a str>,
 }
 
 /// Selo da ilha fechada: ícone e texto curto ("12:34", "10 min").
@@ -359,6 +365,11 @@ pub const G_CAPTURE: char = '\u{E7A8}';
 pub const G_GPU: char = '\u{E7F4}';
 /// Controle de jogo.
 pub const G_GAME: char = '\u{E7FC}';
+/// Bola (globo): placar do time.
+pub const G_BALL: char = '\u{E909}';
+pub const G_COLOR: char = '\u{E790}';
+pub const G_SPEAKER: char = '\u{E7F5}';
+pub const G_WINDOWS: char = '\u{E737}';
 
 /// Curto para o rodapé: "1,2M", "40K".
 fn rate_short(b: f64) -> String {
@@ -670,7 +681,7 @@ pub fn draw_face(r: &mut Renderer, t: &Theme, cx: f32, cy: f32, s: f32, a: f32, 
     let col = |c: [f32; 3], k: f32| [c[0], c[1], c[2], a * k];
     let look = v.look * 1.6 * s;
     let ey = cy - 2.2 * s;
-    let pill = (1.0 - p.eye_arc) * (1.0 - p.squint);
+    let pill = (1.0 - p.eye_arc) * (1.0 - p.squint) * (1.0 - p.asleep);
     for side in [-1.0f32, 1.0] {
         let ex = cx + side * 4.6 * s + look;
         if pill > 0.01 {
@@ -687,6 +698,10 @@ pub fn draw_face(r: &mut Renderer, t: &Theme, cx: f32, cy: f32, s: f32, a: f32, 
             let lift = 3.4 * (1.0 - v.blink * 0.7) * s;
             r.stroke_curve((ex - 2.4 * s, ey + 1.2 * s), (ex, ey + 1.2 * s - lift * 2.0), (ex + 2.4 * s, ey + 1.2 * s), 1.9 * s, col(p.eye_col, p.eye_arc));
         }
+        if p.asleep > 0.01 {
+            // dormindo: olho fechado em arco para baixo
+            r.stroke_curve((ex - 2.4 * s, ey - 0.4 * s), (ex, ey + 2.2 * s), (ex + 2.4 * s, ey - 0.4 * s), 1.7 * s, col(p.eye_col, p.asleep));
+        }
         if p.squint > 0.01 {
             // "> <": as pontas apontam para o meio
             let tip = (ex - side * 1.6 * s, ey);
@@ -702,6 +717,11 @@ pub fn draw_face(r: &mut Renderer, t: &Theme, cx: f32, cy: f32, s: f32, a: f32, 
         for side in [-1.0f32, 1.0] {
             r.circle(cx + side * 8.0 * s, my - 2.0 * s, 1.8 * s, [1.0, 0.45, 0.6, a * 0.35 * p.blush]);
         }
+    }
+    if p.asleep > 0.5 {
+        let k = (p.asleep - 0.5) * 2.0;
+        r.text("z", Rect::new(cx + 9.0 * s, cy - 12.0 * s, 8.0 * s, 9.0 * s), 7.5 * s, col(p.eye_col, 0.8 * k), Align::Center, true);
+        r.text("z", Rect::new(cx + 13.5 * s, cy - 17.0 * s, 8.0 * s, 8.0 * s), 6.0 * s, col(p.eye_col, 0.55 * k), Align::Center, true);
     }
     let line = 1.0 - p.mouth_open;
     if line > 0.01 {
@@ -989,8 +1009,14 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             let pad = 10.0 * s;
             let ic = isl.h - pad * 2.0;
             let icr = Rect::new(isl.x + pad, isl.y + pad, ic, ic);
-            r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0, with_alpha(accent, a_osd * 0.9));
-            r.icon(f.osd_glyph, icr, 14.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a_osd));
+            if let Some(sw) = f.swatch {
+                // conta-gotas: a própria cor, com borda clara para cores escuras
+                r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0, with_alpha([1.0, 1.0, 1.0, 1.0], a_osd * 0.35));
+                r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0 - 1.5 * s, [sw[0], sw[1], sw[2], a_osd]);
+            } else {
+                r.circle(icr.x + ic / 2.0, icr.y + ic / 2.0, ic / 2.0, with_alpha(accent, a_osd * 0.9));
+                r.icon(f.osd_glyph, icr, 14.0 * s, with_alpha([0.0, 0.0, 0.0, 1.0], a_osd));
+            }
             let tx = icr.x + ic + 10.0 * s;
             let tw = isl.x + isl.w - 16.0 * s - tx;
             let mid = isl.y + isl.h / 2.0;
@@ -1879,6 +1905,24 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
     // resultados
     let top = sb.y + sb.h + 10.0 * s;
     let rh = 38.0 * s;
+    if let Some(ans) = &l.answer {
+        let head = Rect::new(sb.x + 4.0 * s, top, sb.w - 8.0 * s, 20.0 * s);
+        r.icon(G_STAR, Rect::new(head.x, head.y, 16.0 * s, head.h), 12.0 * s, acc);
+        r.text(&format!("Claude · {}", ans.question), Rect::new(head.x + 22.0 * s, head.y, head.w - 22.0 * s, head.h), 11.5 * s, dim, Align::Left, true);
+        let body = Rect::new(head.x, top + 28.0 * s, head.w, isl.y + isl.h - 34.0 * s - (top + 28.0 * s));
+        match &ans.text {
+            None => r.text("Pensando…", Rect::new(body.x, body.y, body.w, 20.0 * s), 13.0 * s, fg, Align::Left, false),
+            Some(txt) => {
+                r.push_clip(body);
+                r.text_wrap_left(txt, body, 13.0 * s, if ans.error { with_alpha([1.0, 0.55, 0.45, 1.0], a) } else { fg }, false);
+                r.pop_clip();
+            }
+        }
+        let hint = Rect::new(sb.x, isl.y + isl.h - 26.0 * s, sb.w, 18.0 * s);
+        let msg = if ans.text.is_some() && !ans.error { "Enter copia a resposta · Esc volta · digite para perguntar outra" } else { "Esc volta" };
+        r.text(msg, hint, 10.5 * s, dim, Align::Center, false);
+        return hits;
+    }
     if l.results.is_empty() {
         let msg = if l.query.is_empty() { "Digite para procurar. Também faz contas (2+2), conversões (10 km em mi) e comandos (timer 5)." } else { "Nada encontrado" };
         r.text(msg, Rect::new(sb.x, top + 30.0 * s, sb.w, 20.0 * s), 12.0 * s, dim, Align::Center, false);
@@ -1921,6 +1965,11 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Join => G_CAM,
                     Cmd::Remind(..) => G_BELL,
                     Cmd::Spotify(_) => G_MUSIC,
+                    Cmd::Ocr => '\u{E8E9}',
+                    Cmd::ColorPick => '\u{E790}',
+                    Cmd::AudioOut(_) => '\u{E7F5}',
+                    Cmd::LayoutSave(_) | Cmd::LayoutLoad(_) | Cmd::LayoutDelete(_) => '\u{E737}',
+                    Cmd::Ask(_) => G_STAR,
                 },
             };
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });
@@ -2262,6 +2311,16 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
 
     // separador
     r.round_rect(Rect::new(body.x + left_w + 7.0 * s, body.y + 6.0 * s, 1.0 * s, body.h - 12.0 * s), 0.0, with_alpha(t.track, a));
+    {
+        // rodapé da esquerda: placar do time e contagem regressiva
+        let mut y = left.y + left.h - 18.0 * s;
+        for (g, txt) in [(G_HOURGLASS, f.countdown), (G_BALL, f.football)] {
+            let Some(txt) = txt else { continue };
+            r.icon(g, Rect::new(left.x, y, 16.0 * s, 18.0 * s), 11.0 * s, with_alpha(c.accent, a));
+            r.text(txt, Rect::new(left.x + 20.0 * s, y, left.w - 20.0 * s, 18.0 * s), 11.5 * s, fg, Align::Left, false);
+            y -= 20.0 * s;
+        }
+    }
 
     // ---- esquerda: clima (ou hora/data) ----
     match f.weather {

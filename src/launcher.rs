@@ -35,6 +35,18 @@ pub enum Cmd {
     Remind(i64, String),
     /// "tocar ..." no Spotify.
     Spotify(String),
+    /// Recorte da tela que vira texto (OCR).
+    Ocr,
+    /// Conta-gotas: cor sob o mouse.
+    ColorPick,
+    /// Saída de som: "" = a próxima; senão, a que tem esse nome ("fone", "caixa").
+    AudioOut(String),
+    /// Janelas: guardar / restaurar / apagar o layout com esse nome.
+    LayoutSave(String),
+    LayoutLoad(String),
+    LayoutDelete(String),
+    /// Pergunta para o Claude.
+    Ask(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -718,6 +730,69 @@ fn reminder_item(q: &str) -> Option<Item> {
 
 // ---------- comandos ----------
 
+/// "? como faço X", "claude ...", "perguntar ...": pergunta para o Claude.
+fn ask_item(raw: &str) -> Option<Item> {
+    let r = raw.trim();
+    let rest = if let Some(x) = r.strip_prefix('?') {
+        x
+    } else {
+        let (w, x) = r.split_once(' ')?;
+        if !["claude", "perguntar", "pergunta", "ask"].contains(&fold(w).as_str()) {
+            return None;
+        }
+        x
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Some(Item { kind: Kind::Answer, title: "Pergunte ao Claude".into(), sub: "Digite a pergunta depois do ?".into(), target: String::new() });
+    }
+    Some(Item { kind: Kind::Command(Cmd::Ask(rest.to_string())), title: format!("Perguntar: {rest}"), sub: "Claude · Enter envia".into(), target: String::new() })
+}
+
+/// "layout", "layout trabalho", "salvar layout jogo", "apagar layout x".
+fn layout_items(q: &str, saved: &[String]) -> Option<Vec<Item>> {
+    let w: Vec<&str> = q.split_whitespace().collect();
+    let first = *w.first()?;
+    let is_kw = |x: &str| x == "layout" || x == "janelas" || x == "layouts";
+    let cmd = |kind: Cmd, title: String, sub: &str| Item { kind: Kind::Command(kind), title, sub: sub.into(), target: String::new() };
+    if ["salvar", "guardar", "save"].contains(&first) && w.get(1).is_some_and(|x| is_kw(x)) {
+        let name = w[2..].join(" ");
+        let name = if name.is_empty() { "padrão".to_string() } else { name };
+        return Some(vec![cmd(Cmd::LayoutSave(name.clone()), format!("Salvar as janelas como \"{name}\""), "Posição e tamanho de cada janela aberta")]);
+    }
+    if ["apagar", "excluir", "remover"].contains(&first) && w.get(1).is_some_and(|x| is_kw(x)) {
+        let name = w[2..].join(" ");
+        return Some(saved.iter().filter(|s| name.is_empty() || fold(s).starts_with(&name)).map(|s| cmd(Cmd::LayoutDelete(s.clone()), format!("Apagar o layout \"{s}\""), "")).collect());
+    }
+    if !is_kw(first) {
+        return None;
+    }
+    let name = w[1..].join(" ");
+    let mut out: Vec<Item> = saved.iter().filter(|s| name.is_empty() || fold(s).starts_with(&name)).map(|s| cmd(Cmd::LayoutLoad(s.clone()), format!("Layout \"{s}\""), "Arruma as janelas como estavam")).collect();
+    if !name.is_empty() && !saved.iter().any(|s| fold(s) == name) {
+        out.push(cmd(Cmd::LayoutSave(name.clone()), format!("Salvar as janelas como \"{name}\""), "Posição e tamanho de cada janela aberta"));
+    }
+    if out.is_empty() {
+        out.push(Item { kind: Kind::Answer, title: "Nenhum layout ainda".into(), sub: "Digite: salvar layout trabalho".into(), target: String::new() });
+    }
+    Some(out)
+}
+
+/// "faltam", "contagem": as datas da config.
+fn countdown_items(q: &str, list: &[(String, i64)]) -> Option<Vec<Item>> {
+    let first = q.split_whitespace().next()?;
+    if !["faltam", "falta", "contagem", "countdown", "quantos"].contains(&first) {
+        return None;
+    }
+    if list.is_empty() {
+        return Some(vec![Item { kind: Kind::Answer, title: "Nenhuma contagem".into(), sub: "Adicione em Configurações → Clima e agenda".into(), target: String::new() }]);
+    }
+    Some(list.iter().take(MAX_RESULTS).map(|(n, d)| {
+        let t = crate::countdown::label(n, *d);
+        Item { kind: Kind::Answer, title: t.clone(), sub: "Enter copia".into(), target: t }
+    }).collect())
+}
+
 /// Comandos da ilha: (palavras, título, comando).
 fn commands(q: &str) -> Vec<Item> {
     let mut out = Vec::new();
@@ -743,7 +818,19 @@ fn commands(q: &str) -> Vec<Item> {
         (&["bloquear", "lock"], "Bloquear o computador", "", Cmd::Lock),
         (&["captura", "capturar", "print", "recorte", "screenshot"], "Capturar a tela", "Recorte que vai para a Prateleira", Cmd::Capture),
         (&["entrar", "reuniao", "join", "chamada"], "Entrar na reunião", "A que está começando (Meet, Teams, Zoom)", Cmd::Join),
+        (&["ocr", "texto", "extrair"], "Copiar texto da tela", "Selecione uma área: o texto vai para a área de transferência", Cmd::Ocr),
+        (&["cor", "conta-gotas", "contagotas", "picker", "eyedropper"], "Conta-gotas de cor", "Clique num ponto da tela: copia o #HEX", Cmd::ColorPick),
     ];
+    // "som", "saida fone", "audio caixa"
+    if ["saida", "som", "audio", "output"].contains(&first) {
+        let rest = q[first.len()..].trim();
+        let (title, sub) = if rest.is_empty() { ("Trocar saída de som".to_string(), "Vai para a próxima (fone, caixa...)".to_string()) } else { (format!("Saída de som: {rest}"), "Usa o aparelho com esse nome".to_string()) };
+        out.push(Item { kind: Kind::Command(Cmd::AudioOut(rest.to_string())), title, sub, target: String::new() });
+        return out;
+    }
+    if ["fone", "caixa", "headset", "speaker", "alto-falante"].contains(&first) && q.split_whitespace().count() == 1 {
+        out.push(Item { kind: Kind::Command(Cmd::AudioOut(first.to_string())), title: format!("Saída de som: {first}"), sub: "Troca o aparelho de som".into(), target: String::new() });
+    }
     // "tocar daft punk", "play lofi", "ouvir ..."
     if ["tocar", "toca", "toque", "play", "ouvir", "spotify"].contains(&first) {
         let rest = q[first.len()..].trim();
@@ -870,6 +957,10 @@ pub struct Learn {
     pub top: usize,
     /// Favoritos (Ctrl+D): sempre na frente; "go" lista todos.
     pub pins: Vec<Entry>,
+    /// Layouts de janelas guardados.
+    pub layouts: Vec<String>,
+    /// Contagens regressivas (nome, dias).
+    pub countdowns: Vec<(String, i64)>,
 }
 
 /// Caminhos do config ("a|b|c") → favoritos.
@@ -949,6 +1040,15 @@ pub fn search_with(query: &str, idx: &Index, clips: &[String], learn: &Learn) ->
     if let Some(it) = reminder_item(raw) {
         out.push(it); // "lembrar ..." não mistura com o resto
         return out;
+    }
+    if let Some(it) = ask_item(raw) {
+        return vec![it];
+    }
+    if let Some(v) = layout_items(&q, &learn.layouts) {
+        return v;
+    }
+    if let Some(v) = countdown_items(&q, &learn.countdowns) {
+        return v;
     }
     out.extend(commands(&q));
     let mut scored: Vec<(i32, &Entry, bool)> = Vec::new();
@@ -1049,6 +1149,15 @@ pub fn web_url(template: &str, q: &str) -> String {
     }
 }
 
+/// Resposta do Claude no lugar dos resultados.
+#[derive(Clone, Debug, Default)]
+pub struct Answer {
+    pub question: String,
+    /// `None` = ainda pensando.
+    pub text: Option<String>,
+    pub error: bool,
+}
+
 /// Estado da caixa de busca.
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -1056,6 +1165,7 @@ pub struct State {
     pub caret: usize,
     pub sel: usize,
     pub results: Vec<Item>,
+    pub answer: Option<Answer>,
 }
 
 /// Arquivos e pastas a indexar: só o útil de cada pasta (sem `.git`,
@@ -1117,6 +1227,26 @@ mod tests {
         assert_eq!(r[0].kind, Kind::Command(Cmd::Spotify("daft punk".into())));
         // "tocar" sozinho continua sendo tocar/pausar
         assert_eq!(search("tocar", &idx, &[])[0].kind, Kind::Command(Cmd::PlayPause));
+    }
+
+    #[test]
+    fn new_commands() {
+        let idx = Index::default();
+        let learn = Learn { layouts: vec!["Trabalho".into(), "Jogo".into()], countdowns: vec![("Férias".into(), 12)], ..Default::default() };
+        let k = |q: &str| search_with(q, &idx, &[], &learn).into_iter().map(|i| i.kind).collect::<Vec<_>>();
+        assert_eq!(k("? como faço X no Power BI")[0], Kind::Command(Cmd::Ask("como faço X no Power BI".into())));
+        assert_eq!(k("claude o que é DAX"), vec![Kind::Command(Cmd::Ask("o que é DAX".into()))]);
+        assert_eq!(k("ocr")[0], Kind::Command(Cmd::Ocr));
+        assert_eq!(k("cor")[0], Kind::Command(Cmd::ColorPick));
+        assert_eq!(k("som")[0], Kind::Command(Cmd::AudioOut(String::new())));
+        assert_eq!(k("saida fone")[0], Kind::Command(Cmd::AudioOut("fone".into())));
+        assert_eq!(k("fone")[0], Kind::Command(Cmd::AudioOut("fone".into())));
+        assert_eq!(k("layout").len(), 2);
+        assert_eq!(k("layout trab"), vec![Kind::Command(Cmd::LayoutLoad("Trabalho".into())), Kind::Command(Cmd::LayoutSave("trab".into()))]);
+        assert_eq!(k("salvar layout estudo"), vec![Kind::Command(Cmd::LayoutSave("estudo".into()))]);
+        assert_eq!(k("apagar layout jo"), vec![Kind::Command(Cmd::LayoutDelete("Jogo".into()))]);
+        let t = search_with("faltam", &idx, &[], &learn);
+        assert_eq!(t[0].title, "Férias em 12 dias");
     }
 
     #[test]

@@ -485,6 +485,14 @@ impl Renderer {
         self.draw_layout(&key, r.x, r.y, Some((r.w, Align::Center)), c, Some(r));
     }
 
+    pub fn text_wrap_left(&mut self, s: &str, r: Rect, size: f32, c: Color, bold: bool) {
+        if s.is_empty() || r.w <= 0.0 {
+            return;
+        }
+        let key = self.layout(s, size, bold, Some(r.w));
+        self.draw_layout(&key, r.x, r.y, Some((r.w, Align::Left)), c, Some(r));
+    }
+
     // ---------- ícones ----------
 
     pub fn icon(&mut self, glyph: char, r: Rect, size: f32, c: Color) {

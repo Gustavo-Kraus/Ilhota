@@ -508,7 +508,7 @@ impl App {
         let face_view = self.cfg.face.then(|| {
             let t = Instant::now();
             let low = stats.battery.is_some_and(|b| !b.charging && b.percent <= 15);
-            let inputs = face::Inputs { hovering: self.hovering && self.open.value < 0.5, focus: false, low_battery: low, hour: clock().0 };
+            let inputs = face::Inputs { hovering: self.hovering && self.open.value < 0.5, focus: false, low_battery: low, hour: clock().0, routine: false, idle_secs: 0, sleep_after: 0 };
             self.face.set_mood(face::mood_for(&inputs), t);
             self.face.view(t)
         });
@@ -567,6 +567,9 @@ impl App {
             badge: None,
             join: None,
             temps: None,
+            swatch: None,
+            countdown: None,
+            football: None,
             call: None,
             net: None,
         };

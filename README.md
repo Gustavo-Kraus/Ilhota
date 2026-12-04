@@ -78,6 +78,17 @@ Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
   mostra o histórico do copiar (só na memória; ignora o que gerenciadores de senha
   marcam como privado) e roda comandos (`timer 10`, `foco`, `próxima`, `config`,
   `bloquear`). Enter abre, Ctrl+Enter mostra na pasta, Esc fecha.
+  Também: `? pergunta` (resposta curta do Claude na própria ilha; precisa da sua
+  chave da API em `claude_api_key`), `som` / `saida fone` (troca a saída de som),
+  `salvar layout trabalho` e `layout trabalho` (guarda e devolve a posição das
+  janelas, abrindo o que estiver fechado), `faltam` (contagens regressivas), `ocr` e `cor`.
+- Texto da tela (Alt+Shift+T): recorte do Windows → reconhecimento de texto do próprio
+  Windows → área de transferência. Conta-gotas (Alt+Shift+C): clique em qualquer
+  ponto da tela e o `#HEX` vai para a área de transferência.
+- Placar do seu time (`football_team`, placar público da ESPN): selo na ilha fechada
+  durante o jogo, aviso de começo, gol e fim. Contagens regressivas (`countdowns`) na
+  aba Hoje e no resumo da manhã. Lembretes de água e 20-20-20 (não aparecem em jogo,
+  vídeo, reunião nem foco). Rostinho com rotina: dorme com o PC parado e comemora.
 - Atividades ao vivo: qualquer programa ou script mostra na ilha o que está fazendo,
   com barra de progresso, botões e aviso no fim (aba Atividades aparece enquanto há
   alguma). O jeito mais fácil é rodar o comando pela Ilhota:

@@ -96,6 +96,17 @@ notice_width = 360
 weather_city = ""
 rain_alert = true             # aviso na ilha quando a chuva está chegando
 
+# Placar do seu time (placar público da ESPN; só a liga sai do PC). Vazio = desligado.
+# Ex.: "Flamengo", "Athletico-PR", "Corinthians". Ligas: bra.1, bra.2, bra.copa_do_brazil,
+# conmebol.libertadores, conmebol.sudamericana, eng.1, esp.1, uefa.champions...
+football_team = ""
+football_leagues = "bra.1, bra.2, bra.copa_do_brazil, conmebol.libertadores, conmebol.sudamericana"
+
+# Contagens regressivas: "Nome=data" separados por |. Com ano = uma vez; dd/mm = todo ano.
+# Aparecem na aba Hoje e no resumo da manhã quando faltam até countdown_days dias.
+countdowns = ""
+countdown_days = 30
+
 # Letras sincronizadas (LRCLIB). Manda título, artista, álbum e duração da música,
 # uma vez por música. Desligue para nada sobre a sua música sair do PC.
 lyrics = true
@@ -121,6 +132,10 @@ notes = true
 # vista. Parar 5 min (sem mexer no mouse/teclado) zera a contagem.
 break_reminder = true
 break_minutes = 50
+# beber água a cada N min de uso e 20-20-20 (olhar para longe 20 s) a cada N min; 0 = não.
+# Não aparecem em jogo, vídeo em tela cheia, reunião nem no foco.
+water_min = 60
+eyes_min = 20
 
 # Modo reunião: microfone em uso por Teams, Zoom, Meet (navegador), Discord...
 # A ilha fechada mostra o tempo da chamada; aberta, um botão para mutar o microfone.
@@ -181,6 +196,20 @@ api_port = 47821
 explorer_hotkey = "Alt+X"
 # Lançador: programas, arquivos, contas, conversões, área de transferência, comandos.
 launcher_hotkey = "Alt+Space"
+# texto da tela (recorte -> OCR do Windows -> área de transferência) e conta-gotas de cor
+ocr_hotkey = "Alt+Shift+T"
+color_hotkey = "Alt+Shift+C"
+# trocar a saída de som (fone/caixa); vazio = sem atalho ("som" no lançador também troca)
+audio_out_hotkey = ""
+# só alterna entre estas saídas (partes do nome, por vírgula); vazio = todas as ligadas
+audio_outputs = ""
+# layouts de janelas ("salvar layout trabalho" / "layout trabalho" no lançador):
+# abre os programas que estiverem fechados
+layout_launch = true
+# "? pergunta" no lançador manda a pergunta para a API do Claude (Anthropic).
+# Crie a chave em platform.claude.com. Só a pergunta sai do PC, quando você aperta Enter.
+claude_api_key = ""
+claude_model = "claude-opus-5-5"
 # Lembra (só na memória, nunca no disco) os últimos textos copiados.
 launcher_clipboard = true
 # o que você mais abre sobe na busca (guardado em lancador.json)
@@ -210,6 +239,10 @@ animations = true
 
 # Rostinho na ilha fechada: pisca, olha para os lados e reage (mouse, avisos, foco, madrugada).
 face = true
+# rotina: dorme depois de face_sleep_min parado (0 = nunca), fica com sono depois das 23h
+# e comemora quando um download termina, sai um gol ou o Claude acaba.
+face_routine = true
+face_sleep_min = 10
 # Quadros por segundo das animações (vai até a taxa do monitor: 60, 120, 144...).
 fps = 60
 

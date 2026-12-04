@@ -106,6 +106,9 @@ pub fn run(dir: &str) -> Result<(), String> {
             badge: None,
             join: None,
             temps: None,
+            swatch: None,
+            countdown: None,
+            football: None,
             call: None,
             net: None,
         };

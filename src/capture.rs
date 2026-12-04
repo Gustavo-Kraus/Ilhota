@@ -97,6 +97,11 @@ fn bmp_to_png(bmp: &[u8], path: &std::path::Path) -> windows::core::Result<()> {
     Ok(())
 }
 
+/// A imagem da área de transferência como arquivo (PNG ou BMP), sem salvar.
+pub fn clipboard_image() -> Option<Vec<u8>> {
+    clipboard_png().or_else(clipboard_bmp)
+}
+
 /// Salva a imagem da área de transferência. `None` = não tem imagem lá.
 pub fn save_clipboard_image(stamp: &str) -> Option<PathBuf> {
     let d = dir();

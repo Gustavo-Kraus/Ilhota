@@ -453,3 +453,121 @@ pub fn mic_mute(toggle: bool) -> Option<bool> {
         Some(want)
     }
 }
+
+// ---------- saída de som (fone, caixa...) ----------
+
+/// Interface interna do Windows (a mesma que o painel de som usa) para trocar
+/// o aparelho padrão. Só o `SetDefaultEndpoint` é chamado.
+#[allow(non_snake_case)]
+mod policy {
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::ERole;
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+#[windows::core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+pub unsafe trait IPolicyConfig: windows::core::IUnknown {
+    fn GetMixFormat(&self, a: PCWSTR, b: *mut *mut core::ffi::c_void) -> windows::core::HRESULT;
+    fn GetDeviceFormat(&self, a: PCWSTR, b: i32, c: *mut *mut core::ffi::c_void) -> windows::core::HRESULT;
+    fn ResetDeviceFormat(&self, a: PCWSTR) -> windows::core::HRESULT;
+    fn SetDeviceFormat(&self, a: PCWSTR, b: *mut core::ffi::c_void, c: *mut core::ffi::c_void) -> windows::core::HRESULT;
+    fn GetProcessingPeriod(&self, a: PCWSTR, b: i32, c: *mut i64, d: *mut i64) -> windows::core::HRESULT;
+    fn SetProcessingPeriod(&self, a: PCWSTR, b: *mut i64) -> windows::core::HRESULT;
+    fn GetShareMode(&self, a: PCWSTR, b: *mut core::ffi::c_void) -> windows::core::HRESULT;
+    fn SetShareMode(&self, a: PCWSTR, b: *mut core::ffi::c_void) -> windows::core::HRESULT;
+    fn GetPropertyValue(&self, a: PCWSTR, b: *const PROPERTYKEY, c: *mut core::ffi::c_void) -> windows::core::HRESULT;
+    fn SetPropertyValue(&self, a: PCWSTR, b: *const PROPERTYKEY, c: *mut core::ffi::c_void) -> windows::core::HRESULT;
+    fn SetDefaultEndpoint(&self, id: PCWSTR, role: ERole) -> windows::core::HRESULT;
+    fn SetEndpointVisibility(&self, id: PCWSTR, visible: i32) -> windows::core::HRESULT;
+}
+    pub fn set_default(pc: &IPolicyConfig, id: PCWSTR, role: ERole) -> bool {
+        unsafe { pc.SetDefaultEndpoint(id, role).is_ok() }
+    }
+}
+use policy::IPolicyConfig;
+
+const CLSID_POLICY_CONFIG: windows::core::GUID = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const PKEY_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+
+/// Uma saída de som ligada.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
+
+/// Saídas de som ligadas (o padrão marcado).
+pub fn outputs() -> Vec<Output> {
+    use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+    use windows::Win32::System::Com::STGM_READ;
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
+        let def = en.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).and_then(|p| p.to_string().ok()).unwrap_or_default();
+        let Ok(list) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+        let n = list.GetCount().unwrap_or(0);
+        for i in 0..n {
+            let Ok(d) = list.Item(i) else { continue };
+            let Some(id) = d.GetId().ok().and_then(|p| p.to_string().ok()) else { continue };
+            let name = d.OpenPropertyStore(STGM_READ).ok().and_then(|ps| ps.GetValue(&PKEY_FRIENDLY_NAME).ok()).map(|v| v.to_string()).unwrap_or_default();
+            out.push(Output { default: id == def, id, name });
+        }
+    }
+    out
+}
+
+/// Deixa `id` como saída padrão (geral, multimídia e comunicação).
+pub fn set_output(id: &str) -> bool {
+    use windows::Win32::Media::Audio::eCommunications;
+    let w: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(pc) = CoCreateInstance::<_, IPolicyConfig>(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL) else { return false };
+        let mut ok = true;
+        for role in [eConsole, eMultimedia, eCommunications] {
+            ok &= policy::set_default(&pc, PCWSTR(w.as_ptr()), role);
+        }
+        ok
+    }
+}
+
+/// Palavras que querem dizer o mesmo aparelho ("fone" acha "Headphones").
+fn synonyms(word: &str) -> Vec<String> {
+    let w = crate::launcher::fold(word.trim());
+    match w.as_str() {
+        "fone" | "fones" | "headset" | "headphone" | "headphones" => ["fone", "headset", "headphone", "auricular"].map(String::from).to_vec(),
+        "caixa" | "caixas" | "speaker" | "speakers" | "alto-falante" | "alto-falantes" => ["alto-falante", "speaker", "caixa", "realtek"].map(String::from).to_vec(),
+        "tv" | "monitor" | "hdmi" => ["hdmi", "tv", "monitor", "nvidia", "display"].map(String::from).to_vec(),
+        _ => vec![w],
+    }
+}
+
+/// Qual saída usar: `want` vazio = a próxima depois da atual (só as de
+/// `allowed`, se tiver); senão, a primeira com esse nome.
+pub fn choose(list: &[Output], want: &str, allowed: &str) -> Option<usize> {
+    let names: Vec<String> = list.iter().map(|o| crate::launcher::fold(&o.name)).collect();
+    if !want.trim().is_empty() {
+        let keys = synonyms(want);
+        return names.iter().position(|n| keys.iter().any(|k| n.contains(k.as_str())));
+    }
+    let allow: Vec<String> = allowed.split(',').map(|a| crate::launcher::fold(a.trim())).filter(|a| !a.is_empty()).collect();
+    let ok = |i: usize| allow.is_empty() || allow.iter().any(|a| names[i].contains(a.as_str()));
+    let cur = list.iter().position(|o| o.default).unwrap_or(0);
+    (1..=list.len()).map(|k| (cur + k) % list.len()).find(|&i| i != cur && ok(i))
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn chooses_next_and_by_name() {
+        let o = |n: &str, d: bool| Output { id: n.into(), name: n.into(), default: d };
+        let list = vec![o("Alto-falantes (Realtek(R) Audio)", true), o("Fones de ouvido (CORSAIR HS80)", false), o("LG TV (NVIDIA High Definition Audio)", false)];
+        assert_eq!(choose(&list, "", ""), Some(1));
+        assert_eq!(choose(&list, "", "realtek, corsair"), Some(1));
+        assert_eq!(choose(&list, "", "realtek"), None); // só tem a atual
+        assert_eq!(choose(&list, "fone", ""), Some(1));
+        assert_eq!(choose(&list, "tv", ""), Some(2));
+        assert_eq!(choose(&list, "caixa", ""), Some(0));
+        assert_eq!(choose(&list, "nada", ""), None);
+    }
+}

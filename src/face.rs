@@ -22,6 +22,10 @@ pub enum Mood {
     Stressed,
     /// Bateria acabando.
     Worried,
+    /// PC parado há um tempo: olhos fechados e um "z".
+    Asleep,
+    /// Comemorando (download pronto, gol, Claude terminou).
+    Party,
 }
 
 /// Formato do rosto num instante (tudo em px lógicos, relativo ao centro).
@@ -42,11 +46,13 @@ pub struct Params {
     pub blush: f32,
     pub eye_col: [f32; 3],
     pub mouth_col: [f32; 3],
+    /// 0..1: dormindo (olhos fechados em arco para baixo, "z").
+    pub asleep: f32,
 }
 
 impl Params {
     pub fn of(m: Mood) -> Params {
-        let base = Params { eye_w: 3.2, eye_h: 8.0, eye_arc: 0.0, squint: 0.0, mouth_w: 6.5, mouth_curve: 1.6, mouth_open: 0.0, blush: 0.0, eye_col: [0.45, 0.86, 1.0], mouth_col: [1.0, 0.56, 0.72] };
+        let base = Params { eye_w: 3.2, eye_h: 8.0, eye_arc: 0.0, squint: 0.0, mouth_w: 6.5, mouth_curve: 1.6, mouth_open: 0.0, blush: 0.0, eye_col: [0.45, 0.86, 1.0], mouth_col: [1.0, 0.56, 0.72], asleep: 0.0 };
         match m {
             Mood::Neutral => base,
             Mood::Happy => Params { eye_arc: 1.0, mouth_w: 8.0, mouth_curve: 3.0, blush: 1.0, eye_col: [1.0, 0.8, 0.36], ..base },
@@ -55,6 +61,8 @@ impl Params {
             Mood::Focused => Params { eye_h: 6.0, mouth_w: 5.5, mouth_curve: 0.0, eye_col: [0.42, 0.95, 0.62], mouth_col: [0.42, 0.95, 0.62], ..base },
             Mood::Stressed => Params { squint: 1.0, eye_h: 6.0, mouth_w: 6.0, mouth_curve: -1.2, eye_col: [1.0, 0.5, 0.4], mouth_col: [1.0, 0.5, 0.4], ..base },
             Mood::Worried => Params { eye_h: 7.0, mouth_w: 5.5, mouth_curve: -1.8, eye_col: [0.55, 0.78, 1.0], mouth_col: [0.75, 0.7, 1.0], ..base },
+            Mood::Asleep => Params { eye_h: 2.0, eye_w: 4.6, mouth_w: 3.5, mouth_curve: 0.4, asleep: 1.0, eye_col: [0.66, 0.62, 0.98], mouth_col: [0.8, 0.6, 0.92], ..base },
+            Mood::Party => Params { eye_arc: 1.0, mouth_w: 6.0, mouth_curve: 2.0, mouth_open: 0.9, blush: 1.0, eye_col: [1.0, 0.82, 0.3], mouth_col: [1.0, 0.5, 0.62], ..base },
         }
     }
 
@@ -72,6 +80,7 @@ impl Params {
             blush: l(a.blush, b.blush),
             eye_col: c(a.eye_col, b.eye_col),
             mouth_col: c(a.mouth_col, b.mouth_col),
+            asleep: l(a.asleep, b.asleep),
         }
     }
 }
@@ -235,6 +244,10 @@ impl Face {
                 self.blink_start = None;
             }
         }
+        if self.mood == Mood::Asleep {
+            self.blink_at = self.blink_at.max(now + Duration::from_secs(30));
+            self.glance_at = self.glance_at.max(now + Duration::from_secs(30));
+        }
         if self.blink_start.is_none() && now >= self.blink_at {
             self.blink_start = Some(now);
             // dormindo pisca devagar; às vezes uma piscada dupla
@@ -297,6 +310,12 @@ pub struct Inputs {
     pub focus: bool,
     pub low_battery: bool,
     pub hour: u16,
+    /// Rotina (dorme com o PC parado, sono depois das 23h).
+    pub routine: bool,
+    /// Segundos sem mexer no mouse/teclado.
+    pub idle_secs: u32,
+    /// Dorme depois de N segundos parado (0 = nunca).
+    pub sleep_after: u32,
 }
 
 pub fn mood_for(i: &Inputs) -> Mood {
@@ -306,7 +325,9 @@ pub fn mood_for(i: &Inputs) -> Mood {
         Mood::Focused
     } else if i.low_battery {
         Mood::Worried
-    } else if i.hour < 6 {
+    } else if i.routine && i.sleep_after > 0 && i.idle_secs >= i.sleep_after {
+        Mood::Asleep
+    } else if i.hour < 6 || (i.routine && i.hour >= 23) {
         Mood::Sleepy
     } else {
         Mood::Neutral
@@ -365,10 +386,20 @@ mod tests {
 
     #[test]
     fn moods() {
-        let base = Inputs { hovering: false, focus: false, low_battery: false, hour: 14 };
+        let base = Inputs { hovering: false, focus: false, low_battery: false, hour: 14, routine: true, idle_secs: 0, sleep_after: 600 };
         assert_eq!(mood_for(&base), Mood::Neutral);
         assert_eq!(mood_for(&Inputs { hour: 3, ..base }), Mood::Sleepy);
         assert_eq!(mood_for(&Inputs { hovering: true, hour: 3, ..base }), Mood::Happy);
         assert_eq!(mood_for(&Inputs { low_battery: true, ..base }), Mood::Worried);
+        assert_eq!(mood_for(&Inputs { idle_secs: 700, ..base }), Mood::Asleep);
+        assert_eq!(mood_for(&Inputs { idle_secs: 700, routine: false, ..base }), Mood::Neutral);
+        assert_eq!(mood_for(&Inputs { hour: 23, ..base }), Mood::Sleepy);
+        assert_eq!(mood_for(&Inputs { hour: 23, routine: false, ..base }), Mood::Neutral);
+        // dormindo não pisca
+        let t0 = Instant::now();
+        let mut f = Face::new(t0);
+        f.set_mood(Mood::Asleep, t0);
+        f.tick(t0);
+        assert!(f.next_wake(t0) >= Duration::from_secs(29));
     }
 }

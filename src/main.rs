@@ -14,7 +14,10 @@ mod claude;
 mod battery;
 mod compose;
 mod config;
+mod countdown;
+mod ask;
 mod face;
+mod football;
 mod gcal;
 mod gputemp;
 mod http;
@@ -39,6 +42,10 @@ mod weather;
 mod audio;
 #[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
+mod layouts;
 #[cfg(windows)]
 mod corsair;
 #[cfg(windows)]

@@ -93,6 +93,8 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "animation_ms", label: "Duração da animação (ms)", kind: sl(80.0, 800.0, 10.0) },
     Item { cat: 2, key: "animations", label: "Animações na ilha fechada", kind: Kind::Toggle },
     Item { cat: 2, key: "face", label: "Rostinho na ilha", kind: Kind::Toggle },
+    Item { cat: 2, key: "face_routine", label: "Rostinho com rotina (dorme, comemora)", kind: Kind::Toggle },
+    Item { cat: 2, key: "face_sleep_min", label: "Dorme depois de (min parado, 0 = não)", kind: sl(0.0, 60.0, 5.0) },
     Item { cat: 2, key: "app_accent", label: "Cor segue o app em foco", kind: Kind::Toggle },
     Item { cat: 2, key: "fps", label: "Quadros por segundo", kind: sl(30.0, 240.0, 10.0) },
     Item { cat: 2, key: "hide_in_fullscreen", label: "Mudar em tela cheia (jogos)", kind: Kind::Toggle },
@@ -163,6 +165,9 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "notes", label: "Aba Notas", kind: Kind::Toggle },
     Item { cat: 5, key: "break_reminder", label: "Lembrete de pausa", kind: Kind::Toggle },
     Item { cat: 5, key: "break_minutes", label: "Pausa a cada (min)", kind: sl(15.0, 120.0, 5.0) },
+    Item { cat: 5, key: "water_min", label: "Beber água a cada (min, 0 = não)", kind: sl(0.0, 180.0, 15.0) },
+    Item { cat: 5, key: "eyes_min", label: "20-20-20 a cada (min, 0 = não)", kind: sl(0.0, 60.0, 5.0) },
+    Item { cat: 5, key: "layout_launch", label: "Layout de janelas abre o que falta", kind: Kind::Toggle },
     Item { cat: 5, key: "profile", label: "Perfil", kind: Kind::Choice(PROFILE) },
     Item { cat: 5, key: "quiet_in_games", label: "Sem avisos durante jogos", kind: Kind::Toggle },
     Item { cat: 5, key: "meeting_mode", label: "Modo reunião (tempo e mudo)", kind: Kind::Toggle },
@@ -178,6 +183,10 @@ pub const ITEMS: &[Item] = &[
     // Clima e agenda
     Item { cat: 6, key: "weather_city", label: "Cidade do clima", kind: Kind::Text { secret: false } },
     Item { cat: 6, key: "rain_alert", label: "Avisar quando a chuva estiver chegando", kind: Kind::Toggle },
+    Item { cat: 6, key: "football_team", label: "Placar: seu time (vazio = não)", kind: Kind::Text { secret: false } },
+    Item { cat: 6, key: "football_leagues", label: "Placar: ligas (ESPN)", kind: Kind::Text { secret: false } },
+    Item { cat: 6, key: "countdowns", label: "Contagens (Nome=dd/mm | ...)", kind: Kind::Text { secret: false } },
+    Item { cat: 6, key: "countdown_days", label: "Mostrar contagem faltando até (dias)", kind: sl(1.0, 90.0, 1.0) },
     Item { cat: 6, key: "google_client_id", label: "Google: ID do cliente", kind: Kind::Text { secret: false } },
     Item { cat: 6, key: "google_client_secret", label: "Google: chave secreta", kind: Kind::Text { secret: true } },
     Item { cat: 6, key: "calendar_reminder_min", label: "Aviso antes do evento (min)", kind: sl(0.0, 60.0, 5.0) },
@@ -190,6 +199,12 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 7, key: "auto_update", label: "Atualizar sozinha", kind: Kind::Toggle },
     Item { cat: 7, key: "explorer_hotkey", label: "Atalho do explorador", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "launcher_hotkey", label: "Atalho do lançador", kind: Kind::Text { secret: false } },
+    Item { cat: 7, key: "ocr_hotkey", label: "Atalho: texto da tela (OCR)", kind: Kind::Text { secret: false } },
+    Item { cat: 7, key: "color_hotkey", label: "Atalho: conta-gotas", kind: Kind::Text { secret: false } },
+    Item { cat: 7, key: "audio_out_hotkey", label: "Atalho: trocar saída de som", kind: Kind::Text { secret: false } },
+    Item { cat: 7, key: "audio_outputs", label: "Saídas que alternam (vazio = todas)", kind: Kind::Text { secret: false } },
+    Item { cat: 7, key: "claude_api_key", label: "Claude: chave da API (? no lançador)", kind: Kind::Text { secret: true } },
+    Item { cat: 7, key: "claude_model", label: "Claude: modelo", kind: Kind::Text { secret: false } },
     Item { cat: 7, key: "launcher_clipboard", label: "Histórico do copiar (lançador)", kind: Kind::Toggle },
     Item { cat: 7, key: "launcher_learn", label: "Lançador aprende o que você abre", kind: Kind::Toggle },
     Item { cat: 7, key: "launcher_recent", label: "Lançador: recentes com a busca vazia", kind: Kind::Toggle },
@@ -203,7 +218,7 @@ pub const ITEMS: &[Item] = &[
 
 /// Chaves que guardam inteiros (u32/u16) no Config.
 fn is_int(key: &str) -> bool {
-    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "short_break_min" | "long_break_min" | "pomodoro_cycles" | "break_minutes" | "event_countdown_min" | "meeting_join_min" | "temp_alert_c" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
+    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "short_break_min" | "long_break_min" | "pomodoro_cycles" | "break_minutes" | "water_min" | "eyes_min" | "countdown_days" | "face_sleep_min" | "event_countdown_min" | "meeting_join_min" | "temp_alert_c" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
 }
 
 fn pointer(key: &str) -> String {

@@ -193,6 +193,36 @@ pub struct Config {
     /// Lembrete de pausa depois de tanto tempo usando o PC sem parar.
     pub break_reminder: bool,
     pub break_minutes: u32,
+    /// Lembrete de beber água a cada N min de uso (0 = não).
+    pub water_min: u32,
+    /// 20-20-20: a cada N min, olhar para longe por 20 s (0 = não).
+    pub eyes_min: u32,
+    /// Contagens regressivas: "Férias=2026-12-20 | Aniversário da mãe=05/12".
+    pub countdowns: String,
+    /// Mostra a contagem quando faltam até N dias.
+    pub countdown_days: u32,
+    /// Placar: nome do time (vazio = desligado).
+    pub football_team: String,
+    /// Ligas da ESPN onde procurar o time, separadas por vírgula.
+    pub football_leagues: String,
+    /// Atalho do OCR (recorte vira texto). Vazio = sem atalho.
+    pub ocr_hotkey: String,
+    /// Atalho do conta-gotas. Vazio = sem atalho.
+    pub color_hotkey: String,
+    /// Atalho para trocar a saída de som. Vazio = sem atalho.
+    pub audio_out_hotkey: String,
+    /// Só alterna entre estas saídas (partes do nome, separadas por vírgula). Vazio = todas.
+    pub audio_outputs: String,
+    /// Layout de janelas: abrir os programas que estiverem fechados.
+    pub layout_launch: bool,
+    /// Rostinho com rotina: dorme com o PC parado, sono à noite, comemora.
+    pub face_routine: bool,
+    /// Dorme depois de N min sem mexer no PC (0 = nunca).
+    pub face_sleep_min: u32,
+    /// Chave da API do Claude (Anthropic) para "? pergunta" no lançador.
+    pub claude_api_key: String,
+    /// Modelo do Claude para as perguntas.
+    pub claude_model: String,
     /// Modo reunião: com o microfone em uso por um app de chamada, a ilha mostra
     /// o tempo da chamada e um botão para mutar o microfone.
     pub meeting_mode: bool,
@@ -374,6 +404,21 @@ impl Default for Config {
             notes: true,
             break_reminder: true,
             break_minutes: 50,
+            water_min: 60,
+            eyes_min: 20,
+            countdowns: String::new(),
+            countdown_days: 30,
+            football_team: String::new(),
+            football_leagues: "bra.1, bra.2, bra.copa_do_brazil, conmebol.libertadores, conmebol.sudamericana".into(),
+            ocr_hotkey: "Alt+Shift+T".into(),
+            color_hotkey: "Alt+Shift+C".into(),
+            audio_out_hotkey: String::new(),
+            audio_outputs: String::new(),
+            layout_launch: true,
+            face_routine: true,
+            face_sleep_min: 10,
+            claude_api_key: String::new(),
+            claude_model: "claude-opus-5-5".into(),
             meeting_mode: true,
             meeting_join_min: 2,
             morning_summary: true,
