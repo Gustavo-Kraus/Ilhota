@@ -209,6 +209,14 @@ struct App {
     claude_notice: bool,
     /// Vídeo em tela cheia: ilha fechada vira só o rostinho.
     video: bool,
+    /// Placa de vídeo fora do jogo (aberta quando precisa).
+    nvml: Option<gputemp::Nvml>,
+    nvml_tried: bool,
+    temps: Option<ui::Temps>,
+    /// Último aviso de GPU quente (não repete em 10 min).
+    temp_alert_at: Option<Instant>,
+    /// Quando a Ilhota abriu.
+    born: Instant,
     /// Uso do lançador e recentes do Windows.
     learn: launcher::Learn,
     /// O aviso na tela abre isto ao ser clicado (link da reunião, download pronto).
@@ -568,6 +576,7 @@ impl App {
             notes: self.cfg.notes.then(|| ui::NotesView { items: &self.notes.items, input: self.note_edit.as_ref().map(|(t, c)| (t.as_str(), *c)), now: notes::now_unix() }),
             badge: badge.as_ref().map(|(g, t, hot)| ui::Badge { glyph: *g, text: t, hot: *hot }),
             join: self.join_index().map(|i| i as u8),
+            temps: self.temps,
             call: self.call.as_ref().map(|(app, since)| ui::CallView { app, secs: since.elapsed().as_secs() as u32, mic_muted: self.mic_muted, cam: !self.in_use.cam.is_empty() }),
             net: if self.cfg.net_speed { self.net.rate } else { None },
         };
@@ -1639,6 +1648,16 @@ impl App {
     // ---------- Spotify ----------
 
     fn spotify_changed(&mut self) {
+        let played = self.spotify.state.lock().unwrap().played.take();
+        match played {
+            Some(spotify::Played::Playing(d)) => self.show_notice(ui::G_MUSIC, "Tocando".into(), d, Tab::Media),
+            Some(spotify::Played::Open(uri, d, why)) => {
+                launcher_sys::open(&uri);
+                self.show_notice(ui::G_MUSIC, d, why, Tab::Media);
+            }
+            Some(spotify::Played::Failed(why)) => self.show_notice(ui::G_WARN, "Spotify".into(), why, Tab::Media),
+            None => {}
+        }
         let st = self.spotify.state.lock().unwrap().clone();
         if st.error.is_some() && st.error != self.spot.error {
             self.show_notice(ui::G_WARN, "Spotify".into(), st.error.clone().unwrap_or_default(), Tab::Media);
@@ -1808,6 +1827,7 @@ impl App {
         }
         self.launcher = Some(launcher::State::default());
         self.learn.top = if self.cfg.launcher_recent && self.cfg.launcher_learn { 3 } else { 0 };
+        self.learn.pins = launcher::pins_from(&self.cfg.launcher_pins);
         self.learn.recent = if self.cfg.launcher_recent { launcher_sys::recent_files(4) } else { Vec::new() };
         self.launcher_search();
         if !self.set_big {
@@ -1887,7 +1907,10 @@ impl App {
         let Some(l) = self.launcher.as_mut() else { return };
         match ch {
             0x1B => return self.close_launcher(),
+            0x0D if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) } < 0 => return self.launcher_extra(LaunchExtra::CopyPath),
             0x0D => return self.launcher_run(false),
+            0x10 => return self.launcher_extra(LaunchExtra::Shelf), // Ctrl+P
+            0x04 => return self.launcher_extra(LaunchExtra::Pin),   // Ctrl+D
             0x0A => return self.launcher_run(true), // Ctrl+Enter
             0x7F => {
                 // Ctrl+Backspace: apaga a palavra
@@ -1939,6 +1962,45 @@ impl App {
         }
         self.paint();
         true
+    }
+
+    /// Shift+Enter copia o caminho, Ctrl+P guarda na Prateleira, Ctrl+D fixa nos favoritos.
+    fn launcher_extra(&mut self, what: LaunchExtra) {
+        use launcher::Kind;
+        let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
+        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with("shell:");
+        if !is_path {
+            return;
+        }
+        // recentes do Windows são atalhos .lnk: usa o destino quando der
+        let path = launcher_sys::resolve(&item.target);
+        match what {
+            LaunchExtra::CopyPath => {
+                set_clipboard(&path);
+                self.close_launcher();
+                self.show_notice(ui::G_COPY, "Caminho copiado".into(), path.chars().take(60).collect(), self.tab);
+            }
+            LaunchExtra::Shelf => {
+                self.close_launcher();
+                shelf::merge(&mut self.shelf_items, vec![std::path::PathBuf::from(&path)]);
+                shelf::save(&self.shelf_items);
+                self.show_notice(ui::G_SHELF, "Na Prateleira".into(), item.title.clone(), Tab::Shelf);
+            }
+            LaunchExtra::Pin => {
+                let (pins, on) = launcher::toggle_pin(&self.cfg.launcher_pins, &path);
+                self.cfg.launcher_pins = pins;
+                self.learn.pins = launcher::pins_from(&self.cfg.launcher_pins);
+                self.pending_save.push("launcher_pins");
+                self.save_settings();
+                self.launcher_search();
+                let msg = if on { "Fixado nos favoritos" } else { "Saiu dos favoritos" };
+                if let Some(l) = self.launcher.as_mut() {
+                    l.sel = l.results.iter().position(|i| i.target == path || i.target == item.target).unwrap_or(0);
+                }
+                log(&format!("lançador: {msg}: {path}"));
+                self.paint();
+            }
+        }
     }
 
     /// Enter: abre/roda o resultado escolhido. `alt` (Ctrl+Enter): mostra na pasta.
@@ -2002,6 +2064,14 @@ impl App {
                     }
                     None => self.show_notice(ui::G_CAM, "Nenhuma reunião agora".into(), "Só as da agenda, com link, perto da hora".into(), Tab::Today),
                 },
+                Cmd::Spotify(q) => {
+                    if self.spot.connected {
+                        self.spotify.send(spotify::Cmd::Play(q.clone()));
+                    } else {
+                        // sem login: abre a busca no app do Spotify
+                        launcher_sys::open(&format!("spotify:search:{}", q.replace(' ', "%20")));
+                    }
+                }
                 Cmd::Lock => {
                     let _ = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).spawn();
                 }
@@ -2806,6 +2876,61 @@ impl App {
         (left <= limit).then(|| (ui::G_TODAY_PUB, format!("{} min", (left + 59) / 60), false))
     }
 
+    /// Lê a placa de vídeo (abre a NVML na primeira vez).
+    fn sample_temps(&mut self) {
+        if self.nvml.is_none() && !self.nvml_tried {
+            self.nvml_tried = true;
+            self.nvml = gputemp::Nvml::open();
+        }
+        self.temps = self.nvml.as_ref().map(|n| ui::Temps { gpu_c: n.temp(), gpu_util: n.util(), vram: n.vram() });
+    }
+
+    /// Uma vez por minuto: GPU passou do limite? (fora do jogo; no jogo a faixa já fica vermelha)
+    fn temp_check(&mut self) {
+        let limit = self.cfg.temp_alert_c;
+        if limit == 0 {
+            return;
+        }
+        self.sample_temps();
+        let Some(c) = self.temps.and_then(|t| t.gpu_c) else { return };
+        if c < limit || self.temp_alert_at.is_some_and(|t| t.elapsed().as_secs() < 600) {
+            return;
+        }
+        self.temp_alert_at = Some(Instant::now());
+        log(&format!("gpu quente: {c} °C"));
+        self.show_notice(ui::G_WARN, format!("GPU quente: {c} °C"), format!("Passou de {limit} °C · veja a ventilação"), Tab::Controls);
+    }
+
+    /// Primeiro uso do dia (a partir das 5h): agenda, clima e tarefas.
+    fn morning_check(&mut self) {
+        if !self.cfg.morning_summary || self.hidden || self.game.is_some() || self.video {
+            return;
+        }
+        let t = unsafe { GetLocalTime() };
+        if t.wHour < 5 {
+            return;
+        }
+        let today = format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay);
+        let file = config::dir().join("resumo-do-dia.txt");
+        if std::fs::read_to_string(&file).ok().as_deref().map(str::trim) == Some(today.as_str()) {
+            return;
+        }
+        // espera a agenda chegar (até uns minutos depois de abrir) e alguém estar usando o PC
+        let idle = unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+            let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            if GetLastInputInfo(&mut li).as_bool() { windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime) / 1000 } else { 0 }
+        };
+        let waiting_cal = self.cal_state.connected && self.cal_state.events.is_empty() && self.born.elapsed().as_secs() < 180;
+        if idle > 120 || waiting_cal {
+            return;
+        }
+        let _ = std::fs::write(&file, &today);
+        let (title, sub) = morning_text(t.wHour as u32, &self.cal_state.events, self.weather_now.as_ref(), self.notes.items.iter().filter(|n| !n.done).count(), gcal::now_unix());
+        log(&format!("resumo do dia: {sub}"));
+        self.show_notice(ui::G_TODAY_PUB, title, sub, Tab::Today);
+    }
+
     /// Evento com link que já dá para entrar: de 15 min antes até o fim.
     fn join_index(&self) -> Option<usize> {
         let now = gcal::now_unix();
@@ -3120,7 +3245,8 @@ impl App {
         self.game = None;
         let nvml = gputemp::Nvml::open();
         let gpu_temp = nvml.as_ref().and_then(|n| n.temp());
-        self.game = Some(Game { pid, fps, err, nvml, gpu_temp, gpu_util: None, vram: None, voice: None, msg: None, ticks: 0 });
+        let name = foreground_exe(pid).map(|n| game_name(&n)).unwrap_or_default();
+        self.game = Some(Game { pid, fps, err, nvml, gpu_temp, gpu_util: None, vram: None, voice: None, msg: None, ticks: 0, name, started: Instant::now(), fps_sum: 0.0, fps_n: 0, low_sum: 0.0, low_n: 0 });
         unsafe {
             // o clique passa direto para o jogo
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
@@ -3132,15 +3258,19 @@ impl App {
     }
 
     fn exit_game(&mut self) {
-        if self.game.take().is_none() {
-            return;
-        }
+        let Some(g) = self.game.take() else { return };
+        let summary = self.cfg.game_summary.then(|| session_text(&g.name, g.started.elapsed().as_secs(), g.fps_avg(), g.low_avg())).flatten();
         unsafe {
             let _ = KillTimer(self.hwnd, T_GAME);
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_TRANSPARENT.0 as isize));
         }
         self.paint();
+        drop(g);
+        if let Some((title, sub)) = summary {
+            log(&format!("sessão de jogo: {title} · {sub}"));
+            self.show_notice(ui::G_GAME, title, sub, Tab::Controls);
+        }
     }
 
     /// 4× por segundo: quem fala no Discord; 1× por segundo: CPU, GPU, FPS.
@@ -3160,6 +3290,15 @@ impl App {
             dirty = true;
         }
         if g.ticks % 4 == 0 {
+            // para o resumo da sessão
+            if let Some(st) = g.fps.as_ref().and_then(|f| f.stats(g.pid, 0)) {
+                g.fps_sum += st.fps as f64;
+                g.fps_n += 1;
+                if let Some(l) = st.low1 {
+                    g.low_sum += l as f64;
+                    g.low_n += 1;
+                }
+            }
             g.gpu_temp = g.nvml.as_ref().and_then(|n| n.temp());
             g.gpu_util = g.nvml.as_ref().and_then(|n| n.util());
             g.vram = if self.cfg.strip_vram { g.nvml.as_ref().and_then(|n| n.vram()) } else { None };
@@ -3575,6 +3714,7 @@ impl App {
             }
             Action::ToggleBt => self.sys.send(sys::Cmd::ToggleBt),
             Action::ToggleWifi => self.sys.send(sys::Cmd::ToggleWifi),
+            Action::OpenTaskMgr => launcher_sys::open("taskmgr.exe"),
             Action::OpenNet | Action::OpenNotifSettings => {
                 if let Some(page) = a.settings_page() {
                     open_uri(page);
@@ -3906,6 +4046,13 @@ fn xy(l: LPARAM) -> (f32, f32) {
     ((l.0 & 0xffff) as i16 as f32, ((l.0 >> 16) & 0xffff) as i16 as f32)
 }
 
+#[derive(Clone, Copy)]
+enum LaunchExtra {
+    CopyPath,
+    Shelf,
+    Pin,
+}
+
 struct Game {
     pid: u32,
     fps: Option<fps::Fps>,
@@ -3919,6 +4066,67 @@ struct Game {
     /// Aviso que chegou durante o jogo, até quando fica.
     msg: Option<(String, Instant)>,
     ticks: u32,
+    /// Para o resumo ao sair: nome, início e somas de FPS / 1% low.
+    name: String,
+    started: Instant,
+    fps_sum: f64,
+    fps_n: u32,
+    low_sum: f64,
+    low_n: u32,
+}
+
+impl Game {
+    fn fps_avg(&self) -> Option<f32> {
+        (self.fps_n > 0).then(|| (self.fps_sum / self.fps_n as f64) as f32)
+    }
+    fn low_avg(&self) -> Option<f32> {
+        (self.low_n > 0).then(|| (self.low_sum / self.low_n as f64) as f32)
+    }
+}
+
+/// "timberborn" → "Timberborn"; "cs2" → "Cs2".
+fn game_name(exe: &str) -> String {
+    let mut c = exe.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// Resumo ao sair do jogo; sessões curtas (menos de 2 min) não contam.
+fn session_text(name: &str, secs: u64, fps: Option<f32>, low: Option<f32>) -> Option<(String, String)> {
+    if secs < 120 {
+        return None;
+    }
+    let mins = secs / 60;
+    let took = if mins >= 60 { format!("{} h {:02} min", mins / 60, mins % 60) } else { format!("{mins} min") };
+    let title = if name.is_empty() { format!("Sessão de jogo: {took}") } else { format!("{name}: {took}") };
+    let sub = match (fps, low) {
+        (Some(f), Some(l)) => format!("Média {f:.0} FPS · 1% low {l:.0}"),
+        (Some(f), None) => format!("Média {f:.0} FPS"),
+        _ => "Bom jogo!".to_string(),
+    };
+    Some((title, sub))
+}
+
+/// Título e linha do resumo da manhã.
+fn morning_text(hour: u32, events: &[gcal::Event], wx: Option<&weather::Weather>, todo: usize, now: i64) -> (String, String) {
+    let title = if hour < 12 { "Bom dia" } else if hour < 18 { "Boa tarde" } else { "Boa noite" }.to_string();
+    let mut parts: Vec<String> = Vec::new();
+    let today: Vec<&gcal::Event> = events.iter().filter(|e| e.day.is_empty() && (e.start == 0 || e.end > now)).collect();
+    match today.iter().find(|e| e.start > now) {
+        Some(e) if today.len() > 1 => parts.push(format!("{} eventos · {} {}", today.len(), e.time, e.title)),
+        Some(e) => parts.push(format!("{} {}", e.time, e.title)),
+        None if today.is_empty() => parts.push("Agenda livre hoje".into()),
+        None => parts.push(format!("{} evento(s) hoje", today.len())),
+    }
+    if let Some(w) = wx {
+        parts.push(format!("{:.0}° {}", w.temp, w.describe().to_lowercase()));
+    }
+    if todo > 0 {
+        parts.push(if todo == 1 { "1 tarefa".into() } else { format!("{todo} tarefas") });
+    }
+    (title, parts.join(" · "))
 }
 
 /// "Alt+X", "Ctrl+Shift+E", "Win+F1" → (modificadores, tecla virtual).
@@ -4221,6 +4429,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     if a.tab == Tab::Controls && a.open.value > 0.5 {
                         a.refresh_mixer();
+                        if a.cfg.temps {
+                            a.sample_temps();
+                        }
                     }
                     if a.cfg.net_speed && a.open.value > 0.5 {
                         a.net.sample();
@@ -4265,6 +4476,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.break_check();
                     a.notes_due();
                     a.join_check();
+                    a.morning_check();
+                    a.temp_check();
                     a.bat_minutes += 1;
                     if a.bat_minutes % 5 == 0 {
                         a.batteries.refresh(0);
@@ -4676,6 +4889,7 @@ fn snapshot(dir: &str) -> Result<()> {
             notes: name.starts_with("36-").then(|| ui::NotesView { items: &notes_demo, input: None, now: 0 }),
             badge: if name.starts_with("37-") || name.starts_with("38-") { Some(ui::Badge { glyph: ui::G_MIC, text: "12:34", hot: true }) } else if name.starts_with("39-") { Some(ui::Badge { glyph: ui::G_TODAY_PUB, text: "10 min", hot: false }) } else { None },
             join: name.starts_with("43-").then_some(0),
+            temps: name.starts_with("9-").then_some(ui::Temps { gpu_c: Some(54), gpu_util: Some(0.31), vram: Some((2_470_000_000, 8_589_934_592)) }),
             call: (name.starts_with("37-") || name.starts_with("38-")).then_some(ui::CallView { app: "Teams", secs: 754, mic_muted: false, cam: true }),
             net: (name.starts_with("41-") || name.starts_with("9-")).then_some((1.3 * 1024.0 * 1024.0, 48.0 * 1024.0)),
         };
@@ -5024,6 +5238,11 @@ fn main() -> Result<()> {
             mv: None,
             claude_notice: false,
             video: false,
+            nvml: None,
+            nvml_tried: false,
+            temps: None,
+            temp_alert_at: None,
+            born: Instant::now(),
             learn: launcher::Learn { usage: launcher::Usage::load(&config::dir().join("lancador.json")), ..Default::default() },
             notice_open: None,
             pending_save: Vec::new(),
@@ -5120,6 +5339,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::reminder_times;
+
+    #[test]
+    fn session_and_morning_texts() {
+        use super::{morning_text, session_text};
+        assert_eq!(session_text("Timberborn", 90, Some(140.0), Some(58.0)), None);
+        assert_eq!(session_text("Timberborn", 83 * 60, Some(141.6), Some(57.8)), Some(("Timberborn: 1 h 23 min".into(), "Média 142 FPS · 1% low 58".into())));
+        assert_eq!(session_text("", 12 * 60, None, None), Some(("Sessão de jogo: 12 min".into(), "Bom jogo!".into())));
+        let ev = |title: &str, time: &str, start: i64, day: &str| crate::gcal::Event { id: title.into(), title: title.into(), time: time.into(), day: day.into(), start, end: start + 1800, meet: false, link: String::new() };
+        let now = 1_000_000;
+        let events = vec![ev("Daily", "09:00", now - 600, ""), ev("Cliente GOInternet", "10:00", now + 3600, ""), ev("Dentista", "09:00", now + 90_000, "amanhã")];
+        let wx = crate::weather::Weather { place: "X".into(), temp: 26.6, code: 0, is_day: true, max: 30.0, min: 20.0, rain_in: None };
+        let (t, sub) = morning_text(8, &events, Some(&wx), 2, now);
+        assert_eq!(t, "Bom dia");
+        assert!(sub.starts_with("2 eventos · 10:00 Cliente GOInternet · 27° "), "{sub}");
+        assert!(sub.ends_with(" · 2 tarefas"), "{sub}");
+        assert_eq!(morning_text(14, &[], None, 0, now), ("Boa tarde".into(), "Agenda livre hoje".into()));
+    }
 
     #[test]
     fn hotkeys() {

@@ -204,6 +204,14 @@ pub struct Config {
     pub quick_capture: bool,
     /// Velocidade da rede com a ilha aberta (rodapé e bloco de rede).
     pub net_speed: bool,
+    /// Resumo da manhã: no primeiro uso do dia, agenda, clima e tarefas.
+    pub morning_summary: bool,
+    /// Bloco de temperatura (GPU NVIDIA) na aba Controles.
+    pub temps: bool,
+    /// Aviso quando a GPU passa de N °C (0 = não avisa).
+    pub temp_alert_c: u32,
+    /// Ao sair do jogo: tempo jogado e média de FPS / 1% low.
+    pub game_summary: bool,
     /// Aviso "Entrar" N minutos antes de reuniões com link (Meet, Teams, Zoom). 0 = não.
     pub meeting_join_min: u32,
     /// Download concluído vai também para a Prateleira.
@@ -244,6 +252,8 @@ pub struct Config {
     pub launcher_learn: bool,
     /// Com a busca vazia: mais usados e arquivos recentes do Windows.
     pub launcher_recent: bool,
+    /// Favoritos do lançador (Ctrl+D fixa/solta): caminhos separados por "|".
+    pub launcher_pins: String,
     /// Busca na web do lançador; `{q}` vira o texto.
     pub launcher_search_url: String,
     /// Abre sozinha quando o Windows inicia.
@@ -366,6 +376,10 @@ impl Default for Config {
             break_minutes: 50,
             meeting_mode: true,
             meeting_join_min: 2,
+            morning_summary: true,
+            temps: true,
+            temp_alert_c: 85,
+            game_summary: true,
             downloads_to_shelf: false,
             charge_animation: true,
             event_countdown_min: 15,
@@ -390,6 +404,7 @@ impl Default for Config {
             launcher_clipboard: true,
             launcher_learn: true,
             launcher_recent: true,
+            launcher_pins: String::new(),
             launcher_search_url: "https://www.google.com/search?q={q}".into(),
             start_with_windows: true,
             auto_update: true,

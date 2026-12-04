@@ -566,6 +566,7 @@ impl App {
             notes: None,
             badge: None,
             join: None,
+            temps: None,
             call: None,
             net: None,
         };

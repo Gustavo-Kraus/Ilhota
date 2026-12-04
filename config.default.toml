@@ -141,6 +141,13 @@ net_speed = true
 meeting_join_min = 2
 # download concluído vai também para a Prateleira
 downloads_to_shelf = false
+# resumo da manhã: no primeiro uso do dia, agenda, clima e tarefas
+morning_summary = true
+# bloco da GPU (NVIDIA) na aba Controles e aviso quando passar de N °C (0 = não)
+temps = true
+temp_alert_c = 85
+# ao sair do jogo: tempo jogado e média de FPS / 1% low
+game_summary = true
 
 # Cor de destaque seguindo o app em foco. Nome do .exe = cor.
 app_accent = false
@@ -180,6 +187,8 @@ launcher_clipboard = true
 launcher_learn = true
 # busca vazia: mais usados e arquivos recentes do Windows
 launcher_recent = true
+# favoritos do lançador (Ctrl+D fixa/solta; "go" lista); caminhos separados por |
+launcher_pins = ""
 launcher_search_url = "https://www.google.com/search?q={q}"
 
 # Abre sozinha quando o Windows inicia.

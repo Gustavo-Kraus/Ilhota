@@ -123,6 +123,37 @@ pub fn cloud_roots() -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Atalho .lnk → caminho de verdade (o resto volta igual).
+#[cfg(windows)]
+pub fn resolve(target: &str) -> String {
+    if !target.to_lowercase().ends_with(".lnk") {
+        return target.to_string();
+    }
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return target.to_string() };
+        let Ok(file) = link.cast::<IPersistFile>() else { return target.to_string() };
+        if file.Load(&HSTRING::from(target), STGM_READ).is_err() {
+            return target.to_string();
+        }
+        let mut buf = [0u16; 1024];
+        if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_err() {
+            return target.to_string();
+        }
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        let p = String::from_utf16_lossy(&buf[..n]);
+        if p.is_empty() { target.to_string() } else { p }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resolve(target: &str) -> String {
+    target.to_string()
+}
+
 /// Arquivos abertos há pouco no Windows (a pasta Recentes), mais novo primeiro.
 #[cfg(windows)]
 pub fn recent_files(n: usize) -> Vec<crate::launcher::Item> {

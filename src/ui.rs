@@ -100,6 +100,15 @@ pub struct Compose {
     pub confirm_delete: bool,
 }
 
+/// Placa de vídeo fora do jogo.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Temps {
+    pub gpu_c: Option<u32>,
+    pub gpu_util: Option<f32>,
+    /// (usada, total) em bytes.
+    pub vram: Option<(u64, u64)>,
+}
+
 /// Estado do timer de foco para desenhar.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Focus {
@@ -196,6 +205,8 @@ pub enum Action {
     MicMute,
     /// Prateleira: captura de tela (recorte do Windows).
     Capture,
+    /// Bloco da GPU: abre o Gerenciador de Tarefas.
+    OpenTaskMgr,
 }
 
 impl Action {
@@ -315,6 +326,8 @@ pub struct Frame<'a> {
     pub badge: Option<Badge<'a>>,
     /// Evento da agenda (índice) que já dá para entrar: botão "Entrar".
     pub join: Option<u8>,
+    /// Temperatura e uso da placa de vídeo (aba Controles).
+    pub temps: Option<Temps>,
     /// Chamada em andamento (microfone em uso por app de reunião).
     pub call: Option<CallView<'a>>,
     /// Velocidade da rede (bytes/s: baixando, enviando); medida só com a ilha aberta.
@@ -342,6 +355,10 @@ const RED: Color = [1.0, 0.36, 0.33, 1.0];
 const GREEN: Color = [0.19, 0.82, 0.35, 1.0];
 pub const G_MIC_OFF: char = '\u{EC54}';
 pub const G_CAPTURE: char = '\u{E7A8}';
+/// Placa de vídeo (monitor).
+pub const G_GPU: char = '\u{E7F4}';
+/// Controle de jogo.
+pub const G_GAME: char = '\u{E7FC}';
 
 /// Curto para o rodapé: "1,2M", "40K".
 fn rate_short(b: f64) -> String {
@@ -1381,6 +1398,7 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
             }
         }
     }
+    let gpu = f.temps.filter(|_| f.cfg.temps);
     if f.cfg.modules.focus {
         let fo = f.focus;
         let sub = if fo.running {
@@ -1393,7 +1411,44 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
             format!("{} min", f.cfg.focus_minutes)
         };
         let name = if fo.brk { "Pausa" } else { "Foco" };
-        tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_TIMER, fo.running, name, &sub, Action::ToggleFocus, hits)));
+        match gpu {
+            // com a GPU: Foco e GPU empilhados, como Timer e Cronômetro
+            Some(tp) => {
+                let fv = if fo.active { mmss_u(fo.left) } else { format!("{} min", f.cfg.focus_minutes) };
+                let mut gv: Vec<String> = Vec::new();
+                if let Some(c) = tp.gpu_c {
+                    gv.push(format!("{c}°"));
+                }
+                if let Some(u) = tp.gpu_util {
+                    gv.push(format!("{:.0}%", u * 100.0));
+                }
+                let gv = if gv.is_empty() { "—".to_string() } else { gv.join(" ") };
+                let hot = tp.gpu_c.is_some_and(|c| c >= 80);
+                tiles.push(Box::new(move |r, rect, hits| {
+                    let gap = 6.0 * r.scale;
+                    let h = (rect.h - gap) / 2.0;
+                    mini_tile(r, c, Rect::new(rect.x, rect.y, rect.w, h), G_TIMER, fo.running, name, &fv, Action::ToggleFocus, hits);
+                    mini_tile(r, c, Rect::new(rect.x, rect.y + h + gap, rect.w, h), G_GPU, hot, "GPU", &gv, Action::OpenTaskMgr, hits);
+                }));
+            }
+            None => tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_TIMER, fo.running, name, &sub, Action::ToggleFocus, hits))),
+        }
+    }
+    if let Some(tp) = gpu.filter(|_| !f.cfg.modules.focus) {
+        let title = match tp.gpu_c {
+            Some(c) => format!("GPU {c}°"),
+            None => "GPU".to_string(),
+        };
+        let mut bits = Vec::new();
+        if let Some(u) = tp.gpu_util {
+            bits.push(format!("{:.0}%", u * 100.0));
+        }
+        if let Some((used, _)) = tp.vram {
+            bits.push(format!("{} GB", format!("{:.1}", used as f64 / 1_073_741_824.0).replace('.', ",")));
+        }
+        let sub = if bits.is_empty() { "Placa de vídeo".to_string() } else { bits.join(" · ") };
+        let hot = tp.gpu_c.is_some_and(|c| c >= 80);
+        tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_GPU, hot, &title, &sub, Action::OpenTaskMgr, hits)));
     }
     {
         let q = f.quick;
@@ -1865,6 +1920,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Profile(_) => G_CONTROLS,
                     Cmd::Join => G_CAM,
                     Cmd::Remind(..) => G_BELL,
+                    Cmd::Spotify(_) => G_MUSIC,
                 },
             };
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });
@@ -1883,7 +1939,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
         }
     }
     let hint = Rect::new(sb.x, isl.y + isl.h - 26.0 * s, sb.w, 18.0 * s);
-    r.text("Enter abre  ·  Ctrl+Enter mostra na pasta  ·  ↑↓ escolhe  ·  Esc fecha", hint, 10.5 * s, dim, Align::Center, false);
+    r.text("Enter abre · Ctrl+Enter pasta · Shift+Enter copia caminho · Ctrl+P prateleira · Ctrl+D favorito", hint, 10.5 * s, dim, Align::Center, false);
     hits
 }
 

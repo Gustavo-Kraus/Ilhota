@@ -33,6 +33,8 @@ pub enum Cmd {
     Join,
     /// Lembrete: (instante Unix, texto).
     Remind(i64, String),
+    /// "tocar ..." no Spotify.
+    Spotify(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -742,6 +744,14 @@ fn commands(q: &str) -> Vec<Item> {
         (&["captura", "capturar", "print", "recorte", "screenshot"], "Capturar a tela", "Recorte que vai para a Prateleira", Cmd::Capture),
         (&["entrar", "reuniao", "join", "chamada"], "Entrar na reunião", "A que está começando (Meet, Teams, Zoom)", Cmd::Join),
     ];
+    // "tocar daft punk", "play lofi", "ouvir ..."
+    if ["tocar", "toca", "toque", "play", "ouvir", "spotify"].contains(&first) {
+        let rest = q[first.len()..].trim();
+        if !rest.is_empty() {
+            out.push(Item { kind: Kind::Command(Cmd::Spotify(rest.to_string())), title: format!("Tocar \"{rest}\" no Spotify"), sub: "Spotify".into(), target: String::new() });
+            return out;
+        }
+    }
     if ["perfil", "profile", "modo"].contains(&first) {
         let want = parts.next().unwrap_or("");
         for (key, title, sub) in [("normal", "Perfil Normal", "Todas as abas e avisos"), ("trabalho", "Perfil Trabalho", "Abas de trabalho"), ("jogo", "Perfil Jogo", "Poucas abas, avisos quietos")] {
@@ -858,6 +868,37 @@ pub struct Learn {
     pub recent: Vec<Item>,
     /// Quantos mais usados aparecem com a busca vazia.
     pub top: usize,
+    /// Favoritos (Ctrl+D): sempre na frente; "go" lista todos.
+    pub pins: Vec<Entry>,
+}
+
+/// Caminhos do config ("a|b|c") → favoritos.
+pub fn pins_from(s: &str) -> Vec<Entry> {
+    s.split('|')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let pb = PathBuf::from(p);
+            let name = pb.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string());
+            Entry::new(name, p.to_string(), pb.is_dir())
+        })
+        .collect()
+}
+
+/// Fixa ou solta um caminho; devolve o texto novo e se ficou fixado.
+pub fn toggle_pin(s: &str, path: &str) -> (String, bool) {
+    let mut v: Vec<&str> = s.split('|').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let had = v.iter().any(|p| p.eq_ignore_ascii_case(path));
+    if had {
+        v.retain(|p| !p.eq_ignore_ascii_case(path));
+    } else {
+        v.push(path);
+    }
+    (v.join("|"), !had)
+}
+
+fn pin_item(e: &Entry) -> Item {
+    Item { kind: if e.dir { Kind::Folder } else { Kind::File }, title: e.name.clone(), sub: "Favorito".into(), target: e.target.clone() }
 }
 
 fn now_secs() -> i64 {
@@ -874,8 +915,8 @@ pub fn search_with(query: &str, idx: &Index, clips: &[String], learn: &Learn) ->
     let mut out: Vec<Item> = Vec::new();
     let now = now_secs();
     if q.is_empty() {
-        // sem texto: o que você mais abre, os recentes do Windows e o que copiou
-        for it in learn.usage.top(learn.top, now).into_iter().chain(learn.recent.iter().cloned()) {
+        // sem texto: favoritos, o que você mais abre, os recentes do Windows e o que copiou
+        for it in learn.pins.iter().take(3).map(pin_item).chain(learn.usage.top(learn.top, now)).chain(learn.recent.iter().cloned()) {
             if out.len() >= 6 {
                 break;
             }
@@ -890,6 +931,13 @@ pub fn search_with(query: &str, idx: &Index, clips: &[String], learn: &Learn) ->
             out.push(clip_item(c));
         }
         return out;
+    }
+    // "go" / "go:" / "go cliente": só os favoritos
+    if !learn.pins.is_empty() && (q == "go" || q.starts_with("go ") || q.starts_with("go:")) {
+        let rest = q[2..].trim_start_matches(':').trim();
+        let mut v: Vec<(i32, &Entry)> = learn.pins.iter().filter_map(|e| if rest.is_empty() { Some((0, e)) } else { score(rest, &e.key).filter(|s| *s >= 300).map(|s| (s, e)) }).collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0));
+        return v.into_iter().take(MAX_RESULTS).map(|(_, e)| pin_item(e)).collect();
     }
     if let Some((a, b)) = convert(raw) {
         out.push(Item { kind: Kind::Answer, title: b.clone(), sub: format!("{a} · Enter copia"), target: b.split(' ').next().unwrap_or("").to_string() });
@@ -929,6 +977,13 @@ pub fn search_with(query: &str, idx: &Index, clips: &[String], learn: &Learn) ->
             if let Some(sc) = words_score(&words, e) {
                 scored.push((sc, e, false));
             }
+        }
+    }
+    // favoritos entram mesmo fora do índice, e na frente
+    for e in &learn.pins {
+        if let Some(sc) = score(&q, &e.key).filter(|s| *s >= 500) {
+            scored.retain(|x| x.1.target != e.target);
+            scored.push((sc + 300, e, false));
         }
     }
     if !learn.usage.items.is_empty() {
@@ -1037,6 +1092,32 @@ pub fn walk(roots: &[PathBuf], depth: usize, max: usize) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pins_and_spotify() {
+        let (s, on) = toggle_pin("", r"C:\Clientes\GOInternet");
+        assert!(on);
+        let (s, _) = toggle_pin(&s, r"C:\Clientes\Ateky");
+        assert_eq!(s, r"C:\Clientes\GOInternet|C:\Clientes\Ateky");
+        let (s2, on) = toggle_pin(&s, r"c:\clientes\goInternet");
+        assert!(!on);
+        assert_eq!(s2, r"C:\Clientes\Ateky");
+        let learn = Learn { pins: pins_from(&s), ..Default::default() };
+        assert_eq!(learn.pins[0].name, "GOInternet");
+        let idx = Index::default();
+        let t = |q: &str| search_with(q, &idx, &[], &learn).into_iter().map(|i| (i.title, i.sub)).collect::<Vec<_>>();
+        assert_eq!(t("go").len(), 2);
+        assert_eq!(t("go ateky"), vec![("Ateky".to_string(), "Favorito".to_string())]);
+        assert_eq!(t("go:goint")[0].0, "GOInternet");
+        assert_eq!(t("gointernet")[0].0, "GOInternet");
+        assert_eq!(t("")[0].1, "Favorito");
+        // sem favoritos, "go" é uma busca comum
+        assert!(search("go", &idx, &[]).iter().all(|i| i.sub != "Favorito"));
+        let r = search("tocar daft punk", &idx, &[]);
+        assert_eq!(r[0].kind, Kind::Command(Cmd::Spotify("daft punk".into())));
+        // "tocar" sozinho continua sendo tocar/pausar
+        assert_eq!(search("tocar", &idx, &[])[0].kind, Kind::Command(Cmd::PlayPause));
+    }
 
     #[test]
     fn learns_from_use() {

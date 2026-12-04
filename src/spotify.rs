@@ -18,7 +18,18 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_AP
 pub const WM_SPOTIFY: u32 = WM_APP + 65;
 pub const REDIRECT: &str = "http://127.0.0.1:47823/callback";
 const PORT: u16 = 47823;
-const SCOPE: &str = "user-library-read user-library-modify user-read-currently-playing user-read-playback-state";
+const SCOPE: &str = "user-library-read user-library-modify user-read-currently-playing user-read-playback-state user-modify-playback-state";
+
+/// Resultado do "tocar ..." do lançador.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Played {
+    /// Começou a tocar: "música · artista".
+    Playing(String),
+    /// Achou, mas não deu para tocar pela API: abre no app (uri, música, motivo).
+    Open(String, String, String),
+    /// Não achou / erro.
+    Failed(String),
+}
 const TOKEN_FILE: &str = "spotify.token";
 
 #[derive(Clone, Default, Debug)]
@@ -31,6 +42,8 @@ pub struct State {
     /// Próxima da fila: (título, artista).
     pub next: Option<(String, String)>,
     pub error: Option<String>,
+    /// Resposta do último "tocar ...".
+    pub played: Option<Played>,
 }
 
 pub enum Cmd {
@@ -40,6 +53,8 @@ pub enum Cmd {
     Refresh,
     ToggleLike,
     SetClient(String),
+    /// Procura e toca a primeira música.
+    Play(String),
 }
 
 pub struct Spotify {
@@ -112,6 +127,14 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, id: String) {
                     *state.lock().unwrap() = State { configured: !ctx.id.is_empty(), ..Default::default() };
                 }
                 Cmd::Refresh => refresh = true,
+                Cmd::Play(q) => {
+                    let res = match token(&mut ctx, &state) {
+                        Some(tok) => play(&tok, &q),
+                        None => Played::Failed("Spotify não conectado".into()),
+                    };
+                    state.lock().unwrap().played = Some(res);
+                    refresh = true;
+                }
                 Cmd::ToggleLike => {
                     let liked = state.lock().unwrap().liked;
                     if let (Some(tok), Some(track), Some(l)) = (token(&mut ctx, &state), ctx.track.clone(), liked) {
@@ -174,6 +197,35 @@ fn api_error(r: &http::Response) -> String {
         403 => format!("Spotify recusou ({msg})"),
         429 => "Spotify: muitas consultas, espere um pouco".into(),
         _ => format!("Spotify: erro {} {msg}", r.status),
+    }
+}
+
+/// Procura a música e manda tocar no aparelho ativo.
+fn play(tok: &str, q: &str) -> Played {
+    let auth = format!("Bearer {tok}");
+    let h = [("Authorization", auth.as_str())];
+    let url = format!("https://api.spotify.com/v1/search?type=track&limit=1&q={}", http::encode(q));
+    let r = match http::get(&url, &h) {
+        Ok(r) if r.ok() => r,
+        Ok(r) => return Played::Failed(api_error(&r)),
+        Err(e) => return Played::Failed(e),
+    };
+    let j = r.json().unwrap_or_default();
+    let item = &j["tracks"]["items"][0];
+    let Some(uri) = item["uri"].as_str() else { return Played::Failed(format!("Nada encontrado para \"{q}\"")) };
+    let artist = item["artists"][0]["name"].as_str().unwrap_or("");
+    let name = item["name"].as_str().unwrap_or("");
+    let desc = if artist.is_empty() { name.to_string() } else { format!("{name} · {artist}") };
+    let body = serde_json::json!({ "uris": [uri] }).to_string();
+    let len = body.len().to_string();
+    let r = http::request("PUT", "https://api.spotify.com/v1/me/player/play", &[("Authorization", &auth), ("Content-Type", "application/json"), ("Content-Length", &len)], body.as_bytes());
+    match r {
+        Ok(r) if r.ok() => Played::Playing(desc),
+        // 404: nenhum aparelho aberto; 403: conta grátis ou login antigo sem a permissão
+        Ok(r) if r.status == 404 => Played::Open(uri.to_string(), desc, "Abrindo no Spotify".into()),
+        Ok(r) if r.status == 403 || r.status == 401 => Played::Open(uri.to_string(), desc, "Tocar direto pede Premium (ou conectar o Spotify de novo)".into()),
+        Ok(r) => Played::Open(uri.to_string(), desc, api_error(&r)),
+        Err(e) => Played::Open(uri.to_string(), desc, e),
     }
 }
 

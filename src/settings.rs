@@ -100,6 +100,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "strip_position", label: "Posição da faixa de FPS", kind: Kind::Choice(STRIP_POS) },
     Item { cat: 2, key: "video_face", label: "Vídeo em tela cheia: só o rostinho", kind: Kind::Toggle },
     Item { cat: 2, key: "video_apps", label: "Apps de vídeo", kind: Kind::Text { secret: false } },
+    Item { cat: 2, key: "game_summary", label: "Resumo ao sair do jogo", kind: Kind::Toggle },
     Item { cat: 2, key: "strip_low", label: "Faixa: 1% low", kind: Kind::Toggle },
     Item { cat: 2, key: "strip_graph", label: "Faixa: gráfico dos quadros", kind: Kind::Toggle },
     Item { cat: 2, key: "strip_cpu", label: "Faixa: CPU", kind: Kind::Toggle },
@@ -168,6 +169,9 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "charge_animation", label: "Animação ao carregar", kind: Kind::Toggle },
     Item { cat: 5, key: "quick_capture", label: "Captura de tela na Prateleira", kind: Kind::Toggle },
     Item { cat: 5, key: "net_speed", label: "Velocidade da rede", kind: Kind::Toggle },
+    Item { cat: 5, key: "morning_summary", label: "Resumo da manhã", kind: Kind::Toggle },
+    Item { cat: 5, key: "temps", label: "Temperatura da GPU (Controles)", kind: Kind::Toggle },
+    Item { cat: 5, key: "temp_alert_c", label: "Avisar GPU acima de (°C, 0 = não)", kind: sl(0.0, 100.0, 5.0) },
     Item { cat: 5, key: "downloads_to_shelf", label: "Downloads prontos na Prateleira", kind: Kind::Toggle },
     Item { cat: 5, key: "currency", label: "Lançador: cotação de moedas", kind: Kind::Toggle },
     Item { cat: 5, key: "translate", label: "Lançador: tradução (MyMemory)", kind: Kind::Toggle },
@@ -199,7 +203,7 @@ pub const ITEMS: &[Item] = &[
 
 /// Chaves que guardam inteiros (u32/u16) no Config.
 fn is_int(key: &str) -> bool {
-    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "short_break_min" | "long_break_min" | "pomodoro_cycles" | "break_minutes" | "event_countdown_min" | "meeting_join_min" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
+    key.ends_with("_ms") || matches!(key, "marquee_loops" | "focus_minutes" | "short_break_min" | "long_break_min" | "pomodoro_cycles" | "break_minutes" | "event_countdown_min" | "meeting_join_min" | "temp_alert_c" | "calendar_reminder_min" | "calendar_reminder_repeat_min" | "api_port")
 }
 
 fn pointer(key: &str) -> String {

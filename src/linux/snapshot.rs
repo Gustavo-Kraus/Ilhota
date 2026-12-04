@@ -105,6 +105,7 @@ pub fn run(dir: &str) -> Result<(), String> {
             notes: None,
             badge: None,
             join: None,
+            temps: None,
             call: None,
             net: None,
         };
