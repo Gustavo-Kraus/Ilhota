@@ -19,6 +19,8 @@ mod discord;
 mod ask;
 mod face;
 mod football;
+mod quotes;
+mod home;
 mod gcal;
 mod gputemp;
 mod http;
@@ -47,6 +49,8 @@ mod capture;
 mod ocr;
 #[cfg(windows)]
 mod layouts;
+#[cfg(windows)]
+mod games;
 #[cfg(windows)]
 mod corsair;
 #[cfg(windows)]

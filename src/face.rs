@@ -95,6 +95,31 @@ pub struct View {
     pub look: f32,
     /// 0..1: balançando no ritmo da música (sobe na batida e volta).
     pub bob: f32,
+    /// Clima lá fora: guarda-chuva, suor ou cachecol.
+    pub sky: Sky,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sky {
+    #[default]
+    Clear,
+    Rain,
+    Hot,
+    Cold,
+}
+
+/// Clima do rostinho a partir do código WMO, da temperatura e se chove agora.
+pub fn sky_for(code: i32, temp: f32, raining: bool) -> Sky {
+    let wet = raining || matches!(code, 51..=67 | 80..=82 | 95..=99);
+    if wet {
+        Sky::Rain
+    } else if temp >= 30.0 {
+        Sky::Hot
+    } else if temp <= 13.0 {
+        Sky::Cold
+    } else {
+        Sky::Clear
+    }
 }
 
 const TWEEN: f32 = 0.22;
@@ -302,7 +327,7 @@ impl Face {
     }
 
     pub fn view(&self, now: Instant) -> View {
-        View { p: self.params(now), blink: self.blink(now), look: self.look(now), bob: 0.0 }
+        View { p: self.params(now), blink: self.blink(now), look: self.look(now), bob: 0.0, sky: Sky::Clear }
     }
 }
 
@@ -523,6 +548,11 @@ mod tests {
         let mut g = Groove::default();
         let t = play(&mut g, 1.0, 0.0, 0.0, 6.0);
         assert_eq!(g.mood(t), None);
+        assert_eq!(sky_for(61, 22.0, false), Sky::Rain);
+        assert_eq!(sky_for(2, 22.0, true), Sky::Rain);
+        assert_eq!(sky_for(0, 33.0, false), Sky::Hot);
+        assert_eq!(sky_for(3, 9.0, false), Sky::Cold);
+        assert_eq!(sky_for(1, 22.0, false), Sky::Clear);
         // pulinho some depois da batida
         let mut g = Groove::default();
         g.feed(0.0, 0.0, 0.016);

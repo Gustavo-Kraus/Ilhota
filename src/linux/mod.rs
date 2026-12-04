@@ -570,6 +570,8 @@ impl App {
             temps: None,
             swatch: None,
             countdown: None,
+            quotes: None,
+            home: &[],
             football: None,
             call: None,
             net: None,

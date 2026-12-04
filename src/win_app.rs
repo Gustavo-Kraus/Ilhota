@@ -217,6 +217,10 @@ struct App {
     discord: discord::Handle,
     discord_st: discord::State,
     football_now: Option<football::Match>,
+    quotes: quotes::Handle,
+    quotes_now: Vec<quotes::Quote>,
+    home: home::Handle,
+    home_now: Vec<home::Entity>,
     /// A próxima captura vira texto (OCR).
     ocr_pending: bool,
     ocr_result: std::sync::Arc<std::sync::Mutex<Option<std::result::Result<String, String>>>>,
@@ -498,6 +502,7 @@ impl App {
         let badge = self.badge();
         let countdown_now = self.countdown_now();
         let football_text = self.football_now.as_ref().map(football_line);
+        let quotes_text = (!self.quotes_now.is_empty()).then(|| quotes::line(&self.quotes_now));
         let quick = self.quick_view();
         let spot_next = self.spot.next.clone();
         let spot_on = self.spot.connected && now.as_ref().is_some_and(|m| m.app.to_lowercase().contains("spotify"));
@@ -545,6 +550,11 @@ impl App {
             };
             self.face.set_mood(mood, now);
             let mut v = self.face.view(now);
+            if self.cfg.face_weather {
+                if let Some(w) = &self.weather_now {
+                    v.sky = face::sky_for(w.code, w.temp, w.rain_in == Some(0));
+                }
+            }
             if dancing && self.live_on {
                 v.bob = self.groove.bob(t);
                 if !inputs.hovering {
@@ -621,6 +631,8 @@ impl App {
             net: if self.cfg.net_speed { self.net.rate } else { None },
             swatch: self.swatch,
             countdown: countdown_now.as_deref(),
+            quotes: quotes_text.as_deref(),
+            home: &self.home_now,
             football: football_text.as_deref(),
         };
         self.r.begin();
@@ -2633,6 +2645,7 @@ impl App {
             self.timer_min = cfg.timer_minutes.max(1);
         }
         shelf::ENABLED.store(cfg.shelf, std::sync::atomic::Ordering::Relaxed);
+        games::ENABLED.store(cfg.game_downloads, std::sync::atomic::Ordering::Relaxed);
         self.frames.set_fps(cfg.fps);
         self.theme = Theme::from(&cfg);
         self.r.set_font(&cfg.font_family);
@@ -2645,6 +2658,12 @@ impl App {
         if discord_keys(&cfg) != discord_keys(&self.cfg) {
             let (id, secret) = discord_keys(&cfg);
             self.discord.send(discord::Cmd::Config(id, secret));
+        }
+        if home_settings(&cfg) != home_settings(&self.cfg) {
+            self.home.set(home_settings(&cfg));
+        }
+        if cfg.quotes != self.cfg.quotes || cfg.quote_alerts != self.cfg.quote_alerts {
+            self.quotes.set(&cfg.quotes, &cfg.quote_alerts);
         }
         if cfg.football_team != self.cfg.football_team || cfg.football_leagues != self.cfg.football_leagues {
             self.football.set(&cfg.football_team, &cfg.football_leagues);
@@ -3034,6 +3053,35 @@ impl App {
     }
 
     /// Placar novo: atualiza a ilha e avisa começo, gol e fim.
+    fn home_changed(&mut self) {
+        let (list, rang, err) = {
+            let mut st = self.home.state.lock().unwrap();
+            (st.entities.clone(), std::mem::take(&mut st.rang), st.error.clone())
+        };
+        if err.is_some() && list.is_empty() {
+            log(&format!("home assistant: {}", err.as_deref().unwrap_or("")));
+        }
+        self.home_now = list;
+        for name in rang {
+            log(&format!("campainha: {name}"));
+            self.face.react(face::Mood::Surprised, 3.0, Instant::now());
+            self.show_notice(ui::G_BELL, "Tocaram a campainha".into(), name, Tab::Controls);
+        }
+        self.paint();
+    }
+
+    fn quotes_changed(&mut self) {
+        self.quotes_now = self.quotes.state.lock().unwrap().clone();
+        let hits: Vec<(quotes::Alert, quotes::Quote)> = std::mem::take(&mut *self.quotes.alerts.lock().unwrap());
+        for (r, q) in hits {
+            log(&format!("cotação: {} {} {}", q.code, if r.above { ">" } else { "<" }, r.limit));
+            let what = if r.above { "subiu" } else { "caiu" };
+            let lim = quotes::money(&quotes::Quote { value: r.limit, ..q.clone() });
+            self.show_notice(ui::G_CHART, format!("{} {what}: {}", q.code, quotes::money(&q)), format!("Passou de {lim} · {} hoje", quotes::change(&q)), Tab::Today);
+        }
+        self.layout();
+    }
+
     fn football_changed(&mut self) {
         self.football_now = self.football.state.lock().unwrap().clone();
         let evs: Vec<(football::Event, football::Match)> = std::mem::take(&mut *self.football.events.lock().unwrap());
@@ -3255,13 +3303,19 @@ impl App {
         if let Some(m) = self.football_now.as_ref().filter(|m| m.phase == football::Phase::Live) {
             return Some((ui::G_BALL, format!("{} {}×{} {}", m.home_abbr, m.hs, m.aws, m.away_abbr), false));
         }
-        if self.pill_timer().active || self.cfg.event_countdown_min == 0 {
+        if self.pill_timer().active {
             return None;
         }
         let now = gcal::now_unix();
         let limit = self.cfg.event_countdown_min as i64 * 60;
-        let left = self.cal_state.events.iter().filter(|e| e.start > now).map(|e| e.start - now).min()?;
-        (left <= limit).then(|| (ui::G_TODAY_PUB, format!("{} min", (left + 59) / 60), false))
+        let left = self.cal_state.events.iter().filter(|e| e.start > now).map(|e| e.start - now).min();
+        if let Some(left) = left.filter(|l| limit > 0 && *l <= limit) {
+            return Some((ui::G_TODAY_PUB, format!("{} min", (left + 59) / 60), false));
+        }
+        // cotação escolhida para o selo
+        let code = quotes::codes(&self.cfg.quote_badge).into_iter().next()?;
+        let q = self.quotes_now.iter().find(|q| q.code == code)?;
+        Some((ui::G_CHART, quotes::money(q).replace("US$ ", "$").replace("€ ", "€"), false))
     }
 
     /// Lê a placa de vídeo (abre a NVML na primeira vez).
@@ -4154,6 +4208,11 @@ impl App {
             }
             Action::ShelfAll => {}
             Action::QuickTimer => self.toggle_timer(),
+            Action::HomeToggle(i) => {
+                if let Some(e) = self.home_now.get(i as usize) {
+                    self.home.toggle(&e.id);
+                }
+            }
             Action::DiscordConnect => self.discord.send(discord::Cmd::Connect),
             Action::DiscordMute => self.discord.send(discord::Cmd::ToggleMute),
             Action::DiscordDeaf => self.discord.send(discord::Cmd::ToggleDeaf),
@@ -4728,6 +4787,10 @@ fn clipboard_text() -> Option<String> {
     }
 }
 
+fn home_settings(cfg: &Config) -> home::Settings {
+    home::Settings { url: cfg.ha_url.clone(), token: cfg.ha_token.clone(), entities: cfg.ha_entities.clone(), doorbell: cfg.ha_doorbell.clone() }
+}
+
 /// (Client ID, Secret) do Discord, vazios com a aba desligada.
 fn discord_keys(cfg: &Config) -> (String, String) {
     if cfg.discord {
@@ -4849,6 +4912,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         football::WM_FOOTBALL => {
             with_app(|a| a.football_changed());
+        }
+        home::WM_HOME => {
+            with_app(|a| a.home_changed());
+        }
+        quotes::WM_QUOTES => {
+            with_app(|a| a.quotes_changed());
         }
         discord::WM_DISCORD => {
             with_app(|a| a.discord_changed());
@@ -5204,6 +5273,12 @@ fn snapshot(dir: &str) -> Result<()> {
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false, ..Default::default() };
     let island_phone = Config { phone: true, ..island.clone() };
     let island_discord = Config { discord: true, ..island.clone() };
+    let home_demo = vec![
+        home::Entity { id: "light.sala".into(), name: "Luz da sala".into(), on: Some(true) },
+        home::Entity { id: "light.quarto".into(), name: "Quarto".into(), on: Some(false) },
+        home::Entity { id: "switch.tomada_pc".into(), name: "Tomada do PC".into(), on: Some(true) },
+        home::Entity { id: "fan.ventilador".into(), name: "Ventilador".into(), on: None },
+    ];
     let discord_demo = {
         let m = |id: &str, name: &str, speaking: bool, muted: bool, deaf: bool| discord::Member { id: id.into(), name: name.into(), speaking, muted, deaf };
         discord::State {
@@ -5236,7 +5311,7 @@ fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 52] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 57] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -5289,6 +5364,11 @@ fn snapshot(dir: &str) -> Result<()> {
         ("50-placar-fechada", &island, 0.0, false, None),
         ("51-discord", &island_discord, 1.0, true, None),
         ("52-rosto-dancando", &island, 0.0, true, None),
+        ("53-hoje-cotacoes", &island, 1.0, true, None),
+        ("54-rosto-chuva", &island, 0.0, false, None),
+        ("55-rosto-calor", &island, 0.0, false, None),
+        ("56-rosto-frio", &island, 0.0, false, None),
+        ("57-controles-casa", &island, 1.0, true, None),
     ];
     let compose_edit = {
         let mut c = compose_demo.clone();
@@ -5374,7 +5454,7 @@ fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("51-") { Tab::Discord } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") || name.starts_with("47-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("57-") { Tab::Controls } else if name.starts_with("51-") { Tab::Discord } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") || name.starts_with("47-") || name.starts_with("53-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -5427,9 +5507,11 @@ fn snapshot(dir: &str) -> Result<()> {
                 "44-" => Some(face::Mood::Neutral),
                 "48-" => Some(face::Mood::Asleep),
                 "49-" | "52-" => Some(face::Mood::Party),
+                "54-" | "56-" => Some(face::Mood::Neutral),
+                "55-" => Some(face::Mood::Worried),
                 _ => None,
             }
-            .map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: if m == face::Mood::Neutral { 0.5 } else if name.starts_with("52-") { -0.35 } else { 0.0 }, bob: if name.starts_with("52-") { 0.7 } else { 0.0 } }),
+            .map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: if m == face::Mood::Neutral { 0.5 } else if name.starts_with("52-") { -0.35 } else { 0.0 }, bob: if name.starts_with("52-") { 0.7 } else { 0.0 }, sky: match &name[..3] { "54-" => face::Sky::Rain, "55-" => face::Sky::Hot, "56-" => face::Sky::Cold, _ => face::Sky::Clear } }),
             discord: name.starts_with("51-").then_some(&discord_demo),
             size_mix: 0.0,
             mixer: &mixer_demo,
@@ -5441,6 +5523,10 @@ fn snapshot(dir: &str) -> Result<()> {
             net: (name.starts_with("41-") || name.starts_with("9-")).then_some((1.3 * 1024.0 * 1024.0, 48.0 * 1024.0)),
             swatch: name.starts_with("45-").then_some([0.231, 0.62, 1.0, 1.0]),
             countdown: name.starts_with("47-").then_some("Férias em 16 dias"),
+            home: if name.starts_with("57-") { &home_demo } else { &[] },
+            quotes: name.starts_with("53-").then_some("US$ 5,70  ▲0,8%
+€ 6,18  ▲0,9%
+BTC 275,5 mil  ▼7,9%"),
             football: name.starts_with("47-").then_some("FLA 1 × 0 PAL · 67'"),
         };
         let mut frame = frame;
@@ -5615,6 +5701,10 @@ fn main() -> Result<()> {
         gcal::debug(&cfg.google_client_id, &cfg.google_client_secret);
         return Ok(());
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--jogos") {
+        games::debug();
+        return Ok(());
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--discord") {
         let (cfg, _) = config::load();
         discord::debug(&cfg.discord_client_id, &cfg.discord_client_secret);
@@ -5717,10 +5807,14 @@ fn main() -> Result<()> {
             let (id, secret) = discord_keys(&cfg);
             discord::Handle::start(hwnd.0 as isize, &id, &secret)
         };
+        let home_handle = home::Handle::start(hwnd.0 as isize, home_settings(&cfg));
+        let quotes_handle = quotes::Handle::start(hwnd.0 as isize, cfg.quotes.clone(), cfg.quote_alerts.clone());
         let football_handle = football::Handle::start(hwnd.0 as isize, cfg.football_team.clone(), cfg.football_leagues.clone());
         let cal_handle = gcal::Calendar::start(hwnd.0 as isize, cfg.google_client_id.clone(), cfg.google_client_secret.clone());
         let acts0 = activity::shared();
         let api_queue = cfg.api_enabled.then(|| api::start(hwnd.0 as isize, cfg.api_port, acts0.clone()));
+        games::ENABLED.store(cfg.game_downloads, std::sync::atomic::Ordering::Relaxed);
+        games::start(hwnd.0 as isize, acts0.clone());
         let fps = cfg.fps;
         let privacy_w = privacy::Privacy::start(hwnd);
         let batteries0 = battery::Batteries::new(hwnd.0 as isize);
@@ -5816,6 +5910,10 @@ fn main() -> Result<()> {
             discord: discord_handle,
             discord_st: discord::State::default(),
             football_now: None,
+            quotes: quotes_handle,
+            quotes_now: Vec::new(),
+            home: home_handle,
+            home_now: Vec::new(),
             ocr_pending: false,
             ocr_result: Default::default(),
             ask_result: Default::default(),

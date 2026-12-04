@@ -79,8 +79,16 @@ phone_notices = true
 discord = false
 discord_client_id = ""
 discord_client_secret = ""
+# Home Assistant: botões na aba Controles e aviso da campainha. Token em
+# Perfil › Segurança › Tokens de acesso de longa duração. Vazio = desligado.
+ha_url = ""                   # ex.: "homeassistant.local:8123"
+ha_token = ""
+ha_entities = ""              # ex.: "light.sala, light.quarto, switch.tomada_pc"
+ha_doorbell = ""              # ex.: "binary_sensor.campainha" ou "event.campainha"
 # Downloads (pasta Downloads) e cópias do Explorer em andamento na ilha fechada.
 transfers = true
+# downloads e atualizações de jogos da Steam e da Epic na ilha (aviso "pronto para jogar")
+game_downloads = true
 # Aviso quando um download ou cópia termina.
 notice_transfers = true
 # Aviso de bateria fraca (15% ou menos) e da bateria ao conectar fone, mouse ou controle.
@@ -107,6 +115,12 @@ rain_alert = true             # aviso na ilha quando a chuva está chegando
 # conmebol.libertadores, conmebol.sudamericana, eng.1, esp.1, uefa.champions...
 football_team = ""
 football_leagues = "bra.1, bra.2, bra.copa_do_brazil, conmebol.libertadores, conmebol.sudamericana"
+
+# Cotações em reais (AwesomeAPI, a cada 5 min; só informativo). Vazio = desligado.
+# quote_badge: uma delas no selo da ilha fechada. quote_alerts: aviso quando passar do valor.
+quotes = "USD, EUR, BTC"
+quote_badge = ""
+quote_alerts = ""             # ex.: "USD > 5,80, BTC < 250000"
 
 # Contagens regressivas: "Nome=data" separados por |. Com ano = uma vez; dd/mm = todo ano.
 # Aparecem na aba Hoje e no resumo da manhã quando faltam até countdown_days dias.
@@ -251,6 +265,8 @@ face_routine = true
 face_sleep_min = 10
 # dança com a música no lugar das barrinhas: balança na batida, festa nas rápidas, tristinho nas lentas
 face_music = true
+# clima lá fora no rostinho: guarda-chuva na chuva, suor no calor (30°+), cachecol no frio (13° ou menos)
+face_weather = true
 # Quadros por segundo das animações (vai até a taxa do monitor: 60, 120, 144...).
 fps = 60
 

@@ -216,6 +216,8 @@ pub enum Action {
     DiscordDeaf,
     DiscordPortal,
     DiscordForget,
+    /// Liga/desliga a entidade N do Home Assistant.
+    HomeToggle(u8),
 }
 
 impl Action {
@@ -349,6 +351,10 @@ pub struct Frame<'a> {
     pub countdown: Option<&'a str>,
     /// "FLA 1 × 0 PAL · 67'" (aba Hoje).
     pub football: Option<&'a str>,
+    /// Botões do Home Assistant (aba Controles).
+    pub home: &'a [crate::home::Entity],
+    /// Linha das cotações (aba Hoje).
+    pub quotes: Option<&'a str>,
 }
 
 /// Selo da ilha fechada: ícone e texto curto ("12:34", "10 min").
@@ -668,6 +674,11 @@ pub const G_HEART: char = '\u{EB51}';
 pub const G_HEART_FILL: char = '\u{EB52}';
 pub const G_STOPWATCH: char = '\u{E916}';
 pub const G_HOURGLASS: char = '\u{E823}';
+pub const G_BULB: char = '\u{EA80}';
+pub const G_POWER: char = '\u{E7E8}';
+pub const G_HOME: char = '\u{E80F}';
+/// Gráfico (cotações).
+pub const G_CHART: char = '\u{E9D2}';
 pub const G_BATTERY: char = '\u{E83F}';
 pub const G_STAR: char = crate::render::SPARK;
 pub const G_BT: char = '\u{E702}';
@@ -734,6 +745,44 @@ pub fn draw_face(r: &mut Renderer, t: &Theme, cx: f32, cy: f32, s: f32, a: f32, 
             r.circle(cx + side * 8.0 * s, my - 2.0 * s, 1.8 * s, [1.0, 0.45, 0.6, a * 0.35 * p.blush]);
         }
     }
+    match v.sky {
+        crate::face::Sky::Clear => {}
+        crate::face::Sky::Rain => {
+            // guarda-chuva por cima da cabeça e duas gotinhas
+            let (top, base, rw) = (cy - 12.0 * s, cy - 7.6 * s, 9.5 * s);
+            let mut pts = Vec::with_capacity(16);
+            for i in 0..=12 {
+                let t = std::f32::consts::PI * i as f32 / 12.0;
+                pts.push((cx - rw * t.cos(), base - (base - top) * t.sin()));
+            }
+            // borda de baixo em ondinhas
+            for i in (0..3).rev() {
+                let x = cx - rw + (i as f32 + 0.5) * (2.0 * rw / 3.0);
+                pts.push((x, base - 1.3 * s));
+            }
+            r.fill_poly(&pts, [0.42, 0.66, 1.0, a]);
+            r.circle(cx, top - 0.6 * s, 1.0 * s, [0.42, 0.66, 1.0, a]);
+            for (dx, dy) in [(-12.5f32, -1.0f32), (12.0, 3.0)] {
+                r.circle(cx + dx * s, cy + dy * s, 1.1 * s, [0.55, 0.78, 1.0, a * 0.9]);
+            }
+        }
+        crate::face::Sky::Hot => {
+            // gotinha de suor na testa
+            let (dx, dy) = (cx + 8.6 * s, cy - 6.4 * s);
+            r.fill_poly(&[(dx, dy - 3.2 * s), (dx - 1.6 * s, dy), (dx + 1.6 * s, dy)], [0.6, 0.86, 1.0, a]);
+            r.circle(dx, dy + 0.2 * s, 1.65 * s, [0.6, 0.86, 1.0, a]);
+        }
+        crate::face::Sky::Cold => {
+            // cachecol listrado embaixo da boca
+            let red: Color = [0.93, 0.33, 0.36, a];
+            let band = Rect::new(cx - 9.0 * s, cy + 8.6 * s, 18.0 * s, 2.8 * s);
+            r.round_rect(band, 1.4 * s, red);
+            r.round_rect(Rect::new(cx + 3.6 * s, cy + 9.6 * s, 2.6 * s, 4.6 * s), 1.0 * s, red);
+            for i in 0..3 {
+                r.round_rect(Rect::new(cx - 6.0 * s + i as f32 * 4.5 * s, band.y, 1.1 * s, band.h), 0.4 * s, [1.0, 1.0, 1.0, a * 0.75]);
+            }
+        }
+    }
     if p.asleep > 0.5 {
         let k = (p.asleep - 0.5) * 2.0;
         r.text("z", Rect::new(cx + 9.0 * s, cy - 12.0 * s, 8.0 * s, 9.0 * s), 7.5 * s, col(p.eye_col, 0.8 * k), Align::Center, true);
@@ -768,6 +817,7 @@ pub fn glyph_for(name: &str) -> char {
         "cloud" | "deploy" | "upload" => G_CLOUD,
         "sync" => G_SYNC,
         "activity" => G_ACTIVITY,
+        "game" | "jogo" => G_GAME,
         _ => G_INFO,
     }
 }
@@ -1376,9 +1426,45 @@ fn mini_tile(r: &mut Renderer, c: &Ctx, rect: Rect, glyph: char, on: bool, label
     }
 }
 
+/// Faixa de botões do Home Assistant (embaixo da aba Controles).
+fn draw_home(r: &mut Renderer, f: &Frame, c: &Ctx, area: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let gap = 8.0 * s;
+    let n = f.home.len().min(8);
+    let w = ((area.w - gap * (n as f32 - 1.0)) / n as f32).min(170.0 * s);
+    for (i, e) in f.home.iter().take(n).enumerate() {
+        let br = Rect::new(area.x + i as f32 * (w + gap), area.y, w, area.h);
+        let act = Action::HomeToggle(i as u8);
+        let hot = c.hovered == Some(act);
+        let on = e.on == Some(true);
+        let fill = if on { c.accent } else { t.track };
+        r.round_rect(br, br.h / 2.0, with_alpha(fill, a * if on { if hot { 0.85 } else { 1.0 } } else if hot { 3.0 } else { 2.2 }));
+        let ink = if on { [0.0, 0.0, 0.0, a] } else if e.on.is_none() { with_alpha(t.dim, a) } else { with_alpha(t.fg, a) };
+        let glyph = match e.domain() {
+            "light" => G_BULB,
+            "switch" | "input_boolean" | "fan" => G_POWER,
+            _ => G_HOME,
+        };
+        r.icon(glyph, Rect::new(br.x + 8.0 * s, br.y, 18.0 * s, br.h), 11.5 * s, ink);
+        r.text(&e.name, Rect::new(br.x + 28.0 * s, br.y, br.w - 36.0 * s, br.h), 11.0 * s, ink, Align::Left, on);
+        if c.live {
+            hits.push((br, act));
+        }
+    }
+}
+
 fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let gap = 10.0 * s;
+    // Home Assistant: faixa de botões embaixo, o resto fica com os blocos e o mixer
+    let body = if f.home.is_empty() {
+        body
+    } else {
+        let ch = 28.0 * s;
+        draw_home(r, f, c, Rect::new(body.x, body.y + body.h - ch, body.w, ch), hits);
+        Rect::new(body.x, body.y, body.w, body.h - ch - gap)
+    };
     let mut tiles: Vec<Box<dyn Fn(&mut Renderer, Rect, &mut Vec<(Rect, Action)>)>> = Vec::new();
     // peso de largura de cada bloco (o do Bluetooth cresce com a lista de baterias)
     let mut weights: Vec<f32> = Vec::new();
@@ -2484,8 +2570,12 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     {
         // rodapé da esquerda: placar do time e contagem regressiva
         let mut y = left.y + left.h - 18.0 * s;
-        for (g, txt) in [(G_HOURGLASS, f.countdown), (G_BALL, f.football)] {
-            let Some(txt) = txt else { continue };
+        // de baixo para cima: contagem, placar, cotações (uma por linha)
+        let mut rows: Vec<(char, &str)> = Vec::new();
+        rows.extend(f.countdown.map(|t| (G_HOURGLASS, t)));
+        rows.extend(f.football.map(|t| (G_BALL, t)));
+        rows.extend(f.quotes.into_iter().flat_map(|q| q.lines().rev()).map(|t| (G_CHART, t)));
+        for (g, txt) in rows {
             r.icon(g, Rect::new(left.x, y, 16.0 * s, 18.0 * s), 11.0 * s, with_alpha(c.accent, a));
             r.text(txt, Rect::new(left.x + 20.0 * s, y, left.w - 20.0 * s, 18.0 * s), 11.5 * s, fg, Align::Left, false);
             y -= 20.0 * s;

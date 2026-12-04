@@ -151,6 +151,11 @@ pub struct Config {
     pub phone: bool,
     /// Aba do Discord (call, quem fala, mutar/ensurdecer) pelo RPC do app.
     pub discord: bool,
+    /// Home Assistant: endereço, token de longa duração, botões e campainha.
+    pub ha_url: String,
+    pub ha_token: String,
+    pub ha_entities: String,
+    pub ha_doorbell: String,
     /// App do Discord criado em discord.com/developers.
     pub discord_client_id: String,
     pub discord_client_secret: String,
@@ -158,6 +163,8 @@ pub struct Config {
     pub phone_notices: bool,
     /// Downloads e cópias em andamento na ilha fechada.
     pub transfers: bool,
+    /// Downloads de jogos da Steam e da Epic como atividades.
+    pub game_downloads: bool,
     /// Aviso quando um download ou cópia termina.
     pub notice_transfers: bool,
     /// Aviso de bateria fraca e da bateria ao conectar (fone, mouse, controle).
@@ -208,6 +215,12 @@ pub struct Config {
     pub countdown_days: u32,
     /// Placar: nome do time (vazio = desligado).
     pub football_team: String,
+    /// Cotações em reais ("USD, EUR, BTC"; vazio = desligado).
+    pub quotes: String,
+    /// Cotação no selo da ilha fechada ("USD"; vazio = não mostra).
+    pub quote_badge: String,
+    /// Avisos: "USD > 5,80, BTC < 250000".
+    pub quote_alerts: String,
     /// Ligas da ESPN onde procurar o time, separadas por vírgula.
     pub football_leagues: String,
     /// Atalho do OCR (recorte vira texto). Vazio = sem atalho.
@@ -226,6 +239,8 @@ pub struct Config {
     pub face_sleep_min: u32,
     /// Rostinho dança com a música no lugar das barrinhas.
     pub face_music: bool,
+    /// Rostinho com o clima (guarda-chuva, suor, cachecol).
+    pub face_weather: bool,
     /// Chave da API do Claude (Anthropic) para "? pergunta" no lançador.
     pub claude_api_key: String,
     /// Modelo do Claude para as perguntas.
@@ -387,10 +402,15 @@ impl Default for Config {
             shelf: true,
             phone: false,
             discord: false,
+            ha_url: String::new(),
+            ha_token: String::new(),
+            ha_entities: String::new(),
+            ha_doorbell: String::new(),
             discord_client_id: String::new(),
             discord_client_secret: String::new(),
             phone_notices: true,
             transfers: true,
+            game_downloads: true,
             notice_transfers: true,
             battery_notices: true,
             timer_minutes: 5,
@@ -419,6 +439,9 @@ impl Default for Config {
             countdowns: String::new(),
             countdown_days: 30,
             football_team: String::new(),
+            quotes: "USD, EUR, BTC".into(),
+            quote_badge: String::new(),
+            quote_alerts: String::new(),
             football_leagues: "bra.1, bra.2, bra.copa_do_brazil, conmebol.libertadores, conmebol.sudamericana".into(),
             ocr_hotkey: "Alt+Shift+T".into(),
             color_hotkey: "Alt+Shift+C".into(),
@@ -428,6 +451,7 @@ impl Default for Config {
             face_routine: true,
             face_sleep_min: 10,
             face_music: true,
+            face_weather: true,
             claude_api_key: String::new(),
             claude_model: "claude-opus-5-5".into(),
             meeting_mode: true,

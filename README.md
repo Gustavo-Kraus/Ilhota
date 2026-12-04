@@ -91,6 +91,17 @@ Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
   vídeo, reunião nem foco). Rostinho com rotina: dorme com o PC parado e comemora.
   Com música tocando, o rostinho dança no lugar das barrinhas: balança na batida, faz
   festa nas rápidas e fica tristinho nas lentas (`face_music`).
+- Downloads e atualizações de jogos da **Steam** e da **Epic** viram atividades na ilha:
+  barra de progresso, velocidade e aviso "pronto para jogar" (`game_downloads`; a Epic
+  não informa o progresso, então a conta é pelo tamanho da pasta). Teste: `ilhota.exe --jogos`.
+- Cotações em reais (dólar, euro, bitcoin; `quotes`, AwesomeAPI a cada 5 min) na aba Hoje,
+  uma delas no selo da ilha fechada (`quote_badge`) e aviso quando passar de um valor
+  (`quote_alerts = "USD > 5,80, BTC < 250000"`). Só informativo.
+- Rostinho com o clima: guarda-chuva na chuva, gotinha de suor no calor (30°+) e cachecol
+  no frio (13° ou menos) (`face_weather`).
+- **Home Assistant**: botões de luzes e tomadas na aba Controles (`ha_entities`) e aviso
+  "Tocaram a campainha" (`ha_doorbell`, `binary_sensor` ou `event`). Configure `ha_url` e
+  um token de longa duração (`ha_token`) em Configurações › Módulos.
 - Aba do Discord (Windows): quem está na call com você, quem está falando (anel verde),
   quem está mutado, e botões Mutar/Ensurdecer; aviso se te mutarem por outro lugar. Usa
   o RPC local do app do Discord aberto. Precisa de um app seu em
