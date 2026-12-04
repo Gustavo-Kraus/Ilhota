@@ -4401,6 +4401,12 @@ fn snapshot(dir: &str) -> Result<()> {
         ] {
             st.apply(activity::Update::from_json(&j).unwrap());
         }
+        // cronômetro parado em 0:00 (elapsed de um instante no futuro dá zero),
+        // senão a imagem muda conforme a máquina demora para chegar neste caso
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
+        for a in st.list.iter_mut() {
+            a.started = later;
+        }
         st.list
     };
     let bat_demo = vec![battery::Dev { name: "MX Master 3S".into(), pct: 50, kind: battery::Kind::Mouse }, battery::Dev { name: "HS80".into(), pct: 43, kind: battery::Kind::Headset }];
