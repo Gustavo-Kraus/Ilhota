@@ -173,6 +173,22 @@ pub struct Config {
     pub dock_launcher: bool,
     /// Apps fixados (caminhos separados por |).
     pub dock_apps: String,
+    /// "ilha", "escuro", "claro", "vidro" ou "musica" (cor da capa tocando).
+    pub dock_theme: String,
+    /// Desfoque acrílico de verdade atrás da dock.
+    pub dock_blur: bool,
+    /// O ícone do app de música vira a capa, girando enquanto toca.
+    pub dock_cover: bool,
+    /// Bolinha com o número de notificações em cima do ícone.
+    pub dock_badges: bool,
+    /// Barrinha de progresso (downloads, cópias, jogos) embaixo do ícone.
+    pub dock_progress: bool,
+    /// Miniaturas das janelas ao parar o mouse em cima.
+    pub dock_peek: bool,
+    /// Win+1…9 abre o app na posição N da dock.
+    pub dock_hotkeys: bool,
+    /// Esconde a barra de tarefas do Windows enquanto a dock está ligada.
+    pub dock_hide_taskbar: bool,
     /// Home Assistant: endereço, token de longa duração, botões e campainha.
     pub ha_url: String,
     pub ha_token: String,
@@ -425,10 +441,10 @@ impl Default for Config {
             phone: false,
             discord: false,
             dock: true,
-            dock_icon_size: 48.0,
+            dock_icon_size: 42.0,
             dock_magnify: true,
             dock_magnify_size: 1.6,
-            dock_radius: 22.0,
+            dock_radius: 20.0,
             dock_margin: 8.0,
             dock_opacity: 0.72,
             dock_align: "center".into(),
@@ -438,6 +454,14 @@ impl Default for Config {
             dock_labels: true,
             dock_launcher: true,
             dock_apps: r"C:\Windows\explorer.exe".into(),
+            dock_theme: "vidro".into(),
+            dock_blur: true,
+            dock_cover: true,
+            dock_badges: true,
+            dock_progress: true,
+            dock_peek: true,
+            dock_hotkeys: true,
+            dock_hide_taskbar: true,
             ha_url: String::new(),
             ha_token: String::new(),
             ha_entities: String::new(),

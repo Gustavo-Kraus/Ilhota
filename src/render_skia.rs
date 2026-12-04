@@ -554,6 +554,20 @@ impl Renderer {
         self.pix.fill_path(&path, &p, FillRule::Winding, Transform::identity(), self.mask.as_ref());
     }
 
+    /// Capa redonda girada `angle` rad em volta do centro (disco de vinil).
+    pub fn image_spin(&mut self, id: u64, bytes: &[u8], cx: f32, cy: f32, rad: f32, angle: f32, alpha: f32) {
+        self.ensure_art(id, bytes);
+        let Some(art) = self.art.as_ref() else { return };
+        let (w, h) = (art.px.width() as f32, art.px.height() as f32);
+        let s = rad * 2.0 / w.min(h).max(1.0);
+        let (sn, cs) = angle.sin_cos();
+        let tr = Transform::from_row(s * cs, s * sn, -s * sn, s * cs, cx - s * (cs * w / 2.0 - sn * h / 2.0), cy - s * (sn * w / 2.0 + cs * h / 2.0));
+        let shader: Shader = Pattern::new(art.px.as_ref(), SpreadMode::Pad, tiny_skia::FilterQuality::Bicubic, alpha.clamp(0.0, 1.0), tr);
+        let Some(path) = PathBuilder::from_circle(cx, cy, rad) else { return };
+        let p = Paint { shader, anti_alias: true, ..Default::default() };
+        self.pix.fill_path(&path, &p, FillRule::Winding, Transform::identity(), self.mask.as_ref());
+    }
+
     pub fn clear_image(&mut self) {
         self.art = None;
     }

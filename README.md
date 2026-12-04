@@ -99,6 +99,14 @@ Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
   fechar, configurações. Reserva o espaço embaixo (janelas maximizadas param em cima),
   some em tela cheia e pode esconder sozinha. Tudo em Configurações › Dock (tamanho,
   lupa, opacidade, cantos, posição esquerda/centro/direita, fixados em `dock_apps`).
+  - Esconde a barra de tarefas do Windows (e devolve igual ao desligar).
+  - Vidro translúcido com desfoque de verdade por trás; temas ilha, escuro, claro, vidro e
+    "cor da música".
+  - Miniaturas das janelas ao parar o mouse; pilhas de Downloads/Documentos com os arquivos
+    recentes; arrastar para reordenar (para cima remove); soltar arquivos num app abre com ele.
+  - Capa da música girando no ícone do Spotify, bolinha de notificações, barra de progresso
+    (downloads, cópias, jogos), app em foco destacado, apps entrando/saindo com animação.
+  - Win+1…9 abre o app da posição N; clicar num aviso de notificação traz o app para frente.
 - Downloads e atualizações de jogos da **Steam** e da **Epic** viram atividades na ilha:
   barra de progresso, velocidade e aviso "pronto para jogar" (`game_downloads`; a Epic
   não informa o progresso, então a conta é pelo tamanho da pasta). Teste: `ilhota.exe --jogos`.

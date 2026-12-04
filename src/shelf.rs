@@ -58,11 +58,11 @@ fn hdrop_format() -> FORMATETC {
     FORMATETC { cfFormat: 15 /* CF_HDROP */, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
 }
 
-fn has_files(data: &IDataObject) -> bool {
+pub(crate) fn has_files(data: &IDataObject) -> bool {
     unsafe { data.QueryGetData(&hdrop_format()).is_ok() }
 }
 
-fn files_of(data: &IDataObject) -> Vec<PathBuf> {
+pub(crate) fn files_of(data: &IDataObject) -> Vec<PathBuf> {
     let mut out = Vec::new();
     unsafe {
         let Ok(mut med) = data.GetData(&hdrop_format()) else { return out };

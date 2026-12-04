@@ -248,6 +248,8 @@ struct App {
     learn: launcher::Learn,
     /// O aviso na tela abre isto ao ser clicado (link da reunião, download pronto).
     notice_open: Option<String>,
+    /// Aviso de notificação de um app: clicar traz a janela dele para frente.
+    notice_app: Option<String>,
     pending_save: Vec<&'static str>,
     compose: Option<ui::Compose>,
     /// Lançador aberto (Alt+Espaço).
@@ -323,8 +325,28 @@ thread_local! {
 // ele não precisar tocar no estado do App (tem que responder em microssegundos).
 static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_ON: AtomicBool = AtomicBool::new(false);
+/// Win+1…9 da dock ligado no gancho.
+static HOOK_DOCK: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && HOOK_DOCK.load(Ordering::Relaxed) {
+        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        let vk = k.vkCode as u16;
+        let m = wp.0 as u32;
+        // Win+1…9: abre o app da posição N da dock (no lugar da barra do Windows)
+        if (0x31..=0x39).contains(&vk) && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, GetAsyncKeyState, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+            let down = |v: VIRTUAL_KEY| (GetAsyncKeyState(v.0 as i32) as u16 & 0x8000) != 0;
+            if (down(VK_LWIN) || down(VK_RWIN)) && !down(VK_SHIFT) && !down(VK_CONTROL) && !down(VK_MENU) {
+                let h = HOOK_HWND.load(Ordering::Relaxed);
+                let _ = PostMessageW(HWND(h as _), dock_win::WM_DOCK, WPARAM(100 + (vk - 0x30) as usize), LPARAM(0));
+                // tecla "vazia" para o Win solto não abrir o Iniciar
+                keybd_event(0xE8, 0, Default::default(), 0);
+                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                return LRESULT(1);
+            }
+        }
+    }
     if code == HC_ACTION as i32 && HOOK_ON.load(Ordering::Relaxed) {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let vk = k.vkCode as u16;
@@ -338,6 +360,12 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         }
     }
     CallNextHookEx(None, code, wp, lp)
+}
+
+/// Pasta Downloads (guardada na primeira vez).
+fn downloads_dir() -> Option<std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| explorer::fs::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)).clone()
 }
 
 fn ease_out_back(t: f32) -> f32 {
@@ -2254,6 +2282,7 @@ impl App {
             }
         }
         self.act_list = list;
+        self.push_dock();
         unsafe {
             if self.act_list.is_empty() {
                 let _ = KillTimer(self.hwnd, T_ACTIVITY);
@@ -2408,6 +2437,41 @@ impl App {
 
     // ---------- downloads e cópias ----------
 
+    /// Manda para a dock: notificações por app e barras de progresso.
+    fn push_dock(&self) {
+        if !self.cfg.dock {
+            return;
+        }
+        let mut badges: Vec<(String, u32)> = Vec::new();
+        for n in self.sys_state.notifs.iter().filter(|n| !n.app.is_empty()) {
+            match badges.iter_mut().find(|b| b.0 == n.app) {
+                Some(b) => b.1 += 1,
+                None => badges.push((n.app.clone(), 1)),
+            }
+        }
+        let mut progress: Vec<(Vec<String>, Option<f32>)> = Vec::new();
+        for t in &self.transfers {
+            if t.copy {
+                progress.push((vec!["explorer".into()], t.pct));
+            } else {
+                let mut who: Vec<String> = downloads_dir().map(|d| dock_win::folder_key(&d)).into_iter().collect();
+                who.extend(dock_win::BROWSERS.iter().map(|b| b.to_string()));
+                progress.push((who, t.pct));
+            }
+        }
+        for a in &self.act_list {
+            let who = if a.id.starts_with("steam-") {
+                "steam"
+            } else if a.id.starts_with("epic-") {
+                "epicgameslauncher"
+            } else {
+                continue;
+            };
+            progress.push((vec![who.into()], a.progress));
+        }
+        dock_win::set_status(dock_win::Status { badges, progress });
+    }
+
     fn poll_transfers(&mut self) {
         if !self.cfg.transfers {
             unsafe {
@@ -2427,7 +2491,12 @@ impl App {
         self.transfers = list;
         for d in done {
             match &d {
-                transfer::Finished::Download(p) => log(&format!("transferência: download concluído {}", p.display())),
+                transfer::Finished::Download(p) => {
+                    log(&format!("transferência: download concluído {}", p.display()));
+                    if let Some(dl) = downloads_dir() {
+                        dock_win::nudge_download(&dl.display().to_string());
+                    }
+                }
                 transfer::Finished::Copy => log("transferência: cópia concluída"),
             }
             if !self.cfg.notice_transfers {
@@ -2455,6 +2524,7 @@ impl App {
         }
         if changed {
             self.update_claude();
+            self.push_dock();
         }
     }
 
@@ -2766,8 +2836,11 @@ impl App {
 
     /// Liga/desliga a captura das teclas de volume conforme a config.
     fn update_hook(&mut self) {
-        let want = self.cfg.replace_volume_keys && self.audio.is_some();
-        HOOK_ON.store(want, Ordering::Relaxed);
+        let vol = self.cfg.replace_volume_keys && self.audio.is_some();
+        let keys = self.cfg.dock && self.cfg.dock_hotkeys;
+        HOOK_ON.store(vol, Ordering::Relaxed);
+        HOOK_DOCK.store(keys, Ordering::Relaxed);
+        let want = vol || keys;
         unsafe {
             if want && self.kb_hook.is_invalid() {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -2829,6 +2902,7 @@ impl App {
         self.claude_notice = false;
         self.swatch = None;
         self.notice_open = None;
+        self.notice_app = None;
         self.update_notice = None;
         {
             let low = title.to_lowercase();
@@ -2864,6 +2938,7 @@ impl App {
             (st.clone(), ev)
         };
         self.sys_state = snapshot;
+        self.push_dock();
         let max_scroll = self.sys_state.notifs.len().saturating_sub(ui::notif_rows(&self.cfg));
         self.notif_scroll = self.notif_scroll.min(max_scroll);
         for e in events {
@@ -2881,6 +2956,8 @@ impl App {
                 sys::Event::Notification(n) if self.cfg.notice_notifications => {
                     let title = if n.app.is_empty() { n.title.clone() } else { format!("{} · {}", n.app, n.title) };
                     self.show_notice(ui::G_BELL, title, n.body.clone(), Tab::Notifs);
+                    self.notice_app = Some(n.app.clone()).filter(|a| !a.is_empty());
+                    dock_win::nudge(&n.app);
                 }
                 _ => {}
             }
@@ -3788,6 +3865,10 @@ impl App {
             self.r.clear_image();
         }
         self.now = n;
+        match self.now.as_ref() {
+            Some(m) => dock_win::set_media(&m.app, m.art.clone(), m.art_id, m.playing),
+            None => dock_win::set_media("", None, 0, false),
+        }
         let target = if ui::has_media(&self.cfg, self.now.as_ref()) { 1.0 } else { 0.0 };
         if self.mix.go(target) {
             self.start_anim();
@@ -4053,6 +4134,17 @@ impl App {
                     self.start_anim();
                 }
                 return;
+            }
+            // aviso de notificação: traz o app dela para frente
+            if self.notice_app.is_some() && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
+                if let Some(app) = self.notice_app.take() {
+                    if dock_win::bring(&app) {
+                        if self.osd.go(0.0) {
+                            self.start_anim();
+                        }
+                        return;
+                    }
+                }
             }
             // clique no aviso do Claude: abre a janela dele
             if self.claude_notice && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
@@ -4920,6 +5012,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         dock_win::WM_DOCK => {
             with_app(|a| match wp.0 {
                 1 => a.open_launcher(),
+                // a dock salvou os fixados: não perder na próxima vez que a ilha salvar
+                3 => a.cfg.dock_apps = config::load().0.dock_apps,
+                n if n > 100 => dock_win::open_nth(n - 100),
                 _ => {
                     a.open_settings();
                     a.set_view.cat = 7;
@@ -5558,32 +5653,88 @@ BTC 275,5 mil  ▼7,9%"),
         ui::draw(&mut sr, &frame);
         sr.save_png(&format!("{dir}/{name}.png"))?;
     }
-    // dock: parada e com o mouse em cima de um app (lupa + nome)
+    // dock: parada, lupa, capa girando no tema da música, arrastando para fora no tema claro
     {
         let cfg = Config::default();
         let theme = Theme::from(&cfg);
         let m = dock::Metrics::from(&cfg, s);
-        let it = |kind: dock::Kind, name: &str, open: usize| dock::ViewItem { kind, name: name.into(), icon: None, open, hop: 0.0 };
-        let items = vec![
-            it(dock::Kind::Start, "", 0),
-            it(dock::Kind::App, "Explorador de Arquivos", 1),
-            it(dock::Kind::App, "Google Chrome", 2),
-            it(dock::Kind::App, "Visual Studio Code", 1),
-            it(dock::Kind::App, "Spotify", 0),
-            it(dock::Kind::Sep, "", 0),
-            it(dock::Kind::App, "Discord", 1),
-            it(dock::Kind::App, "Steam", 1),
-        ];
-        let kinds: Vec<dock::Kind> = items.iter().map(|i| i.kind).collect();
+        // uma "capa" de mentira: gradiente com círculos
+        let art: Vec<u8> = {
+            let mut ar = Renderer::new(160, 160, 1.0, &cfg.font_family)?;
+            ar.begin();
+            ar.round_rect(render::Rect::new(0.0, 0.0, 160.0, 160.0), 0.0, [0.86, 0.32, 0.22, 1.0]);
+            ar.round_rect(render::Rect::new(0.0, 80.0, 160.0, 80.0), 0.0, [0.98, 0.72, 0.25, 1.0]);
+            ar.circle(52.0, 60.0, 30.0, [0.20, 0.12, 0.35, 1.0]);
+            ar.round_rect(render::Rect::new(100.0, 20.0, 40.0, 120.0), 8.0, [0.15, 0.55, 0.65, 1.0]);
+            let tmp = format!("{dir}/_capa.png");
+            ar.save_png(&tmp)?;
+            let b = std::fs::read(&tmp).unwrap_or_default();
+            let _ = std::fs::remove_file(&tmp);
+            b
+        };
+        let it = |kind: dock::Kind, name: &str, open: usize| {
+            let mut v = dock::ViewItem::new(kind, name, None);
+            v.open = open;
+            v
+        };
+        let base = || {
+            let mut items = vec![
+                it(dock::Kind::Start, "", 0),
+                it(dock::Kind::App, "Explorador de Arquivos", 1),
+                it(dock::Kind::App, "Google Chrome", 2),
+                it(dock::Kind::App, "Visual Studio Code", 1),
+                it(dock::Kind::App, "Spotify", 1),
+                it(dock::Kind::App, "Downloads", 0),
+                it(dock::Kind::Sep, "", 0),
+                it(dock::Kind::App, "Discord", 1),
+                it(dock::Kind::App, "Steam", 1),
+                it(dock::Kind::App, "Notas", 1),
+            ];
+            items[3].focused = true;
+            items[7].badge = 3;
+            items[2].badge = 12;
+            items[8].progress = Some(Some(0.62));
+            items[1].progress = Some(Some(0.3));
+            items
+        };
         let (w, h) = (1400.0f32, m.window_h() + 20.0 * s);
-        for (name, mouse) in [("58-dock", None), ("59-dock-lupa", Some(3usize))] {
+        for name in ["58-dock", "59-dock-lupa", "60-dock-musica", "61-dock-claro-arrastando"] {
+            let mut items = base();
+            let mut hover = None;
+            let mut drag = None;
+            let (mut bg, mut fg, mut opacity, mut highlight) = dock::theme_colors("ilha", theme.bg, theme.fg, cfg.dock_opacity, None);
+            match name {
+                "59-dock-lupa" => hover = Some(3usize),
+                "60-dock-musica" => {
+                    items[4].cover = Some(0.7);
+                    items[5].progress = Some(None);
+                    // a última entrando (meio caminho)
+                    items[9].appear = 0.5;
+                    let col = {
+                        let mut tr = Renderer::new(8, 8, 1.0, &cfg.font_family)?;
+                        tr.art_color(7, &art)
+                    };
+                    (bg, fg, opacity, highlight) = dock::theme_colors("musica", theme.bg, theme.fg, cfg.dock_opacity, col);
+                }
+                "61-dock-claro-arrastando" => {
+                    (bg, fg, opacity, highlight) = dock::theme_colors("claro", theme.bg, theme.fg, cfg.dock_opacity, None);
+                    drag = Some((5usize, 0.0, 0.0, true));
+                }
+                _ => {}
+            }
+            let kinds: Vec<dock::Kind> = items.iter().map(|i| i.kind).collect();
             let mut dr = Renderer::new(w as i32, h as i32, s, &cfg.font_family)?;
             let center = w / 2.0;
             let flat = vec![1.0; kinds.len()];
             let (r0, _) = dock::layout(&kinds, &flat, &m, center, h - m.margin);
-            let mx = mouse.map(|i| r0[i].x + r0[i].w * 0.62);
-            let scales = dock::targets(&kinds, &m, center, mx);
-            let p = dock::Paint { items: &items, scales: &scales, hover: mouse, pressed: None, bg: theme.bg, fg: theme.fg, accent: theme.accent, opacity: cfg.dock_opacity, labels: true, drop: 0.0 };
+            let mx = hover.map(|i| r0[i].x + r0[i].w * 0.62);
+            let scales: Vec<f32> = dock::targets(&kinds, &m, center, mx).iter().zip(&items).map(|(t, i)| t * i.appear).collect();
+            if let Some(d) = drag.as_mut() {
+                // arrastado para cima, fora da dock
+                d.1 = r0[5].x + r0[5].w / 2.0 + 30.0 * s;
+                d.2 = r0[5].y - m.icon * 1.2;
+            }
+            let p = dock::Paint { items: &items, scales: &scales, hover, pressed: None, bg, fg, accent: theme.accent, opacity, highlight, labels: true, drop: 0.0, art: Some((7, &art)), drag, file_over: None, phase: 0.3 };
             dr.begin();
             dr.round_rect(render::Rect::new(0.0, 0.0, w, h), 0.0, [0.55, 0.6, 0.68, 1.0]);
             dock::draw(&mut dr, &m, &p, w, h, center);
@@ -5976,6 +6127,7 @@ fn main() -> Result<()> {
             born: Instant::now(),
             learn: launcher::Learn { usage: launcher::Usage::load(&config::dir().join("lancador.json")), ..Default::default() },
             notice_open: None,
+            notice_app: None,
             pending_save: Vec::new(),
             compose: None,
             launcher: None,

@@ -578,6 +578,27 @@ impl Renderer {
         }
     }
 
+    /// Capa redonda girada `angle` rad em volta do centro (disco de vinil).
+    pub fn image_spin(&mut self, id: u64, bytes: &[u8], cx: f32, cy: f32, rad: f32, angle: f32, alpha: f32) {
+        self.ensure_art(id, bytes);
+        let Some(art) = self.art.as_mut() else { return };
+        unsafe {
+            if art.bmp.is_none() {
+                art.bmp = self.target.CreateBitmapFromWicBitmap(&art.conv, None).ok();
+            }
+            let Some(b) = art.bmp.as_ref() else { return };
+            let sz = b.GetSize();
+            let Ok(brush) = self.target.CreateBitmapBrush(b, None, None) else { return };
+            let s = rad * 2.0 / sz.width.min(sz.height).max(1.0);
+            let (sn, cs) = angle.sin_cos();
+            let (hw, hh) = (sz.width / 2.0, sz.height / 2.0);
+            brush.SetTransform(&Matrix3x2 { M11: s * cs, M12: s * sn, M21: -s * sn, M22: s * cs, M31: cx - s * (cs * hw - sn * hh), M32: cy - s * (sn * hw + cs * hh) });
+            brush.SetOpacity(alpha);
+            let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: rad, radiusY: rad };
+            self.target.FillEllipse(&e, &brush);
+        }
+    }
+
     pub fn clear_image(&mut self) {
         self.art = None;
     }

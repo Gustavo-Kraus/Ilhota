@@ -24,8 +24,24 @@ pub struct ViewItem {
     pub icon: Option<String>,
     /// Quantas janelas abertas (pontinho embaixo).
     pub open: usize,
-    /// Pulinho de "abrindo" (0..1 de altura).
+    /// Pulinho de "abrindo" / "olha aqui" (0..1 de altura).
     pub hop: f32,
+    /// 0..1: entrando (cresce do nada) ou saindo (encolhe até sumir).
+    pub appear: f32,
+    /// É o app com a janela em primeiro plano.
+    pub focused: bool,
+    /// Notificações pendentes (bolinha vermelha).
+    pub badge: u32,
+    /// Barrinha embaixo do ícone: `Some(None)` = andando sem total.
+    pub progress: Option<Option<f32>>,
+    /// Capa da música no lugar do ícone, girada este ângulo (rad).
+    pub cover: Option<f32>,
+}
+
+impl ViewItem {
+    pub fn new(kind: Kind, name: &str, icon: Option<String>) -> ViewItem {
+        ViewItem { kind, name: name.to_string(), icon, open: 0, hop: 0.0, appear: 1.0, focused: false, badge: 0, progress: None, cover: None }
+    }
 }
 
 /// Tamanhos em px (já com a escala do monitor).
@@ -107,9 +123,16 @@ pub fn targets(kinds: &[Kind], m: &Metrics, center: f32, mouse_x: Option<f32>) -
 }
 
 /// Retângulo de cada posição (já com o tamanho atual) e o fundo da dock.
+/// `scales` já inclui o `appear` (entrando/saindo); `appear` encolhe também o espaço entre eles.
 pub fn layout(kinds: &[Kind], scales: &[f32], m: &Metrics, center: f32, bottom: f32) -> (Vec<Rect>, Rect) {
-    let widths: Vec<f32> = kinds.iter().zip(scales).map(|(k, s)| if *k == Kind::Sep { m.sep } else { m.icon * s }).collect();
-    let total: f32 = widths.iter().sum::<f32>() + m.gap * kinds.len().saturating_sub(1) as f32;
+    layout_a(kinds, scales, &vec![1.0; kinds.len()], m, center, bottom)
+}
+
+pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, center: f32, bottom: f32) -> (Vec<Rect>, Rect) {
+    let a = |i: usize| appear.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+    let widths: Vec<f32> = kinds.iter().zip(scales).enumerate().map(|(i, (k, s))| if *k == Kind::Sep { m.sep * a(i) } else { m.icon * s }).collect();
+    let n_eff: f32 = (0..kinds.len()).map(a).sum();
+    let total: f32 = widths.iter().sum::<f32>() + m.gap * (n_eff - 1.0).max(0.0);
     let left = center - total / 2.0;
     let bar = Rect::new(left - m.pad, bottom - m.bar_h(), total + m.pad * 2.0, m.bar_h());
     let base_y = bottom - m.pad;
@@ -117,10 +140,11 @@ pub fn layout(kinds: &[Kind], scales: &[f32], m: &Metrics, center: f32, bottom: 
     let rects = widths
         .iter()
         .zip(kinds)
-        .map(|(w, k)| {
+        .enumerate()
+        .map(|(i, (w, k))| {
             let h = if *k == Kind::Sep { m.icon } else { *w };
             let r = Rect::new(x, base_y - h, *w, h);
-            x += w + m.gap;
+            x += w + m.gap * a(i);
             r
         })
         .collect();
@@ -148,64 +172,166 @@ pub struct Paint<'a> {
     pub fg: Color,
     pub accent: Color,
     pub opacity: f32,
+    /// Brilho da linha fina em cima (o tema vidro usa mais).
+    pub highlight: f32,
     pub labels: bool,
     /// Deslocamento para baixo (esconder sozinha), em px.
     pub drop: f32,
+    /// Capa da música (id, bytes) para o ícone com `cover`.
+    pub art: Option<(u64, &'a [u8])>,
+    /// Arrastando a posição `i` com o mouse em (x, y); `true` = fora (vai desafixar).
+    pub drag: Option<(usize, f32, f32, bool)>,
+    /// Arquivo sendo arrastado em cima desta posição.
+    pub file_over: Option<usize>,
+    /// Segundos correndo (barra sem total anda).
+    pub phase: f32,
+}
+
+const RED: Color = [0.93, 0.26, 0.24, 1.0];
+
+/// Um ícone (botão, app, capa) dentro de `ir`.
+fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f32) {
+    let sz = ir.w;
+    if sz < 1.0 || alpha <= 0.01 {
+        return;
+    }
+    if it.kind == Kind::Start {
+        if it.icon.as_deref().is_some_and(|k| r.has_image(k)) {
+            r.draw_image(it.icon.as_deref().unwrap_or(""), ir, alpha);
+        } else {
+            // botão da Ilhota: pílula com a ilha dentro
+            r.round_rect(ir, sz * 0.26, [0.10, 0.10, 0.12, alpha]);
+            let pill = Rect::new(ir.x + sz * 0.2, ir.y + sz * 0.4, sz * 0.6, sz * 0.2);
+            r.round_rect(pill, pill.h / 2.0, with_alpha(p.accent, alpha));
+            r.circle(pill.x + pill.w - pill.h * 0.5, pill.y + pill.h / 2.0, pill.h * 0.28, [0.0, 0.0, 0.0, 0.6 * alpha]);
+        }
+        return;
+    }
+    let has_icon = it.icon.as_deref().is_some_and(|k| r.has_image(k));
+    match (it.cover, p.art) {
+        (Some(angle), Some((id, bytes))) => {
+            // disco: capa redonda girando, furinho no meio, o ícone do app pequeno no canto
+            let (cx, cy) = (ir.x + sz / 2.0, ir.y + sz / 2.0);
+            r.circle(cx, cy, sz * 0.5, [0.0, 0.0, 0.0, 0.35 * alpha]);
+            r.image_spin(id, bytes, cx, cy, sz * 0.48, angle, alpha);
+            r.circle(cx, cy, sz * 0.12, [0.0, 0.0, 0.0, 0.45 * alpha]);
+            r.circle(cx, cy, sz * 0.055, [0.92, 0.92, 0.94, 0.9 * alpha]);
+            if has_icon {
+                let k = sz * 0.42;
+                r.draw_image(it.icon.as_deref().unwrap_or(""), Rect::new(ir.x + sz - k * 0.92, ir.y + sz - k * 0.92, k, k), alpha);
+            }
+        }
+        _ if has_icon => r.draw_image(it.icon.as_deref().unwrap_or(""), ir, alpha),
+        _ => {
+            r.round_rect(ir, sz * 0.24, with_alpha(tint(&it.name), alpha));
+            let ini: String = it.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
+            r.text(&ini, ir, sz * 0.46, [1.0, 1.0, 1.0, alpha], Align::Center, true);
+        }
+    }
+    // barrinha de progresso (por cima da parte de baixo do ícone)
+    if let Some(pr) = it.progress {
+        let s = sz / 48.0;
+        let bh = (sz * 0.1).max(4.0 * s);
+        let br = Rect::new(ir.x + sz * 0.1, ir.y + sz - bh - sz * 0.04, sz * 0.8, bh);
+        r.round_rect(Rect::new(br.x - 1.0 * s, br.y - 1.0 * s, br.w + 2.0 * s, br.h + 2.0 * s), (bh + 2.0 * s) / 2.0, [0.0, 0.0, 0.0, 0.55 * alpha]);
+        let fill = [0.30, 0.78, 0.45, alpha];
+        match pr {
+            Some(f) => {
+                let w = (br.w * f.clamp(0.0, 1.0)).max(bh);
+                r.round_rect(Rect::new(br.x, br.y, w, br.h), bh / 2.0, fill);
+            }
+            None => {
+                // sem total: um pedaço andando de um lado para o outro
+                let seg = br.w * 0.38;
+                let t = (p.phase * 0.9).fract();
+                let x = br.x + (br.w - seg) * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+                r.round_rect(Rect::new(x, br.y, seg, br.h), bh / 2.0, fill);
+            }
+        }
+    }
+    // bolinha vermelha com o número
+    if it.badge > 0 {
+        let rad = (sz * 0.17).max(7.0);
+        let txt = if it.badge > 9 { "9+".to_string() } else { it.badge.to_string() };
+        let (cx, cy) = (ir.x + sz - rad * 0.55, ir.y + rad * 0.55);
+        let w = if txt.len() > 1 { rad * 2.6 } else { rad * 2.0 };
+        r.round_rect(Rect::new(cx - w / 2.0 - 1.5, cy - rad - 1.5, w + 3.0, rad * 2.0 + 3.0), rad + 1.5, [0.0, 0.0, 0.0, 0.25 * alpha]);
+        r.round_rect(Rect::new(cx - w / 2.0, cy - rad, w, rad * 2.0), rad, with_alpha(RED, alpha));
+        r.text(&txt, Rect::new(cx - w / 2.0, cy - rad, w, rad * 2.0), rad * 1.15, [1.0, 1.0, 1.0, alpha], Align::Center, true);
+    }
 }
 
 /// Desenha a dock numa janela `w`×`h`. Devolve os retângulos de cada posição e o fundo.
 pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f32) -> (Vec<Rect>, Rect) {
     let kinds: Vec<Kind> = p.items.iter().map(|i| i.kind).collect();
+    let appear: Vec<f32> = p.items.iter().map(|i| i.appear).collect();
     let bottom = h - m.margin + p.drop;
-    let (rects, bar) = layout(&kinds, p.scales, m, center, bottom);
+    let (rects, bar) = layout_a(&kinds, p.scales, &appear, m, center, bottom);
     let s = m.scale;
     let _ = w;
-    // fundo: sombra suave + vidro escuro no estilo da ilha
+    // fundo: sombra suave + vidro no estilo da ilha
     let shape = Shape { rect: bar, top_r: m.radius, bottom_r: m.radius, ear_r: 0.0 };
     r.shadow(&shape, 14.0 * s, 0.32);
     r.fill_shape(&shape, &Fill::Solid([p.bg[0], p.bg[1], p.bg[2], p.opacity]));
     // brilho fino em cima
-    r.round_rect(Rect::new(bar.x + m.radius * 0.6, bar.y + 0.5 * s, (bar.w - m.radius * 1.2).max(0.0), 1.0 * s), 0.5 * s, [1.0, 1.0, 1.0, 0.10]);
+    if p.highlight > 0.0 {
+        r.round_rect(Rect::new(bar.x + m.radius, bar.y + 0.5 * s, (bar.w - m.radius * 2.0).max(0.0), 1.0 * s), 0.5 * s, [1.0, 1.0, 1.0, p.highlight]);
+    }
 
+    let dragging = p.drag.map(|d| d.0);
     for (i, (it, rc)) in p.items.iter().zip(&rects).enumerate() {
+        let a = it.appear.clamp(0.0, 1.0);
         match it.kind {
             Kind::Sep => {
                 let x = rc.x + rc.w / 2.0;
-                r.round_rect(Rect::new(x - 0.6 * s, bar.y + m.pad * 0.9, 1.2 * s, bar.h - m.pad * 1.8), 0.6 * s, with_alpha(p.fg, 0.22));
+                r.round_rect(Rect::new(x - 0.6 * s, bar.y + m.pad * 0.9, 1.2 * s, bar.h - m.pad * 1.8), 0.6 * s, with_alpha(p.fg, 0.22 * a));
             }
             Kind::Start | Kind::App => {
-                let press = if p.pressed == Some(i) { 0.92 } else { 1.0 };
+                let press = if p.pressed == Some(i) && dragging.is_none() { 0.92 } else { 1.0 };
                 let hop = it.hop * m.icon * 0.45;
                 let sz = rc.w * press;
                 let ir = Rect::new(rc.x + (rc.w - sz) / 2.0, rc.y + (rc.h - sz) - hop, sz, sz);
-                if it.kind == Kind::Start && it.icon.as_deref().is_some_and(|k| r.has_image(k)) {
-                    r.draw_image(it.icon.as_deref().unwrap_or(""), ir, 1.0);
-                } else if it.kind == Kind::Start {
-                    // botão da Ilhota: pílula com a ilha dentro
-                    r.round_rect(ir, sz * 0.26, [0.10, 0.10, 0.12, 1.0]);
-                    let pill = Rect::new(ir.x + sz * 0.2, ir.y + sz * 0.4, sz * 0.6, sz * 0.2);
-                    r.round_rect(pill, pill.h / 2.0, p.accent);
-                    r.circle(pill.x + pill.w - pill.h * 0.5, pill.y + pill.h / 2.0, pill.h * 0.28, [0.0, 0.0, 0.0, 0.6]);
-                } else {
-                    match it.icon.as_deref() {
-                        Some(key) if r.has_image(key) => r.draw_image(key, ir, 1.0),
-                        _ => {
-                            r.round_rect(ir, sz * 0.24, tint(&it.name));
-                            let ini: String = it.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-                            r.text(&ini, ir, sz * 0.46, [1.0, 1.0, 1.0, 1.0], Align::Center, true);
-                        }
-                    }
+                if p.file_over == Some(i) {
+                    let g = 4.0 * s;
+                    r.round_rect(Rect::new(ir.x - g, ir.y - g, ir.w + g * 2.0, ir.h + g * 2.0), sz * 0.28, with_alpha(p.accent, 0.38));
                 }
-                if it.open > 0 {
-                    let dy = bar.y + bar.h - m.pad * 0.42;
-                    r.circle(rc.x + rc.w / 2.0, dy, 2.0 * s, with_alpha(p.fg, 0.85));
+                if dragging != Some(i) {
+                    draw_icon(r, p, it, ir, a);
+                }
+                // embaixo: tracinho no app em foco, pontinho nos abertos
+                let dy = bar.y + bar.h - m.pad * 0.42;
+                let cx = rc.x + rc.w / 2.0;
+                if it.focused {
+                    let fw = 12.0 * s;
+                    r.round_rect(Rect::new(cx - fw / 2.0, dy - 1.6 * s, fw, 3.2 * s), 1.6 * s, with_alpha(p.accent, a));
+                } else if it.open > 0 {
+                    r.circle(cx, dy, 2.0 * s, with_alpha(p.fg, 0.85 * a));
                 }
             }
         }
     }
 
+    // o ícone arrastado segue o mouse
+    if let Some((i, x, y, out)) = p.drag {
+        if let Some(it) = p.items.get(i) {
+            let sz = m.icon * 1.08;
+            // não sai da janela (o "Remover" cabe em cima)
+            let y = y.max(sz / 2.0 + 36.0 * s);
+            let ir = Rect::new(x - sz / 2.0, y - sz / 2.0, sz, sz);
+            draw_icon(r, p, it, ir, if out { 0.55 } else { 0.95 });
+            if out {
+                let fs = 12.0 * s;
+                let tw = r.text_width("Remover", fs, true) + 22.0 * s;
+                let lh = 24.0 * s;
+                let lr = Rect::new(x - tw / 2.0, ir.y - lh - 8.0 * s, tw, lh);
+                r.round_rect(lr, lh / 2.0, with_alpha(RED, 0.92));
+                r.text("Remover", lr, fs, [1.0, 1.0, 1.0, 1.0], Align::Center, true);
+            }
+        }
+    }
+
     // nome do app em cima do ícone (como a ilha: pílula escura)
-    if let Some(i) = p.hover.filter(|_| p.labels) {
+    if let Some(i) = p.hover.filter(|_| p.labels && p.drag.is_none()) {
         if let (Some(it), Some(rc)) = (p.items.get(i), rects.get(i)) {
             let name = if it.kind == Kind::Start { "Ilhota" } else { it.name.as_str() };
             let fs = 12.5 * s;
@@ -213,11 +339,34 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
             let lh = 26.0 * s;
             let cx = rc.x + rc.w / 2.0;
             let lr = Rect::new(cx - tw / 2.0, rc.y - lh - 10.0 * s - it.hop * m.icon * 0.45, tw, lh);
-            r.round_rect(lr, lh / 2.0, [p.bg[0], p.bg[1], p.bg[2], 0.92]);
-            r.text(name, lr, fs, p.fg, Align::Center, true);
+            // fundo e texto claros (vidro): pílula escura para dar para ler
+            let lum = |c: Color| c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11;
+            let (lbg, lfg) = if lum(p.bg) > 0.5 && lum(p.fg) > 0.5 { ([0.10, 0.10, 0.12, 0.88], [1.0, 1.0, 1.0, 1.0]) } else { ([p.bg[0], p.bg[1], p.bg[2], 0.92], p.fg) };
+            r.round_rect(lr, lh / 2.0, lbg);
+            r.text(name, lr, fs, lfg, Align::Center, true);
         }
     }
     (rects, bar)
+}
+
+/// Cores do tema da dock: (fundo, texto, opacidade, brilho em cima).
+pub fn theme_colors(theme: &str, island_bg: Color, island_fg: Color, opacity: f32, music: Option<Color>) -> (Color, Color, f32, f32) {
+    match theme {
+        "escuro" | "dark" => ([0.07, 0.07, 0.08, 1.0], [0.96, 0.96, 0.97, 1.0], opacity, 0.0),
+        "claro" | "light" => ([0.95, 0.95, 0.96, 1.0], [0.10, 0.10, 0.12, 1.0], opacity.max(0.55), 0.0),
+        "vidro" | "glass" => ([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], (opacity * 0.28).clamp(0.08, 0.35), 0.0),
+        "musica" | "music" => match music {
+            // capa: a cor dela escurecida, para os ícones aparecerem
+            Some(c) => ([c[0] * 0.42, c[1] * 0.42, c[2] * 0.42, 1.0], [1.0, 1.0, 1.0, 1.0], opacity.max(0.6), 0.0),
+            None => (island_bg, island_fg, opacity, 0.0),
+        },
+        _ => (island_bg, island_fg, opacity, 0.0),
+    }
+}
+
+/// Posição de destino ao arrastar: quantos outros ícones de app ficam à esquerda de `x`.
+pub fn drop_index(centers: &[f32], x: f32) -> usize {
+    centers.iter().filter(|c| **c < x).count()
 }
 
 #[cfg(test)]
@@ -257,5 +406,21 @@ mod tests {
         assert_eq!(hit(&r1, &kinds, r1[3].x + 2.0, bar1.y + 5.0, &bar1), Some(3));
         assert_eq!(hit(&r1, &kinds, r1[2].x + 2.0, bar1.y + 5.0, &bar1), None);
         assert!(m.window_h() > m.bar_h() * 1.5);
+        // entrando/saindo: com appear 0 o ícone some e não sobra espaço
+        let ap = [1.0, 1.0, 1.0, 0.0, 1.0];
+        let sc: Vec<f32> = ap.iter().map(|a| a * 1.0).collect();
+        let (ra, bara) = layout_a(&kinds, &sc, &ap, &m, 500.0, 100.0);
+        let without = [Kind::Start, Kind::App, Kind::Sep, Kind::App];
+        let (_, barw) = layout(&without, &[1.0; 4], &m, 500.0, 100.0);
+        assert!((bara.w - barw.w).abs() < 0.01);
+        assert!(ra[3].w.abs() < 0.01);
+        // arrastar: posição de destino pelos centros
+        assert_eq!(drop_index(&[10.0, 50.0, 90.0], 60.0), 2);
+        assert_eq!(drop_index(&[10.0, 50.0, 90.0], 0.0), 0);
+        // temas
+        let isl = [0.0, 0.0, 0.0, 1.0];
+        assert_eq!(theme_colors("claro", isl, isl, 0.7, None).1[0], 0.10);
+        assert_eq!(theme_colors("musica", isl, [1.0; 4], 0.7, None).0, isl);
+        assert!(theme_colors("musica", isl, isl, 0.7, Some([1.0, 0.5, 0.0, 1.0])).0[0] > 0.3);
     }
 }
