@@ -40,6 +40,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Parou de digitar na busca: procura nas subpastas sozinho.
 const T_DEEP: usize = 4;
 const T_UNDO: usize = 5;
+/// Relê a cesta e os celulares de tempos em tempos (a pintura só lê a cópia).
+const T_CACHES: usize = 6;
+const CACHES_MS: u32 = 3000;
+/// A cesta mudou em outra janela: relê.
+const WM_CACHES: u32 = WM_APP + 55;
 /// Quanto tempo a barra "Desfazer" fica à mostra.
 const UNDO_SECS: u64 = 10;
 
@@ -318,6 +323,11 @@ struct Explorer {
     sort_btn: Rect,
     /// Botão da janela apertado (age ao soltar).
     win_press: Option<Hit>,
+    /// Cópia da cesta (só o que existe) e dos celulares prontos: a pintura lê
+    /// daqui, sem disco nem trava (ver `refresh_caches`).
+    basket: Vec<PathBuf>,
+    phones_gen: u64,
+    phones: Vec<(String, String)>,
 }
 
 /// Busca nas subpastas: uma thread anda pelas pastas e entrega lotes.
@@ -340,6 +350,8 @@ thread_local! {
     static LAST_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static LAST_MODE: RefCell<Option<ViewMode>> = const { RefCell::new(None) };
     static LAST_SORT: RefCell<Option<(SortKey, bool)>> = const { RefCell::new(None) };
+    /// Desenho de teste (`--explorer-snapshot`): a janela nunca aparece nem pega o foco.
+    static OFFSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Explorador desta janela. `None` se ela já está ocupada (mensagem que chega
@@ -370,6 +382,7 @@ fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
 /// `ilhota --explorer-snapshot <png> [pasta] [nº do item, "N!" = só ele] [grid]`: desenha o explorador num PNG.
 pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, single: bool, grid: bool) -> windows::core::Result<()> {
     batch::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    OFFSCREEN.with(|o| o.set(true));
     create([0.35, 0.78, 0.98, 1.0])?;
     with_exp(|e| {
         unsafe {
@@ -455,10 +468,14 @@ pub static OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// O celular da ilha (para "Enviar para o celular").
 static PHONE: std::sync::Mutex<Option<crate::phone::Handle>> = std::sync::Mutex::new(None);
 
+/// Muda a cada `set_phone`: a janela confere ao desenhar e relê a lista só então.
+static PHONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn set_phone(h: Option<crate::phone::Handle>) {
     if let Ok(mut p) = PHONE.lock() {
         *p = h;
     }
+    PHONE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn phones() -> Vec<(String, String)> {
@@ -485,12 +502,35 @@ fn basket_add(items: &[PathBuf]) {
             }
         }
     }
+    basket_notify();
 }
 
 fn basket_remove(items: &[PathBuf]) {
     if let Ok(mut b) = BASKET.lock() {
         b.retain(|p| !items.contains(p));
     }
+    basket_notify();
+}
+
+fn basket_clear() {
+    if let Ok(mut b) = BASKET.lock() {
+        b.clear();
+    }
+    basket_notify();
+}
+
+/// As outras janelas abertas também mostram a cesta: avisa para relerem.
+fn basket_notify() {
+    for h in all_hwnds() {
+        unsafe {
+            let _ = PostMessageW(h, WM_CACHES, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Todos os selecionados são arquivos? Usa o que a listagem já sabe (sem ir ao disco).
+fn only_files(multi: &BTreeSet<usize>, view: &[usize], all: &[Entry]) -> bool {
+    !multi.is_empty() && multi.iter().filter_map(|&i| view.get(i)).all(|&k| all.get(k).is_some_and(|e| !e.is_dir))
 }
 
 static ACCENT: std::sync::Mutex<Color> = std::sync::Mutex::new([0.29, 0.62, 1.0, 1.0]);
@@ -627,7 +667,6 @@ fn create(accent: Color) -> windows::core::Result<()> {
         let s = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        crate::log(&format!("explorador: janela criada, cliente {}x{}", rc.right - rc.left, rc.bottom - rc.top));
         let r = Renderer::new((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1), s, "Segoe UI Variable Text")?;
         let onedrive = fs::onedrive_roots();
         let mut e = Explorer {
@@ -683,6 +722,9 @@ fn create(accent: Color) -> windows::core::Result<()> {
             crumb_paths: Vec::new(),
             sort_btn: Rect::new(0.0, 0.0, 0.0, 0.0),
             win_press: None,
+            basket: basket(),
+            phones_gen: PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed),
+            phones: phones(),
         };
         e.build_side(&onedrive);
         e.load_quick_async();
@@ -690,9 +732,11 @@ fn create(accent: Color) -> windows::core::Result<()> {
         e.navigate(start, false);
         EXPS.with(|x| x.borrow_mut().push((hwnd.0 as isize, std::rc::Rc::new(RefCell::new(e)))));
         FRONT.with(|f| f.set(hwnd.0 as isize));
-        let shown = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        crate::log(&format!("explorador: ShowWindow → {} visível={}", shown.as_bool(), IsWindowVisible(hwnd).as_bool()));
+        SetTimer(hwnd, T_CACHES, CACHES_MS, None);
+        if !OFFSCREEN.with(|o| o.get()) {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
     Ok(())
 }
@@ -773,7 +817,7 @@ impl Explorer {
             v.push(Side::Item { label: d.label.clone(), path: Some(d.root.clone()), glyph: G_DRIVE, usage, tag: None });
         }
         let tags = batch::tags_in_use();
-        let in_basket = basket().len();
+        let in_basket = self.basket.len();
         if !tags.is_empty() || in_basket > 0 {
             v.push(Side::Header("Marcadores"));
             if in_basket > 0 {
@@ -790,6 +834,25 @@ impl Explorer {
     fn rebuild_side(&mut self) {
         let od = self.side_od.clone();
         self.build_side_with(&od);
+    }
+
+    /// Relê a cesta (um acesso ao disco por item) e os celulares. Roda ao
+    /// navegar, ao ativar a janela, quando a cesta muda e no timer; a pintura
+    /// só lê a cópia.
+    fn refresh_caches(&mut self) {
+        self.phones_gen = PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        let phones = phones();
+        let basket = basket();
+        if phones == self.phones && basket == self.basket {
+            return;
+        }
+        let side = basket.len() != self.basket.len();
+        self.phones = phones;
+        self.basket = basket;
+        if side {
+            self.rebuild_side();
+        }
+        self.invalidate();
     }
 
     fn invalidate(&self) {
@@ -1014,6 +1077,7 @@ impl Explorer {
         self.watch();
         self.close_preview();
         LAST_PATH.with(|l| *l.borrow_mut() = self.path.clone());
+        self.refresh_caches();
         if let Some(p) = &self.path {
             batch::remember_folder(p);
             self.rebuild_side();
@@ -1061,6 +1125,7 @@ impl Explorer {
     }
 
     fn refresh(&mut self) {
+        self.refresh_caches();
         if self.deep.is_some() {
             self.invalidate(); // resultados de busca não são a pasta: não recarrega
             return;
@@ -1657,10 +1722,10 @@ impl Explorer {
         self.paste_files(&items, &dest, mv);
         if mv {
             basket_remove(&items);
-        } else if let Ok(mut b) = BASKET.lock() {
-            b.clear();
+        } else {
+            basket_clear();
         }
-        self.rebuild_side();
+        self.refresh_caches();
         self.invalidate();
     }
 
@@ -1794,13 +1859,13 @@ impl Explorer {
             },
             0x40 => {
                 basket_add(items);
-                self.rebuild_side();
+                self.refresh_caches();
                 self.invalidate();
                 return;
             }
             0x41 => {
                 basket_remove(items);
-                self.rebuild_side();
+                self.refresh_caches();
                 if self.deep.as_ref().is_some_and(|d| d.query == "cesta") {
                     self.show_basket();
                 }
@@ -2176,7 +2241,12 @@ impl Explorer {
         // ----- barra de comandos -----
         let computer_view = self.path.is_none();
         let has_sel = !self.multi.is_empty() && !computer_view;
-        let only_files = has_sel && self.selected_paths().iter().all(|p| p.is_file());
+        let only_files = has_sel && only_files(&self.multi, &self.view, &self.all);
+        // o celular ligou/desligou: relê a lista (a trava só aqui, uma vez por mudança)
+        if PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed) != self.phones_gen {
+            self.phones_gen = PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed);
+            self.phones = phones();
+        }
         let can_paste = !computer_view && unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(15).is_ok() };
         let ch = 32.0 * s;
         let cy = l.cmd.y + (l.cmd.h - ch) / 2.0 - 2.0 * s;
@@ -2200,7 +2270,7 @@ impl Explorer {
         self.r.vline(x, cy + 7.0 * s, ch - 14.0 * s, line);
         x += 9.0 * s;
         let mut cmds: Vec<(u8, char, &str, bool)> = vec![(1, '\u{E8C6}', "Recortar (Ctrl+X)", has_sel), (2, '\u{E8C8}', "Copiar (Ctrl+C)", has_sel), (3, '\u{E77F}', "Colar (Ctrl+V)", can_paste), (4, '\u{E8AC}', "Renomear (F2)", self.multi.len() == 1 && !computer_view)];
-        if !phones().is_empty() {
+        if !self.phones.is_empty() {
             cmds.push((5, '\u{E8EA}', "Enviar para o celular", only_files));
         }
         cmds.push((6, '\u{E74D}', "Excluir (Delete)", has_sel));
@@ -2644,7 +2714,7 @@ impl Explorer {
         }
         // cesta com coisas: ações à direita da barra de status
         let mut st_right = l.status.x + l.status.w - 10.0 * s;
-        let nb = basket().len();
+        let nb = self.basket.len();
         if nb > 0 && !computer {
             let here = self.deep.is_none();
             let acts: Vec<(Hit, String)> = if here {
@@ -2918,7 +2988,7 @@ impl Explorer {
                 7 => {
                     let sel = self.selected_paths();
                     basket_add(&sel);
-                    self.rebuild_side();
+                    self.refresh_caches();
                 }
                 _ => {}
             },
@@ -2929,10 +2999,8 @@ impl Explorer {
             Some(Hit::BasketMove) => self.basket_drop(true),
             Some(Hit::BasketCopy) => self.basket_drop(false),
             Some(Hit::BasketClear) => {
-                if let Ok(mut b) = BASKET.lock() {
-                    b.clear();
-                }
-                self.rebuild_side();
+                basket_clear();
+                self.refresh_caches();
                 if self.deep.as_ref().is_some_and(|d| d.query == "cesta") {
                     self.end_deep();
                 }
@@ -3328,7 +3396,7 @@ impl Explorer {
             0x42 if ctrl => {
                 let sel = self.selected_paths();
                 basket_add(&sel);
-                self.rebuild_side();
+                self.refresh_caches();
             }
             0x4E if ctrl && shift => self.new_folder(),
             0x48 if ctrl => {
@@ -3722,6 +3790,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_UNDO => {
                     with_win(hwnd, |e| e.undo_tick());
                 }
+                T_CACHES => {
+                    SetTimer(hwnd, T_CACHES, CACHES_MS, None);
+                    with_win(hwnd, |e| e.refresh_caches());
+                }
                 T_DEEP => {
                     let _ = KillTimer(hwnd, T_DEEP);
                     with_win(hwnd, |e| {
@@ -3741,7 +3813,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if (wp.0 & 0xffff) != 0 {
                 FRONT.with(|f| f.set(hwnd.0 as isize));
                 // o Acesso rápido pode ter mudado em outro lugar (fixar no Explorer)
-                with_win(hwnd, |e| e.load_quick_async());
+                with_win(hwnd, |e| {
+                    e.load_quick_async();
+                    e.refresh_caches();
+                });
             }
         }
         WM_NCCALCSIZE if wp.0 != 0 => {
@@ -3805,6 +3880,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SIZES => {
             with_win(hwnd, |e| e.invalidate());
         }
+        WM_CACHES => {
+            with_win(hwnd, |e| e.refresh_caches());
+        }
         WM_QUICK => {
             let list = *Box::from_raw(lp.0 as *mut Vec<PathBuf>);
             with_win(hwnd, |e| e.quick_arrived(list));
@@ -3845,6 +3923,20 @@ mod tests {
     fn env() {
         std::env::set_var("ILHOTA_T", "C:\\x");
         assert_eq!(expand_env("%ILHOTA_T%\\y"), "C:\\x\\y");
+    }
+
+    #[test]
+    fn so_arquivos_usa_a_listagem() {
+        let e = |name: &str, is_dir: bool| Entry { name: name.into(), path: PathBuf::from("Z:/nao-existe").join(name), is_dir, size: 0, modified: 0, attrs: 0, ext: String::new(), cloud: Cloud::None };
+        // os caminhos não existem: a resposta vem só de `is_dir`
+        let all = vec![e("pasta", true), e("a.txt", false), e("b.txt", false)];
+        let view = vec![2, 0, 1]; // ordem exibida: b.txt, pasta, a.txt
+        let sel = |v: &[usize]| v.iter().copied().collect::<BTreeSet<usize>>();
+        assert!(only_files(&sel(&[0, 2]), &view, &all));
+        assert!(!only_files(&sel(&[0, 1]), &view, &all));
+        assert!(!only_files(&sel(&[]), &view, &all));
+        // índice fora da vista (lista mudou) é ignorado
+        assert!(only_files(&sel(&[0, 9]), &view, &all));
     }
 
     #[test]
