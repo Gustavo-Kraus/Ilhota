@@ -171,7 +171,23 @@ impl Renderer {
     }
 
     /// Termina o quadro e envia para a janela na posição de tela `(x, y)`.
+    /// Mostra de novo o último quadro com outra transparência e posição (sem redesenhar).
+    pub fn fade(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
+        unsafe {
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let pos = POINT { x, y };
+            let size = SIZE { cx: self.width, cy: self.height };
+            let src = POINT { x: 0, y: 0 };
+            let _ = UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&size), self.mem_dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        }
+    }
+
     pub fn present(&mut self, hwnd: HWND, x: i32, y: i32) -> Result<()> {
+        self.present_alpha(hwnd, x, y, 255)
+    }
+
+    /// Como `present`, com uma transparência para a janela inteira.
+    pub fn present_alpha(&mut self, hwnd: HWND, x: i32, y: i32, alpha: u8) -> Result<()> {
         unsafe {
             if let Err(e) = self.target.EndDraw(None, None) {
                 if e.code() == D2DERR_RECREATE_TARGET {
@@ -181,7 +197,7 @@ impl Renderer {
                 }
                 return Err(e);
             }
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
             let pos = POINT { x, y };
             let size = SIZE { cx: self.width, cy: self.height };
             let src = POINT { x: 0, y: 0 };

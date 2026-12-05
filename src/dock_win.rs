@@ -52,6 +52,10 @@ const T_SPIN: usize = 6;
 const T_GENIE: usize = 7;
 /// Mouse parado numa miniatura: mostra só aquela janela (prévia ao vivo).
 const T_LIVE: usize = 8;
+/// Animação de abrir/fechar a bandeja.
+const T_FADE: usize = 9;
+const FADE_IN_MS: f32 = 170.0;
+const FADE_OUT_MS: f32 = 130.0;
 
 /// Arrastando um arquivo para fora da pilha (o painel não fecha no meio).
 static DRAG_OUT: AtomicBool = AtomicBool::new(false);
@@ -284,6 +288,8 @@ struct Panel {
     closes: Vec<Rect>,
     footer: Option<Rect>,
     away: Option<Instant>,
+    /// Animação em curso: (início, abrindo?).
+    fade: Option<(Instant, bool)>,
 }
 
 struct Dock {
@@ -2108,8 +2114,15 @@ impl Dock {
         }
         p.mode = Some(Mode::Tray { apps, outs, ins });
         p.hover = None;
+        p.fade = Some((Instant::now(), true));
         self.layout_panel(cx);
         self.paint_panel();
+        if let Some(p) = self.panel.as_ref() {
+            unsafe {
+                let _ = ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
+                SetTimer(self.hwnd, T_FADE, 15, None);
+            }
+        }
         self.kick();
     }
 
@@ -2250,7 +2263,7 @@ impl Dock {
                 let _ = DestroyWindow(h);
                 return false;
             };
-            self.panel = Some(Panel { hwnd: h, r, size: (0, 0), pos: (0, 0), mode: None, hover: None, cells: Vec::new(), closes: Vec::new(), footer: None, away: None });
+            self.panel = Some(Panel { hwnd: h, r, size: (0, 0), pos: (0, 0), mode: None, hover: None, cells: Vec::new(), closes: Vec::new(), footer: None, away: None, fade: None });
         }
         true
     }
@@ -2294,11 +2307,19 @@ impl Dock {
                 }
             }
         }
+        let animate = matches!(p.mode, Some(Mode::Tray { .. }));
         let had = p.mode.take().is_some();
         p.hover = None;
         p.away = None;
         unsafe {
-            let _ = ShowWindow(p.hwnd, SW_HIDE);
+            if animate {
+                // some descendo e apagando; o fim esconde a janela
+                p.fade = Some((Instant::now(), false));
+                SetTimer(self.hwnd, T_FADE, 15, None);
+            } else if p.fade.is_none_or(|f| f.1) {
+                p.fade = None;
+                let _ = ShowWindow(p.hwnd, SW_HIDE);
+            }
         }
         if had {
             self.kick();
@@ -2383,6 +2404,10 @@ impl Dock {
         let mon = self.mon;
         let top_of_bar = self.pos.1 + self.bar.y as i32 - (10.0 * s) as i32;
         let Some(p) = self.panel.as_mut() else { return };
+        // outro painel abrindo no meio do apagar: cancela o apagar
+        if p.fade.is_some_and(|f| !f.1) {
+            p.fade = None;
+        }
         let mut cells = Vec::new();
         let mut closes = Vec::new();
         let mut footer = None;
@@ -2478,7 +2503,53 @@ impl Dock {
         p.closes = closes;
         p.footer = footer;
         unsafe {
-            let _ = SetWindowPos(p.hwnd, HWND_TOPMOST, x, y, wi, hi, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            // abrindo animado: aparece só depois do primeiro quadro (sem o quadro velho)
+            let show = if p.fade.is_some_and(|f| f.1) { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW };
+            let _ = SetWindowPos(p.hwnd, HWND_TOPMOST, x, y, wi, hi, SWP_NOACTIVATE | show);
+        }
+    }
+
+    /// Transparência e deslocamento (px para baixo) da animação agora.
+    fn fade_now(&self) -> (u8, i32, bool) {
+        let Some(p) = self.panel.as_ref() else { return (255, 0, true) };
+        let Some((t0, opening)) = p.fade else { return (255, 0, true) };
+        let s = self.scale;
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        if opening {
+            let t = (ms / FADE_IN_MS).min(1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            ((255.0 * e) as u8, (10.0 * s * (1.0 - e)) as i32, t >= 1.0)
+        } else {
+            let t = (ms / FADE_OUT_MS).min(1.0);
+            let e = t * t;
+            ((255.0 * (1.0 - e)) as u8, (8.0 * s * e) as i32, t >= 1.0)
+        }
+    }
+
+    fn fade_step(&mut self) {
+        let (a, dy, done) = self.fade_now();
+        let hwnd = self.hwnd;
+        let Some(p) = self.panel.as_mut() else {
+            unsafe {
+                let _ = KillTimer(hwnd, T_FADE);
+            }
+            return;
+        };
+        let Some((_, opening)) = p.fade else {
+            unsafe {
+                let _ = KillTimer(hwnd, T_FADE);
+            }
+            return;
+        };
+        p.r.fade(p.hwnd, p.pos.0, p.pos.1 + dy, a);
+        if done {
+            p.fade = None;
+            unsafe {
+                let _ = KillTimer(hwnd, T_FADE);
+                if !opening {
+                    let _ = ShowWindow(p.hwnd, SW_HIDE);
+                }
+            }
         }
     }
 
@@ -2495,6 +2566,7 @@ impl Dock {
             Some(Mode::Peek { key, .. }) => Some(format!("dock:{key}")),
             _ => None,
         };
+        let fade = self.fade_now();
         let icon_src = app_icon.as_ref().and_then(|k| self.apps.iter().find(|a| format!("dock:{}", a.key) == *k)).map(|a| (a.path.clone(), a.wins.first().copied()));
         let Some(p) = self.panel.as_mut() else { return };
         if p.mode.is_none() {
@@ -2706,7 +2778,7 @@ impl Dock {
             }
             None => {}
         }
-        let _ = p.r.present(p.hwnd, p.pos.0, p.pos.1);
+        let _ = p.r.present_alpha(p.hwnd, p.pos.0, p.pos.1 + fade.1, fade.0);
         // as miniaturas de verdade vêm do DWM por cima do painel
         if let Some(Mode::Peek { thumbs, .. }) = p.mode.as_ref() {
             for (t, rc) in thumbs.iter().zip(&thumb_rects) {
@@ -3976,6 +4048,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         }
                         d.update_spin();
                     });
+                }
+                T_FADE => {
+                    with(|d| d.fade_step());
                 }
                 T_LIVE => {
                     let _ = KillTimer(hwnd, T_LIVE);
