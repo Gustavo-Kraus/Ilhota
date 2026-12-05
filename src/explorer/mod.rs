@@ -35,6 +35,8 @@ const WM_SEARCH: u32 = WM_APP + 51;
 const WM_QUICK: u32 = WM_APP + 52;
 const WM_SIZES: u32 = WM_APP + 53;
 const WM_SORTMENU: u32 = WM_APP + 54;
+/// Fica em UI::Controls no windows-rs (feature que não usamos).
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Parou de digitar na busca: procura nas subpastas sozinho.
 const T_DEEP: usize = 4;
 const T_UNDO: usize = 5;
@@ -908,10 +910,56 @@ impl Explorer {
         out
     }
 
-    /// Para o WM_NCHITTEST: a faixa das abas fora das abas e dos botões é a
-    /// barra de título (arrastar move, duplo clique maximiza).
-    fn is_caption(&self, x: f32, y: f32) -> bool {
-        y < TABS_H * self.s && !matches!(self.hit(x, y), Some(Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab | Hit::WinMin | Hit::WinMax | Hit::WinClose))
+    /// Para o WM_NCHITTEST (ponto na área do cliente): ver `caption_ht`.
+    fn nc_hit(&self, x: f32, y: f32, border: f32) -> u32 {
+        let on_tab = matches!(self.hit(x, y), Some(Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab));
+        caption_ht(x, y, self.r.width as f32, self.s, border, on_tab)
+    }
+
+    /// Mouse andou na área "não cliente": só o maximizar acende ali.
+    fn nc_hover(&mut self, over_max: bool) {
+        let h = over_max.then_some(Hit::WinMax);
+        if self.hover != h {
+            self.hover = h;
+            self.invalidate();
+        }
+    }
+
+    /// O mouse saiu da área `nc` (não cliente) ou do cliente: apaga só o
+    /// realce daquela área (as mensagens de saída chegam depois da entrada na outra).
+    fn leave(&mut self, nc: bool) {
+        if self.hover.is_some() && (self.hover == Some(Hit::WinMax)) == nc {
+            self.hover = None;
+            self.invalidate();
+        }
+    }
+
+    /// Apertou o maximizar (área não cliente): age ao soltar, como os outros.
+    fn press_max(&mut self) {
+        self.win_press = Some(Hit::WinMax);
+        self.hover = Some(Hit::WinMax);
+        self.invalidate();
+    }
+
+    /// Minimizar, maximizar/restaurar ou fechar a janela.
+    fn win_action(&mut self, h: Hit) {
+        unsafe {
+            match h {
+                Hit::WinMin => {
+                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                }
+                Hit::WinMax => {
+                    let _ = ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                }
+                Hit::WinClose => {
+                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                _ => return,
+            }
+        }
+        // o botão mudou de lugar: o próximo movimento do mouse acende de novo
+        self.hover = None;
+        self.invalidate();
     }
 
     fn sort_by(&mut self, key: SortKey, desc: bool) {
@@ -1991,9 +2039,9 @@ impl Explorer {
         // botões da janela (minimizar, maximizar, fechar) no canto
         let cap_w = 46.0 * s;
         let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
-        let caps = [(Hit::WinMin, '\u{E921}'), (Hit::WinMax, if zoomed { '\u{E923}' } else { '\u{E922}' }), (Hit::WinClose, '\u{E8BB}')];
-        for (k, (h, g)) in caps.iter().enumerate() {
-            let r = Rect::new(l.tabs.w - cap_w * (3 - k) as f32, 0.0, cap_w, l.tabs.h - 4.0 * s);
+        let glyphs = ['\u{E921}', if zoomed { '\u{E923}' } else { '\u{E922}' }, '\u{E8BB}'];
+        for ((r, h), g) in caption_buttons(l.tabs.w, s).iter().zip(glyphs.iter()) {
+            let r = *r;
             if self.hover == Some(*h) {
                 self.r.round_rect(r, 0.0, if *h == Hit::WinClose { [0.77, 0.17, 0.11, 1.0] } else { hover_c });
             }
@@ -2840,6 +2888,8 @@ impl Explorer {
         } else if self.edit.is_some() && !matches!(hit, Some(Hit::Address) | Some(Hit::Search)) {
             self.edit = None;
         }
+        // um botão da janela apertado antes e solto fora não age mais
+        self.win_press = None;
         match hit {
             Some(h @ (Hit::WinMin | Hit::WinMax | Hit::WinClose)) => self.win_press = Some(h),
             Some(Hit::Undo) => self.do_undo(),
@@ -3000,20 +3050,7 @@ impl Explorer {
         let pressed = self.win_press.take();
         if let (Some(h), Some(now)) = (pressed, self.hit(x, y)) {
             if h == now {
-                unsafe {
-                    match h {
-                        Hit::WinMin => {
-                            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-                        }
-                        Hit::WinMax => {
-                            let _ = ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
-                        }
-                        Hit::WinClose => {
-                            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                        }
-                        _ => {}
-                    }
-                }
+                self.win_action(h);
             }
         }
         // clique simples num item que já fazia parte da seleção: fica só ele
@@ -3460,6 +3497,41 @@ unsafe fn frame_thickness(hwnd: HWND) -> i32 {
     windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYFRAME, dpi) + windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
 }
 
+/// Botões da janela (minimizar, maximizar, fechar) no canto da faixa das abas,
+/// para uma janela de `w` px de largura na escala `s`.
+fn caption_buttons(w: f32, s: f32) -> [(Rect, Hit); 3] {
+    let cap_w = 46.0 * s;
+    let h = (TABS_H - 4.0) * s;
+    let at = |k: usize| Rect::new(w - cap_w * (3 - k) as f32, 0.0, cap_w, h);
+    [(at(0), Hit::WinMin), (at(1), Hit::WinMax), (at(2), Hit::WinClose)]
+}
+
+/// O que o WM_NCHITTEST devolve num ponto (x, y) da área do cliente. `border` é
+/// a faixa de redimensionar em cima (0 com a janela maximizada); `on_tab` diz se
+/// ali há aba, "x" de aba ou "+". O maximizar responde HTMAXBUTTON para o
+/// Windows 11 mostrar os layouts de ajuste (Snap Layouts) ao parar o mouse nele.
+fn caption_ht(x: f32, y: f32, w: f32, s: f32, border: f32, on_tab: bool) -> u32 {
+    if y < border {
+        return HTTOP;
+    }
+    if y >= TABS_H * s {
+        return HTCLIENT;
+    }
+    match caption_buttons(w, s).iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h) {
+        Some(Hit::WinMax) => HTMAXBUTTON,
+        Some(_) => HTCLIENT,
+        None if on_tab => HTCLIENT,
+        None => HTCAPTION,
+    }
+}
+
+/// Pede um WM_MOUSELEAVE (ou WM_NCMOUSELEAVE, se `nc`) quando o mouse sair dessa área.
+unsafe fn track_leave(hwnd: HWND, nc: bool) {
+    let flags = if nc { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE };
+    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: flags, hwndTrack: hwnd, dwHoverTime: 0 };
+    let _ = TrackMouseEvent(&mut tme);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // submenus do menu de contexto do Windows (precisa vir antes de tudo)
     if let Some(r) = shell::forward_menu_msg(msg, wp, lp) {
@@ -3569,6 +3641,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetTimer(hwnd, T_REFRESH, 400, None);
             } else {
                 with_win(hwnd, |e| e.mouse_move(x, y));
+                // sair da janela direto de um botão não deixa o realce aceso
+                track_leave(hwnd, false);
+            }
+        }
+        WM_MOUSELEAVE => {
+            with_win(hwnd, |e| e.leave(false));
+        }
+        // o maximizar é área "não cliente" (Snap Layouts): realce e clique ficam por nossa conta
+        WM_NCMOUSEMOVE => {
+            let over_max = wp.0 as u32 == HTMAXBUTTON;
+            with_win(hwnd, |e| e.nc_hover(over_max));
+            track_leave(hwnd, true);
+            // segue para o DefWindowProc: é ele que leva aos layouts de ajuste
+        }
+        WM_NCMOUSELEAVE => {
+            // apertando o botão a captura é nossa e o WM_MOUSEMOVE cuida do realce
+            if GetCapture() != hwnd {
+                with_win(hwnd, |e| e.leave(true));
+            }
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => {
+            // o DefWindowProc desenharia o botão antigo do Windows por cima e rodaria o próprio laço;
+            // com a captura, o WM_LBUTTONUP chega mesmo soltando fora e o mouse_up decide
+            with_win(hwnd, |e| e.press_max());
+            SetCapture(hwnd);
+            return LRESULT(0);
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+            with_win(hwnd, |e| e.win_press = None);
+        }
+        WM_NCLBUTTONUP => {
+            let pressed = with_win(hwnd, |e| e.win_press.take()).flatten();
+            if wp.0 as u32 == HTMAXBUTTON {
+                // só chega aqui sem a captura (perdida no meio do clique)
+                if pressed == Some(Hit::WinMax) {
+                    with_win(hwnd, |e| e.win_action(Hit::WinMax));
+                }
+                return LRESULT(0);
             }
         }
         WM_MOUSEWHEEL => {
@@ -3653,11 +3763,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
-            if pt.y < frame_thickness(hwnd) && !IsZoomed(hwnd).as_bool() {
+            // maximizada não tem borda em cima: o topo da tela é dos botões e das abas
+            let border = if IsZoomed(hwnd).as_bool() { 0 } else { frame_thickness(hwnd) };
+            if pt.y < border {
                 return LRESULT(HTTOP as isize);
             }
-            if with_win(hwnd, |e| e.is_caption(pt.x as f32, pt.y as f32)).unwrap_or(false) {
-                return LRESULT(HTCAPTION as isize);
+            if let Some(ht) = with_win(hwnd, |e| e.nc_hit(pt.x as f32, pt.y as f32, border as f32)) {
+                return LRESULT(ht as isize);
             }
             return r;
         }
@@ -3733,5 +3845,47 @@ mod tests {
     fn env() {
         std::env::set_var("ILHOTA_T", "C:\\x");
         assert_eq!(expand_env("%ILHOTA_T%\\y"), "C:\\x\\y");
+    }
+
+    #[test]
+    fn botoes_da_janela_no_canto() {
+        for s in [1.0, 1.5] {
+            let b = caption_buttons(1000.0, s);
+            assert_eq!(b.map(|(_, h)| h), [Hit::WinMin, Hit::WinMax, Hit::WinClose]);
+            // encostados um no outro, o fechar termina na borda direita
+            assert!((b[2].0.x + b[2].0.w - 1000.0).abs() < 0.01);
+            assert!((b[0].0.x + b[0].0.w - b[1].0.x).abs() < 0.01);
+            assert!((b[1].0.x + b[1].0.w - b[2].0.x).abs() < 0.01);
+            assert_eq!(b[1].0.y, 0.0);
+            assert!(b[1].0.h < TABS_H * s);
+        }
+    }
+
+    #[test]
+    fn hit_test_da_barra_de_titulo() {
+        let (w, s) = (1000.0, 1.0);
+        let max = caption_buttons(w, s)[1].0;
+        let (mx, my) = (max.x + max.w / 2.0, max.y + max.h / 2.0);
+        // maximizar: HTMAXBUTTON (Snap Layouts); a borda de cima continua redimensionando
+        assert_eq!(caption_ht(mx, my, w, s, 8.0, false), HTMAXBUTTON);
+        assert_eq!(caption_ht(mx, 3.0, w, s, 8.0, false), HTTOP);
+        // maximizada (sem borda) o topo da tela também é o botão
+        assert_eq!(caption_ht(mx, 0.0, w, s, 0.0, false), HTMAXBUTTON);
+        // minimizar e fechar seguem na área do cliente
+        let min = caption_buttons(w, s)[0].0;
+        let close = caption_buttons(w, s)[2].0;
+        assert_eq!(caption_ht(min.x + 1.0, my, w, s, 8.0, false), HTCLIENT);
+        assert_eq!(caption_ht(close.x + close.w - 1.0, my, w, s, 8.0, false), HTCLIENT);
+        // vazio da faixa das abas: arrasta; aba e "+" são cliente
+        assert_eq!(caption_ht(500.0, 20.0, w, s, 8.0, false), HTCAPTION);
+        assert_eq!(caption_ht(500.0, 20.0, w, s, 8.0, true), HTCLIENT);
+        // embaixo dos botões (faixa de 4 px) ainda é barra de título
+        assert_eq!(caption_ht(mx, max.h + 1.0, w, s, 8.0, false), HTCAPTION);
+        // abaixo da faixa das abas: cliente
+        assert_eq!(caption_ht(mx, TABS_H * s, w, s, 8.0, false), HTCLIENT);
+        // escala 150%: o botão acompanha
+        let max15 = caption_buttons(w, 1.5)[1].0;
+        assert_eq!(caption_ht(max15.x + 2.0, 40.0, w, 1.5, 12.0, false), HTMAXBUTTON);
+        assert_eq!(caption_ht(max.x - 1.0 - 46.0, my, w, s, 8.0, false), HTCAPTION);
     }
 }
