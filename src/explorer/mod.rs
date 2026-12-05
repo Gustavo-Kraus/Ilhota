@@ -2,6 +2,7 @@
 //! Alt+Tab), desenhada com o mesmo renderizador da ilha. Só existe enquanto
 //! está aberta: fechar devolve toda a memória.
 
+pub mod batch;
 pub mod dnd;
 pub mod fs;
 pub mod shell;
@@ -31,6 +32,8 @@ const T_PREVIEW: usize = 2;
 const T_THUMBS: usize = 3;
 const WM_SEARCH: u32 = WM_APP + 51;
 const WM_QUICK: u32 = WM_APP + 52;
+/// Parou de digitar na busca: procura nas subpastas sozinho.
+const T_DEEP: usize = 4;
 
 // medidas em px lógicos
 const TABS_H: f32 = 38.0;
@@ -110,6 +113,8 @@ enum Hit {
     ToggleHidden,
     ToggleView,
     ClosePreview,
+    /// Fundo escurecido da visualização rápida (clicar fecha).
+    LookBg,
     Tab(usize),
     TabClose(usize),
     NewTab,
@@ -129,6 +134,8 @@ enum Edit {
     Search,
     /// Renomeando o item `view[i]`.
     Rename(usize),
+    /// Nome base para renomear estes itens em lote (na barra de endereço).
+    Batch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -180,7 +187,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 #[derive(Clone)]
 enum Side {
     Header(&'static str),
-    Item { label: String, path: Option<PathBuf>, glyph: char },
+    Item { label: String, path: Option<PathBuf>, glyph: char, usage: Option<f32>, tag: Option<u8> },
 }
 
 /// O que cada aba lembra.
@@ -240,6 +247,13 @@ struct Explorer {
     /// Acesso rápido do Windows (chega em segundo plano).
     pinned_quick: Vec<PathBuf>,
     quick_loading: bool,
+    /// Visualização rápida (espaço): a prévia grande no meio da janela.
+    look: bool,
+    /// Lateral: o que já foi lido (OneDrive e discos).
+    side_od: Vec<(String, PathBuf)>,
+    side_drives: Vec<fs::Drive>,
+    /// Arrastando a aba `i` para mudar de lugar.
+    tab_drag: Option<usize>,
 }
 
 /// Busca nas subpastas: uma thread anda pelas pastas e entrega lotes.
@@ -250,6 +264,8 @@ struct Deep {
     inbox: std::sync::Arc<std::sync::Mutex<(Vec<Entry>, usize, bool)>>, // (novos, pastas vistas, terminou)
     scanned: usize,
     done: bool,
+    /// Lista que não é busca (marcador): o texto da barra de status.
+    label: Option<String>,
 }
 
 thread_local! {
@@ -267,6 +283,7 @@ fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
 
 /// `ilhota --explorer-snapshot <png> [pasta] [nº do item, "N!" = só ele] [grid]`: desenha o explorador num PNG.
 pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, single: bool, grid: bool) -> windows::core::Result<()> {
+    batch::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
     create([0.35, 0.78, 0.98, 1.0])?;
     with_exp(|e| {
         unsafe {
@@ -492,6 +509,10 @@ fn create(accent: Color) -> windows::core::Result<()> {
             deep: None,
             pinned_quick: Vec::new(),
             quick_loading: false,
+            look: false,
+            side_od: Vec::new(),
+            side_drives: Vec::new(),
+            tab_drag: None,
         };
         e.build_side(&onedrive);
         e.load_quick_async();
@@ -535,12 +556,18 @@ impl Explorer {
     }
 
     fn build_side(&mut self, onedrive: &[(String, PathBuf)]) {
+        self.side_od = onedrive.to_vec();
+        self.side_drives = fs::drives();
+        self.build_side_with(onedrive);
+    }
+
+    fn build_side_with(&mut self, onedrive: &[(String, PathBuf)]) {
         let mut v = vec![Side::Header("Acesso rápido")];
         let known = fs::quick_access();
         let pinned = self.pinned_quick.clone();
         if pinned.is_empty() {
             for (label, path, g) in known {
-                v.push(Side::Item { label, path: Some(path), glyph: g });
+                v.push(Side::Item { label, path: Some(path), glyph: g, usage: None, tag: None });
             }
         } else {
             // o mesmo Acesso rápido do Windows: fixar/desafixar lá aparece aqui
@@ -549,21 +576,45 @@ impl Explorer {
                     Some((l, _, g)) => (l.clone(), *g),
                     None => (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string()), '\u{E8B7}'),
                 };
-                v.push(Side::Item { label, path: Some(p), glyph });
+                v.push(Side::Item { label, path: Some(p), glyph, usage: None, tag: None });
+            }
+        }
+        // pastas abertas há pouco aqui (as que não estão no acesso rápido)
+        let shown: Vec<PathBuf> = v.iter().filter_map(|x| if let Side::Item { path: Some(p), .. } = x { Some(p.clone()) } else { None }).collect();
+        let recent: Vec<PathBuf> = batch::recent_folders().into_iter().filter(|p| !shown.contains(p) && p.parent().is_some()).take(4).collect();
+        if !recent.is_empty() {
+            v.push(Side::Header("Recentes"));
+            for p in recent {
+                let label = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                v.push(Side::Item { label, path: Some(p), glyph: '\u{E81C}', usage: None, tag: None });
             }
         }
         if !onedrive.is_empty() {
             v.push(Side::Header("OneDrive"));
             for (label, path) in onedrive {
-                v.push(Side::Item { label: label.clone(), path: Some(path.clone()), glyph: G_CLOUD });
+                v.push(Side::Item { label: label.clone(), path: Some(path.clone()), glyph: G_CLOUD, usage: None, tag: None });
             }
         }
         v.push(Side::Header("Este Computador"));
-        v.push(Side::Item { label: "Este Computador".into(), path: None, glyph: G_PC });
-        for d in fs::drives() {
-            v.push(Side::Item { label: d.label.clone(), path: Some(d.root.clone()), glyph: G_DRIVE });
+        v.push(Side::Item { label: "Este Computador".into(), path: None, glyph: G_PC, usage: None, tag: None });
+        for d in &self.side_drives {
+            let usage = (d.total > 0).then(|| 1.0 - d.free as f32 / d.total as f32);
+            v.push(Side::Item { label: d.label.clone(), path: Some(d.root.clone()), glyph: G_DRIVE, usage, tag: None });
+        }
+        let tags = batch::tags_in_use();
+        if !tags.is_empty() {
+            v.push(Side::Header("Marcadores"));
+            for c in tags {
+                v.push(Side::Item { label: batch::TAGS[c as usize].0.to_string(), path: None, glyph: ' ', usage: None, tag: Some(c) });
+            }
         }
         self.side = v;
+    }
+
+    /// Lateral de novo com o que já foi lido (sem consultar discos).
+    fn rebuild_side(&mut self) {
+        let od = self.side_od.clone();
+        self.build_side_with(&od);
     }
 
     fn invalidate(&self) {
@@ -638,6 +689,7 @@ impl Explorer {
 
     fn navigate(&mut self, to: Option<PathBuf>, push: bool) {
         self.stop_deep();
+        self.look = false;
         let to = to.map(|p| normalize(&p));
         let (list, err) = match &to {
             Some(p) => match fs::list(p, &self.onedrive_roots) {
@@ -673,6 +725,10 @@ impl Explorer {
         self.watch();
         self.close_preview();
         LAST_PATH.with(|l| *l.borrow_mut() = self.path.clone());
+        if let Some(p) = &self.path {
+            batch::remember_folder(p);
+            self.rebuild_side();
+        }
         self.tabs[self.active].path = self.path.clone();
         self.set_title();
         self.invalidate();
@@ -805,7 +861,7 @@ impl Explorer {
         self.clear_sel();
         self.scroll = 0.0;
         self.close_preview();
-        self.deep = Some(Deep { query: q, gen, cancel, inbox, scanned: 0, done: false });
+        self.deep = Some(Deep { query: q, gen, cancel, inbox, scanned: 0, done: false, label: None });
         self.resort();
         self.invalidate();
     }
@@ -1071,7 +1127,7 @@ impl Explorer {
     }
 
     fn update_preview(&mut self, allow_download: bool) {
-        if !self.show_preview || self.layout().preview.w <= 0.0 {
+        if (!self.show_preview && !self.look) || self.layout().preview.w <= 0.0 {
             self.close_preview();
             return;
         }
@@ -1100,7 +1156,7 @@ impl Explorer {
             self.preview_kind = PreviewKind::Handler;
         } else if let Some(lines) = text_preview(&e) {
             self.preview_kind = PreviewKind::Text(lines);
-        } else if let Some(bmp) = shell::thumbnail(&e.path, (PREV_W * self.s) as i32, false) {
+        } else if let Some(bmp) = shell::thumbnail(&e.path, if self.look { self.layout().preview.w as i32 } else { (PREV_W * self.s) as i32 }, false) {
             let key = format!("t:{}", e.path.display());
             self.preview_kind = if self.r.add_hbitmap(&key, bmp) { PreviewKind::Thumb(key) } else { PreviewKind::None };
         } else {
@@ -1119,6 +1175,21 @@ impl Explorer {
             right: (p.x + p.w - pad) as i32,
             bottom: (p.y + p.h - 120.0 * self.s).max(p.y + PREV_HEAD * self.s + 10.0) as i32,
         }
+    }
+
+    /// Liga/desliga a visualização rápida (reabre a prévia no tamanho novo).
+    fn set_look(&mut self, on: bool) {
+        if self.look == on {
+            return;
+        }
+        if on && self.focused().is_none() {
+            return;
+        }
+        self.look = on;
+        self.close_preview();
+        self.preview_path = None;
+        self.update_preview(false);
+        self.invalidate();
     }
 
     fn set_preview_visible(&mut self, on: bool) {
@@ -1182,6 +1253,130 @@ impl Explorer {
         self.invalidate();
     }
 
+    /// Lista o que tem o marcador `c` (como uma busca: Esc ou digitar volta à pasta).
+    fn show_tag(&mut self, c: u8) {
+        if self.path.is_none() {
+            let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+            self.navigate(home, true);
+        }
+        self.stop_deep();
+        let paths = batch::tagged(c);
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for p in paths {
+            if let Some(d) = p.parent() {
+                by_dir.entry(d.to_path_buf()).or_default().push(p);
+            }
+        }
+        for (dir, want) in by_dir {
+            if let Ok(list) = fs::list(&dir, &self.onedrive_roots) {
+                entries.extend(list.into_iter().filter(|e| want.iter().any(|w| w.to_string_lossy().eq_ignore_ascii_case(&e.path.to_string_lossy()))));
+            }
+        }
+        self.watch_gen += 1;
+        let name = batch::TAGS[c as usize].0.to_lowercase();
+        self.deep = Some(Deep {
+            query: name.clone(),
+            gen: self.watch_gen,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inbox: std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0, true))),
+            scanned: 0,
+            done: true,
+            label: Some(name),
+        });
+        self.search.clear();
+        self.all = entries;
+        self.clear_sel();
+        self.scroll = 0.0;
+        self.close_preview();
+        self.resort();
+        self.invalidate();
+    }
+
+    /// Começa a renomear os selecionados em lote (o nome vai na barra de endereço).
+    fn begin_batch(&mut self) {
+        let items = self.selected_paths();
+        if items.len() < 2 {
+            return;
+        }
+        self.text = items[0].file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        self.caret = self.text.chars().count();
+        self.edit = Some(Edit::Batch);
+        self.invalidate();
+    }
+
+    fn commit_batch(&mut self) {
+        self.edit = None;
+        let mut items = self.selected_paths();
+        items.sort_by(|a, b| fs::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+        match batch::batch_rename(&items, &self.text) {
+            Ok(n) => {
+                self.error = None;
+                crate::log(&format!("explorador: {n} itens renomeados em lote"));
+            }
+            Err(e) => self.error = Some(e),
+        }
+        self.refresh();
+    }
+
+    /// Nossos itens do clique direito.
+    fn menu_extras(&self, items: &[PathBuf]) -> Vec<shell::MenuExtra> {
+        use shell::{MenuExtra, EXTRA_FIRST};
+        let mut v = Vec::new();
+        if items.is_empty() {
+            return v;
+        }
+        let mut tags: Vec<(u32, String)> = batch::TAGS.iter().enumerate().map(|(k, (n, _))| (EXTRA_FIRST + k as u32, format!("●  {n}"))).collect();
+        if items.iter().any(|p| batch::tag_of(p).is_some()) {
+            tags.push((EXTRA_FIRST + 9, "Sem marcador".into()));
+        }
+        v.push(MenuExtra::Sub("Marcador".into(), tags));
+        if items.len() >= 2 {
+            v.push(MenuExtra::Item(EXTRA_FIRST + 0x10, format!("Renomear {} itens em lote…", items.len())));
+        }
+        if items.len() == 1 && batch::is_zip(&items[0]) {
+            v.push(MenuExtra::Item(EXTRA_FIRST + 0x12, "Extrair aqui".into()));
+        } else {
+            v.push(MenuExtra::Item(EXTRA_FIRST + 0x11, "Compactar em .zip".into()));
+        }
+        if items.iter().any(|p| batch::is_image(p)) {
+            v.push(MenuExtra::Sub("Converter imagem".into(), vec![(EXTRA_FIRST + 0x20, "Para PNG".into()), (EXTRA_FIRST + 0x21, "Para JPG".into())]));
+        }
+        v
+    }
+
+    fn menu_action(&mut self, id: u32, folder: &Path, items: &[PathBuf]) {
+        let k = id - shell::EXTRA_FIRST;
+        match k {
+            0..=5 => batch::set_tag(items, Some(k as u8)),
+            9 => batch::set_tag(items, None),
+            0x10 => {
+                self.begin_batch();
+                return;
+            }
+            0x11 => match batch::zip(folder, items) {
+                Ok(z) => crate::log(&format!("explorador: compactado em {}", z.display())),
+                Err(e) => self.error = Some(format!("Não deu para compactar: {e}")),
+            },
+            0x12 => match batch::unzip(&items[0]) {
+                Ok(d) => crate::log(&format!("explorador: extraído em {}", d.display())),
+                Err(e) => self.error = Some(format!("Não deu para extrair: {e}")),
+            },
+            0x20 | 0x21 => {
+                let mut bad = None;
+                for p in items.iter().filter(|p| batch::is_image(p)) {
+                    if let Err(e) = batch::convert_image(p, k == 0x20) {
+                        bad = Some(e);
+                    }
+                }
+                self.error = bad;
+            }
+            _ => {}
+        }
+        self.rebuild_side();
+        self.refresh();
+    }
+
     fn new_folder(&mut self) {
         let Some(dir) = self.path.clone() else { return };
         let mut name = "Nova pasta".to_string();
@@ -1210,8 +1405,15 @@ impl Explorer {
         let side = Rect::new(0.0, top, SIDE_W * s, h - top);
         let status = Rect::new(side.w, h - STATUS_H * s, w - side.w, STATUS_H * s);
         let prev_w = if self.show_preview && w > 860.0 * s { PREV_W * s } else { 0.0 };
-        let preview = Rect::new(w - prev_w, top, prev_w, h - top - status.h);
         let content = Rect::new(side.w, top, w - side.w - prev_w, h - top - status.h);
+        let preview = if self.look {
+            // no meio da janela, por cima da lista
+            let lw = (w * 0.72).min(1100.0 * s).max(360.0 * s).min(w - 40.0 * s);
+            let lh = (h - top - status.h - 48.0 * s).max(200.0 * s);
+            Rect::new((w - lw) / 2.0, top + 24.0 * s, lw, lh)
+        } else {
+            Rect::new(w - prev_w, top, prev_w, h - top - status.h)
+        };
         let head_h = if self.grid() { 0.0 } else { HEAD_H * s };
         let header = Rect::new(content.x, content.y, content.w, head_h);
         let list = Rect::new(content.x, content.y + head_h, content.w, content.h - head_h);
@@ -1320,7 +1522,7 @@ impl Explorer {
         let search_w = (260.0 * s).min((l.tool.w - x) * 0.32);
         let addr = Rect::new(x, by, l.tool.w - x - search_w - right_w - 24.0 * s, bsz);
         let search = Rect::new(addr.x + addr.w + 8.0 * s, by, search_w, bsz);
-        let editing_addr = self.edit == Some(Edit::Address);
+        let editing_addr = matches!(self.edit, Some(Edit::Address | Edit::Batch));
         self.r.round_rect(addr, 8.0 * s, if editing_addr { with_alpha(accent, 0.35) } else { field });
         let ai = Rect::new(addr.x + 12.0 * s, addr.y, addr.w - 24.0 * s, addr.h);
         if editing_addr {
@@ -1379,9 +1581,10 @@ impl Explorer {
                     self.r.text(t, Rect::new(l.side.x + 18.0 * s, y, l.side.w - 24.0 * s, 20.0 * s), 11.0 * s, dim, Align::Left, true);
                     y += 22.0 * s;
                 }
-                Side::Item { label, path, glyph } => {
-                    let rr = Rect::new(l.side.x + 8.0 * s, y, l.side.w - 16.0 * s, SIDE_ROW * s - 2.0 * s);
-                    let active = &self.path == path;
+                Side::Item { label, path, glyph, usage, tag } => {
+                    let tall = if usage.is_some() { 10.0 * s } else { 0.0 };
+                    let rr = Rect::new(l.side.x + 8.0 * s, y, l.side.w - 16.0 * s, SIDE_ROW * s - 2.0 * s + tall);
+                    let active = tag.is_none() && &self.path == path && self.deep.as_ref().is_none_or(|d| d.label.is_none());
                     let dropping = drop_hover.is_some() && path.as_ref() == drop_hover.as_ref();
                     if active || dropping {
                         self.r.round_rect(rr, 8.0 * s, sel_c);
@@ -1391,13 +1594,25 @@ impl Explorer {
                     } else if self.hover == Some(Hit::Side(i)) {
                         self.r.round_rect(rr, 8.0 * s, hover_c);
                     }
-                    self.r.icon(*glyph, Rect::new(rr.x + 8.0 * s, rr.y, 22.0 * s, rr.h), 12.0 * s, if active { accent } else { dim });
-                    self.r.text(label, Rect::new(rr.x + 36.0 * s, rr.y, rr.w - 40.0 * s, rr.h), 12.5 * s, fg, Align::Left, active);
+                    let line_h = SIDE_ROW * s - 2.0 * s;
+                    if let Some(c) = tag {
+                        self.r.circle(rr.x + 19.0 * s, rr.y + line_h / 2.0, 5.5 * s, batch::TAGS[*c as usize].1);
+                    } else {
+                        self.r.icon(*glyph, Rect::new(rr.x + 8.0 * s, rr.y, 22.0 * s, line_h), 12.0 * s, if active { accent } else { dim });
+                    }
+                    self.r.text(label, Rect::new(rr.x + 36.0 * s, rr.y, rr.w - 40.0 * s, line_h), 12.5 * s, fg, Align::Left, active);
+                    // disco: barra de espaço usado (vermelha quando quase cheio)
+                    if let Some(u) = usage {
+                        let br = Rect::new(rr.x + 36.0 * s, rr.y + line_h - 2.0 * s, rr.w - 48.0 * s, 4.0 * s);
+                        self.r.round_rect(br, 2.0 * s, with_alpha(dim, 0.25));
+                        let col = if *u > 0.9 { [0.94, 0.33, 0.31, 1.0] } else { accent };
+                        self.r.round_rect(Rect::new(br.x, br.y, br.w * u.clamp(0.02, 1.0), br.h), 2.0 * s, col);
+                    }
                     hits.push((rr, Hit::Side(i)));
-                    if let Some(pth) = path {
+                    if let (Some(pth), None) = (path, tag) {
                         drop_map.push((rr, pth.clone()));
                     }
-                    y += SIDE_ROW * s;
+                    y += SIDE_ROW * s + tall;
                 }
             }
         }
@@ -1562,6 +1777,9 @@ impl Explorer {
                     let name_r = Rect::new(tile.x + 4.0 * s, name_y, tile.w - 8.0 * s, 34.0 * s);
                     self.r.text_wrap(&e.name, name_r, 12.0 * s, if e.hidden() { dim } else { fg }, false);
                 }
+                if let Some(c) = batch::tag_of(&e.path) {
+                    self.r.circle(tile.x + 12.0 * s, tile.y + 12.0 * s, 5.0 * s, batch::TAGS[c as usize].1);
+                }
                 hits.push((tile, Hit::Row(i)));
                 if e.is_dir {
                     drop_map.push((tile, e.path.clone()));
@@ -1587,7 +1805,12 @@ impl Explorer {
                 self.r.round_rect(Rect::new(box_r.x, box_r.y + box_r.h - 2.0 * s, box_r.w, 2.0 * s), 1.0 * s, accent);
                 draw_edit(&mut self.r, &self.text, self.caret, Rect::new(name_rect.x, ry, name_rect.w, rh), 12.5 * s, fg, accent);
             } else {
-                self.r.text(&e.name, name_rect, 12.5 * s, if e.hidden() { dim } else { fg }, Align::Left, false);
+                let tag = batch::tag_of(&e.path);
+                let nr = if tag.is_some() { Rect::new(name_rect.x + 14.0 * s, name_rect.y, name_rect.w - 14.0 * s, name_rect.h) } else { name_rect };
+                if let Some(c) = tag {
+                    self.r.circle(name_rect.x + 4.0 * s, ry + rh / 2.0, 4.5 * s, batch::TAGS[c as usize].1);
+                }
+                self.r.text(&e.name, nr, 12.5 * s, if e.hidden() { dim } else { fg }, Align::Left, false);
             }
             if let Some((g, c)) = cloud {
                 self.r.icon(g, Rect::new(cols.name_x + cols.name_w - 18.0 * s, ry, 18.0 * s, rh), 10.0 * s, c);
@@ -1636,7 +1859,9 @@ impl Explorer {
         self.r.hline(l.status.x, l.status.y, l.status.w + l.preview.w, line);
         let mut st = format!("{count} {}", if count == 1 { "item" } else { "itens" });
         if let Some(d) = &self.deep {
-            st = if d.done {
+            st = if let Some(lb) = &d.label {
+                format!("{count} {} {lb}", if count == 1 { "item com o marcador" } else { "itens com o marcador" })
+            } else if d.done {
                 format!("{count} resultado(s) para \"{}\" nas subpastas ({} pastas)", d.query, d.scanned)
             } else {
                 format!("Procurando \"{}\"…  {count} até agora, {} pastas vistas", d.query, d.scanned)
@@ -1653,15 +1878,30 @@ impl Explorer {
         if let (Some(err), true) = (&self.error, count > 0) {
             st.push_str(&format!("   ·   {err}"));
         }
+        if self.edit == Some(Edit::Batch) {
+            let base = self.text.trim();
+            st = format!("Renomear {} itens: \"{base} (1)\", \"{base} (2)\"…   Enter confirma, Esc cancela", self.multi.len());
+        }
         self.r.text(&st, Rect::new(l.status.x + 14.0 * s, l.status.y, l.status.w - 28.0 * s, l.status.h), 11.5 * s, dim, Align::Left, false);
 
         // ----- painel de prévia -----
-        if l.preview.w > 0.0 {
-            self.r.round_rect(l.preview, 0.0, panel_c);
-            self.r.vline(l.preview.x, l.preview.y, l.preview.h, line);
+        if self.look {
+            let all = Rect::new(0.0, l.tool.y + l.tool.h, self.r.width as f32, self.r.height as f32);
+            self.r.round_rect(all, 0.0, [0.0, 0.0, 0.0, 0.55]);
+            hits.push((all, Hit::LookBg));
+        }
+        if l.preview.w > 0.0 && (self.show_preview || self.look) {
+            if self.look {
+                self.r.round_rect(Rect::new(l.preview.x - 1.0, l.preview.y - 1.0, l.preview.w + 2.0, l.preview.h + 2.0), 14.0 * s, line);
+                self.r.round_rect(l.preview, 14.0 * s, panel_c);
+            } else {
+                self.r.round_rect(l.preview, 0.0, panel_c);
+                self.r.vline(l.preview.x, l.preview.y, l.preview.h, line);
+            }
             let pad = 14.0 * s;
             // cabeçalho com X (sempre visível, acima da área do Windows)
-            self.r.text("Prévia", Rect::new(l.preview.x + pad, l.preview.y, 120.0 * s, PREV_HEAD * s), 11.5 * s, dim, Align::Left, true);
+            let head = if self.look { "Visualização rápida  ·  espaço fecha, setas trocam" } else { "Prévia" };
+            self.r.text(head, Rect::new(l.preview.x + pad, l.preview.y, l.preview.w - pad * 2.0 - 30.0 * s, PREV_HEAD * s), 11.5 * s, dim, Align::Left, true);
             let xr = Rect::new(l.preview.x + l.preview.w - pad - 26.0 * s, l.preview.y + (PREV_HEAD * s - 26.0 * s) / 2.0, 26.0 * s, 26.0 * s);
             if self.hover == Some(Hit::ClosePreview) {
                 self.r.round_rect(xr, 6.0 * s, hover_c);
@@ -1845,19 +2085,22 @@ impl Explorer {
             }
             Some(Hit::ToggleView) => self.toggle_view(),
             Some(Hit::TogglePreview) => self.set_preview_visible(!self.show_preview),
+            Some(Hit::ClosePreview) if self.look => self.set_look(false),
+            Some(Hit::LookBg) => self.set_look(false),
             Some(Hit::ClosePreview) => self.set_preview_visible(false),
             Some(Hit::Tab(i)) => {
                 if i != self.active {
                     self.switch_tab(i);
                 }
+                self.tab_drag = Some(i);
             }
             Some(Hit::TabClose(i)) => self.close_tab(i),
             Some(Hit::NewTab) => self.new_tab(self.path.clone()),
-            Some(Hit::Side(i)) => {
-                if let Some(Side::Item { path, .. }) = self.side.get(i).cloned() {
-                    self.navigate(path, true);
-                }
-            }
+            Some(Hit::Side(i)) => match self.side.get(i).cloned() {
+                Some(Side::Item { tag: Some(c), .. }) => self.show_tag(c),
+                Some(Side::Item { path, .. }) => self.navigate(path, true),
+                _ => {}
+            },
             Some(Hit::Header(k)) => {
                 if self.sort == k {
                     self.desc = !self.desc;
@@ -1906,6 +2149,7 @@ impl Explorer {
     }
 
     fn mouse_up(&mut self, x: f32, y: f32) {
+        self.tab_drag = None;
         // clique simples num item que já fazia parte da seleção: fica só ele
         if let Some((px, py, i)) = self.press.take() {
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -1918,6 +2162,23 @@ impl Explorer {
 
     /// Devolve os arquivos a arrastar quando o mouse andou o bastante com o botão apertado.
     fn drag_check(&mut self, x: f32, y: f32) -> Option<(PathBuf, Vec<PathBuf>)> {
+        // arrastando uma aba: troca de lugar com a que está embaixo
+        if let Some(i) = self.tab_drag {
+            if let Some(Hit::Tab(j)) = self.hit(x, y) {
+                if j != i && j < self.tabs.len() {
+                    self.save_tab();
+                    self.tabs.swap(i, j);
+                    if self.active == i {
+                        self.active = j;
+                    } else if self.active == j {
+                        self.active = i;
+                    }
+                    self.tab_drag = Some(j);
+                    self.invalidate();
+                }
+            }
+            return None;
+        }
         let (px, py, _) = self.press?;
         if (x - px).abs() < DRAG_START * self.s && (y - py).abs() < DRAG_START * self.s {
             return None;
@@ -1960,7 +2221,7 @@ impl Explorer {
                 }
             }
             Some(Hit::Side(i)) => {
-                if let Some(Side::Item { path, .. }) = self.side.get(i).cloned() {
+                if let Some(Side::Item { path, tag: None, .. }) = self.side.get(i).cloned() {
                     let keep = self.active;
                     self.new_tab(path);
                     self.switch_tab(keep);
@@ -1990,7 +2251,8 @@ impl Explorer {
     fn char_in(&mut self, ch: u32) {
         let Some(edit) = self.edit else {
             // digitar com a lista em foco pula para o primeiro nome que começa assim
-            if let Some(c) = char::from_u32(ch).filter(|c| !c.is_control()) {
+            // (o espaço é da visualização rápida)
+            if let Some(c) = char::from_u32(ch).filter(|c| !c.is_control() && *c != ' ') {
                 let c = c.to_lowercase().next().unwrap_or(c);
                 if self.path.is_some() && !self.view.is_empty() {
                     let start = self.sel.map(|i| i + 1).unwrap_or(0);
@@ -2024,6 +2286,7 @@ impl Explorer {
                     self.start_deep();
                 }
                 Edit::Rename(_) => self.commit_rename(),
+                Edit::Batch => self.commit_batch(),
             },
             0x1B => {
                 if edit == Edit::Search {
@@ -2044,6 +2307,13 @@ impl Explorer {
                     self.clear_sel();
                     self.scroll = 0.0;
                     self.resort();
+                    // parou de digitar: procura nas subpastas também
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, T_DEEP);
+                        if self.search.trim().chars().count() >= 2 {
+                            SetTimer(self.hwnd, T_DEEP, 600, None);
+                        }
+                    }
                 } else {
                     crate::edit_char(&mut self.text, &mut self.caret, ch);
                 }
@@ -2118,6 +2388,11 @@ impl Explorer {
             v if v == VK_F5.0 => self.refresh(),
             v if v == VK_F2.0 => self.begin_rename(),
             v if v == VK_DELETE.0 => self.verb("delete", true),
+            v if v == VK_SPACE.0 => {
+                let on = !self.look;
+                self.set_look(on);
+            }
+            v if v == VK_ESCAPE.0 && self.look => self.set_look(false),
             v if v == VK_ESCAPE.0 => {
                 if self.preview.is_some() {
                     self.close_preview(); // tira uma prévia que travou
@@ -2395,7 +2670,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut pt = POINT { x: x as i32, y: y as i32 };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                match shell::context_menu(hwnd, &folder, &items, pt, shift) {
+                let extras = with_exp(|e| e.menu_extras(&items)).unwrap_or_default();
+                match shell::context_menu(hwnd, &folder, &items, pt, shift, &extras) {
+                    shell::MenuResult::Custom(id) => {
+                        with_exp(|e| e.menu_action(id, &folder, &items));
+                    }
                     shell::MenuResult::Rename => {
                         with_exp(|e| e.begin_rename());
                     }
@@ -2452,6 +2731,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 T_THUMBS => {
                     with_exp(|e| e.invalidate());
+                }
+                T_DEEP => {
+                    let _ = KillTimer(hwnd, T_DEEP);
+                    with_exp(|e| {
+                        if e.edit == Some(Edit::Search) && e.deep.is_none() && e.search.trim().chars().count() >= 2 {
+                            e.start_deep();
+                        }
+                    });
                 }
                 _ => {}
             }

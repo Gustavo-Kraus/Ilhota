@@ -120,7 +120,17 @@ pub enum MenuResult {
     Rename,
     /// Algo pode ter mudado na pasta (excluir, colar, novo...).
     Changed,
+    /// Um dos nossos itens (`MenuExtra`).
+    Custom(u32),
 }
+
+/// Itens nossos no topo do menu do Windows (ids a partir de `EXTRA_FIRST`).
+pub enum MenuExtra {
+    Item(u32, String),
+    Sub(String, Vec<(u32, String)>),
+}
+
+pub const EXTRA_FIRST: u32 = 0x8000;
 
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 const CMIC_MASK_PTINVOKE: u32 = 0x2000_0000;
@@ -207,7 +217,7 @@ pub fn rename(hwnd: HWND, path: &Path, new_name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn context_menu(hwnd: HWND, folder: &Path, items: &[PathBuf], pt: POINT, extended: bool) -> MenuResult {
+pub fn context_menu(hwnd: HWND, folder: &Path, items: &[PathBuf], pt: POINT, extended: bool, extra: &[MenuExtra]) -> MenuResult {
     let Some(cm) = make_menu(hwnd, folder, items) else { return MenuResult::None };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return MenuResult::None };
@@ -219,10 +229,34 @@ pub fn context_menu(hwnd: HWND, folder: &Path, items: &[PathBuf], pt: POINT, ext
             let _ = DestroyMenu(menu);
             return MenuResult::None;
         }
+        if !extra.is_empty() {
+            let mut pos = 0u32;
+            for x in extra {
+                match x {
+                    MenuExtra::Item(id, label) => {
+                        let _ = InsertMenuW(menu, pos, MF_BYPOSITION | MF_STRING, *id as usize, &HSTRING::from(label.as_str()));
+                    }
+                    MenuExtra::Sub(label, list) => {
+                        if let Ok(sub) = CreatePopupMenu() {
+                            for (id, l) in list {
+                                let _ = AppendMenuW(sub, MF_STRING, *id as usize, &HSTRING::from(l.as_str()));
+                            }
+                            let _ = InsertMenuW(menu, pos, MF_BYPOSITION | MF_POPUP, sub.0 as usize, &HSTRING::from(label.as_str()));
+                        }
+                    }
+                }
+                pos += 1;
+            }
+            let _ = InsertMenuW(menu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+        }
         ACTIVE_MENU.with(|m| *m.borrow_mut() = Some((cm.cast().ok(), cm.cast().ok())));
         let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0 as u32;
         ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
         let mut result = MenuResult::None;
+        if cmd >= EXTRA_FIRST {
+            let _ = DestroyMenu(menu);
+            return MenuResult::Custom(cmd);
+        }
         if cmd >= ID_FIRST {
             let id = (cmd - ID_FIRST) as usize;
             let mut verb = [0u8; 64];

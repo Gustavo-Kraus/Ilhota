@@ -1,0 +1,334 @@
+//! Ações em lote do explorador (renomear vários, zip, converter imagens),
+//! marcadores coloridos e as pastas abertas há pouco.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Cores dos marcadores (nome, cor 0..1).
+pub const TAGS: [(&str, [f32; 4]); 6] = [
+    ("Vermelho", [0.94, 0.33, 0.31, 1.0]),
+    ("Laranja", [0.98, 0.60, 0.22, 1.0]),
+    ("Amarelo", [0.98, 0.82, 0.25, 1.0]),
+    ("Verde", [0.36, 0.80, 0.42, 1.0]),
+    ("Azul", [0.33, 0.60, 0.98, 1.0]),
+    ("Roxo", [0.70, 0.45, 0.95, 1.0]),
+];
+
+static TAG_CACHE: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
+
+fn tags_file() -> PathBuf {
+    crate::config::dir().join("marcadores.txt")
+}
+
+fn key(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+/// "3\tC:\pasta\arquivo.txt" por linha.
+pub fn parse_tags(s: &str) -> HashMap<String, u8> {
+    s.lines()
+        .filter_map(|l| {
+            let (c, p) = l.split_once('\t')?;
+            let c: u8 = c.trim().parse().ok().filter(|c| (*c as usize) < TAGS.len())?;
+            let p = p.trim();
+            (!p.is_empty()).then(|| (p.to_lowercase(), c))
+        })
+        .collect()
+}
+
+fn with_tags<R>(f: impl FnOnce(&mut HashMap<String, u8>) -> R) -> R {
+    let mut g = TAG_CACHE.lock().unwrap();
+    let map = g.get_or_insert_with(|| parse_tags(&std::fs::read_to_string(tags_file()).unwrap_or_default()));
+    f(map)
+}
+
+/// Marcador do arquivo/pasta.
+pub fn tag_of(p: &Path) -> Option<u8> {
+    with_tags(|m| m.get(&key(p)).copied())
+}
+
+/// Marca (ou desmarca com `None`) e salva.
+pub fn set_tag(paths: &[PathBuf], tag: Option<u8>) {
+    let text = with_tags(|m| {
+        for p in paths {
+            match tag {
+                Some(c) => {
+                    m.insert(key(p), c);
+                }
+                None => {
+                    m.remove(&key(p));
+                }
+            }
+        }
+        let mut v: Vec<(&String, &u8)> = m.iter().collect();
+        v.sort();
+        v.iter().map(|(p, c)| format!("{c}\t{p}\n")).collect::<String>()
+    });
+    let _ = std::fs::write(tags_file(), text);
+}
+
+/// Tudo que tem o marcador `c` e ainda existe.
+pub fn tagged(c: u8) -> Vec<PathBuf> {
+    with_tags(|m| m.iter().filter(|(_, v)| **v == c).map(|(p, _)| PathBuf::from(p)).filter(|p| p.exists()).collect())
+}
+
+/// Marcadores que têm alguma coisa.
+pub fn tags_in_use() -> Vec<u8> {
+    let mut v: Vec<u8> = with_tags(|m| m.values().copied().collect());
+    v.sort();
+    v.dedup();
+    v
+}
+
+// ---------- pastas recentes ----------
+
+fn recent_file() -> PathBuf {
+    crate::config::dir().join("pastas-recentes.txt")
+}
+
+/// Últimas pastas abertas no explorador (a mais nova primeiro).
+pub fn recent_folders() -> Vec<PathBuf> {
+    std::fs::read_to_string(recent_file()).unwrap_or_default().lines().map(PathBuf::from).filter(|p| p.is_dir()).collect()
+}
+
+/// Desenho de teste (`--explorer-snapshot`): não grava nada do usuário.
+pub static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn remember_folder(p: &Path) {
+    if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut v = recent_folders();
+    v.retain(|x| key(x) != key(p));
+    v.insert(0, p.to_path_buf());
+    v.truncate(12);
+    let text: String = v.iter().map(|p| format!("{}\n", p.display())).collect();
+    let _ = std::fs::write(recent_file(), text);
+}
+
+// ---------- renomear em lote ----------
+
+/// Nomes novos: "base (1).ext", "base (2).ext"... na ordem dada.
+pub fn batch_names(items: &[PathBuf], base: &str) -> Vec<(PathBuf, PathBuf)> {
+    let width = items.len().to_string().len();
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+            let n = format!("{:0width$}", i + 1);
+            let name = format!("{} ({n}){ext}", base.trim());
+            (p.clone(), p.with_file_name(name))
+        })
+        .collect()
+}
+
+/// Renomeia todos; devolve quantos deram certo.
+pub fn batch_rename(items: &[PathBuf], base: &str) -> Result<usize, String> {
+    let base = base.trim();
+    if base.is_empty() || base.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err("Nome inválido".into());
+    }
+    let plan = batch_names(items, base);
+    if plan.iter().any(|(from, to)| to.exists() && !items.iter().any(|i| i == to) && from != to) {
+        return Err("Já existe um arquivo com um desses nomes".into());
+    }
+    // em dois passos: nomes temporários primeiro (troca A↔B não colide)
+    let mut temp = Vec::new();
+    for (k, (from, _)) in plan.iter().enumerate() {
+        let t = from.with_file_name(format!(".ilhota-renomeando-{k}-{}", std::process::id()));
+        if std::fs::rename(from, &t).is_ok() {
+            temp.push((t, k));
+        }
+    }
+    let mut ok = 0;
+    for (t, k) in temp {
+        if std::fs::rename(&t, &plan[k].1).is_ok() {
+            ok += 1;
+        } else {
+            let _ = std::fs::rename(&t, &plan[k].0);
+        }
+    }
+    Ok(ok)
+}
+
+// ---------- zip ----------
+
+fn unique(p: PathBuf) -> PathBuf {
+    if !p.exists() {
+        return p;
+    }
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|c| !c.exists()).unwrap_or(p)
+}
+
+fn tar(args: &[&std::ffi::OsStr], cwd: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let exe = Path::new(&sys).join(r"System32\tar.exe");
+    let out = std::process::Command::new(exe).args(args).current_dir(cwd).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("falhou").to_string())
+    }
+}
+
+/// Compacta os itens (todos na mesma pasta) num .zip ao lado deles.
+pub fn zip(folder: &Path, items: &[PathBuf]) -> Result<PathBuf, String> {
+    let name = if items.len() == 1 {
+        items[0].file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Arquivos".into())
+    } else {
+        folder.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Arquivos".into())
+    };
+    let out = unique(folder.join(format!("{name}.zip")));
+    let mut args: Vec<std::ffi::OsString> = vec!["-a".into(), "-c".into(), "-f".into(), out.clone().into_os_string()];
+    for i in items {
+        if let Some(n) = i.file_name() {
+            args.push(n.to_os_string());
+        }
+    }
+    let refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    tar(&refs, folder)?;
+    Ok(out)
+}
+
+/// Extrai o .zip numa pasta com o nome dele.
+pub fn unzip(file: &Path) -> Result<PathBuf, String> {
+    let folder = file.parent().ok_or("sem pasta")?;
+    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Extraído".into());
+    let dest = unique(folder.join(stem));
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let r = tar(&["-x".as_ref(), "-f".as_ref(), file.as_os_str(), "-C".as_ref(), dest.as_os_str()], folder);
+    if r.is_err() {
+        let _ = std::fs::remove_dir(&dest);
+    }
+    r.map(|_| dest)
+}
+
+pub fn is_zip(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+// ---------- converter imagens ----------
+
+pub fn is_image(p: &Path) -> bool {
+    let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(e.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "webp" | "heic" | "jfif" | "ico")
+}
+
+/// Converte para PNG (`png`) ou JPG; o original fica. Devolve o arquivo novo.
+pub fn convert_image(src: &Path, png: bool) -> Result<PathBuf, String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    let out = unique(src.with_extension(if png { "png" } else { "jpg" }));
+    let r = (|| -> windows::core::Result<()> {
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let dec = wic.CreateDecoderFromFilename(&HSTRING::from(src.as_os_str()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+            let frame = dec.GetFrame(0)?;
+            let fmt_in = if png { GUID_WICPixelFormat32bppBGRA } else { GUID_WICPixelFormat24bppBGR };
+            let conv = wic.CreateFormatConverter()?;
+            conv.Initialize(&frame, &fmt_in, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
+            let (mut w, mut h) = (0, 0);
+            conv.GetSize(&mut w, &mut h)?;
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromFilename(&HSTRING::from(out.as_os_str()), 0x4000_0000)?;
+            let enc = wic.CreateEncoder(if png { &GUID_ContainerFormatPng } else { &GUID_ContainerFormatJpeg }, std::ptr::null())?;
+            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut fr = None;
+            enc.CreateNewFrame(&mut fr, std::ptr::null_mut())?;
+            let fr = fr.ok_or_else(windows::core::Error::empty)?;
+            fr.Initialize(None)?;
+            fr.SetSize(w, h)?;
+            let mut fmt = fmt_in;
+            fr.SetPixelFormat(&mut fmt)?;
+            fr.WriteSource(&conv, std::ptr::null())?;
+            fr.Commit()?;
+            enc.Commit()?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => Ok(out),
+        Err(e) => {
+            let _ = std::fs::remove_file(&out);
+            Err(format!("Não deu para converter {}: {}", src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), e.message()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        let items: Vec<PathBuf> = (0..12).map(|i| PathBuf::from(format!(r"C:\f\img{i}.JPG"))).collect();
+        let plan = batch_names(&items, " Férias ");
+        assert_eq!(plan[0].1, PathBuf::from(r"C:\f\Férias (01).JPG"));
+        assert_eq!(plan[11].1, PathBuf::from(r"C:\f\Férias (12).JPG"));
+        let one = batch_names(&[PathBuf::from(r"C:\f\pasta")], "X");
+        assert_eq!(one[0].1, PathBuf::from(r"C:\f\X (1)"));
+    }
+
+    #[test]
+    fn tag_file() {
+        let m = parse_tags("0\tC:\\A\\b.txt\n9\tC:\\x\nlixo\n4\tC:\\Fotos\n");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.get(r"c:\a\b.txt"), Some(&0));
+        assert_eq!(m.get(r"c:\fotos"), Some(&4));
+    }
+
+    /// Numa pasta temporária: renomear em lote, zip/unzip (tar do Windows) e BMP → PNG/JPG.
+    #[test]
+    fn real_files() {
+        let dir = std::env::temp_dir().join(format!("ilhota-lote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<PathBuf> = ["b.txt", "a.txt", "c.txt"].iter().map(|n| dir.join(n)).collect();
+        for f in &files {
+            std::fs::write(f, f.file_name().unwrap().to_string_lossy().as_bytes()).unwrap();
+        }
+        assert_eq!(batch_rename(&files, "Nota").unwrap(), 3);
+        assert_eq!(std::fs::read_to_string(dir.join("Nota (1).txt")).unwrap(), "b.txt");
+        assert!(batch_rename(&[dir.join("Nota (1).txt")], "a/b").is_err());
+        let renamed: Vec<PathBuf> = (1..=3).map(|i| dir.join(format!("Nota ({i}).txt"))).collect();
+        let z = zip(&dir, &renamed).unwrap();
+        assert!(z.exists() && std::fs::metadata(&z).unwrap().len() > 0);
+        let out = unzip(&z).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("Nota (2).txt")).unwrap(), "a.txt");
+        // BMP 1×1 vermelho
+        let mut bmp = vec![b'B', b'M'];
+        bmp.extend_from_slice(&58u32.to_le_bytes());
+        bmp.extend_from_slice(&[0, 0, 0, 0]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        bmp.extend_from_slice(&[0, 0, 255, 0]);
+        let src = dir.join("ponto.bmp");
+        std::fs::write(&src, bmp).unwrap();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let png = convert_image(&src, true).unwrap();
+        assert_eq!(&std::fs::read(&png).unwrap()[1..4], b"PNG");
+        let jpg = convert_image(&src, false).unwrap();
+        assert_eq!(&std::fs::read(&jpg).unwrap()[..2], &[0xFF, 0xD8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kinds() {
+        assert!(is_image(Path::new("a.JPEG")));
+        assert!(!is_image(Path::new("a.txt")));
+        assert!(is_zip(Path::new(r"C:\a.ZIP")));
+    }
+}
