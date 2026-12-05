@@ -575,8 +575,10 @@ pub fn translate_query(src: &str) -> Option<(&'static str, &'static str, String)
     }
     let low = fold(raw);
     for pre in ["traduzir ", "traduz ", "translate "] {
-        if let Some(rest) = low.strip_prefix(pre) {
-            let text = raw[raw.len() - rest.len()..].trim();
+        if low.starts_with(pre) {
+            // o texto é o que vem depois do primeiro espaço de `raw`: os bytes de `low` não
+            // servem para cortar `raw` (o fold encolhe "ç" e "ã", e o corte caía no meio da letra)
+            let text = raw.split_once(' ').map_or("", |(_, t)| t).trim();
             if !text.is_empty() {
                 return Some(("en", "pt", text.to_string()));
             }
@@ -1429,5 +1431,8 @@ mod online_tests {
         assert_eq!(translate_query("pt: good morning"), Some(("en", "pt", "good morning".to_string())));
         assert_eq!(translate_query("traduzir Hello there"), Some(("en", "pt", "Hello there".to_string())));
         assert_eq!(translate_query("http://x"), None);
+        // acento no texto: antes cortava no meio do "ç" e a ilha fechava
+        assert_eq!(translate_query("traduzir ação"), Some(("en", "pt", "ação".to_string())));
+        assert_eq!(translate_query("Tradúzir maçã verde"), Some(("en", "pt", "maçã verde".to_string())));
     }
 }

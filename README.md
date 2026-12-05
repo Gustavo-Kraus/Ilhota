@@ -153,7 +153,9 @@ Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
   ilha aparece o mesmo código dos dois lados — confira e aceite. Para as
   notificações, o app pede o acesso a notificações do Android.
 - API local para scripts: `POST http://127.0.0.1:47821/notify {"title","body","icon"}`
-  ou `ilhota.exe --notify "título" "detalhe" check`.
+  ou `ilhota.exe --notify "título" "detalhe" check`. Pedidos vindos de páginas da web
+  são recusados (403), para nenhum site aberto no navegador mostrar avisos na ilha;
+  scripts, `curl`, PowerShell e o endereço digitado na barra do navegador funcionam.
 - CPU, RAM, bateria e relógio
 - Modo `island` (flutuante) ou `notch` (preso ao topo, com curvas), tamanhos, cantos, cores e fonte configuráveis
 - Esconde em tela cheia; modo auto-ocultar

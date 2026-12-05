@@ -175,7 +175,8 @@ fn hex(b: &[u8]) -> String {
 fn unhex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
     (s.len() % 2 == 0).then_some(())?;
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    // get: arquivo estragado com acento não pode cortar no meio de uma letra (pânico)
+    (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
 }
 
 /// TLV do DER.
@@ -1123,6 +1124,14 @@ mod tests {
     fn names() {
         assert_eq!(clean_device_name("PC-do-Gustavo (casa)"), "PC-do-Gustavo casa");
         assert_eq!(clean_device_name("..."), "Ilhota");
+    }
+
+    #[test]
+    fn unhex_bad_text() {
+        assert_eq!(unhex(&hex(&[0x0a, 0xff])), Some(vec![0x0a, 0xff]));
+        // 4 bytes, mas o 2 cai no meio do "ã": antes entrava em pânico
+        assert_eq!(unhex("aãb"), None);
+        assert_eq!(unhex("abc"), None);
     }
 
     /// Duas pontas locais: uma como servidor TLS, outra como cliente.

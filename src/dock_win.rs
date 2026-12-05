@@ -639,7 +639,9 @@ fn norm(p: &str) -> String {
 /// "shell:AppsFolder\Família!Id".
 pub fn appx_family(p: &str) -> Option<String> {
     let p = p.trim().trim_matches('"').replace('/', "\\");
-    let low = p.to_lowercase();
+    // minúsculas só no ASCII: o to_lowercase muda o tamanho de algumas letras ("İ", o "K" do
+    // Kelvin), e o índice achado em `low` cortaria `p` fora do lugar (ou no meio de uma letra: pânico)
+    let low = p.to_ascii_lowercase();
     if let Some(rest) = low.strip_prefix("shell:appsfolder\\") {
         let fam = &p[p.len() - rest.len()..];
         return fam.split('!').next().filter(|f| f.contains('_')).map(|f| f.to_string());
@@ -686,7 +688,7 @@ fn appx_shell_path(exe: &str) -> Option<String> {
     if exe.to_lowercase().starts_with("shell:") {
         return None;
     }
-    let low = exe.to_lowercase();
+    let low = exe.to_ascii_lowercase(); // mesmo tamanho de `exe`: o índice serve nos dois
     let i = low.find("\\windowsapps\\")? + "\\windowsapps\\".len();
     let dir_len = exe[i..].find('\\')?;
     let pkg = &exe[..i + dir_len];
@@ -4767,6 +4769,12 @@ mod tests {
         assert_eq!(app_key(r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude"), app_key(new));
         assert_eq!(app_key(r"C:\Apps\Code.exe"), r"c:\apps\code.exe");
         assert_eq!(appx_family(r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.310.2586.0_x64__zpdnekdrzrea0\Spotify.exe").as_deref(), Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0"));
+        // "İ" (2 → 3 bytes) e "K" do Kelvin (3 → 1) mudam de tamanho no to_lowercase: o corte
+        // não pode desalinhar (antes caía no meio da letra e entrava em pânico)
+        assert_eq!(appx_family("shell:AppsFolder\\\u{212A}_x!App").as_deref(), Some("\u{212A}_x"));
+        assert_eq!(appx_family("C:\\Users\\\u{130}\\WindowsApps\\ã_1.0_x64__pub\\a.exe").as_deref(), Some("ã_pub"));
+        let sem_manifesto = std::env::temp_dir().join("\u{130}\\WindowsApps\\ã_1.0_x64__pub\\a.exe").display().to_string();
+        assert_eq!(appx_shell_path(&sem_manifesto), None);
         let man = r#"<Applications><Application Id="Claude" Executable="app\Claude.exe" EntryPoint="x"><Application Id="SshAskpass" Executable="app\ssh.exe">"#;
         assert_eq!(manifest_app_id(man, r"app\claude.exe").as_deref(), Some("Claude"));
         assert_eq!(manifest_app_id(man, r"app\ssh.exe").as_deref(), Some("SshAskpass"));
