@@ -205,6 +205,8 @@ pub struct Config {
     pub dock_genie: bool,
     /// Botão de mostrar a área de trabalho no fim da dock.
     pub dock_desktop: bool,
+    /// Durante o foco do relógio a dock se esconde sozinha.
+    pub dock_focus_hide: bool,
     /// Anel nos apps pesando (CPU/memória).
     pub dock_load: bool,
     /// Com música tocando, a ilha e a dock pegam a cor da capa.
@@ -492,6 +494,7 @@ impl Default for Config {
             dock_reflection: true,
             dock_genie: true,
             dock_desktop: true,
+            dock_focus_hide: true,
             dock_load: true,
             music_color: true,
             ha_url: String::new(),

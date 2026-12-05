@@ -5105,6 +5105,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 6 => a.media.send(media::Cmd::Prev),
                 // roda do mouse em cima de um app: volume dele
                 7 => a.dock_wheel(lp.0 as i32),
+                // menu do relógio: começa/pausa o foco
+                9 => a.toggle_focus(),
+                // roda na setinha da bandeja: volume geral
+                8 => {
+                    if let Some(au) = a.audio.as_ref() {
+                        au.change(0.02 * (lp.0 as i32 as f32 / 120.0));
+                        if let Some((v, m)) = au.get() {
+                            a.show_osd(OsdKind::Volume, v, m);
+                        }
+                    }
+                }
                 n if n > 100 => dock_win::open_nth(n - 100),
                 _ => {
                     a.open_settings();

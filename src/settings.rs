@@ -237,6 +237,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 7, key: "dock_reflection", label: "Reflexo dos ícones", kind: Kind::Toggle },
     Item { cat: 7, key: "dock_genie", label: "Animação de abrir saindo do ícone", kind: Kind::Toggle },
     Item { cat: 7, key: "dock_desktop", label: "Botão de mostrar a área de trabalho", kind: Kind::Toggle },
+    Item { cat: 7, key: "dock_focus_hide", label: "Esconder a dock durante o foco", kind: Kind::Toggle },
     Item { cat: 7, key: "dock_load", label: "Anel nos apps pesando (CPU/memória)", kind: Kind::Toggle },
     Item { cat: 7, key: "music_color", label: "Ilha e dock com a cor da capa tocando", kind: Kind::Toggle },
     Item { cat: 7, key: "dock_groups", label: "Grupos (Nome = caminho, caminho; Outro = ...)", kind: Kind::Text { secret: false } },
