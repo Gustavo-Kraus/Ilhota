@@ -334,6 +334,8 @@ struct Dock {
     panel: Option<Panel>,
     blur: HWND,
     blur_rect: (i32, i32, i32, i32),
+    /// Desfoque pelo Windows.UI.Composition (corta com cantos redondos de verdade).
+    glass: Option<Glass>,
     /// Lixeira: cheia, lupa, quando olhou.
     trash_full: bool,
     trash_cur: f32,
@@ -555,6 +557,7 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
             panel: None,
             blur,
             blur_rect: (0, 0, 0, 0),
+            glass: (!blur.is_invalid()).then(|| Glass::new(blur)).flatten(),
             trash_full: false,
             trash_cur: 1.0,
             trash_seen: None,
@@ -975,9 +978,61 @@ fn set_accent(h: HWND, abgr: u32) -> bool {
     }
 }
 
+/// Vidro da dock: o fundo desfocado do Windows (HostBackdropBrush) num visual
+/// recortado por um retângulo de cantos redondos.
+struct Glass {
+    _queue: windows::System::DispatcherQueueController,
+    _target: windows::UI::Composition::Desktop::DesktopWindowTarget,
+    _visual: windows::UI::Composition::SpriteVisual,
+    geom: windows::UI::Composition::CompositionRoundedRectangleGeometry,
+}
+
+impl Glass {
+    fn new(h: HWND) -> Option<Glass> {
+        use windows::core::Interface;
+        use windows::Foundation::Numerics::Vector2;
+        use windows::UI::Composition::Compositor;
+        use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+        use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
+        let r = (|| -> windows::core::Result<Glass> {
+            unsafe {
+                let on: BOOL = true.into();
+                // 17 = DWMWA_USE_HOSTBACKDROPBRUSH
+                DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(17), &on as *const _ as _, 4)?;
+                let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
+                let queue = CreateDispatcherQueueController(opts)?;
+                let comp = Compositor::new()?;
+                let target = comp.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(h, true)?;
+                let visual = comp.CreateSpriteVisual()?;
+                visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+                visual.SetBrush(&comp.CreateHostBackdropBrush()?)?;
+                let geom = comp.CreateRoundedRectangleGeometry()?;
+                visual.SetClip(&comp.CreateGeometricClipWithGeometry(&geom)?)?;
+                target.SetRoot(&visual)?;
+                Ok(Glass { _queue: queue, _target: target, _visual: visual, geom })
+            }
+        })();
+        match r {
+            Ok(g) => Some(g),
+            Err(e) => {
+                crate::log(&format!("dock: vidro sem Composition ({e})"));
+                None
+            }
+        }
+    }
+
+    fn shape(&self, w: f32, h: f32, radius: f32) {
+        use windows::Foundation::Numerics::Vector2;
+        let r = radius.min(h / 2.0).min(w / 2.0);
+        let _ = self.geom.SetSize(Vector2 { X: w, Y: h });
+        let _ = self.geom.SetCornerRadius(Vector2 { X: r, Y: r });
+    }
+}
+
 fn make_blur(hinst: HINSTANCE) -> Option<HWND> {
     unsafe {
-        let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        // sem bitmap de redirecionamento: só o visual do Composition aparece
+        let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
         let h = CreateWindowExW(ex, w!("IlhotaDockBlur"), w!("Ilhota Dock Blur"), WS_POPUP, 0, 0, 10, 10, None, None, hinst, None).ok()?;
         let corner = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
@@ -1118,6 +1173,7 @@ impl Dock {
         let mut list: Vec<App> = Vec::new();
         let mut spaces = 0;
         let mut heal = false;
+        let files_button = self.cfg.dock_files && crate::explorer::OWN.load(Ordering::Relaxed);
         for p in pins(&self.cfg.dock_apps) {
             if p == "-" {
                 let key = format!("spacer:{spaces}");
@@ -1143,6 +1199,11 @@ impl Dock {
             let target = if p.to_lowercase().ends_with(".lnk") { lnk_target(&p).unwrap_or_default() } else { p.clone() };
             let key = if target.is_empty() { app_key(&p) } else { app_key(&target) };
             if list.iter().any(|a| a.key == key) {
+                continue;
+            }
+            // com o explorador da Ilhota, o botão Arquivos já faz o papel do Explorer do Windows
+            let src = if target.is_empty() { &p } else { &target };
+            if files_button && Path::new(src).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("explorer")) {
                 continue;
             }
             let old = self.apps.iter().find(|a| a.key == key);
@@ -1697,9 +1758,14 @@ impl Dock {
             }
             let _ = SetWindowPos(self.blur, self.hwnd, x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let rad = (self.metrics().radius * 2.0) as i32;
-            let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, rad, rad);
-            let _ = SetWindowRgn(self.blur, rgn, true);
-            set_accent(self.blur, abgr(tint, 0.0));
+            if let Some(g) = &self.glass {
+                g.shape(bw as f32, bh as f32, self.metrics().radius);
+            } else {
+                // sem Composition: desfoque antigo (o Windows novo ignora o recorte)
+                let rgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, rad, rad);
+                let _ = SetWindowRgn(self.blur, rgn, true);
+                set_accent(self.blur, abgr(tint, 0.0));
+            }
         }
     }
 

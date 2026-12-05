@@ -476,7 +476,7 @@ impl Default for Config {
             dock_labels: true,
             dock_launcher: true,
             dock_files: true,
-            dock_apps: r"C:\Windows\explorer.exe".into(),
+            dock_apps: String::new(),
             dock_theme: "vidro".into(),
             dock_blur: true,
             dock_cover: true,
