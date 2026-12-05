@@ -600,3 +600,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------- nomes de exibição ----------
+
+thread_local! {
+    static DISPLAY: RefCell<std::collections::HashMap<PathBuf, String>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// Nome que o Windows mostra para a pasta ("Imagens" para Pictures, "Disco
+/// Local (C:)" para C:\). Guardado depois da primeira vez.
+pub fn display_name(path: &Path) -> String {
+    if let Some(n) = DISPLAY.with(|d| d.borrow().get(path).cloned()) {
+        return n;
+    }
+    let fallback = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().trim_end_matches('\\').to_string());
+    let name = unsafe {
+        let mut fi = SHFILEINFOW::default();
+        let p = HSTRING::from(path.as_os_str());
+        let r = SHGetFileInfoW(&p, FILE_ATTRIBUTE_DIRECTORY, Some(&mut fi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_DISPLAYNAME);
+        let n = fi.szDisplayName.iter().position(|c| *c == 0).unwrap_or(0);
+        if r != 0 && n > 0 {
+            String::from_utf16_lossy(&fi.szDisplayName[..n])
+        } else {
+            fallback
+        }
+    };
+    DISPLAY.with(|d| d.borrow_mut().insert(path.to_path_buf(), name.clone()));
+    name
+}

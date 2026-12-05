@@ -34,6 +34,7 @@ const T_THUMBS: usize = 3;
 const WM_SEARCH: u32 = WM_APP + 51;
 const WM_QUICK: u32 = WM_APP + 52;
 const WM_SIZES: u32 = WM_APP + 53;
+const WM_SORTMENU: u32 = WM_APP + 54;
 /// Parou de digitar na busca: procura nas subpastas sozinho.
 const T_DEEP: usize = 4;
 const T_UNDO: usize = 5;
@@ -42,12 +43,16 @@ const UNDO_SECS: u64 = 10;
 
 // medidas em px lógicos
 const TABS_H: f32 = 38.0;
-const TOOL_H: f32 = 50.0;
+const TOOL_H: f32 = 48.0;
+/// Barra de comandos (Nova pasta, recortar, copiar...).
+const CMD_H: f32 = 44.0;
+/// Espaço entre os cartões (lista, prévia) e a borda.
+const GAP: f32 = 8.0;
 const SIDE_W: f32 = 232.0;
 const PREV_W: f32 = 380.0;
 const PREV_HEAD: f32 = 40.0;
 const HEAD_H: f32 = 32.0;
-const ROW_H: f32 = 30.0;
+const ROW_H: f32 = 32.0;
 const STATUS_H: f32 = 28.0;
 const SIDE_ROW: f32 = 30.0;
 const TILE_W: f32 = 124.0;
@@ -73,6 +78,10 @@ const G_GRID: char = '\u{E80A}';
 const G_EYE: char = '\u{E7B3}';
 
 struct Pal {
+    /// Barra de ferramentas/comandos e a aba ativa.
+    bar: Color,
+    /// Sombra/realce em cima dos cartões (barra "Desfazer").
+    raised: Color,
     bg: Color,
     side: Color,
     panel: Color,
@@ -87,17 +96,20 @@ struct Pal {
 
 impl Pal {
     fn new(accent: Color) -> Pal {
+        // camadas: fundo (abas e lateral) < barras < cartões (lista e prévia)
         Pal {
-            bg: [0.11, 0.11, 0.125, 1.0],
-            side: [0.085, 0.085, 0.095, 1.0],
-            panel: [0.095, 0.095, 0.105, 1.0],
-            fg: [0.93, 0.93, 0.95, 1.0],
-            dim: [0.62, 0.62, 0.67, 1.0],
-            line: [1.0, 1.0, 1.0, 0.07],
-            hover: [1.0, 1.0, 1.0, 0.06],
-            sel: [accent[0], accent[1], accent[2], 0.24],
+            bar: [0.118, 0.122, 0.138, 1.0],
+            raised: [0.2, 0.205, 0.228, 1.0],
+            bg: [0.137, 0.141, 0.16, 1.0],
+            side: [0.078, 0.081, 0.093, 1.0],
+            panel: [0.137, 0.141, 0.16, 1.0],
+            fg: [0.94, 0.94, 0.96, 1.0],
+            dim: [0.6, 0.61, 0.66, 1.0],
+            line: [1.0, 1.0, 1.0, 0.065],
+            hover: [1.0, 1.0, 1.0, 0.055],
+            sel: [accent[0], accent[1], accent[2], 0.22],
             accent,
-            field: [1.0, 1.0, 1.0, 0.06],
+            field: [1.0, 1.0, 1.0, 0.055],
         }
     }
     fn rgb(c: Color) -> u32 {
@@ -139,6 +151,15 @@ enum Hit {
     BasketMove,
     BasketCopy,
     BasketClear,
+    /// Parte `i` do caminho na barra de endereço.
+    Crumb(usize),
+    /// Botão da barra de comandos.
+    Cmd(u8),
+    Sort,
+    /// Botões da janela (a barra de título é a faixa das abas).
+    WinMin,
+    WinMax,
+    WinClose,
 }
 
 /// O que a barra "Desfazer" sabe reverter.
@@ -289,6 +310,12 @@ struct Explorer {
     undo: Option<(String, UndoOp, std::time::Instant)>,
     /// Downloads: o que dá para jogar fora (arquivos, bytes).
     cleanup: Option<(Vec<PathBuf>, u64)>,
+    /// Pastas das partes do caminho desenhadas (para o clique).
+    crumb_paths: Vec<Option<PathBuf>>,
+    /// Onde está o botão "Ordenar" (o menu abre embaixo dele).
+    sort_btn: Rect,
+    /// Botão da janela apertado (age ao soltar).
+    win_press: Option<Hit>,
 }
 
 /// Busca nas subpastas: uma thread anda pelas pastas e entrega lotes.
@@ -592,6 +619,8 @@ fn create(accent: Color) -> windows::core::Result<()> {
         let cap = Pal::rgb(pal.side);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &cap as *const _ as _, 4);
         let _ = RegisterDragDrop(hwnd, &dnd::Target::new(hwnd));
+        // recalcula a moldura (tira a barra de título; ver WM_NCCALCSIZE)
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
         let s = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let mut rc = RECT::default();
@@ -649,6 +678,9 @@ fn create(accent: Color) -> windows::core::Result<()> {
             sizes_job: None,
             undo: None,
             cleanup: None,
+            crumb_paths: Vec::new(),
+            sort_btn: Rect::new(0.0, 0.0, 0.0, 0.0),
+            win_press: None,
         };
         e.build_side(&onedrive);
         e.load_quick_async();
@@ -821,12 +853,78 @@ impl Explorer {
 
     fn tab_title(t: &Option<PathBuf>) -> String {
         match t {
-            Some(p) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().trim_end_matches('\\').to_string()),
+            Some(p) => shell::display_name(p),
             None => "Este Computador".into(),
         }
     }
 
     // ---------- navegação ----------
+
+    /// Partes do caminho para a barra de endereço: (nome, pasta). Pasta do
+    /// usuário e OneDrive aparecem pelo nome (como no Explorer).
+    fn crumbs(&self) -> Vec<(String, Option<PathBuf>)> {
+        let Some(p) = &self.path else { return vec![("Este Computador".into(), None)] };
+        let mut out: Vec<(String, Option<PathBuf>)> = Vec::new();
+        let mut rest: Option<(PathBuf, &Path)> = None;
+        for (label, root) in &self.side_od {
+            if let Ok(rel) = p.strip_prefix(root) {
+                out.push((label.clone(), Some(root.clone())));
+                rest = Some((root.clone(), rel));
+                break;
+            }
+        }
+        if rest.is_none() {
+            if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+                if let Ok(rel) = p.strip_prefix(&home) {
+                    let name = home.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Usuário".into());
+                    out.push((name, Some(home.clone())));
+                    rest = Some((home.clone(), rel));
+                }
+            }
+        }
+        match rest {
+            Some((mut cur, rel)) => {
+                for c in rel.iter() {
+                    cur = cur.join(c);
+                    out.push((shell::display_name(&cur), Some(cur.clone())));
+                }
+            }
+            None => {
+                let mut cur = PathBuf::new();
+                for c in p.components() {
+                    cur.push(c.as_os_str());
+                    let t = c.as_os_str().to_string_lossy().trim_end_matches('\\').to_string();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let mut at = cur.clone();
+                    if t.ends_with(':') {
+                        at = PathBuf::from(format!("{t}\\"));
+                    }
+                    out.push((shell::display_name(&at), Some(at)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Para o WM_NCHITTEST: a faixa das abas fora das abas e dos botões é a
+    /// barra de título (arrastar move, duplo clique maximiza).
+    fn is_caption(&self, x: f32, y: f32) -> bool {
+        y < TABS_H * self.s && !matches!(self.hit(x, y), Some(Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab | Hit::WinMin | Hit::WinMax | Hit::WinClose))
+    }
+
+    fn sort_by(&mut self, key: SortKey, desc: bool) {
+        self.sort = key;
+        self.desc = desc;
+        LAST_SORT.with(|m| *m.borrow_mut() = Some((self.sort, self.desc)));
+        let keep = self.selected_paths();
+        let focus = self.focused().map(|e| e.path.clone());
+        self.resort();
+        self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
+        self.sel = focus.and_then(|p| self.view.iter().position(|&k| self.all[k].path == p));
+        self.invalidate();
+    }
 
     fn navigate(&mut self, to: Option<PathBuf>, push: bool) {
         self.stop_deep();
@@ -1295,7 +1393,11 @@ impl Explorer {
 
     /// Altura de uma "linha" da rolagem e quantos itens cabem nela.
     fn row_metrics(&self, l: &Layout) -> (f32, usize) {
-        if self.grid() {
+        if self.path.is_none() {
+            // Este Computador: cartões de disco
+            let per = ((l.list.w - 16.0 * self.s) / (280.0 * self.s)).floor().max(1.0) as usize;
+            (96.0 * self.s, per)
+        } else if self.grid() {
             (TILE_H * self.s, self.grid_cols(l))
         } else {
             (ROW_H * self.s, 1)
@@ -1810,25 +1912,29 @@ impl Explorer {
         let (w, h) = (self.r.width as f32, self.r.height as f32);
         let tabs = Rect::new(0.0, 0.0, w, TABS_H * s);
         let tool = Rect::new(0.0, tabs.h, w, TOOL_H * s);
-        let top = tabs.h + tool.h;
+        let cmd = Rect::new(0.0, tool.y + tool.h, w, CMD_H * s);
+        let top = cmd.y + cmd.h;
+        let gap = GAP * s;
         let side = Rect::new(0.0, top, SIDE_W * s, h - top);
-        let status = Rect::new(side.w, h - STATUS_H * s, w - side.w, STATUS_H * s);
         let prev_w = if self.show_preview && w > 860.0 * s { PREV_W * s } else { 0.0 };
-        let content = Rect::new(side.w, top, w - side.w - prev_w, h - top - status.h);
+        // a lista (com cabeçalho e barra de status) é um cartão; a prévia, outro
+        let card = Rect::new(side.w, top + gap, w - side.w - gap - if prev_w > 0.0 { prev_w + gap } else { 0.0 }, h - top - gap * 2.0);
+        let status = Rect::new(card.x, card.y + card.h - STATUS_H * s, card.w, STATUS_H * s);
+        let content = Rect::new(card.x, card.y, card.w, card.h - status.h);
         let preview = if self.look {
             // no meio da janela, por cima da lista
             let lw = (w * 0.72).min(1100.0 * s).max(360.0 * s).min(w - 40.0 * s);
             let lh = (h - top - status.h - 48.0 * s).max(200.0 * s);
             Rect::new((w - lw) / 2.0, top + 24.0 * s, lw, lh)
         } else {
-            Rect::new(w - prev_w, top, prev_w, h - top - status.h)
+            Rect::new(card.x + card.w + gap, card.y, prev_w, card.h)
         };
         let banner_h = if self.cleanup.is_some() { 64.0 * s } else { 0.0 };
         let banner = Rect::new(content.x, content.y, content.w, banner_h);
-        let head_h = if self.grid() { 0.0 } else { HEAD_H * s };
+        let head_h = if self.grid() || self.path.is_none() { 0.0 } else { HEAD_H * s };
         let header = Rect::new(content.x, content.y + banner_h, content.w, head_h);
         let list = Rect::new(content.x, header.y + head_h, content.w, content.h - head_h - banner_h);
-        Layout { tabs, tool, side, content, banner, header, list, preview, status }
+        Layout { tabs, tool, cmd, side, card, content, banner, header, list, preview, status }
     }
 
     fn columns(&self, l: &Layout) -> Cols {
@@ -1863,6 +1969,7 @@ impl Explorer {
         let l = self.layout();
         let p = &self.pal;
         let (bg, side_c, panel_c, fg, dim, line, hover_c, sel_c, accent, field) = (p.bg, p.side, p.panel, p.fg, p.dim, p.line, p.hover, p.sel, p.accent, p.field);
+        let (bar_c, raised_c) = (p.bar, p.raised);
         let mut hits: Vec<(Rect, Hit)> = Vec::new();
         let mut drop_map: Vec<(Rect, PathBuf)> = Vec::new();
         let drop_hover = dnd::DROP_HOVER.with(|h| h.borrow().clone());
@@ -1875,20 +1982,33 @@ impl Explorer {
             };
         }
         self.r.begin();
-        self.r.fill(bg);
+        self.r.fill(side_c);
 
         // ----- abas -----
         self.r.round_rect(l.tabs, 0.0, side_c);
         let n = self.tabs.len();
         let plus_w = 34.0 * s;
-        let tab_w = ((l.tabs.w - 16.0 * s - plus_w) / n as f32).min(220.0 * s);
+        // botões da janela (minimizar, maximizar, fechar) no canto
+        let cap_w = 46.0 * s;
+        let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let caps = [(Hit::WinMin, '\u{E921}'), (Hit::WinMax, if zoomed { '\u{E923}' } else { '\u{E922}' }), (Hit::WinClose, '\u{E8BB}')];
+        for (k, (h, g)) in caps.iter().enumerate() {
+            let r = Rect::new(l.tabs.w - cap_w * (3 - k) as f32, 0.0, cap_w, l.tabs.h - 4.0 * s);
+            if self.hover == Some(*h) {
+                self.r.round_rect(r, 0.0, if *h == Hit::WinClose { [0.77, 0.17, 0.11, 1.0] } else { hover_c });
+            }
+            self.r.icon(*g, r, 9.0 * s, fg);
+            hits.push((r, *h));
+        }
+        let tab_w = ((l.tabs.w - 16.0 * s - plus_w - cap_w * 3.0 - 40.0 * s) / n as f32).min(220.0 * s);
         for i in 0..n {
             let tr = Rect::new(8.0 * s + i as f32 * tab_w, 6.0 * s, tab_w - 4.0 * s, l.tabs.h - 6.0 * s);
             let active = i == self.active;
             let title = if active { Self::tab_title(&self.path) } else { Self::tab_title(&self.tabs[i].path) };
             if active {
-                self.r.round_rect(tr, 8.0 * s, bg);
-                self.r.round_rect(Rect::new(tr.x, tr.y + tr.h - 8.0 * s, tr.w, 8.0 * s), 0.0, bg);
+                self.r.round_rect(tr, 8.0 * s, bar_c);
+                self.r.round_rect(Rect::new(tr.x, tr.y + tr.h - 8.0 * s, tr.w, 8.0 * s), 0.0, bar_c);
+                self.r.round_rect(Rect::new(tr.x + 10.0 * s, tr.y, tr.w - 20.0 * s, 2.0 * s), 1.0 * s, with_alpha(accent, 0.9));
             } else if self.hover == Some(Hit::Tab(i)) {
                 self.r.round_rect(tr, 8.0 * s, hover_c);
             }
@@ -1912,8 +2032,8 @@ impl Explorer {
         hits.push((pr, Hit::NewTab));
 
         // ----- barra de ferramentas -----
-        self.r.round_rect(l.tool, 0.0, bg);
-        let bsz = 34.0 * s;
+        self.r.round_rect(Rect::new(0.0, l.tool.y, l.tool.w, l.tool.h + l.cmd.h), 0.0, bar_c);
+        let bsz = 32.0 * s;
         let by = l.tool.y + (l.tool.h - bsz) / 2.0;
         let mut x = 10.0 * s;
         let buttons = [(Hit::Back, G_BACK, !self.back.is_empty()), (Hit::Fwd, G_FWD, !self.fwd.is_empty()), (Hit::Up, G_UP, self.path.is_some()), (Hit::Refresh, G_REFRESH, true)];
@@ -1922,38 +2042,81 @@ impl Explorer {
             if enabled && self.hover == Some(hit) {
                 self.r.round_rect(br, 8.0 * s, hover_c);
             }
-            self.r.icon(g, br, 12.0 * s, if enabled { fg } else { with_alpha(dim, 0.4) });
+            self.r.icon(g, br, 11.5 * s, if enabled { fg } else { with_alpha(dim, 0.35) });
             if enabled {
                 hits.push((br, hit));
             }
             x += bsz + 2.0 * s;
         }
-        x += 8.0 * s;
-        let right_w = 34.0 * 3.0 * s + 8.0 * 3.0 * s;
-        let search_w = (260.0 * s).min((l.tool.w - x) * 0.32);
-        let addr = Rect::new(x, by, l.tool.w - x - search_w - right_w - 24.0 * s, bsz);
+        x += 6.0 * s;
+        let search_w = (280.0 * s).min((l.tool.w - x) * 0.34);
+        let addr = Rect::new(x, by, l.tool.w - x - search_w - 18.0 * s, bsz);
         let search = Rect::new(addr.x + addr.w + 8.0 * s, by, search_w, bsz);
         let editing_addr = matches!(self.edit, Some(Edit::Address | Edit::Batch));
-        self.r.round_rect(addr, 8.0 * s, if editing_addr { with_alpha(accent, 0.35) } else { field });
-        let ai = Rect::new(addr.x + 12.0 * s, addr.y, addr.w - 24.0 * s, addr.h);
+        self.r.round_rect(addr, 8.0 * s, field);
+        if editing_addr {
+            self.r.round_rect(Rect::new(addr.x + 1.0 * s, addr.y + addr.h - 2.0 * s, addr.w - 2.0 * s, 2.0 * s), 1.0 * s, accent);
+        }
+        hits.push((addr, Hit::Address));
+        let ai = Rect::new(addr.x + 10.0 * s, addr.y, addr.w - 20.0 * s, addr.h);
+        self.crumb_paths.clear();
         if editing_addr {
             draw_edit(&mut self.r, &self.text, self.caret, ai, 12.5 * s, fg, accent);
         } else {
-            let crumbs = match &self.path {
-                Some(pth) => breadcrumb(pth, &self.onedrive_roots),
-                None => "Este Computador".into(),
-            };
-            self.r.text(&crumbs, ai, 12.5 * s, fg, Align::Left, false);
+            // ícone + partes do caminho (cada uma leva para aquela pasta)
+            let crumbs = self.crumbs();
+            let glyph = if self.path.is_none() { G_PC } else { '\u{E8B7}' };
+            self.r.icon(glyph, Rect::new(ai.x, ai.y, 20.0 * s, ai.h), 12.0 * s, accent);
+            let x0 = ai.x + 26.0 * s;
+            let sep_w = 16.0 * s;
+            let widths: Vec<f32> = crumbs.iter().map(|(t, _)| self.r.text_width(t, 12.5 * s, false) + 14.0 * s).collect();
+            let n = crumbs.len();
+            let ell_w = 26.0 * s;
+            let avail = ai.x + ai.w - x0;
+            let need = |from: usize| widths[from..].iter().sum::<f32>() + sep_w * (n - from).saturating_sub(1) as f32 + if from > 0 { ell_w + sep_w } else { 0.0 };
+            let mut start = 0;
+            while start + 1 < n && need(start) > avail {
+                start += 1;
+            }
+            let mut cx = x0;
+            if start > 0 {
+                self.r.text("…", Rect::new(cx, ai.y, ell_w, ai.h), 12.5 * s, dim, Align::Center, false);
+                cx += ell_w;
+                self.r.icon('\u{E76C}', Rect::new(cx, ai.y, sep_w, ai.h), 7.0 * s, dim);
+                cx += sep_w;
+            }
+            for (k, (t, p)) in crumbs.iter().enumerate().skip(start) {
+                let last = k + 1 == n;
+                let w = widths[k].min(ai.x + ai.w - cx);
+                let r = Rect::new(cx, addr.y + 4.0 * s, w, addr.h - 8.0 * s);
+                if self.hover == Some(Hit::Crumb(k)) {
+                    self.r.round_rect(r, 6.0 * s, hover_c);
+                }
+                self.r.text(t, Rect::new(r.x + 7.0 * s, ai.y, r.w - 8.0 * s, ai.h), 12.5 * s, if last { fg } else { with_alpha(fg, 0.72) }, Align::Left, false);
+                hits.push((r, Hit::Crumb(k)));
+                cx += w;
+                if !last {
+                    self.r.icon('\u{E76C}', Rect::new(cx, ai.y, sep_w, ai.h), 7.0 * s, dim);
+                    cx += sep_w;
+                }
+                self.crumb_paths.push(p.clone());
+            }
+            // as partes que ficaram de fora também contam no índice
+            for _ in 0..start {
+                self.crumb_paths.insert(0, None);
+            }
         }
-        hits.push((addr, Hit::Address));
         let editing_search = self.edit == Some(Edit::Search);
-        self.r.round_rect(search, 8.0 * s, if editing_search { with_alpha(accent, 0.35) } else { field });
-        self.r.icon(G_SEARCH, Rect::new(search.x + 6.0 * s, search.y, 24.0 * s, search.h), 11.0 * s, dim);
-        let si = Rect::new(search.x + 32.0 * s, search.y, search.w - 40.0 * s, search.h);
+        self.r.round_rect(search, bsz / 2.0, field);
+        if editing_search {
+            self.r.round_rect(Rect::new(search.x + 12.0 * s, search.y + search.h - 2.0 * s, search.w - 24.0 * s, 2.0 * s), 1.0 * s, accent);
+        }
+        self.r.icon(G_SEARCH, Rect::new(search.x + 8.0 * s, search.y, 24.0 * s, search.h), 11.0 * s, dim);
+        let si = Rect::new(search.x + 34.0 * s, search.y, search.w - 44.0 * s, search.h);
         if editing_search {
             draw_edit(&mut self.r, &self.search, self.caret, si, 12.5 * s, fg, accent);
         } else if self.search.is_empty() {
-            let place = self.path.as_ref().and_then(|p| p.file_name()).map(|n| format!("Pesquisar em {} (Enter: subpastas)", n.to_string_lossy())).unwrap_or_else(|| "Pesquisar".into());
+            let place = self.path.as_ref().map(|p| format!("Pesquisar em {}", shell::display_name(p))).unwrap_or_else(|| "Pesquisar".into());
             self.r.text(&place, si, 12.0 * s, dim, Align::Left, false);
         } else {
             self.r.text(&self.search, si, 12.5 * s, fg, Align::Left, false);
@@ -1961,25 +2124,97 @@ impl Explorer {
         if self.path.is_some() {
             hits.push((search, Hit::Search));
         }
-        // lista/grade | ocultos | prévia
-        let mut bx = search.x + search.w + 8.0 * s;
-        let toggles = [
-            (Hit::ToggleView, if self.mode == ViewMode::Grid { G_LIST } else { G_GRID }, false),
-            (Hit::ToggleHidden, G_EYE, self.show_hidden),
-            (Hit::TogglePreview, '\u{E8A1}', self.show_preview),
-        ];
-        for (hit, g, on) in toggles {
-            let rr = Rect::new(bx, by, 34.0 * s, bsz);
+
+        // ----- barra de comandos -----
+        let computer_view = self.path.is_none();
+        let has_sel = !self.multi.is_empty() && !computer_view;
+        let only_files = has_sel && self.selected_paths().iter().all(|p| p.is_file());
+        let can_paste = !computer_view && unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(15).is_ok() };
+        let ch = 32.0 * s;
+        let cy = l.cmd.y + (l.cmd.h - ch) / 2.0 - 2.0 * s;
+        let mut x = 10.0 * s;
+        let mut tip: Option<(Rect, &str)> = None;
+        {
+            let label = "Nova pasta";
+            let w = self.r.text_width(label, 12.5 * s, false) + 40.0 * s;
+            let r = Rect::new(x, cy, w, ch);
+            let on = !computer_view;
+            if on && self.hover == Some(Hit::Cmd(0)) {
+                self.r.round_rect(r, 8.0 * s, hover_c);
+            }
+            self.r.icon(G_ADD, Rect::new(r.x + 8.0 * s, r.y, 18.0 * s, r.h), 11.0 * s, if on { accent } else { with_alpha(dim, 0.35) });
+            self.r.text(label, Rect::new(r.x + 30.0 * s, r.y, w - 34.0 * s, r.h), 12.5 * s, if on { fg } else { with_alpha(dim, 0.5) }, Align::Left, false);
             if on {
-                self.r.round_rect(rr, 8.0 * s, with_alpha(accent, 0.3));
+                hits.push((r, Hit::Cmd(0)));
+            }
+            x += w + 8.0 * s;
+        }
+        self.r.vline(x, cy + 7.0 * s, ch - 14.0 * s, line);
+        x += 9.0 * s;
+        let mut cmds: Vec<(u8, char, &str, bool)> = vec![(1, '\u{E8C6}', "Recortar (Ctrl+X)", has_sel), (2, '\u{E8C8}', "Copiar (Ctrl+C)", has_sel), (3, '\u{E77F}', "Colar (Ctrl+V)", can_paste), (4, '\u{E8AC}', "Renomear (F2)", self.multi.len() == 1 && !computer_view)];
+        if !phones().is_empty() {
+            cmds.push((5, '\u{E8EA}', "Enviar para o celular", only_files));
+        }
+        cmds.push((6, '\u{E74D}', "Excluir (Delete)", has_sel));
+        cmds.push((7, '\u{E7BF}', "Pôr na cesta (Ctrl+B)", has_sel));
+        for (id, g, label, on) in cmds {
+            let r = Rect::new(x, cy, 36.0 * s, ch);
+            if on && self.hover == Some(Hit::Cmd(id)) {
+                self.r.round_rect(r, 8.0 * s, hover_c);
+                tip = Some((r, label));
+            }
+            let col = if !on { with_alpha(dim, 0.3) } else if id == 6 { [0.98, 0.5, 0.48, 1.0] } else { fg };
+            self.r.icon(g, r, 12.0 * s, col);
+            if on {
+                hits.push((r, Hit::Cmd(id)));
+            }
+            x += 36.0 * s + 2.0 * s;
+        }
+        // à direita: ordenar e modos de exibição
+        let mut rx = l.cmd.w - 10.0 * s;
+        let toggles = [
+            (Hit::TogglePreview, '\u{E8A1}', self.show_preview, "Painel de prévia (Alt+P)"),
+            (Hit::ToggleHidden, G_EYE, self.show_hidden, "Itens ocultos (Ctrl+H)"),
+            (Hit::ToggleView, if self.mode == ViewMode::Grid { G_LIST } else { G_GRID }, false, if self.mode == ViewMode::Grid { "Ver em lista" } else { "Ver em grade" }),
+        ];
+        for (hit, g, on, label) in toggles {
+            rx -= 36.0 * s;
+            let rr = Rect::new(rx, cy, 36.0 * s, ch);
+            if on {
+                self.r.round_rect(rr, 8.0 * s, with_alpha(accent, 0.22));
             } else if self.hover == Some(hit) {
                 self.r.round_rect(rr, 8.0 * s, hover_c);
             }
-            self.r.icon(g, rr, 12.0 * s, if on { fg } else { dim });
+            if self.hover == Some(hit) {
+                tip = Some((rr, label));
+            }
+            self.r.icon(g, rr, 12.0 * s, if on { accent } else { fg });
             hits.push((rr, hit));
-            bx += 34.0 * s + 8.0 * s;
+            rx -= 2.0 * s;
         }
-        self.r.hline(0.0, l.tool.y + l.tool.h - 1.0, l.tool.w, line);
+        rx -= 7.0 * s;
+        self.r.vline(rx, cy + 7.0 * s, ch - 14.0 * s, line);
+        rx -= 9.0 * s;
+        if !computer_view {
+            let key_name = match self.sort {
+                SortKey::Name => "Nome",
+                SortKey::Modified => "Data",
+                SortKey::Type => "Tipo",
+                SortKey::Size => "Tamanho",
+            };
+            let label = format!("Ordenar: {key_name}");
+            let w = self.r.text_width(&label, 12.5 * s, false) + 58.0 * s;
+            rx -= w;
+            let r = Rect::new(rx, cy, w, ch);
+            if self.hover == Some(Hit::Sort) {
+                self.r.round_rect(r, 8.0 * s, hover_c);
+            }
+            self.r.icon(if self.desc { G_SORT_DOWN } else { G_SORT_UP }, Rect::new(r.x + 8.0 * s, r.y, 18.0 * s, r.h), 10.0 * s, accent);
+            self.r.text(&label, Rect::new(r.x + 30.0 * s, r.y, w - 48.0 * s, r.h), 12.5 * s, fg, Align::Left, false);
+            self.r.icon('\u{E70D}', Rect::new(r.x + w - 20.0 * s, r.y, 14.0 * s, r.h), 7.0 * s, dim);
+            hits.push((r, Hit::Sort));
+            self.sort_btn = r;
+        }
 
         // ----- barra lateral -----
         self.r.round_rect(l.side, 0.0, side_c);
@@ -2030,7 +2265,9 @@ impl Explorer {
             }
         }
 
-        // ----- conteúdo -----
+        // ----- conteúdo (cartão) -----
+        self.r.round_rect(Rect::new(l.card.x - 1.0, l.card.y - 1.0, l.card.w + 2.0, l.card.h + 2.0), 11.0 * s, line);
+        self.r.round_rect(l.card, 10.0 * s, bg);
         hits.push((l.content, Hit::Content));
         let computer = self.path.is_none();
         let cols = self.columns(&l);
@@ -2130,13 +2367,13 @@ impl Explorer {
         self.r.push_clip(l.list);
         for i in first..last {
             if computer {
-                let ry = l.list.y + i as f32 * rh - self.scroll;
-                let row = Rect::new(l.content.x + 6.0 * s, ry + 1.0 * s, l.content.w - 12.0 * s, rh - 2.0 * s);
-                if self.sel == Some(i) {
-                    self.r.round_rect(row, 6.0 * s, sel_c);
-                } else if self.hover == Some(Hit::Drive(i)) {
-                    self.r.round_rect(row, 6.0 * s, hover_c);
-                }
+                // cada disco é um cartão: ícone, nome, barra de espaço e quanto sobra
+                let cw = (l.list.w - 16.0 * s) / per as f32;
+                let cx = l.list.x + 8.0 * s + (i % per) as f32 * cw;
+                let ry = l.list.y + 8.0 * s + (i / per) as f32 * rh - self.scroll;
+                let card = Rect::new(cx + 4.0 * s, ry + 4.0 * s, cw - 8.0 * s, rh - 8.0 * s);
+                let base = if self.sel == Some(i) { sel_c } else if self.hover == Some(Hit::Drive(i)) { with_alpha(fg, 0.075) } else { field };
+                self.r.round_rect(card, 10.0 * s, base);
                 let d = self.drives[i].clone();
                 let key = format!("d:{}", d.root.display());
                 if !self.r.has_image(&key) {
@@ -2145,23 +2382,22 @@ impl Explorer {
                         shell::destroy_icon(h);
                     }
                 }
-                self.r.draw_image(&key, Rect::new(cols.name_x, ry + (rh - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s), 1.0);
-                let name_w = (cols.name_w * 0.45).max(200.0 * s);
-                self.r.text(&d.label, Rect::new(cols.name_x + 30.0 * s, ry, name_w, rh), 12.5 * s, fg, Align::Left, false);
+                self.r.draw_image(&key, Rect::new(card.x + 16.0 * s, card.y + (card.h - 36.0 * s) / 2.0, 36.0 * s, 36.0 * s), 1.0);
+                let tx = card.x + 66.0 * s;
+                let tw = card.w - 66.0 * s - 16.0 * s;
+                self.r.text(&d.label, Rect::new(tx, card.y + 12.0 * s, tw, 22.0 * s), 13.5 * s, fg, Align::Left, true);
                 if d.total > 0 {
-                    let bx = cols.name_x + 30.0 * s + name_w + 10.0 * s;
-                    let bw = (l.content.x + l.content.w - 24.0 * s - bx - 200.0 * s).max(60.0 * s);
                     let used = 1.0 - d.free as f32 / d.total as f32;
                     let bh = 6.0 * s;
-                    let byy = ry + (rh - bh) / 2.0;
-                    self.r.round_rect(Rect::new(bx, byy, bw, bh), bh / 2.0, field);
+                    let byy = card.y + 40.0 * s;
+                    self.r.round_rect(Rect::new(tx, byy, tw, bh), bh / 2.0, with_alpha(fg, 0.1));
                     let col = if used > 0.9 { [1.0, 0.36, 0.33, 1.0] } else { accent };
-                    self.r.round_rect(Rect::new(bx, byy, (bw * used).max(bh), bh), bh / 2.0, col);
+                    self.r.round_rect(Rect::new(tx, byy, (tw * used).max(bh), bh), bh / 2.0, col);
                     let txt = format!("{} livres de {}", fs::size_text(d.free), fs::size_text(d.total));
-                    self.r.text(&txt, Rect::new(bx + bw + 10.0 * s, ry, 190.0 * s, rh), 11.5 * s, dim, Align::Left, false);
+                    self.r.text(&txt, Rect::new(tx, byy + 10.0 * s, tw, 18.0 * s), 11.5 * s, dim, Align::Left, false);
                 }
-                hits.push((row, Hit::Drive(i)));
-                drop_map.push((row, d.root.clone()));
+                hits.push((card, Hit::Drive(i)));
+                drop_map.push((card, d.root.clone()));
                 continue;
             }
             let k = self.view[i];
@@ -2192,9 +2428,11 @@ impl Explorer {
                 // ---- grade ----
                 let gi = i / per;
                 let gj = i % per;
-                let tx = l.list.x + 8.0 * s + gj as f32 * TILE_W * s;
+                // as colunas se espalham pela largura toda
+                let tw = (l.list.w - 16.0 * s) / per as f32;
+                let tx = l.list.x + 8.0 * s + gj as f32 * tw;
                 let ty = l.list.y + 6.0 * s + gi as f32 * rh - self.scroll;
-                let tile = Rect::new(tx + 2.0 * s, ty + 2.0 * s, TILE_W * s - 4.0 * s, rh - 6.0 * s);
+                let tile = Rect::new(tx + 2.0 * s, ty + 2.0 * s, tw - 4.0 * s, rh - 6.0 * s);
                 if selected || dropping {
                     self.r.round_rect(tile, 10.0 * s, sel_c);
                 } else if self.hover == Some(Hit::Row(i)) {
@@ -2330,7 +2568,7 @@ impl Explorer {
         }
 
         // ----- barra de status -----
-        self.r.hline(l.status.x, l.status.y, l.status.w + l.preview.w, line);
+        self.r.hline(l.status.x + 10.0 * s, l.status.y, l.status.w - 20.0 * s, line);
         let mut st = format!("{count} {}", if count == 1 { "item" } else { "itens" });
         if let Some(d) = &self.deep {
             st = if let Some(lb) = &d.label {
@@ -2386,7 +2624,7 @@ impl Explorer {
 
         // ----- painel de prévia -----
         if self.look {
-            let all = Rect::new(0.0, l.tool.y + l.tool.h, self.r.width as f32, self.r.height as f32);
+            let all = Rect::new(0.0, l.cmd.y + l.cmd.h, self.r.width as f32, self.r.height as f32);
             self.r.round_rect(all, 0.0, [0.0, 0.0, 0.0, 0.55]);
             hits.push((all, Hit::LookBg));
         }
@@ -2395,8 +2633,8 @@ impl Explorer {
                 self.r.round_rect(Rect::new(l.preview.x - 1.0, l.preview.y - 1.0, l.preview.w + 2.0, l.preview.h + 2.0), 14.0 * s, line);
                 self.r.round_rect(l.preview, 14.0 * s, panel_c);
             } else {
-                self.r.round_rect(l.preview, 0.0, panel_c);
-                self.r.vline(l.preview.x, l.preview.y, l.preview.h, line);
+                self.r.round_rect(Rect::new(l.preview.x - 1.0, l.preview.y - 1.0, l.preview.w + 2.0, l.preview.h + 2.0), 11.0 * s, line);
+                self.r.round_rect(l.preview, 10.0 * s, panel_c);
             }
             let pad = 14.0 * s;
             // cabeçalho com X (sempre visível, acima da área do Windows)
@@ -2413,7 +2651,11 @@ impl Explorer {
             let info_y = l.preview.y + l.preview.h - 110.0 * s;
             match &self.preview_kind {
                 PreviewKind::Nothing => {
-                    self.r.text("Selecione um arquivo para ver a prévia", area, 12.5 * s, dim, Align::Center, false);
+                    let my = area.y + area.h * 0.38;
+                    self.r.circle(area.x + area.w / 2.0, my, 34.0 * s, with_alpha(accent, 0.12));
+                    self.r.icon('\u{E8A1}', Rect::new(area.x, my - 30.0 * s, area.w, 60.0 * s), 22.0 * s, accent);
+                    self.r.text("Selecione um arquivo", Rect::new(area.x, my + 46.0 * s, area.w, 22.0 * s), 13.5 * s, fg, Align::Center, true);
+                    self.r.text("A prévia aparece aqui (espaço abre grande)", Rect::new(area.x, my + 70.0 * s, area.w, 20.0 * s), 11.5 * s, dim, Align::Center, false);
                 }
                 PreviewKind::Handler => {} // o Windows desenha na caixa da prévia
                 PreviewKind::Thumb(k) => {
@@ -2530,6 +2772,16 @@ impl Explorer {
             }
         }
 
+        // dica do botão da barra de comandos
+        if let Some((r, t)) = tip {
+            let tw = self.r.text_width(t, 11.5 * s, false) + 20.0 * s;
+            let tx = (r.x + r.w / 2.0 - tw / 2.0).clamp(4.0 * s, self.r.width as f32 - tw - 4.0 * s);
+            let tr = Rect::new(tx, r.y + r.h + 8.0 * s, tw, 26.0 * s);
+            self.r.round_rect(Rect::new(tr.x - 1.0 * s, tr.y - 1.0 * s, tr.w + 2.0 * s, tr.h + 2.0 * s), 7.0 * s, line);
+            self.r.round_rect(tr, 6.0 * s, raised_c);
+            self.r.text(t, tr, 11.5 * s, fg, Align::Center, false);
+        }
+
         // ----- barra "Desfazer" (flutua em cima da lista) -----
         if let Some((text, op, since)) = &self.undo {
             let info = matches!(op, UndoOp::Info);
@@ -2537,7 +2789,7 @@ impl Explorer {
             let bh = 44.0 * s;
             let br = Rect::new(l.list.x + (l.list.w - bw) / 2.0, l.list.y + l.list.h - bh - 14.0 * s, bw, bh);
             self.r.round_rect(Rect::new(br.x - 1.0 * s, br.y - 1.0 * s, br.w + 2.0 * s, br.h + 2.0 * s), 12.0 * s, line);
-            self.r.round_rect(br, 11.0 * s, panel_c);
+            self.r.round_rect(br, 11.0 * s, raised_c);
             self.r.icon('\u{E73E}', Rect::new(br.x + 8.0 * s, br.y, 28.0 * s, bh), 11.0 * s, accent);
             let close = Rect::new(br.x + br.w - 38.0 * s, br.y + 7.0 * s, 30.0 * s, 30.0 * s);
             let ur = Rect::new(close.x - 100.0 * s, br.y + 7.0 * s, 94.0 * s, 30.0 * s);
@@ -2589,7 +2841,40 @@ impl Explorer {
             self.edit = None;
         }
         match hit {
+            Some(h @ (Hit::WinMin | Hit::WinMax | Hit::WinClose)) => self.win_press = Some(h),
             Some(Hit::Undo) => self.do_undo(),
+            Some(Hit::Crumb(k)) => {
+                if let Some(Some(p)) = self.crumb_paths.get(k).cloned() {
+                    if Some(&p) != self.path.as_ref() {
+                        self.navigate(Some(p), true);
+                    }
+                } else if self.path.is_some() && self.crumb_paths.get(k).is_some_and(|p| p.is_none()) && k == 0 && self.crumbs().first().is_some_and(|c| c.1.is_none()) {
+                    self.navigate(None, true);
+                }
+            }
+            Some(Hit::Cmd(c)) => match c {
+                0 => self.new_folder(),
+                1 => self.verb("cut", true),
+                2 => self.verb("copy", true),
+                3 => self.paste(),
+                4 => self.begin_rename(),
+                5 => {
+                    if let Some(folder) = self.path.clone() {
+                        let items = self.selected_paths();
+                        self.menu_action(shell::EXTRA_FIRST + 0x30, &folder, &items);
+                    }
+                }
+                6 => self.delete_selected(),
+                7 => {
+                    let sel = self.selected_paths();
+                    basket_add(&sel);
+                    self.rebuild_side();
+                }
+                _ => {}
+            },
+            Some(Hit::Sort) => unsafe {
+                let _ = PostMessageW(self.hwnd, WM_SORTMENU, WPARAM(0), LPARAM(0));
+            },
             Some(Hit::CleanNow) => self.cleanup_now(),
             Some(Hit::BasketMove) => self.basket_drop(true),
             Some(Hit::BasketCopy) => self.basket_drop(false),
@@ -2711,6 +2996,26 @@ impl Explorer {
 
     fn mouse_up(&mut self, x: f32, y: f32) {
         self.tab_drag = None;
+        // botões da janela: age ao soltar em cima (como os do Windows)
+        let pressed = self.win_press.take();
+        if let (Some(h), Some(now)) = (pressed, self.hit(x, y)) {
+            if h == now {
+                unsafe {
+                    match h {
+                        Hit::WinMin => {
+                            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                        }
+                        Hit::WinMax => {
+                            let _ = ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                        }
+                        Hit::WinClose => {
+                            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         // clique simples num item que já fazia parte da seleção: fica só ele
         if let Some((px, py, i)) = self.press.take() {
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -3048,6 +3353,9 @@ impl Drop for Explorer {
 struct Layout {
     tabs: Rect,
     tool: Rect,
+    cmd: Rect,
+    /// Cartão da lista: conteúdo + barra de status.
+    card: Rect,
     side: Rect,
     content: Rect,
     /// Aviso em cima da lista (limpeza de Downloads); altura 0 sem aviso.
@@ -3117,26 +3425,6 @@ fn expand_env(s: &str) -> String {
 }
 
 /// "OneDrive - Pessoal › Documentos › Faturas" (ou caminho com ›).
-fn breadcrumb(p: &Path, onedrive: &[PathBuf]) -> String {
-    let labels = fs::onedrive_roots();
-    for root in onedrive {
-        if let Ok(rel) = p.strip_prefix(root) {
-            let label = labels.iter().find(|(_, q)| q == root).map(|(l, _)| l.clone());
-            let mut parts = vec![label.unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "OneDrive".into()))];
-            parts.extend(rel.iter().map(|c| c.to_string_lossy().to_string()));
-            return parts.join("  ›  ");
-        }
-    }
-    let mut parts: Vec<String> = Vec::new();
-    for c in p.components() {
-        let t = c.as_os_str().to_string_lossy().trim_end_matches('\\').to_string();
-        if !t.is_empty() {
-            parts.push(t);
-        }
-    }
-    parts.join("  ›  ")
-}
-
 fn draw_edit(r: &mut Renderer, text: &str, caret: usize, rect: Rect, size: f32, fg: Color, accent: Color) {
     let s = r.scale;
     let before: String = text.chars().take(caret).collect();
@@ -3164,6 +3452,12 @@ fn text_preview(e: &Entry) -> Option<Vec<String>> {
     buf.truncate(n);
     let text = String::from_utf8_lossy(&buf);
     Some(text.lines().take(400).map(|l| l.replace('\t', "    ")).collect())
+}
+
+/// Espessura da borda de redimensionar (em pixels da janela).
+unsafe fn frame_thickness(hwnd: HWND) -> i32 {
+    let dpi = GetDpiForWindow(hwnd);
+    windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYFRAME, dpi) + windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -3340,6 +3634,62 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_win(hwnd, |e| e.load_quick_async());
             }
         }
+        WM_NCCALCSIZE if wp.0 != 0 => {
+            // sem a barra de título do Windows: as abas ficam no lugar dela
+            let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+            let top = params.rgrc[0].top;
+            let r = DefWindowProcW(hwnd, msg, wp, lp);
+            params.rgrc[0].top = top;
+            if IsZoomed(hwnd).as_bool() {
+                // maximizada, a janela passa da tela pela espessura da borda
+                params.rgrc[0].top += frame_thickness(hwnd);
+            }
+            return r;
+        }
+        WM_NCHITTEST => {
+            let r = DefWindowProcW(hwnd, msg, wp, lp);
+            if r.0 as u32 != HTCLIENT {
+                return r;
+            }
+            let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            if pt.y < frame_thickness(hwnd) && !IsZoomed(hwnd).as_bool() {
+                return LRESULT(HTTOP as isize);
+            }
+            if with_win(hwnd, |e| e.is_caption(pt.x as f32, pt.y as f32)).unwrap_or(false) {
+                return LRESULT(HTCAPTION as isize);
+            }
+            return r;
+        }
+        WM_SORTMENU => {
+            // fora do empréstimo: o menu roda o próprio laço de mensagens
+            if let Some((key, desc, r)) = with_win(hwnd, |e| (e.sort, e.desc, e.sort_btn)) {
+                let menu = CreatePopupMenu().unwrap_or_default();
+                let keys = [(SortKey::Name, "Nome"), (SortKey::Modified, "Data de modificação"), (SortKey::Type, "Tipo"), (SortKey::Size, "Tamanho")];
+                for (k, (sk, t)) in keys.iter().enumerate() {
+                    let flags = if *sk == key { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    let _ = AppendMenuW(menu, flags, k + 1, &HSTRING::from(*t));
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(menu, if !desc { MF_STRING | MF_CHECKED } else { MF_STRING }, 10, w!("Crescente"));
+                let _ = AppendMenuW(menu, if desc { MF_STRING | MF_CHECKED } else { MF_STRING }, 11, w!("Decrescente"));
+                let mut pt = POINT { x: r.x as i32, y: (r.y + r.h) as i32 + 4 };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTBUTTON).0, pt.x, pt.y, hwnd, None).0 as usize;
+                let _ = DestroyMenu(menu);
+                match cmd {
+                    1..=4 => {
+                        let k = keys[cmd - 1].0;
+                        let d = matches!(k, SortKey::Modified | SortKey::Size);
+                        with_win(hwnd, |e| e.sort_by(k, d));
+                    }
+                    10 | 11 => {
+                        with_win(hwnd, |e| e.sort_by(e.sort, cmd == 11));
+                    }
+                    _ => {}
+                }
+            }
+        }
         WM_SIZES => {
             with_win(hwnd, |e| e.invalidate());
         }
@@ -3378,13 +3728,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crumbs() {
-        let od = vec![PathBuf::from(r"C:\Users\x\OneDrive")];
-        assert!(breadcrumb(Path::new(r"C:\Users\x\OneDrive\Docs\A"), &od).ends_with("Docs  ›  A"));
-        assert_eq!(breadcrumb(Path::new(r"D:\Jogos"), &od), "D:  ›  Jogos");
-    }
 
     #[test]
     fn env() {
