@@ -272,6 +272,7 @@ thread_local! {
     static EXP: RefCell<Option<Explorer>> = const { RefCell::new(None) };
     static LAST_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static LAST_MODE: RefCell<Option<ViewMode>> = const { RefCell::new(None) };
+    static LAST_SORT: RefCell<Option<(SortKey, bool)>> = const { RefCell::new(None) };
 }
 
 fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
@@ -480,8 +481,8 @@ fn create(accent: Color) -> windows::core::Result<()> {
             all: Vec::new(),
             view: Vec::new(),
             drives: Vec::new(),
-            sort: SortKey::Name,
-            desc: false,
+            sort: LAST_SORT.with(|m| m.borrow().map_or(SortKey::Modified, |s| s.0)),
+            desc: LAST_SORT.with(|m| m.borrow().map_or(true, |s| s.1)),
             show_hidden: false,
             mode: LAST_MODE.with(|m| m.borrow().unwrap_or(ViewMode::List)),
             types: HashMap::new(),
@@ -2108,6 +2109,7 @@ impl Explorer {
                     self.sort = k;
                     self.desc = matches!(k, SortKey::Modified | SortKey::Size);
                 }
+                LAST_SORT.with(|m| *m.borrow_mut() = Some((self.sort, self.desc)));
                 let keep = self.selected_paths();
                 let focus = self.focused().map(|e| e.path.clone());
                 self.resort();

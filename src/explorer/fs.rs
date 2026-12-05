@@ -165,11 +165,12 @@ pub enum SortKey {
     Size,
 }
 
-/// Pastas primeiro; nomes em ordem "natural" (arquivo2 antes de arquivo10).
+/// Pastas primeiro (menos por data, onde pastas e arquivos se misturam);
+/// nomes em ordem "natural" (arquivo2 antes de arquivo10).
 pub fn sort(items: &mut [Entry], key: SortKey, desc: bool, type_of: &dyn Fn(&Entry) -> String) {
     items.sort_by(|a, b| {
         let dirs = b.is_dir.cmp(&a.is_dir);
-        if dirs != std::cmp::Ordering::Equal {
+        if key != SortKey::Modified && dirs != std::cmp::Ordering::Equal {
             return dirs;
         }
         let o = match key {
@@ -357,6 +358,16 @@ mod tests {
         let mut v = vec!["arquivo10", "Arquivo2", "arquivo1", "b"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, vec!["arquivo1", "Arquivo2", "arquivo10", "b"]);
+    }
+
+    #[test]
+    fn date_sort_mixes_folders() {
+        let e = |name: &str, is_dir: bool, modified: u64| Entry { name: name.into(), path: name.into(), is_dir, size: 0, modified, attrs: 0, ext: String::new(), cloud: Cloud::None };
+        let mut v = vec![e("velha", true, 1), e("novo.txt", false, 3), e("meio", true, 2)];
+        sort(&mut v, SortKey::Modified, true, &|_| String::new());
+        assert_eq!(v.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["novo.txt", "meio", "velha"]);
+        sort(&mut v, SortKey::Name, false, &|_| String::new());
+        assert_eq!(v.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["meio", "velha", "novo.txt"]);
     }
 
     #[test]

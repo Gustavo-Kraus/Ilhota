@@ -4613,12 +4613,17 @@ fn foreground_exe(pid: u32) -> Option<String> {
 
 fn is_fullscreen(own: HWND, shadow: HWND) -> bool {
     unsafe {
+        // a tela do recorte (Win+Shift+S) cobre tudo, mas não é jogo; e janela
+        // escondida ou "cloaked" que ficou com o foco também não conta
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && fg != own && fg != shadow && !counts_as_fullscreen(fg) {
+            return false;
+        }
         if let Ok(st) = SHQueryUserNotificationState() {
             if st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE {
                 return true;
             }
         }
-        let fg = GetForegroundWindow();
         if fg.0.is_null() || fg == own || fg == shadow {
             return false;
         }
@@ -4642,6 +4647,28 @@ fn is_fullscreen(own: HWND, shadow: HWND) -> bool {
         let m = mi.rcMonitor;
         wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom
     }
+}
+
+/// `false` para janelas que nunca são jogo/vídeo: o recorte de tela e janelas
+/// que não estão visíveis de verdade.
+fn counts_as_fullscreen(h: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+        if cloaked != 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        !foreground_exe(pid).is_some_and(|e| is_snip_tool(&e))
+    }
+}
+
+fn is_snip_tool(exe: &str) -> bool {
+    matches!(exe, "screenclippinghost" | "snippingtool" | "screensketch")
 }
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
