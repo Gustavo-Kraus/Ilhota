@@ -201,6 +201,10 @@ pub struct Config {
     pub dock_reflection: bool,
     /// Animação de abrir/minimizar saindo do ícone.
     pub dock_genie: bool,
+    /// Botão de mostrar a área de trabalho no fim da dock.
+    pub dock_desktop: bool,
+    /// Anel nos apps pesando (CPU/memória).
+    pub dock_load: bool,
     /// Com música tocando, a ilha e a dock pegam a cor da capa.
     pub music_color: bool,
     /// Home Assistant: endereço, token de longa duração, botões e campainha.
@@ -482,6 +486,8 @@ impl Default for Config {
             dock_groups: String::new(),
             dock_reflection: true,
             dock_genie: true,
+            dock_desktop: true,
+            dock_load: true,
             music_color: true,
             ha_url: String::new(),
             ha_token: String::new(),

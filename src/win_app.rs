@@ -461,6 +461,7 @@ impl App {
     }
 
     fn paint(&mut self) {
+        self.push_dock_timer();
         if let Some(g) = &self.game {
             let fst = g.fps.as_ref().and_then(|f| f.stats(g.pid, 40));
             let label = match (&g.fps, g.err) {
@@ -2364,6 +2365,28 @@ impl App {
 
     // ---------- câmera e microfone ----------
 
+    /// Timer, foco ou cronômetro no relógio da dock.
+    fn push_dock_timer(&self) {
+        if !self.cfg.dock {
+            return;
+        }
+        let f = self.focus_view();
+        let t = if f.active {
+            let total = if f.brk { self.break_len() } else { self.cfg.focus_minutes.max(1) * 60 };
+            Some((f.left, Some(total), if f.brk { "pausa" } else { "foco" }, f.running))
+        } else if let Some(l) = self.timer_left() {
+            Some((l, Some(self.timer_min.max(1) * 60), "timer", self.timer_end.is_some()))
+        } else {
+            self.sw_secs().map(|v| (v, None, "cronômetro", self.sw_start.is_some()))
+        };
+        dock_win::set_timer(t.map(|(left, total, what, running)| {
+            let time = if left >= 3600 { format!("{}:{:02}:{:02}", left / 3600, left / 60 % 60, left % 60) } else { format!("{}:{:02}", left / 60, left % 60) };
+            let label = if running { what.to_string() } else { format!("{what} · parado") };
+            let frac = total.map(|t| 1.0 - left as f32 / t.max(1) as f32);
+            (time, label, frac)
+        }));
+    }
+
     fn privacy_changed(&mut self) {
         let now = self.privacy.state.lock().unwrap().clone();
         if self.cfg.notice_privacy {
@@ -2379,6 +2402,7 @@ impl App {
             log(&format!("privacidade: câmera {:?} · microfone {:?}", now.cam, now.mic));
         }
         self.in_use = now;
+        self.push_dock();
         self.update_call();
         if !self.animating() {
             self.paint();
@@ -2494,7 +2518,7 @@ impl App {
             };
             progress.push((vec![who.into()], a.progress));
         }
-        dock_win::set_status(dock_win::Status { badges, progress });
+        dock_win::set_status(dock_win::Status { badges, progress, cam: self.in_use.cam.clone(), mic: self.in_use.mic.clone() });
     }
 
     fn poll_transfers(&mut self) {
@@ -5737,7 +5761,7 @@ BTC 275,5 mil  ▼7,9%"),
             items
         };
         let (w, h) = (1400.0f32, m.window_h() + 20.0 * s);
-        for name in ["58-dock", "59-dock-lupa", "60-dock-musica", "61-dock-claro-arrastando", "62-dock-extras"] {
+        for name in ["58-dock", "59-dock-lupa", "60-dock-musica", "61-dock-claro-arrastando", "62-dock-extras", "63-dock-indicadores"] {
             let mut items = base();
             let mut hover = None;
             let mut drag = None;
@@ -5759,6 +5783,20 @@ BTC 275,5 mil  ▼7,9%"),
                 "61-dock-claro-arrastando" => {
                     (bg, fg, opacity, highlight) = dock::theme_colors("claro", theme.bg, theme.fg, cfg.dock_opacity, None);
                     drag = Some((5usize, 0.0, 0.0, true));
+                }
+                "63-dock-indicadores" => {
+                    // travado, pesando, câmera+mic, espaçador, timer no relógio e área de trabalho
+                    items[2].hung = true;
+                    items[3].load = 0.62;
+                    items[7].privacy = 3;
+                    items.insert(4, it(dock::Kind::Space, "", 0));
+                    items.push(it(dock::Kind::Sep, "", 0));
+                    let mut c = it(dock::Kind::Clock, "", 0);
+                    c.text = "18:24\nfoco".into();
+                    c.progress = Some(Some(0.27));
+                    items.push(c);
+                    items.push(it(dock::Kind::Desktop, "Mostrar a área de trabalho", 0));
+                    hover = Some(4usize);
                 }
                 "62-dock-extras" => {
                     // grupo, disco com mini player, lixeira, bandeja e relógio

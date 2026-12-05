@@ -50,6 +50,11 @@ const T_PEEK: usize = 5;
 const T_SPIN: usize = 6;
 /// Animação "gênio" abrindo/minimizando.
 const T_GENIE: usize = 7;
+/// Mouse parado numa miniatura: mostra só aquela janela (prévia ao vivo).
+const T_LIVE: usize = 8;
+
+/// Arrastando um arquivo para fora da pilha (o painel não fecha no meio).
+static DRAG_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Lixeira do Windows (para o ícone e para abrir).
 const RECYCLE: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -84,12 +89,21 @@ struct App {
     leaving: bool,
     /// Grupo: o que abre junto (caminhos ou nomes de apps).
     group: Vec<String>,
+    /// Pilha: o arquivo mais novo da pasta.
+    newest: Option<PathBuf>,
+    /// Número no título da janela ("(3) WhatsApp").
+    title_badge: u32,
+    /// Alguma janela não responde.
+    hung: bool,
+    /// CPU (0..1 da máquina) e memória (MB).
+    cpu: f32,
+    ram: u32,
 }
 
 impl App {
     fn new(key: String, path: String, name: String, pinned: bool) -> App {
         let folder = pinned && Path::new(&path).is_dir();
-        App { key, path, name, pinned, folder, wins: Vec::new(), launched: None, attention: None, focused: false, cur: 1.0, appear: 1.0, leaving: false, group: Vec::new() }
+        App { key, path, name, pinned, folder, wins: Vec::new(), launched: None, attention: None, focused: false, cur: 1.0, appear: 1.0, leaving: false, group: Vec::new(), newest: None, title_badge: 0, hung: false, cpu: 0.0, ram: 0 }
     }
 
     /// Parte do nome para casar com avisos e mídia ("spotify", "chrome").
@@ -98,6 +112,17 @@ impl App {
             Some(t) => fold(t),
             None => Path::new(&self.key).file_stem().map(|s| fold(&s.to_string_lossy())).unwrap_or_default(),
         }
+    }
+
+    /// Espaçador (posto pelo usuário entre os fixados).
+    fn spacer(&self) -> bool {
+        self.path == "-"
+    }
+
+    /// Peso para o anel: 0 = normal.
+    fn load(&self) -> f32 {
+        let ram = self.ram as f32 / 8192.0;
+        if self.cpu >= 0.25 || self.ram >= 3072 { self.cpu.max(ram).min(1.0) } else { 0.0 }
     }
 
     fn media_playing(&self, m: Option<&Media>) -> bool {
@@ -125,6 +150,25 @@ pub struct Status {
     pub badges: Vec<(String, u32)>,
     /// (quem mostra — chave do app ou nome do exe, em ordem de preferência —, fração; `None` = sem total)
     pub progress: Vec<(Vec<String>, Option<f32>)>,
+    /// Apps usando câmera / microfone agora.
+    pub cam: Vec<String>,
+    pub mic: Vec<String>,
+}
+
+/// "(3) WhatsApp", "[12] Caixa de entrada" → o número.
+pub fn title_count(t: &str) -> u32 {
+    let t = t.trim_start();
+    let close = match t.chars().next() {
+        Some('(') => ')',
+        Some('[') => ']',
+        _ => return 0,
+    };
+    let Some(end) = t[1..].find(close) else { return 0 };
+    let inner = t[1..1 + end].trim().trim_end_matches('+');
+    if inner.is_empty() || inner.len() > 4 || !inner.chars().all(|c| c.is_ascii_digit()) {
+        return 0;
+    }
+    inner.parse().unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -287,6 +331,16 @@ struct Dock {
     /// Encolhe tudo para caber na tela (1 = tamanho normal).
     fit: f32,
     genie: Option<Genie>,
+    /// Timer/foco no relógio: (tempo, o quê, fração).
+    timer: Option<(String, String, Option<f32>)>,
+    /// Prévia ao vivo ligada nesta janela.
+    live: Option<HWND>,
+    /// Amostra de CPU: tempo por processo e quando.
+    cpu_prev: std::collections::HashMap<u32, u64>,
+    load_at: Option<Instant>,
+    stack_at: Option<Instant>,
+    /// Clicou num arquivo da pilha (para arrastar): índice e ponto.
+    panel_press: Option<(usize, f32, f32)>,
 }
 
 thread_local! {
@@ -493,6 +547,12 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
             player_slot: None,
             fit: 1.0,
             genie: None,
+            timer: None,
+            live: None,
+            cpu_prev: std::collections::HashMap::new(),
+            load_at: None,
+            stack_at: None,
+            panel_press: None,
         };
         DOCK.with(|x| *x.borrow_mut() = Some(d));
         with(|d| {
@@ -831,7 +891,7 @@ impl Dock {
         }
         let np = self.apps.iter().filter(|a| a.pinned).count();
         for i in 0..np {
-            v.push((Kind::App, Some(i)));
+            v.push((if self.apps[i].spacer() { Kind::Space } else { Kind::App }, Some(i)));
         }
         if self.apps.len() > np && (np > 0 || self.cfg.dock_launcher) {
             v.push((Kind::Sep, None));
@@ -840,7 +900,7 @@ impl Dock {
             v.push((Kind::App, Some(i)));
         }
         // lixeira, bandeja e relógio no fim
-        let tail: Vec<Kind> = [(self.cfg.dock_trash, Kind::Trash), (self.cfg.dock_tray, Kind::Tray), (self.cfg.dock_clock, Kind::Clock)].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+        let tail: Vec<Kind> = [(self.cfg.dock_trash, Kind::Trash), (self.cfg.dock_tray, Kind::Tray), (self.cfg.dock_clock, Kind::Clock), (self.cfg.dock_desktop, Kind::Desktop)].into_iter().filter(|x| x.0).map(|x| x.1).collect();
         if !tail.is_empty() {
             if !v.is_empty() {
                 v.push((Kind::Sep, None));
@@ -926,6 +986,9 @@ impl Dock {
                 Some(o) => {
                     a.launched = o.launched;
                     a.attention = o.attention;
+                    a.newest = o.newest.clone();
+                    a.cpu = o.cpu;
+                    a.ram = o.ram;
                     a.cur = o.cur;
                     a.appear = o.appear;
                 }
@@ -934,7 +997,15 @@ impl Dock {
             a
         };
         let mut list: Vec<App> = Vec::new();
+        let mut spaces = 0;
         for p in pins(&self.cfg.dock_apps) {
+            if p == "-" {
+                let key = format!("spacer:{spaces}");
+                spaces += 1;
+                let old = self.apps.iter().find(|a| a.key == key);
+                list.push(carry(App::new(key, "-".into(), String::new(), true), old));
+                continue;
+            }
             let target = if p.to_lowercase().ends_with(".lnk") { lnk_target(&p).unwrap_or_default() } else { p.clone() };
             let key = if target.is_empty() { norm(&p) } else { norm(&target) };
             if list.iter().any(|a| a.key == key) {
@@ -960,8 +1031,12 @@ impl Dock {
             }
             let uwp = l.exe.to_lowercase().ends_with("\\applicationframehost.exe");
             let key = if uwp { format!("uwp:{}", l.title.to_lowercase()) } else { norm(&l.exe) };
+            let tb = title_count(&l.title);
+            let hung = unsafe { IsHungAppWindow(l.hwnd).as_bool() };
             if let Some(a) = list.iter_mut().find(|a| a.key == key) {
                 a.wins.push(l.hwnd);
+                a.title_badge = a.title_badge.max(tb);
+                a.hung |= hung;
                 continue;
             }
             if !self.cfg.dock_running {
@@ -971,6 +1046,8 @@ impl Dock {
             let name = if uwp { l.title.clone() } else { old.map(|o| o.name.clone()).unwrap_or_else(|| app_name(&l.exe)) };
             let mut a = carry(App::new(key, if uwp { String::new() } else { l.exe.clone() }, name, false), old);
             a.wins.push(l.hwnd);
+            a.title_badge = tb;
+            a.hung = hung;
             list.push(a);
         }
         // quem saiu encolhe no lugar antes de sumir
@@ -1006,7 +1083,7 @@ impl Dock {
                 a.attention = None;
             }
         }
-        let changed = list.len() != self.apps.len() || list.iter().zip(&self.apps).any(|(a, b)| a.key != b.key || a.wins.len() != b.wins.len() || a.name != b.name || a.leaving != b.leaving || a.focused != b.focused || a.pinned != b.pinned);
+        let changed = list.len() != self.apps.len() || list.iter().zip(&self.apps).any(|(a, b)| a.key != b.key || a.wins.len() != b.wins.len() || a.name != b.name || a.leaving != b.leaving || a.focused != b.focused || a.pinned != b.pinned || a.title_badge != b.title_badge || a.hung != b.hung);
         let anim = list.iter().any(|a| a.appear < 1.0 || a.leaving);
         self.apps = list;
         if anim {
@@ -1110,7 +1187,128 @@ impl Dock {
         if !self.cfg.dock_badges || a.leaving {
             return 0;
         }
-        self.status.badges.iter().filter(|(app, _)| a.matches(app)).map(|(_, n)| *n).sum()
+        let n: u32 = self.status.badges.iter().filter(|(app, _)| a.matches(app)).map(|(_, n)| *n).sum();
+        n.max(a.title_badge)
+    }
+
+    /// Câmera (2) / microfone (1) em uso por este app.
+    fn privacy_for(&self, a: &App) -> u8 {
+        if a.leaving || a.spacer() {
+            return 0;
+        }
+        let mut v = 0;
+        if self.status.cam.iter().any(|x| a.matches(x)) {
+            v |= 2;
+        }
+        if self.status.mic.iter().any(|x| a.matches(x)) {
+            v |= 1;
+        }
+        v
+    }
+
+    /// CPU e memória de cada app (a cada 2 s, somando os processos com o mesmo exe).
+    fn sample_load(&mut self) -> bool {
+        use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        if !self.cfg.dock_load {
+            let any = self.apps.iter().any(|a| a.cpu > 0.0 || a.ram > 0);
+            for a in self.apps.iter_mut() {
+                a.cpu = 0.0;
+                a.ram = 0;
+            }
+            return any;
+        }
+        let wall = match self.load_at {
+            Some(t) if t.elapsed().as_secs_f32() < 2.0 => return false,
+            Some(t) => t.elapsed().as_secs_f32(),
+            None => 0.0,
+        };
+        self.load_at = Some(Instant::now());
+        // exes que interessam: os apps abertos
+        let wanted: HashSet<String> = self.apps.iter().filter(|a| !a.wins.is_empty() && !a.key.starts_with("uwp:")).filter_map(|a| Path::new(&a.key).file_name().map(|f| f.to_string_lossy().to_string())).collect();
+        let mut per: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
+        let mut now_times = std::collections::HashMap::new();
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(snap, &mut e).is_ok();
+            while ok {
+                let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                let exe = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
+                if wanted.contains(&exe) {
+                    if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
+                        let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                        let mut used = 0u64;
+                        if GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u).is_ok() {
+                            let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+                            let total = t(k) + t(u);
+                            if let Some(prev) = self.cpu_prev.get(&e.th32ProcessID) {
+                                used = total.saturating_sub(*prev);
+                            }
+                            now_times.insert(e.th32ProcessID, total);
+                        }
+                        let mut mc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+                        let mem = if GetProcessMemoryInfo(h, &mut mc, mc.cb).is_ok() { mc.WorkingSetSize as u64 } else { 0 };
+                        let _ = CloseHandle(h);
+                        let slot = per.entry(exe).or_default();
+                        slot.0 += used;
+                        slot.1 += mem;
+                    }
+                }
+                ok = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        self.cpu_prev = now_times;
+        let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as f32;
+        let mut changed = false;
+        for a in self.apps.iter_mut() {
+            let exe = Path::new(&a.key).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+            let (cpu, ram) = match per.get(&exe).filter(|_| !a.wins.is_empty()) {
+                // 100 ns → s, dividido pelo tempo e pelos núcleos
+                Some((used, mem)) if wall > 0.0 => ((*used as f32 / 1e7 / wall / ncpu).min(1.0), (*mem / 1_048_576) as u32),
+                Some((_, mem)) => (a.cpu, (*mem / 1_048_576) as u32),
+                None => (0.0, 0),
+            };
+            let before = a.load();
+            a.cpu = cpu;
+            a.ram = ram;
+            changed |= (a.load() - before).abs() > 0.02 || (before > 0.0) != (a.load() > 0.0);
+        }
+        changed
+    }
+
+    /// Pilhas: o arquivo mais novo de cada pasta (a cada 5 s) e a miniatura dele.
+    fn update_stacks(&mut self) -> bool {
+        if self.stack_at.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            return false;
+        }
+        self.stack_at = Some(Instant::now());
+        let px = (self.metrics().icon * 0.7).ceil() as i32;
+        let mut changed = false;
+        for i in 0..self.apps.len() {
+            if !self.apps[i].folder || self.apps[i].leaving {
+                continue;
+            }
+            let newest = recent_files(Path::new(&self.apps[i].path), 1).into_iter().next().map(|f| f.0);
+            if newest != self.apps[i].newest {
+                if let Some(f) = &newest {
+                    let k = format!("stacktop:{}", f.display());
+                    if !self.r.has_image(&k) {
+                        match file_image(&f.display().to_string(), px.max(32)) {
+                            Some(b) => {
+                                self.r.add_hbitmap(&k, b);
+                            }
+                            None => self.r.add_marker(&k),
+                        }
+                    }
+                }
+                self.apps[i].newest = newest;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn progress_for(&self, a: &App) -> Option<Option<f32>> {
@@ -1222,12 +1420,23 @@ impl Dock {
                     it.badge = self.badge_for(a);
                     it.progress = self.progress_for(a);
                     it.cover = self.cover_for(a);
+                    it.hung = a.hung && !a.leaving;
+                    it.privacy = self.privacy_for(a);
+                    it.overlay = a.newest.as_ref().filter(|_| a.folder).map(|f| format!("stacktop:{}", f.display()));
+                    if self.cfg.dock_load && !a.leaving {
+                        it.load = a.load();
+                    }
+                    if it.hung {
+                        it.name = format!("{} — não está respondendo", a.name);
+                    } else if it.load > 0.0 {
+                        it.name = if a.cpu >= 0.25 { format!("{} · CPU {:.0}%", a.name, a.cpu * 100.0) } else { format!("{} · {:.1} GB", a.name, a.ram as f32 / 1024.0) };
+                    }
                     items.push(it);
                 }
                 (Kind::Sep, _) => {
                     let mut it = ViewItem::new(Kind::Sep, "", None);
                     // a divisória da lixeira/relógio fica sempre
-                    let tail = slots.get(items.len() + 1).is_some_and(|n| matches!(n.0, Kind::Trash | Kind::Tray | Kind::Clock));
+                    let tail = slots.get(items.len() + 1).is_some_and(|n| matches!(n.0, Kind::Trash | Kind::Tray | Kind::Clock | Kind::Desktop));
                     it.appear = if tail { 1.0 } else { sep_a };
                     items.push(it);
                 }
@@ -1235,9 +1444,17 @@ impl Dock {
                 (Kind::Tray, _) => items.push(ViewItem::new(Kind::Tray, "Bandeja e atalhos", None)),
                 (Kind::Clock, _) => {
                     let mut it = ViewItem::new(Kind::Clock, "", None);
-                    it.text = self.clock.clone();
+                    match &self.timer {
+                        Some((time, what, frac)) => {
+                            it.text = format!("{time}\n{what}");
+                            it.progress = Some(*frac);
+                        }
+                        None => it.text = self.clock.clone(),
+                    }
                     items.push(it);
                 }
+                (Kind::Space, _) => items.push(ViewItem::new(Kind::Space, "", None)),
+                (Kind::Desktop, _) => items.push(ViewItem::new(Kind::Desktop, "Mostrar a área de trabalho", None)),
                 (k, _) => items.push(ViewItem::new(*k, "", (*k == Kind::Start).then(|| "dock:start".to_string()))),
             }
         }
@@ -1453,6 +1670,8 @@ impl Dock {
             Kind::Trash => Some(Do::Launch(format!("shell:RecycleBinFolder"))),
             Kind::Tray => Some(Do::Tray),
             Kind::Clock => Some(Do::Calendar),
+            Kind::Desktop => Some(Do::WinKey(b'D')),
+            Kind::Space => None,
             Kind::App => {
                 let ai = self.app_at(i)?;
                 if self.apps[ai].leaving {
@@ -1698,7 +1917,7 @@ impl Dock {
         for (i, (k, a)) in slots.iter().enumerate() {
             let Some(rc) = self.rects.get(i) else { continue };
             match (k, a) {
-                (Kind::App, Some(j)) if *j != ai => centers.push(rc.x + rc.w / 2.0),
+                (Kind::App | Kind::Space, Some(j)) if *j != ai => centers.push(rc.x + rc.w / 2.0),
                 (Kind::Sep, _) => sep_x = rc.x + rc.w / 2.0,
                 _ => {}
             }
@@ -1774,7 +1993,37 @@ impl Dock {
         true
     }
 
+    /// Mouse numa miniatura: depois de um tempinho, só aquela janela aparece.
+    fn live_hover(&mut self, hit: Option<usize>) {
+        self.stop_live();
+        unsafe {
+            let _ = KillTimer(self.hwnd, T_LIVE);
+            if hit.is_some() && matches!(self.panel.as_ref().and_then(|p| p.mode.as_ref()), Some(Mode::Peek { .. })) {
+                SetTimer(self.hwnd, T_LIVE, 500, None);
+            }
+        }
+    }
+
+    fn start_live(&mut self) {
+        let Some(p) = self.panel.as_ref() else { return };
+        let Some(Mode::Peek { wins, .. }) = p.mode.as_ref() else { return };
+        let Some((h, _, iconic)) = p.hover.and_then(|i| wins.get(i)) else { return };
+        if *iconic {
+            return;
+        }
+        live_preview(true, *h, p.hwnd);
+        self.live = Some(*h);
+    }
+
+    fn stop_live(&mut self) {
+        if self.live.take().is_some() {
+            let keep = self.panel.as_ref().map(|p| p.hwnd).unwrap_or_default();
+            live_preview(false, HWND::default(), keep);
+        }
+    }
+
     fn close_panel(&mut self) {
+        self.stop_live();
         let Some(p) = self.panel.as_mut() else { return };
         if let Some(Mode::Peek { thumbs, .. }) = &p.mode {
             for t in thumbs.iter().filter(|t| **t != 0) {
@@ -2105,6 +2354,9 @@ impl Dock {
 
     /// Fecha o painel quando o mouse vai embora (miniaturas) ou clica fora (pilha).
     fn panel_check(&mut self, pt: POINT) {
+        if DRAG_OUT.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(p) = self.panel.as_ref() else { return };
         let Some(mode) = p.mode.as_ref() else { return };
         let inside = |x: i32, y: i32, w: i32, h: i32| pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h;
@@ -2194,7 +2446,7 @@ impl Dock {
         let slot = dock::hit(&self.rects, &kinds, x, y, &self.bar);
         let ok = slot.and_then(|i| self.app_at(i).map(|ai| (i, ai))).filter(|(_, ai)| {
             let a = &self.apps[*ai];
-            !a.leaving && !a.path.is_empty()
+            !a.leaving && !a.path.is_empty() && !a.spacer()
         });
         self.reveal = true;
         self.left_at = None;
@@ -2239,7 +2491,7 @@ impl Dock {
         }
         let ai = self.app_at(i)?;
         let a = &mut self.apps[ai];
-        if a.leaving || a.path.is_empty() {
+        if a.leaving || a.path.is_empty() || a.spacer() {
             return None;
         }
         if !a.folder {
@@ -2251,6 +2503,7 @@ impl Dock {
 
 enum Do {
     Many(Vec<Do>),
+    WinKey(u8),
     Tray,
     Calendar,
     Main(usize),
@@ -2269,6 +2522,7 @@ fn run(d: Do, main: HWND) {
                 run(x, main);
             }
         }
+        Do::WinKey(k) => win_key(k),
         Do::Tray => {
             if let Some(h) = with(|d| d.hwnd) {
                 tray_menu(h);
@@ -2335,6 +2589,18 @@ pub fn set_media(app: &str, title: &str, art: Option<Arc<Vec<u8>>>, art_id: u64,
         d.blur_rect = (-1, 0, 0, 0);
         d.update_spin();
         d.paint();
+    });
+}
+
+/// Timer/foco/cronômetro da ilha no relógio: (tempo, o quê, fração feita).
+pub fn set_timer(t: Option<(String, String, Option<f32>)>) {
+    with(|d| {
+        if d.timer != t {
+            d.timer = t;
+            if !d.anim {
+                d.paint();
+            }
+        }
     });
 }
 
@@ -2540,6 +2806,55 @@ fn clock_menu(hwnd: HWND) {
     }
 }
 
+/// Minimiza todas as janelas que não são destas.
+fn minimize_others(keep: &[HWND]) {
+    let own = unsafe { GetCurrentProcessId() };
+    for l in crate::layouts::live_windows() {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(l.hwnd, Some(&mut pid)) };
+        if pid != own && !keep.contains(&l.hwnd) {
+            unsafe {
+                let _ = ShowWindow(l.hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+    if let Some(h) = keep.first() {
+        activate(*h);
+    }
+}
+
+/// Fecha à força os processos destas janelas (o app travou).
+fn force_close(wins: &[HWND]) {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let own = unsafe { GetCurrentProcessId() };
+    let mut done = HashSet::new();
+    for w in wins {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(*w, Some(&mut pid)) };
+        if pid == 0 || pid == own || !done.insert(pid) {
+            continue;
+        }
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(h, 1);
+                let _ = CloseHandle(h);
+            }
+        }
+        crate::log(&format!("dock: forçou fechar o processo {pid}"));
+    }
+}
+
+/// Liga/desliga a prévia ao vivo do Windows (só a janela `target` aparece).
+fn live_preview(on: bool, target: HWND, keep: HWND) {
+    unsafe {
+        let Ok(dwm) = GetModuleHandleW(w!("dwmapi.dll")) else { return };
+        // DwmpActivateLivePreview (sem nome, ordinal 113) — o mesmo que a barra de tarefas usa
+        let Some(f) = GetProcAddress(dwm, windows::core::PCSTR(113usize as *const u8)) else { return };
+        let f: unsafe extern "system" fn(BOOL, HWND, HWND, u32, usize) -> windows::core::HRESULT = std::mem::transmute(f);
+        let _ = f(BOOL::from(on), target, keep, 1, 0);
+    }
+}
+
 /// Ações rápidas do app: (rótulo, programa, argumentos).
 fn quick_actions(stem: &str, path: &str) -> Vec<(String, String, String)> {
     let mut v = Vec::new();
@@ -2569,6 +2884,21 @@ fn context_menu(hwnd: HWND, i: usize) {
         Some(Kind::Trash) => return trash_menu(hwnd),
         Some(Kind::Tray) => return tray_menu(hwnd),
         Some(Kind::Clock) => return clock_menu(hwnd),
+        Some(Kind::Desktop) => return,
+        Some(Kind::Space) => {
+            with(|d| d.close_panel());
+            if popup(hwnd, &[(1, "Remover espaçador", true)]) == 1 {
+                with(|d| {
+                    if let Some(ai) = d.app_at(i) {
+                        d.apps.remove(ai);
+                        d.save_pins();
+                        d.place();
+                        d.kick();
+                    }
+                });
+            }
+            return;
+        }
         _ => {}
     }
     // monta com a dock emprestada, mostra o menu sem ela
@@ -2595,6 +2925,10 @@ fn context_menu(hwnd: HWND, i: usize) {
     const LOCATE: usize = 43;
     const GROUP_NEW: usize = 44;
     const GROUP_DEL: usize = 45;
+    const SPACE: usize = 46;
+    const MIN_OTHERS: usize = 47;
+    const KILL: usize = 48;
+    let hung = with(|d| d.app_at(i).is_some_and(|ai| d.apps[ai].hung)).unwrap_or(false);
     let quick = match (&info, &extra) {
         (Some((_, path, _, _, false)), Some((stem, ..))) if !path.is_empty() => quick_actions(stem, path),
         _ => Vec::new(),
@@ -2648,6 +2982,17 @@ fn context_menu(hwnd: HWND, i: usize) {
         }
         if extra.as_ref().is_some_and(|e| e.3) {
             add(GROUP_DEL, "Remover grupo", true);
+        }
+        if let Some((_, _, pinned, wins, _)) = &info {
+            if !wins.is_empty() {
+                add(MIN_OTHERS, "Minimizar as outras janelas", true);
+            }
+            if hung {
+                add(KILL, "Forçar fechar (não está respondendo)", true);
+            }
+            if *pinned {
+                add(SPACE, "Adicionar espaçador depois", true);
+            }
         }
         if info.is_none() && open_apps.len() >= 2 {
             add(GROUP_NEW, "Novo grupo com os apps abertos", true);
@@ -2734,6 +3079,20 @@ fn context_menu(hwnd: HWND, i: usize) {
                     });
                     let _ = PostMessageW(main, WM_DOCK, WPARAM(3), LPARAM(0));
                 }
+            }
+            (MIN_OTHERS, Some((_, _, _, wins, _))) => minimize_others(&wins),
+            (KILL, Some((_, _, _, wins, _))) => force_close(&wins),
+            (SPACE, _) => {
+                with(|d| {
+                    if let Some(ai) = d.app_at(i) {
+                        d.apps.insert(ai + 1, App::new(format!("spacer:new{}", d.apps.len()), "-".into(), String::new(), true));
+                        d.save_pins();
+                        d.reorder = true;
+                        d.refresh();
+                        d.place();
+                        d.kick();
+                    }
+                });
             }
             (k, _) if (QUICK..QUICK + quick.len()).contains(&k) => {
                 let (_, prog, args) = &quick[k - QUICK];
@@ -2898,7 +3257,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let i = dock::hit(&d.rects, &kinds, x, y, &d.bar)?;
                 let ai = d.app_at(i)?;
                 let a = &mut d.apps[ai];
-                (!a.path.is_empty() && !a.leaving).then(|| {
+                (!a.path.is_empty() && !a.spacer() && !a.leaving).then(|| {
                     a.launched = Some(Instant::now());
                     a.path.clone()
                 })
@@ -3002,7 +3361,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         set_taskbar(true);
                     }
                     with(|d| {
-                        let tick = d.tick_clock() | d.check_trash();
+                        let tick = d.tick_clock() | d.check_trash() | d.sample_load() | d.update_stacks();
                         if d.refresh() {
                             d.place();
                             d.paint();
@@ -3011,6 +3370,10 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         }
                         d.update_spin();
                     });
+                }
+                T_LIVE => {
+                    let _ = KillTimer(hwnd, T_LIVE);
+                    with(|d| d.start_live());
                 }
                 T_GENIE => {
                     if !with(|d| d.genie_frame()).unwrap_or(false) {
@@ -3104,12 +3467,47 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                     p.hover = hit;
                     d.paint_panel();
+                    d.live_hover(hit);
                 }
+            });
+            // arrastar um arquivo da pilha para fora
+            let out = with(|d| {
+                let (i, sx, sy) = d.panel_press?;
+                if wp.0 & 1 == 0 {
+                    d.panel_press = None;
+                    return None;
+                }
+                if ((x - sx).powi(2) + (y - sy).powi(2)).sqrt() < 6.0 * d.scale {
+                    return None;
+                }
+                d.panel_press = None;
+                match d.panel.as_ref()?.mode.as_ref()? {
+                    Mode::Stack { dir, files, .. } => Some((dir.clone(), files.get(i)?.0.clone())),
+                    _ => None,
+                }
+            })
+            .flatten();
+            if let Some((dir, file)) = out {
+                DRAG_OUT.store(true, Ordering::Relaxed);
+                crate::explorer::dnd::drag_out(hwnd, &dir, &[file]);
+                DRAG_OUT.store(false, Ordering::Relaxed);
+                with(|d| d.close_panel());
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = xy(lp);
+            with(|d| {
+                let hit = d.panel_hit(x, y).filter(|i| *i != usize::MAX);
+                let stack = matches!(d.panel.as_ref().and_then(|p| p.mode.as_ref()), Some(Mode::Stack { .. }));
+                d.panel_press = hit.filter(|_| stack).map(|i| (i, x, y));
             });
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             with(|d| {
+                d.stop_live();
+                let _ = KillTimer(d.hwnd, T_LIVE);
                 let Some(p) = d.panel.as_mut() else { return };
                 p.hover = None;
                 if p.mode.is_some() {
@@ -3120,7 +3518,11 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             let (x, y) = xy(lp);
-            let act = with(|d| (d.panel_click(x, y, msg == WM_MBUTTONUP), d.main));
+            let act = with(|d| {
+                d.panel_press = None;
+                d.stop_live();
+                (d.panel_click(x, y, msg == WM_MBUTTONUP), d.main)
+            });
             if let Some((Some(a), main)) = act {
                 run(a, main);
             }
@@ -3185,6 +3587,18 @@ mod tests {
         assert_eq!(quick_actions("msedge", "e.exe")[0].2, "--inprivate");
         assert_eq!(quick_actions("firefox", "f.exe")[0].2, "-private-window");
         assert!(quick_actions("spotify", "s.exe").is_empty());
+        assert_eq!(title_count("(3) WhatsApp"), 3);
+        assert_eq!(title_count("[12] Caixa de entrada - Gmail"), 12);
+        assert_eq!(title_count("(99+) Discord"), 99);
+        assert_eq!(title_count("(beta) App"), 0);
+        assert_eq!(title_count("Spotify"), 0);
+        let mut a = App::new(r"c:\x\chrome.exe".into(), String::new(), "Chrome".into(), false);
+        assert_eq!(a.load(), 0.0);
+        a.cpu = 0.6;
+        assert_eq!(a.load(), 0.6);
+        a.cpu = 0.0;
+        a.ram = 4096;
+        assert_eq!(a.load(), 0.5);
     }
 
     #[test]

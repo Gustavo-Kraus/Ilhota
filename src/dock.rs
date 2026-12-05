@@ -20,6 +20,10 @@ pub enum Kind {
     Tray,
     /// Relógio (e bateria).
     Clock,
+    /// Espaço vazio entre fixados (o usuário põe).
+    Space,
+    /// Mostrar a área de trabalho (tira fina no fim).
+    Desktop,
 }
 
 #[derive(Clone, Debug)]
@@ -46,11 +50,19 @@ pub struct ViewItem {
     pub minis: Vec<String>,
     /// Texto do relógio ("18:42\nqui, 4 dez").
     pub text: String,
+    /// Peso do app (CPU/memória) 0..1; 0 = sem anel.
+    pub load: f32,
+    /// Janela não responde.
+    pub hung: bool,
+    /// Usando microfone (1) e/ou câmera (2).
+    pub privacy: u8,
+    /// Pilha: miniatura do arquivo mais novo.
+    pub overlay: Option<String>,
 }
 
 impl ViewItem {
     pub fn new(kind: Kind, name: &str, icon: Option<String>) -> ViewItem {
-        ViewItem { kind, name: name.to_string(), icon, open: 0, hop: 0.0, appear: 1.0, focused: false, badge: 0, progress: None, cover: None, minis: Vec::new(), text: String::new() }
+        ViewItem { kind, name: name.to_string(), icon, open: 0, hop: 0.0, appear: 1.0, focused: false, badge: 0, progress: None, cover: None, minis: Vec::new(), text: String::new(), load: 0.0, hung: false, privacy: 0, overlay: None }
     }
 }
 
@@ -104,6 +116,8 @@ impl Metrics {
             Kind::Sep => self.sep,
             Kind::Clock => self.icon * 1.75,
             Kind::Tray => self.icon * 0.5,
+            Kind::Space => self.icon * 0.5,
+            Kind::Desktop => self.icon * 0.28,
             _ => self.icon,
         }
     }
@@ -136,7 +150,7 @@ pub fn targets(kinds: &[Kind], m: &Metrics, center: f32, mouse_x: Option<f32>) -
             let cx = x + w / 2.0;
             x += w + m.gap;
             match (k, mouse_x) {
-                (Kind::Sep | Kind::Clock | Kind::Tray, _) | (_, None) => 1.0,
+                (Kind::Sep | Kind::Clock | Kind::Tray | Kind::Space | Kind::Desktop, _) | (_, None) => 1.0,
                 (_, Some(mx)) => grow((mx - cx).abs(), m.icon, m.mag),
             }
         })
@@ -157,7 +171,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .enumerate()
         .map(|(i, (k, s))| match k {
             Kind::Sep => m.sep * a(i),
-            Kind::Clock | Kind::Tray => m.base_w(*k) * a(i),
+            Kind::Clock | Kind::Tray | Kind::Space | Kind::Desktop => m.base_w(*k) * a(i),
             _ => m.icon * s,
         })
         .collect();
@@ -172,7 +186,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .zip(kinds)
         .enumerate()
         .map(|(i, (w, k))| {
-            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Tray) { m.icon } else { *w };
+            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Tray | Kind::Space | Kind::Desktop) { m.icon } else { *w };
             let r = Rect::new(x, base_y - h, *w, h);
             x += w + m.gap * a(i);
             r
@@ -291,6 +305,43 @@ fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f32) {
             r.text(&ini, ir, sz * 0.46, [1.0, 1.0, 1.0, alpha], Align::Center, true);
         }
     }
+    // pilha: o arquivo mais novo por cima da pasta
+    if let Some(k) = it.overlay.as_deref().filter(|k| r.has_image(k)) {
+        let o = sz * 0.56;
+        let or = Rect::new(ir.x + sz - o - sz * 0.02, ir.y + sz - o - sz * 0.04, o, o);
+        let b = (sz * 0.035).max(1.0);
+        r.round_rect(Rect::new(or.x - b, or.y - b, or.w + b * 2.0, or.h + b * 2.0), sz * 0.08, [1.0, 1.0, 1.0, 0.95 * alpha]);
+        r.draw_image(k, or, alpha);
+    }
+    // não responde: apagado com um aviso amarelo
+    if it.hung {
+        r.round_rect(ir, sz * 0.24, [0.15, 0.15, 0.17, 0.55 * alpha]);
+        let rad = sz * 0.16;
+        let (cx, cy) = (ir.x + sz / 2.0, ir.y + sz / 2.0);
+        r.circle(cx, cy, rad, [0.98, 0.78, 0.22, alpha]);
+        r.text("!", Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0), rad * 1.4, [0.1, 0.1, 0.1, alpha], Align::Center, true);
+    }
+    // anel de peso (CPU/memória) em volta
+    if it.load > 0.0 {
+        let s = sz / 48.0;
+        let (cx, cy) = (ir.x + sz / 2.0, ir.y + sz / 2.0);
+        let rad = sz * 0.5 + 3.0 * s;
+        let col = if it.load > 0.75 { [0.95, 0.30, 0.25, 0.95 * alpha] } else { [0.98, 0.62, 0.20, 0.95 * alpha] };
+        arc(r, cx, cy, rad, 0.0, it.load.clamp(0.05, 1.0) * std::f32::consts::TAU, 2.4 * s, col);
+    }
+    // câmera (verde) / microfone (laranja), como no Windows e no celular
+    if it.privacy != 0 {
+        let rad = (sz * 0.075).max(3.0);
+        let mut x = ir.x + rad * 1.1;
+        let y = ir.y + rad * 1.1;
+        for (bit, col) in [(2u8, [0.22, 0.80, 0.40, 1.0]), (1u8, [0.98, 0.58, 0.12, 1.0])] {
+            if it.privacy & bit != 0 {
+                r.circle(x, y, rad + 1.2, [0.0, 0.0, 0.0, 0.35 * alpha]);
+                r.circle(x, y, rad, with_alpha(col, alpha));
+                x += rad * 2.6;
+            }
+        }
+    }
     // barrinha de progresso (por cima da parte de baixo do ícone)
     if let Some(pr) = it.progress {
         let s = sz / 48.0;
@@ -324,6 +375,18 @@ fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f32) {
     }
 }
 
+/// Arco de círculo (começa em cima, sentido horário), em pedaços de curva.
+fn arc(r: &mut Renderer, cx: f32, cy: f32, rad: f32, a0: f32, a1: f32, w: f32, col: Color) {
+    let steps = ((a1 - a0).abs() / 0.5).ceil().max(1.0) as usize;
+    let pt = |a: f32, k: f32| (cx + rad * k * a.sin(), cy - rad * k * a.cos());
+    for i in 0..steps {
+        let s0 = a0 + (a1 - a0) * i as f32 / steps as f32;
+        let s1 = a0 + (a1 - a0) * (i + 1) as f32 / steps as f32;
+        let half = (s1 - s0) / 2.0;
+        r.stroke_curve(pt(s0, 1.0), pt(s0 + half, 1.0 / half.cos()), pt(s1, 1.0), w, col);
+    }
+}
+
 /// Desenha a dock numa janela `w`×`h`. Devolve os retângulos de cada posição e o fundo.
 pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f32) -> (Vec<Rect>, Rect) {
     let kinds: Vec<Kind> = p.items.iter().map(|i| i.kind).collect();
@@ -347,6 +410,36 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
             Kind::Sep => {
                 let x = rc.x + rc.w / 2.0;
                 r.round_rect(Rect::new(x - 0.6 * s, bar.y + m.pad * 0.9, 1.2 * s, bar.h - m.pad * 1.8), 0.6 * s, with_alpha(p.fg, 0.22 * a));
+            }
+            Kind::Space => {
+                // espaço vazio; tracinho só com o mouse em cima
+                if p.hover == Some(i) {
+                    let x = rc.x + rc.w / 2.0;
+                    r.round_rect(Rect::new(x - 0.6 * s, rc.y + rc.h * 0.25, 1.2 * s, rc.h * 0.5), 0.6 * s, with_alpha(p.fg, 0.3 * a));
+                }
+            }
+            Kind::Desktop => {
+                // tirinha que acende com o mouse
+                let hov = p.hover == Some(i);
+                let bw = 4.0 * s;
+                let x = rc.x + rc.w / 2.0;
+                r.round_rect(Rect::new(x - bw / 2.0, rc.y + rc.h * 0.18, bw, rc.h * 0.64), bw / 2.0, with_alpha(p.fg, if hov { 0.55 } else { 0.18 } * a));
+            }
+            Kind::Clock if it.progress.is_some() => {
+                // timer/foco rodando: o tempo e uma barrinha
+                let mut lines = it.text.lines();
+                let time = lines.next().unwrap_or("");
+                let what = lines.next().unwrap_or("");
+                let top = Rect::new(rc.x, rc.y + rc.h * 0.06, rc.w, rc.h * 0.44);
+                r.text(time, top, m.icon * 0.32, with_alpha(p.fg, a), Align::Center, true);
+                r.text(what, Rect::new(rc.x, top.y + top.h, rc.w, rc.h * 0.26), m.icon * 0.2, with_alpha(p.fg, 0.75 * a), Align::Center, false);
+                let bh = 3.0 * s;
+                let br = Rect::new(rc.x + rc.w * 0.12, rc.y + rc.h * 0.84, rc.w * 0.76, bh);
+                r.round_rect(br, bh / 2.0, with_alpha(p.fg, 0.2 * a));
+                if let Some(Some(f)) = it.progress {
+                    let col = if what.contains("pausa") { [0.30, 0.78, 0.45, a] } else { with_alpha(p.accent, a) };
+                    r.round_rect(Rect::new(br.x, br.y, (br.w * f.clamp(0.0, 1.0)).max(bh), bh), bh / 2.0, col);
+                }
             }
             Kind::Clock => {
                 // hora grande, dia pequeno embaixo
