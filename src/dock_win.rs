@@ -268,7 +268,7 @@ enum Mode {
     /// Arquivos recentes de uma pasta fixada.
     Stack { key: String, dir: PathBuf, name: String, files: Vec<(PathBuf, String)> },
     /// Apps em segundo plano (os da setinha da bandeja): (nome, exe).
-    Tray { apps: Vec<(String, String)> },
+    Tray { apps: Vec<(String, String)>, outs: Vec<crate::audio::Output>, ins: Vec<crate::audio::Output> },
     /// Calendário do relógio: mês e os próximos eventos.
     Calendar { year: i32, month: u32, today: u32, events: Vec<Agenda> },
 }
@@ -2028,20 +2028,19 @@ impl Dock {
             return;
         }
         let apps = tray_apps();
-        let px = (48.0 * self.scale) as i32;
+        let (outs, ins) = (crate::audio::outputs(), crate::audio::inputs());
+        let px = (32.0 * self.scale) as i32;
         let Some(p) = self.panel.as_mut() else { return };
         for (_, exe) in &apps {
             let k = format!("tray:{exe}");
+            // sem ícone: fica sem imagem e o painel desenha a inicial
             if !p.r.has_image(&k) {
-                match big_icon(exe, px) {
-                    Some(b) => {
-                        p.r.add_hbitmap(&k, b);
-                    }
-                    None => p.r.add_marker(&k),
+                if let Some(b) = big_icon(exe, px) {
+                    p.r.add_hbitmap(&k, b);
                 }
             }
         }
-        p.mode = Some(Mode::Tray { apps });
+        p.mode = Some(Mode::Tray { apps, outs, ins });
         p.hover = None;
         self.layout_panel(cx);
         self.paint_panel();
@@ -2354,23 +2353,36 @@ impl Dock {
                 footer = Some(Rect::new(shadow + pad, h - shadow - pad - foot + 8.0 * s, w - shadow * 2.0 - pad * 2.0, foot - 8.0 * s));
                 (w, h)
             }
-            Some(Mode::Tray { apps }) => {
-                let n = apps.len();
-                let cols = n.clamp(1, 5) as f32;
-                let rows = n.div_ceil(5).max(1) as f32;
-                let cw = 84.0 * s;
-                let ch = 92.0 * s;
-                let head = 34.0 * s;
-                let foot = 40.0 * s;
-                let w = shadow * 2.0 + pad * 2.0 + cols.max(4.0) * cw;
-                let left = shadow + pad + (w - shadow * 2.0 - pad * 2.0 - cols * cw) / 2.0;
-                for i in 0..n {
-                    let (c, r) = ((i % 5) as f32, (i / 5) as f32);
-                    cells.push(Rect::new(left + c * cw, shadow + pad + head + r * ch, cw, ch));
+            Some(Mode::Tray { apps, outs, ins }) => {
+                // compacto como o do Windows: ícones pequenos sem nome, e embaixo
+                // as listas de saída de som e microfone (células depois dos apps)
+                const COLS: usize = 6;
+                let inner = 288.0 * s;
+                let w = shadow * 2.0 + pad * 2.0 + inner;
+                let x0 = shadow + pad;
+                let cw = inner / COLS as f32;
+                let ch = 44.0 * s;
+                let mut y = shadow + pad + 30.0 * s;
+                for i in 0..apps.len() {
+                    let (c, r) = ((i % COLS) as f32, (i / COLS) as f32);
+                    cells.push(Rect::new(x0 + c * cw, y + r * ch, cw, ch));
                 }
-                let h = shadow * 2.0 + pad * 2.0 + head + rows * ch + foot;
-                footer = Some(Rect::new(shadow + pad, h - shadow - pad - foot + 8.0 * s, w - shadow * 2.0 - pad * 2.0, foot - 8.0 * s));
-                (w, h)
+                y += apps.len().div_ceil(COLS).max(1) as f32 * ch + 6.0 * s;
+                let row = 34.0 * s;
+                for list in [outs, ins] {
+                    y += 30.0 * s; // divisória + título da seção
+                    for _ in list.iter().take(8) {
+                        cells.push(Rect::new(x0, y, inner, row));
+                        y += row;
+                    }
+                    if list.is_empty() {
+                        y += row;
+                    }
+                }
+                y += 8.0 * s;
+                let foot = 30.0 * s;
+                footer = Some(Rect::new(x0, y, inner, foot));
+                (w, y + foot + pad + shadow)
             }
             Some(Mode::Calendar { events, .. }) => {
                 // grade 7×6 e embaixo os eventos (cada um é uma célula clicável)
@@ -2509,31 +2521,86 @@ impl Dock {
                     p.r.text("Abrir pasta", fr, 12.0 * s, if hov { [1.0, 1.0, 1.0, 1.0] } else { fg }, Align::Center, true);
                 }
             }
-            Some(Mode::Tray { apps }) => {
-                let head = Rect::new(body.x + 14.0 * s, body.y + 10.0 * s, body.w - 28.0 * s, 26.0 * s);
-                p.r.text("Em segundo plano", head, 14.0 * s, fg, Align::Left, true);
+            Some(Mode::Tray { apps, outs, ins }) => {
+                let dim = [fg[0], fg[1], fg[2], 0.55];
+                let x0 = body.x + 12.0 * s;
+                let iw = body.w - 24.0 * s;
+                p.r.text("Em segundo plano", Rect::new(x0 + 4.0 * s, body.y + 8.0 * s, iw, 22.0 * s), 12.5 * s, fg, Align::Left, true);
+                // nome do app sob o mouse no canto do título (os ícones não têm nome)
+                if let Some((name, _)) = hover.and_then(|i| apps.get(i)) {
+                    let t = fit_text(&mut p.r, name, iw * 0.5, 11.0 * s, false);
+                    p.r.text(&t, Rect::new(x0, body.y + 8.0 * s, iw - 4.0 * s, 22.0 * s), 11.0 * s, dim, Align::Right, false);
+                }
                 if apps.is_empty() {
-                    p.r.text("Nenhum app na bandeja", Rect::new(body.x, body.y + 50.0 * s, body.w, 30.0 * s), 12.0 * s, [fg[0], fg[1], fg[2], 0.6], Align::Center, false);
+                    p.r.text("Nenhum app na bandeja", Rect::new(x0, body.y + 30.0 * s, iw, 44.0 * s), 11.5 * s, dim, Align::Center, false);
                 }
                 for (i, ((name, exe), cell)) in apps.iter().zip(&p.cells).enumerate() {
                     if hover == Some(i) {
-                        p.r.round_rect(Rect::new(cell.x + 3.0 * s, cell.y + 2.0 * s, cell.w - 6.0 * s, cell.h - 4.0 * s), 10.0 * s, [fg[0], fg[1], fg[2], 0.10]);
+                        p.r.round_rect(Rect::new(cell.x + 3.0 * s, cell.y + 3.0 * s, cell.w - 6.0 * s, cell.h - 6.0 * s), 8.0 * s, [fg[0], fg[1], fg[2], 0.10]);
                     }
-                    let isz = 40.0 * s;
-                    let ir = Rect::new(cell.x + (cell.w - isz) / 2.0, cell.y + 10.0 * s, isz, isz);
+                    let isz = 24.0 * s;
+                    let ir = Rect::new(cell.x + (cell.w - isz) / 2.0, cell.y + (cell.h - isz) / 2.0, isz, isz);
                     let k = format!("tray:{exe}");
                     if p.r.has_image(&k) {
                         p.r.draw_image(&k, ir, 1.0);
                     } else {
-                        p.r.round_rect(ir, 9.0 * s, [fg[0], fg[1], fg[2], 0.15]);
+                        p.r.round_rect(ir, 6.0 * s, [accent[0], accent[1], accent[2], 0.85]);
+                        let ini: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                        p.r.text(&ini, ir, 12.0 * s, [1.0, 1.0, 1.0, 1.0], Align::Center, true);
                     }
-                    let short: String = if name.chars().count() > 14 { name.chars().take(12).collect::<String>() + "…" } else { name.clone() };
-                    p.r.text(&short, Rect::new(cell.x + 2.0 * s, ir.y + isz + 6.0 * s, cell.w - 4.0 * s, 18.0 * s), 10.5 * s, fg, Align::Center, false);
+                }
+                // saída de som e microfone: linhas com rádio, a escolhida em destaque
+                let mut ci = apps.len();
+                // mesma conta do layout_panel
+                let mut top = body.y + 12.0 * s + 30.0 * s + apps.len().div_ceil(6).max(1) as f32 * 44.0 * s + 6.0 * s;
+                for (list, title, glyph) in [(outs, "Saída de som", 0u8), (ins, "Microfone", 1u8)] {
+                    top += 30.0 * s;
+                    let ty = top - 30.0 * s;
+                    top += list.iter().take(8).count().max(1) as f32 * 34.0 * s;
+                    let top = ty + 30.0 * s;
+                    p.r.round_rect(Rect::new(x0, ty + 4.0 * s, iw, 1.0 * s.max(1.0)), 0.0, [fg[0], fg[1], fg[2], 0.10]);
+                    // ícone da seção: alto-falante ou microfone desenhado
+                    let (gx, gy) = (x0 + 10.0 * s, ty + 19.0 * s);
+                    if glyph == 0 {
+                        p.r.round_rect(Rect::new(gx - 5.0 * s, gy - 3.0 * s, 4.0 * s, 6.0 * s), 1.0 * s, dim);
+                        p.r.fill_poly(&[(gx - 2.0 * s, gy - 3.0 * s), (gx + 3.0 * s, gy - 7.0 * s), (gx + 3.0 * s, gy + 7.0 * s), (gx - 2.0 * s, gy + 3.0 * s)], dim);
+                        p.r.stroke_curve((gx + 5.5 * s, gy - 4.0 * s), (gx + 8.5 * s, gy), (gx + 5.5 * s, gy + 4.0 * s), 1.4 * s, dim);
+                    } else {
+                        p.r.round_rect(Rect::new(gx - 2.5 * s, gy - 7.0 * s, 5.0 * s, 9.0 * s), 2.5 * s, dim);
+                        p.r.stroke_curve((gx - 5.0 * s, gy), (gx, gy + 7.0 * s), (gx + 5.0 * s, gy), 1.4 * s, dim);
+                        p.r.round_rect(Rect::new(gx - 0.6 * s, gy + 3.5 * s, 1.2 * s, 4.0 * s), 0.0, dim);
+                    }
+                    p.r.text(title, Rect::new(x0 + 24.0 * s, ty + 10.0 * s, iw - 24.0 * s, 18.0 * s), 11.5 * s, dim, Align::Left, true);
+                    if list.is_empty() {
+                        p.r.text("Nenhum aparelho ligado", Rect::new(x0 + 24.0 * s, top, iw, 34.0 * s), 11.5 * s, dim, Align::Left, false);
+                    }
+                    for o in list.iter().take(8) {
+                        let Some(c) = p.cells.get(ci).copied() else { break };
+                        let rr = Rect::new(c.x, c.y + 2.0 * s, c.w, c.h - 4.0 * s);
+                        if o.default {
+                            p.r.round_rect(rr, 8.0 * s, [accent[0], accent[1], accent[2], 0.18]);
+                        } else if hover == Some(ci) {
+                            p.r.round_rect(rr, 8.0 * s, [fg[0], fg[1], fg[2], 0.08]);
+                        }
+                        let (rx, ry) = (rr.x + 12.0 * s, rr.y + rr.h / 2.0);
+                        if o.default {
+                            p.r.circle(rx, ry, 7.0 * s, [accent[0], accent[1], accent[2], 1.0]);
+                            p.r.circle(rx, ry, 2.8 * s, [1.0, 1.0, 1.0, 1.0]);
+                        } else {
+                            p.r.circle(rx, ry, 7.0 * s, [fg[0], fg[1], fg[2], 0.45]);
+                            p.r.circle(rx, ry, 5.6 * s, [bg[0], bg[1], bg[2], 1.0]);
+                        }
+                        let tx = rx + 14.0 * s;
+                        let t = fit_text(&mut p.r, &o.name, rr.x + rr.w - tx - 8.0 * s, 12.0 * s, o.default);
+                        p.r.text(&t, Rect::new(tx, rr.y, rr.x + rr.w - tx - 8.0 * s, rr.h), 12.0 * s, fg, Align::Left, o.default);
+                        ci += 1;
+                    }
                 }
                 if let Some(fr) = p.footer {
                     let hov = hover == Some(usize::MAX);
-                    p.r.round_rect(fr, fr.h / 2.0, if hov { [accent[0], accent[1], accent[2], 0.9] } else { [fg[0], fg[1], fg[2], 0.10] });
-                    p.r.text("Som, microfone e mais opções", fr, 12.0 * s, if hov { [1.0, 1.0, 1.0, 1.0] } else { fg }, Align::Center, true);
+                    p.r.round_rect(Rect::new(fr.x, fr.y - 4.0 * s, fr.w, 1.0 * s.max(1.0)), 0.0, [fg[0], fg[1], fg[2], 0.10]);
+                    p.r.round_rect(Rect::new(fr.x, fr.y + 2.0 * s, fr.w, fr.h - 2.0 * s), 8.0 * s, if hov { [fg[0], fg[1], fg[2], 0.10] } else { [0.0, 0.0, 0.0, 0.0] });
+                    p.r.text("Mais opções de som e sistema  ›", Rect::new(fr.x + 10.0 * s, fr.y + 2.0 * s, fr.w - 20.0 * s, fr.h - 2.0 * s), 11.5 * s, if hov { fg } else { dim }, Align::Left, false);
                 }
             }
             Some(Mode::Calendar { year, month, today, events }) => {
@@ -2608,12 +2675,21 @@ impl Dock {
         let in_panel = inside(p.pos.0 + sh, p.pos.1 + sh, p.size.0 - 2 * sh, p.size.1 - sh + (14.0 * self.scale) as i32);
         let top = self.rects.iter().map(|r| r.y).fold(self.bar.y, f32::min);
         let in_dock = inside(self.pos.0 + self.bar.x as i32, self.pos.1 + top as i32, self.bar.w as i32, (self.bar.y + self.bar.h - top) as i32);
-        if matches!(mode, Mode::Stack { .. } | Mode::Calendar { .. } | Mode::Tray { .. }) {
+        // a bandeja some como a do Windows: 1 s depois que o mouse sai
+        let wait = if matches!(mode, Mode::Tray { .. }) { 1000 } else { 350 };
+        if matches!(mode, Mode::Stack { .. } | Mode::Calendar { .. }) {
             let click = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
             if click && !in_panel && !in_dock {
                 self.close_panel();
             }
             return;
+        }
+        if wait == 1000 && !in_panel && !in_dock {
+            let click = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            if click {
+                self.close_panel();
+                return;
+            }
         }
         if in_panel || in_dock {
             if let Some(p) = self.panel.as_mut() {
@@ -2622,7 +2698,7 @@ impl Dock {
             return;
         }
         let since = self.panel.as_mut().map(|p| *p.away.get_or_insert_with(Instant::now));
-        if since.is_some_and(|t| t.elapsed().as_millis() > 350) {
+        if since.is_some_and(|t| t.elapsed().as_millis() > wait) {
             self.close_panel();
         }
     }
@@ -2669,10 +2745,25 @@ impl Dock {
                 self.close_panel();
                 Some(Do::Open(target))
             }
-            Mode::Tray { apps } => {
+            Mode::Tray { apps, outs, ins } => {
                 if i == usize::MAX {
                     self.close_panel();
                     return Some(Do::Tray);
+                }
+                // escolher saída de som ou microfone: troca e continua aberto
+                if i >= apps.len() {
+                    let k = i - apps.len();
+                    let no = outs.len().min(8);
+                    let (o, input) = if k < no { (outs.get(k)?.clone(), false) } else { (ins.get(k - no)?.clone(), true) };
+                    let ok = if input { crate::audio::set_input(&o.id) } else { crate::audio::set_output(&o.id) };
+                    if ok {
+                        crate::log(&format!("dock: {} → {}", if input { "microfone" } else { "saída de som" }, o.name));
+                    }
+                    *outs = crate::audio::outputs();
+                    *ins = crate::audio::inputs();
+                    self.layout_panel(cx);
+                    self.paint_panel();
+                    return None;
                 }
                 let exe = apps.get(i)?.1.clone();
                 self.close_panel();
@@ -3024,31 +3115,30 @@ fn popup(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
 }
 
 /// Botão da bandeja: atalhos do Windows (a barra de tarefas está escondida).
+/// Corta o texto com "…" para caber em `max` pixels.
+fn fit_text(r: &mut Renderer, t: &str, max: f32, size: f32, bold: bool) -> String {
+    if r.text_width(t, size, bold) <= max {
+        return t.to_string();
+    }
+    let mut v: Vec<char> = t.chars().collect();
+    while v.len() > 1 {
+        v.pop();
+        let c = format!("{}…", v.iter().collect::<String>().trim_end());
+        if r.text_width(&c, size, bold) <= max {
+            return c;
+        }
+    }
+    "…".into()
+}
+
 fn tray_menu(hwnd: HWND) {
     with(|d| d.close_panel());
-    let outs = crate::audio::outputs();
-    let ins = crate::audio::inputs();
-    const OUT: usize = 100;
-    const IN: usize = 200;
     let cmd = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let item = |m: HMENU, id: usize, text: &str, checked: bool| {
             let f = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(m, f, id, &HSTRING::from(text));
         };
-        // saída de som e microfone padrão (como no Windows)
-        for (base, list, title) in [(OUT, &outs, "Saída de som"), (IN, &ins, "Microfone")] {
-            if let Ok(sub) = CreatePopupMenu() {
-                if list.is_empty() {
-                    let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from("Nenhum aparelho"));
-                }
-                for (k, o) in list.iter().enumerate().take(90) {
-                    item(sub, base + k, &o.name, o.default);
-                }
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(title));
-            }
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(menu, 1, "Configurações rápidas (Wi-Fi, som…)", false);
         item(menu, 2, "Notificações e calendário", false);
         item(menu, 3, "Ícones da bandeja do Windows", false);
@@ -3075,18 +3165,6 @@ fn tray_menu(hwnd: HWND) {
         4 => launch("taskmgr.exe"),
         5 => launch("ms-settings:sound"),
         6 => launch("ms-settings:"),
-        c if (OUT..OUT + outs.len()).contains(&c) => {
-            let o = &outs[c - OUT];
-            if crate::audio::set_output(&o.id) {
-                crate::log(&format!("dock: saída de som → {}", o.name));
-            }
-        }
-        c if (IN..IN + ins.len()).contains(&c) => {
-            let o = &ins[c - IN];
-            if crate::audio::set_input(&o.id) {
-                crate::log(&format!("dock: microfone → {}", o.name));
-            }
-        }
         _ => {}
     }
 }
@@ -3974,7 +4052,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let target = with(|d| {
                 let i = d.panel_hit(x, y)?;
                 match d.panel.as_ref()?.mode.as_ref()? {
-                    Mode::Tray { apps } => apps.get(i).cloned(),
+                    Mode::Tray { apps, .. } => apps.get(i).cloned(),
                     _ => None,
                 }
             })
