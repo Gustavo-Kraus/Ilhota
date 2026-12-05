@@ -2741,21 +2741,30 @@ impl Dock {
         let in_panel = inside(p.pos.0 + sh, p.pos.1 + sh, p.size.0 - 2 * sh, p.size.1 - sh + (14.0 * self.scale) as i32);
         let top = self.rects.iter().map(|r| r.y).fold(self.bar.y, f32::min);
         let in_dock = inside(self.pos.0 + self.bar.x as i32, self.pos.1 + top as i32, self.bar.w as i32, (self.bar.y + self.bar.h - top) as i32);
-        // a bandeja some como a do Windows: 1 s depois que o mouse sai
-        let wait = if matches!(mode, Mode::Tray { .. }) { 1000 } else { 350 };
+        let click = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
         if matches!(mode, Mode::Stack { .. } | Mode::Calendar { .. }) {
-            let click = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
             if click && !in_panel && !in_dock {
                 self.close_panel();
             }
             return;
         }
-        if wait == 1000 && !in_panel && !in_dock {
-            let click = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
-            if click {
-                self.close_panel();
+        // bandeja: só fica aberta com o mouse nela (ou na setinha); some logo que sai
+        if matches!(mode, Mode::Tray { .. }) {
+            let kinds = self.kinds();
+            let in_btn = kinds.iter().position(|k| *k == Kind::Tray).and_then(|i| self.rects.get(i)).is_some_and(|r| {
+                inside(self.pos.0 + r.x as i32, self.pos.1 + top as i32, r.w as i32, (self.bar.y + self.bar.h - top) as i32)
+            });
+            if in_panel || in_btn {
+                if let Some(p) = self.panel.as_mut() {
+                    p.away = None;
+                }
                 return;
             }
+            let since = self.panel.as_mut().map(|p| *p.away.get_or_insert_with(Instant::now));
+            if click || since.is_some_and(|t| t.elapsed().as_millis() > 250) {
+                self.close_panel();
+            }
+            return;
         }
         if in_panel || in_dock {
             if let Some(p) = self.panel.as_mut() {
@@ -2764,7 +2773,7 @@ impl Dock {
             return;
         }
         let since = self.panel.as_mut().map(|p| *p.away.get_or_insert_with(Instant::now));
-        if since.is_some_and(|t| t.elapsed().as_millis() > wait) {
+        if since.is_some_and(|t| t.elapsed().as_millis() > 350) {
             self.close_panel();
         }
     }
