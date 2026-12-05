@@ -327,8 +327,26 @@ static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_ON: AtomicBool = AtomicBool::new(false);
 /// Win+1…9 da dock ligado no gancho.
 static HOOK_DOCK: AtomicBool = AtomicBool::new(false);
+/// Win+E abre o nosso explorador.
+static HOOK_EXPLORER: AtomicBool = AtomicBool::new(false);
+const WM_WIN_E: u32 = WM_APP + 90;
 
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && HOOK_EXPLORER.load(Ordering::Relaxed) {
+        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        let m = wp.0 as u32;
+        if k.vkCode == 0x45 && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, GetAsyncKeyState, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+            let down = |v: VIRTUAL_KEY| (GetAsyncKeyState(v.0 as i32) as u16 & 0x8000) != 0;
+            if (down(VK_LWIN) || down(VK_RWIN)) && !down(VK_SHIFT) && !down(VK_CONTROL) && !down(VK_MENU) {
+                let h = HOOK_HWND.load(Ordering::Relaxed);
+                let _ = PostMessageW(HWND(h as _), WM_WIN_E, WPARAM(0), LPARAM(0));
+                keybd_event(0xE8, 0, Default::default(), 0);
+                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                return LRESULT(1);
+            }
+        }
+    }
     if code == HC_ACTION as i32 && HOOK_DOCK.load(Ordering::Relaxed) {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let vk = k.vkCode as u16;
@@ -2184,7 +2202,11 @@ impl App {
         }
         match item.kind {
             Kind::App => launcher_sys::open(&item.target),
-            Kind::File | Kind::Folder if alt => launcher_sys::reveal(&item.target),
+            Kind::File | Kind::Folder if alt => {
+                let p = std::path::Path::new(&item.target);
+                explorer::open_folder(p.parent().unwrap_or(p), Some(p));
+            }
+            Kind::Folder if std::path::Path::new(&item.target).is_dir() => explorer::open_folder(std::path::Path::new(&item.target), None),
             Kind::File | Kind::Folder => launcher_sys::open(&item.target),
             Kind::Answer | Kind::Clip => {
                 set_clipboard(&item.target);
@@ -2820,6 +2842,7 @@ impl App {
             install::set_autostart(self.autostart);
         }
         self.layout();
+        explorer::set_defaults(self.cfg.own_explorer, self.theme.accent);
         self.update_hook();
         if hotkey_changed {
             self.hotkey_text = hotkeys_key(&self.cfg);
@@ -2893,7 +2916,8 @@ impl App {
         let keys = self.cfg.dock && self.cfg.dock_hotkeys;
         HOOK_ON.store(vol, Ordering::Relaxed);
         HOOK_DOCK.store(keys, Ordering::Relaxed);
-        let want = vol || keys;
+        HOOK_EXPLORER.store(self.cfg.own_explorer, Ordering::Relaxed);
+        let want = vol || keys || self.cfg.own_explorer;
         unsafe {
             if want && self.kb_hook.is_invalid() {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -5062,6 +5086,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         home::WM_HOME => {
             with_app(|a| a.home_changed());
         }
+        WM_WIN_E => {
+            // Win+E: o nosso explorador, na pasta de sempre
+            with_app(|a| explorer::toggle(a.theme.accent));
+        }
         dock_win::WM_DOCK => {
             with_app(|a| match wp.0 {
                 1 => a.open_launcher(),
@@ -5743,6 +5771,7 @@ BTC 275,5 mil  ▼7,9%"),
         let base = || {
             let mut items = vec![
                 it(dock::Kind::Start, "", 0),
+                it(dock::Kind::Files, "Explorador de arquivos", 0),
                 it(dock::Kind::App, "Explorador de Arquivos", 1),
                 it(dock::Kind::App, "Google Chrome", 2),
                 it(dock::Kind::App, "Visual Studio Code", 1),
@@ -6270,6 +6299,7 @@ fn main() -> Result<()> {
         dock_win::configure(hwnd, &cfg_dock);
         with_app(|a| {
             a.layout();
+            explorer::set_defaults(a.cfg.own_explorer, a.theme.accent);
             a.update_hook();
             a.hotkey_text = hotkeys_key(&a.cfg);
             a.update_phone();

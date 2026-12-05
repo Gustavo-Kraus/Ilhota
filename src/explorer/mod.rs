@@ -326,6 +326,94 @@ pub fn toggle(accent: Color) {
     }
 }
 
+/// Botão da dock: traz o explorador para a frente, ou abre na última pasta.
+pub fn show() {
+    let existing = EXP.with(|e| e.try_borrow().ok().and_then(|g| g.as_ref().map(|x| x.hwnd.0 as isize)));
+    match existing {
+        Some(h) => unsafe {
+            let hwnd = HWND(h as _);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        },
+        None => {
+            let accent = *ACCENT.lock().unwrap();
+            if let Err(e) = create(accent) {
+                crate::log(&format!("explorador não abriu: {e:?}"));
+            }
+        }
+    }
+}
+
+/// A janela do explorador está aberta?
+pub fn is_open() -> bool {
+    EXP.with(|e| e.try_borrow().ok().is_some_and(|g| g.is_some()))
+}
+
+/// Pastas abrem aqui (e não no Explorer do Windows)?
+pub static OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ACCENT: std::sync::Mutex<Color> = std::sync::Mutex::new([0.29, 0.62, 1.0, 1.0]);
+
+/// A janela principal avisa a opção e a cor de destaque.
+pub fn set_defaults(own: bool, accent: Color) {
+    OWN.store(own, std::sync::atomic::Ordering::Relaxed);
+    *ACCENT.lock().unwrap() = accent;
+}
+
+/// Abre a pasta (com o arquivo selecionado) no nosso explorador, ou no do
+/// Windows se a opção estiver desligada.
+pub fn open_folder(folder: &std::path::Path, select: Option<&std::path::Path>) {
+    if !OWN.load(std::sync::atomic::Ordering::Relaxed) {
+        match select {
+            Some(f) => crate::launcher_sys::reveal(&f.display().to_string()),
+            None => crate::launcher_sys::open(&folder.display().to_string()),
+        }
+        return;
+    }
+    let accent = *ACCENT.lock().unwrap();
+    open_at(accent, folder, select);
+}
+
+/// Abre o explorador da Ilhota nesta pasta (e com este arquivo selecionado).
+/// Já aberto: navega e traz para a frente.
+pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::path::Path>) {
+    let exists = EXP.with(|e| e.try_borrow().ok().is_some_and(|g| g.is_some()));
+    if !exists {
+        LAST_PATH.with(|l| *l.borrow_mut() = Some(folder.to_path_buf()));
+        if let Err(e) = create(accent) {
+            crate::log(&format!("explorador não abriu: {e:?}"));
+            return;
+        }
+    }
+    let hwnd = EXP.with(|e| {
+        let mut g = e.try_borrow_mut().ok()?;
+        let x = g.as_mut()?;
+        if exists {
+            x.navigate(Some(folder.to_path_buf()), true);
+        }
+        if let Some(sel) = select {
+            let want = sel.to_string_lossy().to_lowercase();
+            if let Some(i) = x.view.iter().position(|&k| x.all.get(k).is_some_and(|en| en.path.to_string_lossy().to_lowercase() == want)) {
+                x.sel = Some(i);
+                x.multi.clear();
+                x.multi.insert(i);
+                x.anchor = Some(i);
+            }
+        }
+        x.invalidate();
+        Some(x.hwnd)
+    });
+    if let Some(h) = hwnd {
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
 fn create(accent: Color) -> windows::core::Result<()> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();

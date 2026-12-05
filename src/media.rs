@@ -2,7 +2,6 @@
 //! Global System Media Transport Controls do Windows. Roda numa thread MTA própria;
 //! tudo é por evento, sem polling.
 
-use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -113,7 +112,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
         }))?;
     }
 
-    let mut hooked: HashSet<String> = HashSet::new();
+    // a sessão que estamos ouvindo (o objeto, não o nome: quando o Spotify
+    // reinicia ou atualiza, vem uma sessão nova com o mesmo nome) e como soltar
+    let mut hooked: Option<(Session, Vec<Box<dyn Fn()>>)> = None;
     let mut session: Option<Session> = None;
     let mut last_art_key = String::new();
     let mut art_id = 0u64;
@@ -123,32 +124,67 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
     loop {
         let cmd = match pending.take().or_else(|| deferred.pop_front()) {
             Some(c) => c,
-            None => match rx.recv() {
+            // sem aviso por 5 s: confere mesmo assim (há apps que param de avisar)
+            None => match rx.recv_timeout(std::time::Duration::from_secs(5)) {
                 Ok(c) => c,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let cur = mgr.GetCurrentSession().ok();
+                    let same = match (&cur, &session) {
+                        (Some(a), Some(b)) => windows::core::Interface::as_raw(a) == windows::core::Interface::as_raw(b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if same { Cmd::Refresh } else { Cmd::Rebind }
+                }
                 Err(_) => return Ok(()),
             },
         };
         match cmd {
             Cmd::Rebind => {
                 session = mgr.GetCurrentSession().ok();
-                if let Some(s) = &session {
-                    let id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-                    if hooked.insert(id) {
+                let same = match (&hooked, &session) {
+                    (Some((h, _)), Some(s)) => windows::core::Interface::as_raw(h) == windows::core::Interface::as_raw(s),
+                    _ => false,
+                };
+                if !same {
+                    if let Some((_, removers)) = hooked.take() {
+                        for r in removers {
+                            r();
+                        }
+                    }
+                    if let Some(s) = &session {
+                        let mut removers: Vec<Box<dyn Fn()>> = Vec::new();
                         let t1 = tx.clone();
-                        let _ = s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                        if let Ok(tok) = s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
                             let _ = t1.send(Cmd::Refresh);
                             Ok(())
-                        }));
+                        })) {
+                            let s2 = s.clone();
+                            removers.push(Box::new(move || {
+                                let _ = s2.RemoveMediaPropertiesChanged(tok);
+                            }));
+                        }
                         let t2 = tx.clone();
-                        let _ = s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                        if let Ok(tok) = s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
                             let _ = t2.send(Cmd::Refresh);
                             Ok(())
-                        }));
+                        })) {
+                            let s2 = s.clone();
+                            removers.push(Box::new(move || {
+                                let _ = s2.RemovePlaybackInfoChanged(tok);
+                            }));
+                        }
                         let t3 = tx.clone();
-                        let _ = s.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                        if let Ok(tok) = s.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
                             let _ = t3.send(Cmd::Refresh);
                             Ok(())
-                        }));
+                        })) {
+                            let s2 = s.clone();
+                            removers.push(Box::new(move || {
+                                let _ = s2.RemoveTimelinePropertiesChanged(tok);
+                            }));
+                        }
+                        hooked = Some((s.clone(), removers));
                     }
                 }
                 pending = Some(Cmd::Refresh);

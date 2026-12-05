@@ -497,13 +497,27 @@ pub struct Output {
 
 /// Saídas de som ligadas (o padrão marcado).
 pub fn outputs() -> Vec<Output> {
+    endpoints(eRender)
+}
+
+/// Microfones ligados (o padrão marcado).
+pub fn inputs() -> Vec<Output> {
+    endpoints(windows::Win32::Media::Audio::eCapture)
+}
+
+/// Microfone padrão (o mesmo que `set_output`, para entrada).
+pub fn set_input(id: &str) -> bool {
+    set_output(id)
+}
+
+fn endpoints(flow: windows::Win32::Media::Audio::EDataFlow) -> Vec<Output> {
     use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
     use windows::Win32::System::Com::STGM_READ;
     let mut out = Vec::new();
     unsafe {
         let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
-        let def = en.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).and_then(|p| p.to_string().ok()).unwrap_or_default();
-        let Ok(list) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+        let def = en.GetDefaultAudioEndpoint(flow, eConsole).ok().and_then(|d| d.GetId().ok()).and_then(|p| p.to_string().ok()).unwrap_or_default();
+        let Ok(list) = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { return out };
         let n = list.GetCount().unwrap_or(0);
         for i in 0..n {
             let Ok(d) = list.Item(i) else { continue };

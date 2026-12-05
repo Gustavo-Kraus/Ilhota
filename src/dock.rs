@@ -11,6 +11,8 @@ use crate::render::{with_alpha, Align, Color, Fill, Rect, Renderer, Shape};
 pub enum Kind {
     /// Botão da Ilhota (abre o lançador).
     Start,
+    /// Botão do explorador de arquivos da Ilhota.
+    Files,
     App,
     /// Divisória entre fixados e abertos.
     Sep,
@@ -257,6 +259,10 @@ fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f32) {
     if sz < 1.0 || alpha <= 0.01 {
         return;
     }
+    if it.kind == Kind::Files {
+        draw_files_logo(r, ir, alpha);
+        return;
+    }
     if it.kind == Kind::Start {
         if it.icon.as_deref().is_some_and(|k| r.has_image(k)) {
             r.draw_image(it.icon.as_deref().unwrap_or(""), ir, alpha);
@@ -375,6 +381,26 @@ fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f32) {
     }
 }
 
+/// Logo do explorador da Ilhota: pasta âmbar num quadrado escuro, com a
+/// pílula da ilha na frente (irmão do logo da Ilhota, que fica para a busca).
+pub fn draw_files_logo(r: &mut Renderer, ir: Rect, alpha: f32) {
+    let sz = ir.w;
+    // fundo: azul-noite, cantos como os ícones do Windows
+    r.round_rect(ir, sz * 0.24, [0.10, 0.13, 0.22, alpha]);
+    r.round_rect(Rect::new(ir.x, ir.y, sz, sz * 0.5), sz * 0.24, [0.14, 0.19, 0.32, alpha]);
+    r.round_rect(Rect::new(ir.x, ir.y + sz * 0.26, sz, sz * 0.3), 0.0, [0.12, 0.16, 0.27, alpha]);
+    // pasta: aba atrás e frente
+    let (fx, fw) = (ir.x + sz * 0.17, sz * 0.66);
+    r.round_rect(Rect::new(fx, ir.y + sz * 0.26, fw * 0.42, sz * 0.16), sz * 0.05, [0.93, 0.62, 0.14, alpha]);
+    r.round_rect(Rect::new(fx, ir.y + sz * 0.32, fw, sz * 0.40), sz * 0.07, [0.93, 0.62, 0.14, alpha]);
+    let front = Rect::new(fx, ir.y + sz * 0.39, fw, sz * 0.36);
+    r.round_rect(front, sz * 0.07, [1.0, 0.78, 0.30, alpha]);
+    // a ilha: pílula escura com a luzinha azul
+    let pill = Rect::new(front.x + fw * 0.24, front.y + front.h * 0.36, fw * 0.52, front.h * 0.28);
+    r.round_rect(pill, pill.h / 2.0, [0.08, 0.08, 0.10, 0.92 * alpha]);
+    r.circle(pill.x + pill.w - pill.h * 0.5, pill.y + pill.h / 2.0, pill.h * 0.26, [0.36, 0.72, 1.0, alpha]);
+}
+
 /// Arco de círculo (começa em cima, sentido horário), em pedaços de curva.
 fn arc(r: &mut Renderer, cx: f32, cy: f32, rad: f32, a0: f32, a1: f32, w: f32, col: Color) {
     let steps = ((a1 - a0).abs() / 0.5).ceil().max(1.0) as usize;
@@ -458,7 +484,7 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
                 r.stroke_curve((cx - k, cy + k * 0.5), (cx - k * 0.5, cy), (cx, cy - k * 0.5), 2.0 * s, col);
                 r.stroke_curve((cx, cy - k * 0.5), (cx + k * 0.5, cy), (cx + k, cy + k * 0.5), 2.0 * s, col);
             }
-            Kind::Start | Kind::App | Kind::Trash => {
+            Kind::Start | Kind::Files | Kind::App | Kind::Trash => {
                 let press = if p.pressed == Some(i) && dragging.is_none() { 0.92 } else { 1.0 };
                 let hop = it.hop * m.icon * 0.45;
                 let sz = rc.w * press;

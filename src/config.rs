@@ -171,6 +171,8 @@ pub struct Config {
     pub dock_labels: bool,
     /// Botão da Ilhota (lançador) no começo da dock.
     pub dock_launcher: bool,
+    /// Botão do explorador da Ilhota ao lado do botão da busca.
+    pub dock_files: bool,
     /// Apps fixados (caminhos separados por |).
     pub dock_apps: String,
     /// "ilha", "escuro", "claro", "vidro" ou "musica" (cor da capa tocando).
@@ -352,6 +354,8 @@ pub struct Config {
     pub api_port: u16,
     /// Atalho do explorador de arquivos ("Alt+X", "Ctrl+Shift+E", "Win+E"...). Vazio = sem atalho.
     pub explorer_hotkey: String,
+    /// Pastas (dock, lançador, Win+E) abrem no explorador da Ilhota em vez do Windows.
+    pub own_explorer: bool,
     /// Lançador (busca de programas, arquivos, contas...). Vazio = sem atalho.
     pub launcher_hotkey: String,
     /// Guarda (só na memória) os últimos textos copiados para o lançador.
@@ -471,6 +475,7 @@ impl Default for Config {
             dock_running: true,
             dock_labels: true,
             dock_launcher: true,
+            dock_files: true,
             dock_apps: r"C:\Windows\explorer.exe".into(),
             dock_theme: "vidro".into(),
             dock_blur: true,
@@ -567,6 +572,7 @@ impl Default for Config {
             api_enabled: true,
             api_port: 47821,
             explorer_hotkey: "Alt+X".into(),
+            own_explorer: true,
             launcher_hotkey: "Alt+Space".into(),
             launcher_clipboard: true,
             launcher_learn: true,

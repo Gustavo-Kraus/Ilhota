@@ -98,16 +98,26 @@ struct App {
     /// CPU (0..1 da máquina) e memória (MB).
     cpu: f32,
     ram: u32,
+    /// O .exe de verdade (minúsculas), para CPU e nomes; vazio = não sei.
+    exe: String,
 }
 
 impl App {
     fn new(key: String, path: String, name: String, pinned: bool) -> App {
         let folder = pinned && Path::new(&path).is_dir();
-        App { key, path, name, pinned, folder, wins: Vec::new(), launched: None, attention: None, focused: false, cur: 1.0, appear: 1.0, leaving: false, group: Vec::new(), newest: None, title_badge: 0, hung: false, cpu: 0.0, ram: 0 }
+        App { key, path, name, pinned, folder, wins: Vec::new(), launched: None, attention: None, focused: false, cur: 1.0, appear: 1.0, leaving: false, group: Vec::new(), newest: None, title_badge: 0, hung: false, cpu: 0.0, ram: 0, exe: String::new() }
     }
 
     /// Parte do nome para casar com avisos e mídia ("spotify", "chrome").
     fn stem(&self) -> String {
+        if !self.exe.is_empty() {
+            return Path::new(&self.exe).file_stem().map(|s| fold(&s.to_string_lossy())).unwrap_or_default();
+        }
+        if let Some(f) = self.key.strip_prefix("appx:") {
+            // "spotifyab.spotifymusic_zpdn..." → "spotifymusic"
+            let name = f.split('_').next().unwrap_or(f);
+            return fold(name.rsplit('.').next().unwrap_or(name));
+        }
         match self.key.strip_prefix("uwp:") {
             Some(t) => fold(t),
             None => Path::new(&self.key).file_stem().map(|s| fold(&s.to_string_lossy())).unwrap_or_default(),
@@ -257,6 +267,8 @@ enum Mode {
     Peek { key: String, wins: Vec<(HWND, String, bool)>, thumbs: Vec<isize> },
     /// Arquivos recentes de uma pasta fixada.
     Stack { key: String, dir: PathBuf, name: String, files: Vec<(PathBuf, String)> },
+    /// Apps em segundo plano (os da setinha da bandeja): (nome, exe).
+    Tray { apps: Vec<(String, String)> },
     /// Calendário do relógio: mês e os próximos eventos.
     Calendar { year: i32, month: u32, today: u32, events: Vec<Agenda> },
 }
@@ -281,8 +293,10 @@ struct Dock {
     cfg: Config,
     scale: f32,
     apps: Vec<App>,
-    /// Lupa do botão da Ilhota.
+    /// Lupa do botão da Ilhota e do explorador.
     start_cur: f32,
+    files_cur: f32,
+    files_open: bool,
     mouse: Option<(f32, f32)>,
     pressed: Option<usize>,
     rects: Vec<Rect>,
@@ -508,6 +522,8 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
             scale,
             apps: Vec::new(),
             start_cur: 1.0,
+            files_cur: 1.0,
+            files_open: false,
             mouse: None,
             pressed: None,
             rects: Vec::new(),
@@ -585,6 +601,102 @@ fn norm(p: &str) -> String {
     p.trim().trim_matches('"').replace('/', "\\").to_lowercase()
 }
 
+/// App da Microsoft Store: a família do pacote ("Claude_pzs8sxrjxfjjc"), igual em
+/// todas as versões. Aceita o caminho do exe (com a pasta da versão) ou
+/// "shell:AppsFolder\Família!Id".
+pub fn appx_family(p: &str) -> Option<String> {
+    let p = p.trim().trim_matches('"').replace('/', "\\");
+    let low = p.to_lowercase();
+    if let Some(rest) = low.strip_prefix("shell:appsfolder\\") {
+        let fam = &p[p.len() - rest.len()..];
+        return fam.split('!').next().filter(|f| f.contains('_')).map(|f| f.to_string());
+    }
+    let i = low.find("\\windowsapps\\")? + "\\windowsapps\\".len();
+    let dir = p[i..].split('\\').next()?;
+    // "Claude_18.35363.2.0_x64__pzs8sxrjxfjjc" → nome + editor
+    let (left, publisher) = dir.split_once("__")?;
+    let name = left.split('_').next()?;
+    (!name.is_empty() && !publisher.is_empty()).then(|| format!("{name}_{publisher}"))
+}
+
+/// Chave para casar fixado com janela aberta (a mesma para qualquer versão).
+fn app_key(p: &str) -> String {
+    match appx_family(p) {
+        Some(f) => format!("appx:{}", f.to_lowercase()),
+        None => norm(p),
+    }
+}
+
+/// Id do app no manifesto do pacote (o `<Application>` cujo exe é este).
+pub fn manifest_app_id(manifest: &str, rel_exe: &str) -> Option<String> {
+    let rel = rel_exe.replace('/', "\\").to_lowercase();
+    let mut first = None;
+    for part in manifest.split("<Application ").skip(1) {
+        let tag = part.split('>').next().unwrap_or("");
+        let attr = |name: &str| {
+            let k = format!("{name}=\"");
+            let i = tag.find(&k)? + k.len();
+            Some(tag[i..].split('"').next()?.to_string())
+        };
+        let Some(id) = attr("Id") else { continue };
+        if attr("Executable").is_some_and(|e| e.replace('/', "\\").to_lowercase() == rel) {
+            return Some(id);
+        }
+        first.get_or_insert(id);
+    }
+    first
+}
+
+/// Exe dentro de WindowsApps → "shell:AppsFolder\Família!Id" (não quebra quando atualiza).
+fn appx_shell_path(exe: &str) -> Option<String> {
+    let fam = appx_family(exe)?;
+    if exe.to_lowercase().starts_with("shell:") {
+        return None;
+    }
+    let low = exe.to_lowercase();
+    let i = low.find("\\windowsapps\\")? + "\\windowsapps\\".len();
+    let dir_len = exe[i..].find('\\')?;
+    let pkg = &exe[..i + dir_len];
+    let rel = &exe[i + dir_len + 1..];
+    let manifest = std::fs::read_to_string(Path::new(pkg).join("AppxManifest.xml")).ok()?;
+    let id = manifest_app_id(&manifest, rel)?;
+    Some(format!("shell:AppsFolder\\{fam}!{id}"))
+}
+
+/// Como guardar um fixado: apps da loja pelo id do pacote, o resto como está.
+fn pin_form(p: &str) -> String {
+    appx_shell_path(p).unwrap_or_else(|| p.to_string())
+}
+
+/// Exe que sumiu (o app atualizou e mudou de pasta, ex. "Discord\app-1.0.9187"):
+/// procura a pasta irmã mais nova com o mesmo arquivo.
+fn repair_path(p: &str) -> Option<String> {
+    let path = Path::new(p);
+    if path.exists() || p.to_lowercase().starts_with("shell:") {
+        return None;
+    }
+    let file = path.file_name()?;
+    let dir = path.parent()?;
+    let root = dir.parent()?;
+    let dname = dir.file_name()?.to_string_lossy().to_lowercase();
+    let prefix: String = dname.chars().take_while(|c| !c.is_ascii_digit()).collect();
+    if prefix.is_empty() || prefix.len() == dname.len() {
+        return None;
+    }
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in std::fs::read_dir(root).ok()?.flatten() {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        let cand = e.path().join(file);
+        if n.starts_with(&prefix) && cand.is_file() {
+            let t = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|b| t > b.0) {
+                best = Some((t, cand));
+            }
+        }
+    }
+    best.map(|b| b.1.display().to_string())
+}
+
 /// Fixados da config ("C:\...\app.exe|C:\...\atalho.lnk").
 pub fn pins(s: &str) -> Vec<String> {
     s.split('|').map(|p| p.trim().trim_matches('"').to_string()).filter(|p| !p.is_empty()).collect()
@@ -630,6 +742,9 @@ fn display_name(path: &str) -> Option<String> {
 fn app_name(path: &str) -> String {
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    if path.to_lowercase().starts_with("shell:") {
+        return display_name(path).unwrap_or_else(|| appx_family(path).map(|f| f.split('_').next().unwrap_or("").rsplit('.').next().unwrap_or("").to_string()).unwrap_or(stem));
+    }
     if Path::new(path).is_dir() {
         return display_name(path).unwrap_or(stem);
     }
@@ -889,11 +1004,14 @@ impl Dock {
         if self.cfg.dock_launcher {
             v.push((Kind::Start, None));
         }
+        if self.cfg.dock_files {
+            v.push((Kind::Files, None));
+        }
         let np = self.apps.iter().filter(|a| a.pinned).count();
         for i in 0..np {
             v.push((if self.apps[i].spacer() { Kind::Space } else { Kind::App }, Some(i)));
         }
-        if self.apps.len() > np && (np > 0 || self.cfg.dock_launcher) {
+        if self.apps.len() > np && (np > 0 || self.cfg.dock_launcher || self.cfg.dock_files) {
             v.push((Kind::Sep, None));
         }
         for i in np..self.apps.len() {
@@ -934,6 +1052,7 @@ impl Dock {
             .iter()
             .map(|(k, ai)| match (k, ai) {
                 (Kind::Start, _) => self.start_cur,
+                (Kind::Files, _) => self.files_cur,
                 (Kind::Trash, _) => self.trash_cur,
                 (_, Some(i)) => self.apps[*i].cur * self.apps[*i].appear,
                 _ => 1.0,
@@ -998,6 +1117,7 @@ impl Dock {
         };
         let mut list: Vec<App> = Vec::new();
         let mut spaces = 0;
+        let mut heal = false;
         for p in pins(&self.cfg.dock_apps) {
             if p == "-" {
                 let key = format!("spacer:{spaces}");
@@ -1006,14 +1126,32 @@ impl Dock {
                 list.push(carry(App::new(key, "-".into(), String::new(), true), old));
                 continue;
             }
+            // loja: guarda pelo id do pacote; pasta de versão que sumiu: acha a nova
+            let p = match pin_form(&p) {
+                f if f != p => {
+                    heal = true;
+                    f
+                }
+                _ => match repair_path(&p) {
+                    Some(f) => {
+                        heal = true;
+                        f
+                    }
+                    None => p,
+                },
+            };
             let target = if p.to_lowercase().ends_with(".lnk") { lnk_target(&p).unwrap_or_default() } else { p.clone() };
-            let key = if target.is_empty() { norm(&p) } else { norm(&target) };
+            let key = if target.is_empty() { app_key(&p) } else { app_key(&target) };
             if list.iter().any(|a| a.key == key) {
                 continue;
             }
             let old = self.apps.iter().find(|a| a.key == key);
             let name = old.map(|o| o.name.clone()).unwrap_or_else(|| app_name(&p));
-            list.push(carry(App::new(key, p.clone(), name, true), old));
+            let mut a = carry(App::new(key, p.clone(), name, true), old);
+            if !target.is_empty() && !target.to_lowercase().starts_with("shell:") {
+                a.exe = norm(&target);
+            }
+            list.push(a);
         }
         for (name, items) in groups(&self.cfg.dock_groups) {
             let key = format!("group:{}", name.to_lowercase());
@@ -1030,10 +1168,18 @@ impl Dock {
                 continue;
             }
             let uwp = l.exe.to_lowercase().ends_with("\\applicationframehost.exe");
-            let key = if uwp { format!("uwp:{}", l.title.to_lowercase()) } else { norm(&l.exe) };
+            let key = if uwp { format!("uwp:{}", l.title.to_lowercase()) } else { app_key(&l.exe) };
             let tb = title_count(&l.title);
             let hung = unsafe { IsHungAppWindow(l.hwnd).as_bool() };
             if let Some(a) = list.iter_mut().find(|a| a.key == key) {
+                if !uwp {
+                    a.exe = norm(&l.exe);
+                    // fixado apontando para uma pasta velha: passa a apontar para o que está aberto
+                    if a.pinned && !a.spacer() && !a.path.to_lowercase().starts_with("shell:") && !a.path.to_lowercase().ends_with(".lnk") && !Path::new(&a.path).exists() {
+                        a.path = pin_form(&l.exe);
+                        heal = true;
+                    }
+                }
                 a.wins.push(l.hwnd);
                 a.title_badge = a.title_badge.max(tb);
                 a.hung |= hung;
@@ -1045,6 +1191,9 @@ impl Dock {
             let old = self.apps.iter().find(|a| a.key == key);
             let name = if uwp { l.title.clone() } else { old.map(|o| o.name.clone()).unwrap_or_else(|| app_name(&l.exe)) };
             let mut a = carry(App::new(key, if uwp { String::new() } else { l.exe.clone() }, name, false), old);
+            if !uwp {
+                a.exe = norm(&l.exe);
+            }
             a.wins.push(l.hwnd);
             a.title_badge = tb;
             a.hung = hung;
@@ -1086,6 +1235,10 @@ impl Dock {
         let changed = list.len() != self.apps.len() || list.iter().zip(&self.apps).any(|(a, b)| a.key != b.key || a.wins.len() != b.wins.len() || a.name != b.name || a.leaving != b.leaving || a.focused != b.focused || a.pinned != b.pinned || a.title_badge != b.title_badge || a.hung != b.hung);
         let anim = list.iter().any(|a| a.appear < 1.0 || a.leaving);
         self.apps = list;
+        if heal && self.ready {
+            crate::log("dock: fixados com caminho velho consertados");
+            self.save_pins();
+        }
         if anim {
             self.kick();
         }
@@ -1226,7 +1379,7 @@ impl Dock {
         };
         self.load_at = Some(Instant::now());
         // exes que interessam: os apps abertos
-        let wanted: HashSet<String> = self.apps.iter().filter(|a| !a.wins.is_empty() && !a.key.starts_with("uwp:")).filter_map(|a| Path::new(&a.key).file_name().map(|f| f.to_string_lossy().to_string())).collect();
+        let wanted: HashSet<String> = self.apps.iter().filter(|a| !a.wins.is_empty() && !a.exe.is_empty()).filter_map(|a| Path::new(&a.exe).file_name().map(|f| f.to_string_lossy().to_string())).collect();
         let mut per: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
         let mut now_times = std::collections::HashMap::new();
         unsafe {
@@ -1264,7 +1417,7 @@ impl Dock {
         let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as f32;
         let mut changed = false;
         for a in self.apps.iter_mut() {
-            let exe = Path::new(&a.key).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+            let exe = Path::new(&a.exe).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
             let (cpu, ram) = match per.get(&exe).filter(|_| !a.wins.is_empty()) {
                 // 100 ns → s, dividido pelo tempo e pelos núcleos
                 Some((used, mem)) if wall > 0.0 => ((*used as f32 / 1e7 / wall / ncpu).min(1.0), (*mem / 1_048_576) as u32),
@@ -1455,6 +1608,11 @@ impl Dock {
                 }
                 (Kind::Space, _) => items.push(ViewItem::new(Kind::Space, "", None)),
                 (Kind::Desktop, _) => items.push(ViewItem::new(Kind::Desktop, "Mostrar a área de trabalho", None)),
+                (Kind::Files, _) => {
+                    let mut it = ViewItem::new(Kind::Files, "Explorador de arquivos", None);
+                    it.open = crate::explorer::is_open() as usize;
+                    items.push(it);
+                }
                 (k, _) => items.push(ViewItem::new(*k, "", (*k == Kind::Start).then(|| "dock:start".to_string()))),
             }
         }
@@ -1569,6 +1727,7 @@ impl Dock {
         for ((kind, ai), t) in slots.iter().zip(&target) {
             match (kind, ai) {
                 (Kind::Start, _) => ease(&mut self.start_cur, *t, k, 0.002),
+                (Kind::Files, _) => ease(&mut self.files_cur, *t, k, 0.002),
                 (Kind::Trash, _) => ease(&mut self.trash_cur, *t, k, 0.002),
                 (Kind::App, Some(i)) => ease(&mut self.apps[*i].cur, *t, k, 0.002),
                 _ => {}
@@ -1666,9 +1825,10 @@ impl Dock {
         let kinds = self.kinds();
         let r = match kinds.get(i)? {
             Kind::Start => Some(Do::Main(1)),
+            Kind::Files => Some(Do::Explorer),
             Kind::Sep => None,
             Kind::Trash => Some(Do::Launch(format!("shell:RecycleBinFolder"))),
-            Kind::Tray => Some(Do::Tray),
+            Kind::Tray => Some(Do::TrayPanel),
             Kind::Clock => Some(Do::Calendar),
             Kind::Desktop => Some(Do::WinKey(b'D')),
             Kind::Space => None,
@@ -1695,12 +1855,15 @@ impl Dock {
                 if a.folder {
                     return Some(Do::Stack(ai));
                 }
+                if own_explorer(a) {
+                    return Some(Do::Explorer);
+                }
                 if a.wins.is_empty() {
                     if a.path.is_empty() {
                         return None;
                     }
                     a.launched = Some(Instant::now());
-                    Some(Do::Launch(a.path.clone()))
+                    Some(Do::Launch(repair_path(&a.path).unwrap_or_else(|| a.path.clone())))
                 } else {
                     let fg = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) };
                     match a.wins.iter().position(|w| *w == fg) {
@@ -1851,6 +2014,40 @@ impl Dock {
         true
     }
 
+    // ---------- apps em segundo plano ----------
+
+    fn show_tray(&mut self) {
+        if matches!(self.panel.as_ref().and_then(|p| p.mode.as_ref()), Some(Mode::Tray { .. })) {
+            self.close_panel();
+            return;
+        }
+        let i = self.kinds().iter().position(|k| *k == Kind::Tray);
+        let cx = i.and_then(|i| self.rects.get(i)).map(|r| self.pos.0 + (r.x + r.w / 2.0) as i32).unwrap_or(self.pos.0 + self.size.0 / 2);
+        self.close_panel();
+        if !self.ensure_panel() {
+            return;
+        }
+        let apps = tray_apps();
+        let px = (48.0 * self.scale) as i32;
+        let Some(p) = self.panel.as_mut() else { return };
+        for (_, exe) in &apps {
+            let k = format!("tray:{exe}");
+            if !p.r.has_image(&k) {
+                match big_icon(exe, px) {
+                    Some(b) => {
+                        p.r.add_hbitmap(&k, b);
+                    }
+                    None => p.r.add_marker(&k),
+                }
+            }
+        }
+        p.mode = Some(Mode::Tray { apps });
+        p.hover = None;
+        self.layout_panel(cx);
+        self.paint_panel();
+        self.kick();
+    }
+
     // ---------- calendário do relógio ----------
 
     fn show_calendar(&mut self) {
@@ -1876,7 +2073,7 @@ impl Dock {
 
     /// Salva a ordem dos fixados e avisa a ilha.
     fn save_pins(&mut self) {
-        let list = self.apps.iter().filter(|a| a.pinned && !a.leaving && !a.path.is_empty()).map(|a| a.path.clone()).collect::<Vec<_>>().join("|");
+        let list = self.apps.iter().filter(|a| a.pinned && !a.leaving && !a.path.is_empty()).map(|a| pin_form(&a.path)).collect::<Vec<_>>().join("|");
         if list == self.cfg.dock_apps {
             return;
         }
@@ -2047,6 +2244,7 @@ impl Dock {
         match self.panel.as_ref()?.mode.as_ref()? {
             Mode::Peek { key, .. } | Mode::Stack { key, .. } => Some(key),
             Mode::Calendar { .. } => Some("calendar"),
+            Mode::Tray { .. } => Some("tray"),
         }
     }
 
@@ -2150,6 +2348,24 @@ impl Dock {
                 let left = shadow + pad + (w - shadow * 2.0 - pad * 2.0 - cols * cw) / 2.0;
                 for i in 0..n {
                     let (c, r) = ((i % 4) as f32, (i / 4) as f32);
+                    cells.push(Rect::new(left + c * cw, shadow + pad + head + r * ch, cw, ch));
+                }
+                let h = shadow * 2.0 + pad * 2.0 + head + rows * ch + foot;
+                footer = Some(Rect::new(shadow + pad, h - shadow - pad - foot + 8.0 * s, w - shadow * 2.0 - pad * 2.0, foot - 8.0 * s));
+                (w, h)
+            }
+            Some(Mode::Tray { apps }) => {
+                let n = apps.len();
+                let cols = n.clamp(1, 5) as f32;
+                let rows = n.div_ceil(5).max(1) as f32;
+                let cw = 84.0 * s;
+                let ch = 92.0 * s;
+                let head = 34.0 * s;
+                let foot = 40.0 * s;
+                let w = shadow * 2.0 + pad * 2.0 + cols.max(4.0) * cw;
+                let left = shadow + pad + (w - shadow * 2.0 - pad * 2.0 - cols * cw) / 2.0;
+                for i in 0..n {
+                    let (c, r) = ((i % 5) as f32, (i / 5) as f32);
                     cells.push(Rect::new(left + c * cw, shadow + pad + head + r * ch, cw, ch));
                 }
                 let h = shadow * 2.0 + pad * 2.0 + head + rows * ch + foot;
@@ -2293,6 +2509,33 @@ impl Dock {
                     p.r.text("Abrir pasta", fr, 12.0 * s, if hov { [1.0, 1.0, 1.0, 1.0] } else { fg }, Align::Center, true);
                 }
             }
+            Some(Mode::Tray { apps }) => {
+                let head = Rect::new(body.x + 14.0 * s, body.y + 10.0 * s, body.w - 28.0 * s, 26.0 * s);
+                p.r.text("Em segundo plano", head, 14.0 * s, fg, Align::Left, true);
+                if apps.is_empty() {
+                    p.r.text("Nenhum app na bandeja", Rect::new(body.x, body.y + 50.0 * s, body.w, 30.0 * s), 12.0 * s, [fg[0], fg[1], fg[2], 0.6], Align::Center, false);
+                }
+                for (i, ((name, exe), cell)) in apps.iter().zip(&p.cells).enumerate() {
+                    if hover == Some(i) {
+                        p.r.round_rect(Rect::new(cell.x + 3.0 * s, cell.y + 2.0 * s, cell.w - 6.0 * s, cell.h - 4.0 * s), 10.0 * s, [fg[0], fg[1], fg[2], 0.10]);
+                    }
+                    let isz = 40.0 * s;
+                    let ir = Rect::new(cell.x + (cell.w - isz) / 2.0, cell.y + 10.0 * s, isz, isz);
+                    let k = format!("tray:{exe}");
+                    if p.r.has_image(&k) {
+                        p.r.draw_image(&k, ir, 1.0);
+                    } else {
+                        p.r.round_rect(ir, 9.0 * s, [fg[0], fg[1], fg[2], 0.15]);
+                    }
+                    let short: String = if name.chars().count() > 14 { name.chars().take(12).collect::<String>() + "…" } else { name.clone() };
+                    p.r.text(&short, Rect::new(cell.x + 2.0 * s, ir.y + isz + 6.0 * s, cell.w - 4.0 * s, 18.0 * s), 10.5 * s, fg, Align::Center, false);
+                }
+                if let Some(fr) = p.footer {
+                    let hov = hover == Some(usize::MAX);
+                    p.r.round_rect(fr, fr.h / 2.0, if hov { [accent[0], accent[1], accent[2], 0.9] } else { [fg[0], fg[1], fg[2], 0.10] });
+                    p.r.text("Som, microfone e mais opções", fr, 12.0 * s, if hov { [1.0, 1.0, 1.0, 1.0] } else { fg }, Align::Center, true);
+                }
+            }
             Some(Mode::Calendar { year, month, today, events }) => {
                 let cell = 34.0 * s;
                 let (x0, y0) = (body.x + 12.0 * s, body.y + 12.0 * s);
@@ -2365,7 +2608,7 @@ impl Dock {
         let in_panel = inside(p.pos.0 + sh, p.pos.1 + sh, p.size.0 - 2 * sh, p.size.1 - sh + (14.0 * self.scale) as i32);
         let top = self.rects.iter().map(|r| r.y).fold(self.bar.y, f32::min);
         let in_dock = inside(self.pos.0 + self.bar.x as i32, self.pos.1 + top as i32, self.bar.w as i32, (self.bar.y + self.bar.h - top) as i32);
-        if matches!(mode, Mode::Stack { .. } | Mode::Calendar { .. }) {
+        if matches!(mode, Mode::Stack { .. } | Mode::Calendar { .. } | Mode::Tray { .. }) {
             let click = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
             if click && !in_panel && !in_dock {
                 self.close_panel();
@@ -2425,6 +2668,16 @@ impl Dock {
                 let target = if i == usize::MAX { dir.display().to_string() } else { files.get(i)?.0.display().to_string() };
                 self.close_panel();
                 Some(Do::Open(target))
+            }
+            Mode::Tray { apps } => {
+                if i == usize::MAX {
+                    self.close_panel();
+                    return Some(Do::Tray);
+                }
+                let exe = apps.get(i)?.1.clone();
+                self.close_panel();
+                // abrir de novo um app de bandeja mostra a janela dele
+                Some(Do::Launch(pin_form(&exe)))
             }
             Mode::Calendar { events, .. } => {
                 let link = events.get(i)?.link.clone();
@@ -2502,8 +2755,11 @@ impl Dock {
 }
 
 enum Do {
+    /// O explorador da Ilhota (no lugar do Explorer do Windows).
+    Explorer,
     Many(Vec<Do>),
     WinKey(u8),
+    TrayPanel,
     Tray,
     Calendar,
     Main(usize),
@@ -2523,6 +2779,9 @@ fn run(d: Do, main: HWND) {
             }
         }
         Do::WinKey(k) => win_key(k),
+        Do::TrayPanel => {
+            with(|d| d.show_tray());
+        }
         Do::Tray => {
             if let Some(h) = with(|d| d.hwnd) {
                 tray_menu(h);
@@ -2542,7 +2801,9 @@ fn run(d: Do, main: HWND) {
         Do::Close(h) => unsafe {
             let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
         },
+        Do::Open(t) if Path::new(&t).is_dir() => crate::explorer::open_folder(Path::new(&t), None),
         Do::Open(t) => crate::launcher_sys::open(&t),
+        Do::Explorer => crate::explorer::show(),
         Do::Stack(ai) => {
             with(|d| d.show_stack(ai));
         }
@@ -2765,7 +3026,43 @@ fn popup(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
 /// Botão da bandeja: atalhos do Windows (a barra de tarefas está escondida).
 fn tray_menu(hwnd: HWND) {
     with(|d| d.close_panel());
-    let cmd = popup(hwnd, &[(1, "Configurações rápidas (Wi-Fi, som…)", true), (2, "Notificações e calendário", true), (3, "Ícones da bandeja", true), (0, "", true), (4, "Gerenciador de Tarefas", true), (5, "Configurações do Windows", true)]);
+    let outs = crate::audio::outputs();
+    let ins = crate::audio::inputs();
+    const OUT: usize = 100;
+    const IN: usize = 200;
+    let cmd = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let item = |m: HMENU, id: usize, text: &str, checked: bool| {
+            let f = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(m, f, id, &HSTRING::from(text));
+        };
+        // saída de som e microfone padrão (como no Windows)
+        for (base, list, title) in [(OUT, &outs, "Saída de som"), (IN, &ins, "Microfone")] {
+            if let Ok(sub) = CreatePopupMenu() {
+                if list.is_empty() {
+                    let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from("Nenhum aparelho"));
+                }
+                for (k, o) in list.iter().enumerate().take(90) {
+                    item(sub, base + k, &o.name, o.default);
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(title));
+            }
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        item(menu, 1, "Configurações rápidas (Wi-Fi, som…)", false);
+        item(menu, 2, "Notificações e calendário", false);
+        item(menu, 3, "Ícones da bandeja do Windows", false);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        item(menu, 4, "Gerenciador de Tarefas", false);
+        item(menu, 5, "Configurações de som", false);
+        item(menu, 6, "Configurações do Windows", false);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        c
+    };
     match cmd {
         1 => win_key(b'A'),
         2 => win_key(b'N'),
@@ -2776,9 +3073,137 @@ fn tray_menu(hwnd: HWND) {
             win_key(b'B');
         }
         4 => launch("taskmgr.exe"),
-        5 => launch("ms-settings:"),
+        5 => launch("ms-settings:sound"),
+        6 => launch("ms-settings:"),
+        c if (OUT..OUT + outs.len()).contains(&c) => {
+            let o = &outs[c - OUT];
+            if crate::audio::set_output(&o.id) {
+                crate::log(&format!("dock: saída de som → {}", o.name));
+            }
+        }
+        c if (IN..IN + ins.len()).contains(&c) => {
+            let o = &ins[c - IN];
+            if crate::audio::set_input(&o.id) {
+                crate::log(&format!("dock: microfone → {}", o.name));
+            }
+        }
         _ => {}
     }
+}
+
+/// Apps rodando com ícone na bandeja (o Windows guarda a lista em
+/// `Control Panel\NotifyIconSettings`): (nome, exe).
+fn tray_apps() -> Vec<(String, String)> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Registry::*;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    // caminhos de tudo que está rodando
+    let mut running: HashSet<String> = HashSet::new();
+    let own = unsafe { GetCurrentProcessId() };
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(snap, &mut e).is_ok();
+            while ok {
+                if e.th32ProcessID != own {
+                    if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
+                        let mut buf = [0u16; 1024];
+                        let mut n = buf.len() as u32;
+                        if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok() {
+                            running.insert(app_key(&String::from_utf16_lossy(&buf[..n as usize])));
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+                ok = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+    let folder = |g: &str| -> Option<String> {
+        let id = match g.to_uppercase().as_str() {
+            "{6D809377-6AF0-444B-8957-A3773F02200E}" => FOLDERID_ProgramFilesX64,
+            "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}" => FOLDERID_ProgramFilesX86,
+            "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}" => FOLDERID_System,
+            "{F38BF404-1D43-42F2-9305-67DE0B28FC23}" => FOLDERID_Windows,
+            _ => return None,
+        };
+        crate::explorer::fs::known_folder(&id).map(|p| p.display().to_string())
+    };
+    let base = r"Control Panel\NotifyIconSettings";
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(base), 0, KEY_READ, &mut key).is_err() {
+            return out;
+        }
+        let mut name = [0u16; 256];
+        for i in 0.. {
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(key, i, PWSTR(name.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None).is_err() {
+                break;
+            }
+            let sub = format!("{base}\\{}", String::from_utf16_lossy(&name[..len as usize]));
+            let mut buf = [0u16; 1024];
+            let mut bytes = (buf.len() * 2) as u32;
+            if RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(sub), w!("ExecutablePath"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut bytes)).is_err() {
+                continue;
+            }
+            let raw = String::from_utf16_lossy(&buf[..(bytes as usize / 2).saturating_sub(1)]);
+            // "{GUID}\pasta\app.exe" → caminho de verdade
+            let exe = match raw.strip_prefix('{').and_then(|r| r.split_once('}')) {
+                Some((g, rest)) => match folder(&format!("{{{g}}}")) {
+                    Some(f) => format!("{f}{rest}"),
+                    None => continue,
+                },
+                None => raw,
+            };
+            let k = app_key(&exe);
+            if !running.contains(&k) || !seen.insert(k) {
+                continue;
+            }
+            let low = exe.to_lowercase();
+            if low.ends_with("\\explorer.exe") || low.contains("\\system32\\") || low.contains("ilhota") {
+                continue;
+            }
+            out.push((app_name(&exe), exe));
+        }
+        let _ = RegCloseKey(key);
+    }
+    out.sort_by_key(|a| fold(&a.0));
+    out
+}
+
+/// Fecha à força um app de segundo plano (todos os processos com esse exe).
+fn kill_exe(exe: &str) {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let want = app_key(exe);
+    let file = Path::new(exe).file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase() == file {
+                if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, e.th32ProcessID) {
+                    let mut buf = [0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok() && app_key(&String::from_utf16_lossy(&buf[..len as usize])) == want {
+                        let _ = TerminateProcess(h, 1);
+                    }
+                    let _ = CloseHandle(h);
+                }
+            }
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    crate::log(&format!("dock: encerrou {file}"));
 }
 
 fn trash_menu(hwnd: HWND) {
@@ -2804,6 +3229,11 @@ fn clock_menu(hwnd: HWND) {
         3 => launch("ms-settings:dateandtime"),
         _ => {}
     }
+}
+
+/// O Explorer do Windows fixado, com a opção de usar o nosso ligada.
+fn own_explorer(a: &App) -> bool {
+    a.stem() == "explorer" && crate::explorer::OWN.load(Ordering::Relaxed)
 }
 
 /// Minimiza todas as janelas que não são destas.
@@ -3015,7 +3445,13 @@ fn context_menu(hwnd: HWND, i: usize) {
                 return;
             }
             let (mut cfg, _) = crate::config::load();
-            cfg.dock_apps = toggle_pin(&cfg.dock_apps, path);
+            // já fixado (qualquer versão / forma)? tira; senão fixa na forma que não quebra
+            let k = app_key(path);
+            let cur = pins(&cfg.dock_apps);
+            cfg.dock_apps = match cur.iter().find(|x| app_key(x) == k || norm(x) == norm(path)) {
+                Some(x) => toggle_pin(&cfg.dock_apps, &x.clone()),
+                None => toggle_pin(&cfg.dock_apps, &pin_form(path)),
+            };
             if crate::settings::save(&cfg, &["dock_apps"]).is_ok() {
                 with(|d| {
                     d.cfg.dock_apps = cfg.dock_apps.clone();
@@ -3027,6 +3463,7 @@ fn context_menu(hwnd: HWND, i: usize) {
             }
         };
         match (cmd, info) {
+            (NEW, Some((_, path, _, _, _))) if Path::new(&path).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("explorer")) && crate::explorer::OWN.load(Ordering::Relaxed) => run(Do::Explorer, main),
             (NEW, Some((_, path, _, _, _))) => {
                 with(|d| {
                     if let Some(ai) = d.app_at(i) {
@@ -3059,7 +3496,10 @@ fn context_menu(hwnd: HWND, i: usize) {
             (PREV, _) => {
                 let _ = PostMessageW(main, WM_DOCK, WPARAM(6), LPARAM(0));
             }
-            (LOCATE, Some((_, path, _, _, _))) => launch_args("explorer.exe", &format!("/select,\"{path}\"")),
+            (LOCATE, Some((_, path, _, _, _))) => {
+                let p = Path::new(&path);
+                crate::explorer::open_folder(p.parent().unwrap_or(p), Some(p));
+            }
             (GROUP_NEW, _) | (GROUP_DEL, _) => {
                 let (mut cfg, _) = crate::config::load();
                 let mut gs = groups(&cfg.dock_groups);
@@ -3096,7 +3536,11 @@ fn context_menu(hwnd: HWND, i: usize) {
             }
             (k, _) if (QUICK..QUICK + quick.len()).contains(&k) => {
                 let (_, prog, args) = &quick[k - QUICK];
-                launch_args(prog, args);
+                if prog == "explorer.exe" {
+                    crate::explorer::open_folder(Path::new(args.trim_matches('"')), None);
+                } else {
+                    launch_args(prog, args);
+                }
             }
             _ => {}
         }
@@ -3256,6 +3700,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let kinds = d.kinds();
                 let i = dock::hit(&d.rects, &kinds, x, y, &d.bar)?;
                 let ai = d.app_at(i)?;
+                if own_explorer(&d.apps[ai]) {
+                    return Some("::explorer".to_string());
+                }
                 let a = &mut d.apps[ai];
                 (!a.path.is_empty() && !a.spacer() && !a.leaving).then(|| {
                     a.launched = Some(Instant::now());
@@ -3265,7 +3712,11 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             .flatten();
             if let Some(p) = path {
                 with(|d| d.kick());
-                launch(&p);
+                if p == "::explorer" {
+                    run(Do::Explorer, HWND::default());
+                } else {
+                    launch(&p);
+                }
             }
             LRESULT(0)
         }
@@ -3307,7 +3758,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     return Some(Do::Activate(a.wins[next]));
                 }
                 // senão: volume do app
-                let hint = if music { d.media.as_ref().map(|m| m.app.clone()).unwrap_or_default() } else if a.path.is_empty() { a.name.clone() } else { a.path.clone() };
+                let hint = if music { d.media.as_ref().map(|m| m.app.clone()).unwrap_or_default() } else if !a.exe.is_empty() { a.exe.clone() } else if a.path.is_empty() { a.name.clone() } else { a.path.clone() };
                 *WHEEL_APP.lock().unwrap() = hint;
                 Some(Do::Main(7))
             })
@@ -3361,7 +3812,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         set_taskbar(true);
                     }
                     with(|d| {
-                        let tick = d.tick_clock() | d.check_trash() | d.sample_load() | d.update_stacks();
+                        let files = d.cfg.dock_files && crate::explorer::is_open() != d.files_open;
+                        d.files_open = crate::explorer::is_open();
+                        let tick = d.tick_clock() | d.check_trash() | d.sample_load() | d.update_stacks() | files;
                         if d.refresh() {
                             d.place();
                             d.paint();
@@ -3516,6 +3969,29 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             });
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let (x, y) = xy(lp);
+            let target = with(|d| {
+                let i = d.panel_hit(x, y)?;
+                match d.panel.as_ref()?.mode.as_ref()? {
+                    Mode::Tray { apps } => apps.get(i).cloned(),
+                    _ => None,
+                }
+            })
+            .flatten();
+            if let Some((name, exe)) = target {
+                let dock = with(|d| d.hwnd).unwrap_or(hwnd);
+                match popup(dock, &[(1, &format!("Abrir {name}"), true), (2, "Forçar encerrar", true)]) {
+                    1 => launch(&pin_form(&exe)),
+                    2 => {
+                        kill_exe(&exe);
+                        with(|d| d.close_panel());
+                    }
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             let (x, y) = xy(lp);
             let act = with(|d| {
@@ -3570,6 +4046,34 @@ mod tests {
         let s = toggle_pin(&s, r"c:\apps\code.EXE");
         assert_eq!(pins(&s), vec![r"C:\Program Files\Google\Chrome\chrome.exe".to_string()]);
         assert_eq!(norm(r#""C:/A/B.exe""#), r"c:\a\b.exe");
+    }
+
+    #[test]
+    fn store_pins() {
+        let old = r"C:\Program Files\WindowsApps\Claude_18.35363.0.0_x64__pzs8sxrjxfjjc\app\claude.exe";
+        let new = r"C:\Program Files\WindowsApps\Claude_18.35363.2.0_x64__pzs8sxrjxfjjc\app\Claude.exe";
+        assert_eq!(appx_family(old).as_deref(), Some("Claude_pzs8sxrjxfjjc"));
+        // versões diferentes e a forma "shell:" são o mesmo app
+        assert_eq!(app_key(old), app_key(new));
+        assert_eq!(app_key(r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude"), app_key(new));
+        assert_eq!(app_key(r"C:\Apps\Code.exe"), r"c:\apps\code.exe");
+        assert_eq!(appx_family(r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.310.2586.0_x64__zpdnekdrzrea0\Spotify.exe").as_deref(), Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0"));
+        let man = r#"<Applications><Application Id="Claude" Executable="app\Claude.exe" EntryPoint="x"><Application Id="SshAskpass" Executable="app\ssh.exe">"#;
+        assert_eq!(manifest_app_id(man, r"app\claude.exe").as_deref(), Some("Claude"));
+        assert_eq!(manifest_app_id(man, r"app\ssh.exe").as_deref(), Some("SshAskpass"));
+        assert_eq!(manifest_app_id(man, "outro.exe").as_deref(), Some("Claude"));
+        let mut a = App::new("appx:spotifyab.spotifymusic_zpdnekdrzrea0".into(), String::new(), "Spotify".into(), true);
+        assert_eq!(a.stem(), "spotifymusic");
+        a.exe = r"c:\program files\windowsapps\spotifyab.spotifymusic_1_x64__z\spotify.exe".into();
+        assert_eq!(a.stem(), "spotify");
+        // pasta de versão nova (Discord: app-1.0.x)
+        let dir = std::env::temp_dir().join("ilhota-repair-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app-1.0.9200")).unwrap();
+        std::fs::write(dir.join("app-1.0.9200").join("Discord.exe"), "x").unwrap();
+        let gone = dir.join("app-1.0.9187").join("Discord.exe").display().to_string();
+        assert_eq!(repair_path(&gone), Some(dir.join("app-1.0.9200").join("Discord.exe").display().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
