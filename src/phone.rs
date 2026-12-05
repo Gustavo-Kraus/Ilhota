@@ -35,7 +35,7 @@ const TCP_PORTS: std::ops::RangeInclusive<u16> = 1716..=1764;
 const PROTOCOL: u64 = 8;
 
 const INCOMING: &[&str] = &["kdeconnect.ping", "kdeconnect.battery", "kdeconnect.notification", "kdeconnect.telephony"];
-const OUTGOING: &[&str] = &["kdeconnect.ping", "kdeconnect.battery.request", "kdeconnect.notification.request", "kdeconnect.notification.reply", "kdeconnect.notification.action", "kdeconnect.telephony.request_mute"];
+const OUTGOING: &[&str] = &["kdeconnect.ping", "kdeconnect.battery.request", "kdeconnect.notification.request", "kdeconnect.notification.reply", "kdeconnect.notification.action", "kdeconnect.telephony.request_mute", "kdeconnect.share.request"];
 
 // ---------- o que a ilha vê ----------
 
@@ -102,6 +102,8 @@ pub enum Cmd {
     Mute(String),
     /// Manda a identidade de novo pela rede (procura o celular).
     Announce,
+    /// Manda um arquivo para o celular (vai para Downloads lá).
+    Share { device: String, path: std::path::PathBuf },
 }
 
 /// Onde guardar o que precisa sobreviver (a chave fica protegida pelo sistema).
@@ -124,6 +126,28 @@ pub struct Phone {
 impl Phone {
     pub fn send(&self, c: Cmd) {
         let _ = self.tx.send(c);
+    }
+
+    /// Para outra parte do programa (o explorador) ver os aparelhos e mandar comandos.
+    pub fn handle(&self) -> Handle {
+        Handle { state: self.state.clone(), tx: self.tx.clone() }
+    }
+}
+
+#[derive(Clone)]
+pub struct Handle {
+    pub state: Arc<Mutex<State>>,
+    tx: Sender<Cmd>,
+}
+
+impl Handle {
+    pub fn send(&self, c: Cmd) {
+        let _ = self.tx.send(c);
+    }
+
+    /// Celulares pareados e conectados agora: (id, nome).
+    pub fn ready(&self) -> Vec<(String, String)> {
+        self.state.lock().map(|s| s.devices.iter().filter(|d| d.paired && d.connected).map(|d| (d.id.clone(), d.name.clone())).collect()).unwrap_or_default()
     }
 }
 
@@ -463,6 +487,8 @@ enum Conn {
 }
 
 struct Shared {
+    /// Onde escutamos (0.0.0.0 de verdade; 127.0.0.1 nos testes).
+    ip: [u8; 4],
     me: Me,
     tls: Tls,
     state: Arc<Mutex<State>>,
@@ -523,7 +549,7 @@ fn start_on(ip: [u8; 4], lan: bool, name: &str, store: Storage, notify: Box<dyn 
     let tls = tls_configs(&me)?;
     let state = Arc::new(Mutex::new(State { my_name: me.name.clone(), ..Default::default() }));
     let stop = Arc::new(AtomicBool::new(false));
-    let sh = Arc::new(Shared { me, tls, state: state.clone(), store, notify, conns: Mutex::new(HashMap::new()), stop: stop.clone() });
+    let sh = Arc::new(Shared { ip, me, tls, state: state.clone(), store, notify, conns: Mutex::new(HashMap::new()), stop: stop.clone() });
     // aparelhos já pareados aparecem mesmo fora de alcance
     {
         let mut st = state.lock().unwrap();
@@ -594,8 +620,75 @@ fn cmd_loop(sh: Arc<Shared>, rx: Receiver<Cmd>, lan: bool) {
                 sh.update(&device, |d| d.notifs.retain(|n| n.id != id));
             }
             Cmd::Mute(id) => send(&id, Conn::Send(packet("kdeconnect.telephony.request_mute", json!({})))),
+            Cmd::Share { device, path } => {
+                let sh = sh.clone();
+                let _ = std::thread::Builder::new().name("celular-envio".into()).spawn(move || {
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    match share_file(&sh, &device, &path) {
+                        Ok(()) => crate::log(&format!("celular: enviado {name}")),
+                        Err(e) => crate::log(&format!("celular: não deu para enviar {name}: {e}")),
+                    }
+                });
+            }
         }
     }
+}
+
+/// Envio de arquivo (como o KDE Connect): abrimos uma porta, avisamos o
+/// celular com o tamanho e a porta, ele conecta (nós somos o servidor TLS) e
+/// recebe os bytes. Só o celular pareado (mesmo certificado) recebe.
+fn share_file(sh: &Arc<Shared>, device: &str, path: &std::path::Path) -> Result<(), String> {
+    let cert = sh.paired().remove(device).map(|(_, c)| c).ok_or("celular não pareado")?;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let listener = (1739..=1764u16).find_map(|p| TcpListener::bind((IpAddr::from(sh.ip), p)).ok()).ok_or("nenhuma porta livre para o envio")?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "arquivo".into());
+    let mut pkt = json!({ "id": 0, "type": "kdeconnect.share.request", "body": {"filename": name, "open": false}, "payloadSize": size, "payloadTransferInfo": {"port": port} }).to_string();
+    pkt.push('\n');
+    {
+        let conns = sh.conns.lock().unwrap();
+        let t = conns.get(device).ok_or("celular desconectado")?;
+        t.send(Conn::Send(pkt)).map_err(|_| "celular desconectado".to_string())?;
+    }
+    // espera o celular conectar (até 30 s)
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    let sock = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if start.elapsed() > Duration::from_secs(30) || sh.stop.load(Ordering::Relaxed) {
+                    return Err("o celular não buscou o arquivo".into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    sock.set_nonblocking(false).ok();
+    sock.set_read_timeout(Some(Duration::from_secs(20))).ok();
+    sock.set_write_timeout(Some(Duration::from_secs(20))).ok();
+    let conn = rustls::ServerConnection::new(sh.tls.server.clone()).map_err(|e| e.to_string())?;
+    let mut st = Stream::S(rustls::StreamOwned::new(conn, sock));
+    st.handshake().map_err(|e| format!("TLS: {e}"))?;
+    if st.peer_cert().as_deref() != Some(cert.as_slice()) {
+        return Err("quem conectou não é o celular pareado".into());
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        st.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+    }
+    st.flush().map_err(|e| e.to_string())?;
+    if let Stream::S(s) = &mut st {
+        s.conn.send_close_notify();
+        let _ = s.conn.complete_io(&mut s.sock);
+    }
+    Ok(())
 }
 
 /// Manda a identidade por UDP para a rede toda.
@@ -1143,6 +1236,25 @@ mod tests {
         let v: Value = serde_json::from_slice(&l).unwrap();
         assert_eq!(v["type"], "kdeconnect.notification.reply");
         assert_eq!(v["body"]["message"], "já vou");
+        // mandar um arquivo: o pedido chega com a porta, o celular busca os bytes
+        let f = std::env::temp_dir().join(format!("ilhota-envio-{}.txt", std::process::id()));
+        std::fs::write(&f, b"conteudo do arquivo").unwrap();
+        svc.send(Cmd::Share { device: pid.into(), path: f.clone() });
+        let l = read_line(&mut st, &mut buf, Duration::from_secs(5)).unwrap();
+        let v: Value = serde_json::from_slice(&l).unwrap();
+        assert_eq!(v["type"], "kdeconnect.share.request");
+        assert_eq!(v["body"]["filename"], f.file_name().unwrap().to_string_lossy().as_ref());
+        assert_eq!(v["payloadSize"], 19);
+        let pport = v["payloadTransferInfo"]["port"].as_u64().unwrap() as u16;
+        let ps = TcpStream::connect(("127.0.0.1", pport)).unwrap();
+        let mut pst = Stream::C(rustls::StreamOwned::new(rustls::ClientConnection::new(tls.client.clone(), ServerName::try_from("kdeconnect").unwrap()).unwrap(), ps));
+        pst.handshake().unwrap();
+        let mut got = Vec::new();
+        if let Stream::C(c) = &mut pst {
+            let _ = c.read_to_end(&mut got);
+        }
+        assert_eq!(got, b"conteudo do arquivo");
+        let _ = std::fs::remove_file(&f);
         drop(st);
         assert!(wait(&|s| s.devices.first().is_some_and(|d| !d.connected)));
     }

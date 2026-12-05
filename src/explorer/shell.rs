@@ -122,6 +122,10 @@ pub enum MenuResult {
     Changed,
     /// Um dos nossos itens (`MenuExtra`).
     Custom(u32),
+    /// "Excluir": a lista manda para a Lixeira (e deixa desfazer).
+    Delete,
+    /// "Colar": a lista cola (e deixa desfazer).
+    Paste,
 }
 
 /// Itens nossos no topo do menu do Windows (ids a partir de `EXTRA_FIRST`).
@@ -262,8 +266,13 @@ pub fn context_menu(hwnd: HWND, folder: &Path, items: &[PathBuf], pt: POINT, ext
             let mut verb = [0u8; 64];
             let _ = cm.GetCommandString(id, GCS_VERBA, None, PSTR(verb.as_mut_ptr()), verb.len() as u32);
             let verb = String::from_utf8_lossy(&verb[..verb.iter().position(|c| *c == 0).unwrap_or(0)]).to_lowercase();
+            let shift = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0;
             if verb == "rename" {
                 result = MenuResult::Rename;
+            } else if verb == "delete" && !shift {
+                result = MenuResult::Delete;
+            } else if verb == "paste" {
+                result = MenuResult::Paste;
             } else {
                 let dir = HSTRING::from(folder.as_os_str());
                 let info = CMINVOKECOMMANDINFOEX {
@@ -411,5 +420,183 @@ impl Drop for Preview {
             // leva junto qualquer janela que o manipulador tenha deixado
             let _ = DestroyWindow(self.host);
         }
+    }
+}
+
+// ---------- lixeira, colar e desfazer ----------
+
+/// Avisa (e pergunta) se algo não couber na Lixeira e fosse apagado de vez.
+const FOFX_WANTNUKEWARNING: FILEOPERATION_FLAGS = FILEOPERATION_FLAGS(0x4000);
+
+fn file_op(hwnd: HWND, flags: FILEOPERATION_FLAGS) -> Result<IFileOperation, String> {
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, windows::Win32::System::Com::CLSCTX_ALL).map_err(|e| e.to_string())?;
+        let _ = op.SetOwnerWindow(hwnd);
+        op.SetOperationFlags(flags).map_err(|e| e.to_string())?;
+        Ok(op)
+    }
+}
+
+fn shell_item(p: &Path) -> Result<IShellItem, String> {
+    unsafe { SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None).map_err(|e| e.to_string()) }
+}
+
+fn run(op: &IFileOperation) -> Result<(), String> {
+    unsafe {
+        op.PerformOperations().map_err(|e| e.message().to_string())?;
+        if op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false) {
+            return Err("Cancelado".into());
+        }
+    }
+    Ok(())
+}
+
+/// Manda para a Lixeira (sem perguntar, como o Explorer; pergunta só se
+/// algum item fosse apagado de vez).
+pub fn recycle(hwnd: HWND, items: &[PathBuf]) -> Result<(), String> {
+    let op = file_op(hwnd, FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOFX_WANTNUKEWARNING | FOFX_SHOWELEVATIONPROMPT)?;
+    unsafe {
+        for p in items {
+            op.DeleteItem(&shell_item(p)?, None).map_err(|e| e.to_string())?;
+        }
+    }
+    run(&op)
+}
+
+/// Copia ou move `items` para `dest` (nomes repetidos viram "- Cópia").
+pub fn transfer(hwnd: HWND, items: &[PathBuf], dest: &Path, mv: bool) -> Result<(), String> {
+    let op = file_op(hwnd, FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOFX_SHOWELEVATIONPROMPT)?;
+    let d = shell_item(dest)?;
+    unsafe {
+        for p in items {
+            let it = shell_item(p)?;
+            if mv {
+                op.MoveItem(&it, &d, None, None).map_err(|e| e.to_string())?;
+            } else {
+                op.CopyItem(&it, &d, None, None).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    run(&op)
+}
+
+/// Arquivos na área de transferência (Copiar/Recortar do Explorer) e se é para mover.
+pub fn clipboard_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::Foundation::HGLOBAL;
+    const CF_HDROP: u32 = 15;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return None;
+        }
+        OpenClipboard(hwnd).ok()?;
+        let mut files = Vec::new();
+        let mut mv = false;
+        if let Ok(h) = GetClipboardData(CF_HDROP) {
+            let hdrop = HDROP(h.0);
+            let n = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..n {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                files.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            }
+        }
+        let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if let Ok(h) = GetClipboardData(fmt) {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u32;
+            if !p.is_null() {
+                mv = *p & 2 != 0; // DROPEFFECT_MOVE
+                let _ = GlobalUnlock(g);
+            }
+        }
+        let _ = CloseClipboard();
+        (!files.is_empty()).then_some((files, mv))
+    }
+}
+
+/// Tira da Lixeira o que estava em `paths` (o mais recente de cada nome).
+/// Devolve quantos voltaram.
+pub fn restore(hwnd: HWND, paths: &[PathBuf]) -> usize {
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+    // System.Recycle.DeletedFrom / System.Recycle.DateDeleted
+    let fmtid = GUID::from_u128(0x9b174b33_40ff_11d2_a27e_00c04fc30871);
+    let from_key = PROPERTYKEY { fmtid, pid: 2 };
+    let date_key = PROPERTYKEY { fmtid, pid: 3 };
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    unsafe {
+        let Ok(bin) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) else { return 0 };
+        let Ok(en) = bin.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return 0 };
+        // para cada caminho pedido: (item, data) do apagado mais recente
+        let mut best: Vec<Option<(IShellItem, u64)>> = vec![None; paths.len()];
+        loop {
+            let mut got = [None];
+            let mut n = 0u32;
+            if en.Next(&mut got, Some(&mut n)).is_err() || n == 0 {
+                break;
+            }
+            let Some(item) = got[0].take() else { break };
+            let Ok(i2) = item.cast::<IShellItem2>() else { continue };
+            let Ok(from) = i2.GetString(&from_key) else { continue };
+            let folder = from.to_string().unwrap_or_default().to_lowercase();
+            CoTaskMemFree(Some(from.0 as _));
+            let Ok(name) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else { continue };
+            let name_s = name.to_string().unwrap_or_default().to_lowercase();
+            CoTaskMemFree(Some(name.0 as _));
+            let when = i2.GetFileTime(&date_key).map(|f| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64).unwrap_or(0);
+            for (k, p) in paths.iter().enumerate() {
+                let parent = p.parent().map(norm).unwrap_or_default();
+                if parent != folder.trim_end_matches('\\') {
+                    continue;
+                }
+                let full = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let stem = p.file_stem().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                // o nome de exibição às vezes é o caminho inteiro de antes
+                if (name_s == full || name_s == stem || name_s == norm(p)) && best[k].as_ref().is_none_or(|(_, w)| when > *w) {
+                    best[k] = Some((item.clone(), when));
+                }
+            }
+        }
+        let mut ok = 0;
+        for (item, _) in best.into_iter().flatten() {
+            let Ok(cm) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else { continue };
+            let info = CMINVOKECOMMANDINFO {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                fMask: 0x400, // CMIC_MASK_FLAG_NO_UI
+                hwnd,
+                lpVerb: PCSTR(c"undelete".as_ptr() as *const u8),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            if cm.InvokeCommand(&info).is_ok() {
+                ok += 1;
+            }
+        }
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mexe na Lixeira de verdade (só com um arquivo temporário): rodar à mão.
+    #[test]
+    #[ignore]
+    fn recycle_and_restore() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::temp_dir().join(format!("ilhota-lixeira-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("volta.txt");
+        std::fs::write(&f, "oi").unwrap();
+        recycle(HWND::default(), &[f.clone()]).unwrap();
+        assert!(!f.exists());
+        assert_eq!(restore(HWND::default(), &[f.clone()]), 1);
+        assert!(f.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

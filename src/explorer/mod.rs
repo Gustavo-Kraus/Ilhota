@@ -6,6 +6,7 @@ pub mod batch;
 pub mod dnd;
 pub mod fs;
 pub mod shell;
+pub mod sizes;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -32,8 +33,12 @@ const T_PREVIEW: usize = 2;
 const T_THUMBS: usize = 3;
 const WM_SEARCH: u32 = WM_APP + 51;
 const WM_QUICK: u32 = WM_APP + 52;
+const WM_SIZES: u32 = WM_APP + 53;
 /// Parou de digitar na busca: procura nas subpastas sozinho.
 const T_DEEP: usize = 4;
+const T_UNDO: usize = 5;
+/// Quanto tempo a barra "Desfazer" fica à mostra.
+const UNDO_SECS: u64 = 10;
 
 // medidas em px lógicos
 const TABS_H: f32 = 38.0;
@@ -126,6 +131,28 @@ enum Hit {
     DownloadPreview,
     /// Item `i` da lista da prévia de pasta.
     PeekItem(usize),
+    Undo,
+    UndoClose,
+    CleanNow,
+    CleanShow,
+    CleanLater,
+    BasketMove,
+    BasketCopy,
+    BasketClear,
+}
+
+/// O que a barra "Desfazer" sabe reverter.
+enum UndoOp {
+    /// (nome agora, nome antes)
+    Renamed(Vec<(PathBuf, PathBuf)>),
+    /// Foram para a Lixeira daqui.
+    Trashed(Vec<PathBuf>),
+    /// Criados (cópias, pasta nova, zip...): desfazer manda para a Lixeira.
+    Created(Vec<PathBuf>),
+    /// (onde está agora, onde estava)
+    Moved(Vec<(PathBuf, PathBuf)>),
+    /// Só um aviso (nada para desfazer).
+    Info,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,6 +281,14 @@ struct Explorer {
     side_drives: Vec<fs::Drive>,
     /// Arrastando a aba `i` para mudar de lugar.
     tab_drag: Option<usize>,
+    /// Linha do tempo (ordem por data): onde começa cada grupo em `view`.
+    groups: Vec<(usize, String)>,
+    /// Conta do tamanho das pastas em andamento (para cancelar).
+    sizes_job: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Última ação que dá para desfazer: (texto, ação, quando).
+    undo: Option<(String, UndoOp, std::time::Instant)>,
+    /// Downloads: o que dá para jogar fora (arquivos, bytes).
+    cleanup: Option<(Vec<PathBuf>, u64)>,
 }
 
 /// Busca nas subpastas: uma thread anda pelas pastas e entrega lotes.
@@ -269,17 +304,38 @@ struct Deep {
 }
 
 thread_local! {
-    static EXP: RefCell<Option<Explorer>> = const { RefCell::new(None) };
+    /// Janelas abertas (pode haver duas lado a lado): (hwnd, explorador).
+    static EXPS: RefCell<Vec<(isize, std::rc::Rc<RefCell<Explorer>>)>> = const { RefCell::new(Vec::new()) };
+    /// A que esteve na frente por último.
+    static FRONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static LAST_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static LAST_MODE: RefCell<Option<ViewMode>> = const { RefCell::new(None) };
     static LAST_SORT: RefCell<Option<(SortKey, bool)>> = const { RefCell::new(None) };
 }
 
-fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
-    EXP.with(|e| match e.try_borrow_mut() {
-        Ok(mut g) => g.as_mut().map(f),
-        Err(_) => None,
+/// Explorador desta janela. `None` se ela já está ocupada (mensagem que chega
+/// no meio de outra: menu do Windows, arrasto...).
+fn with_win<R>(hwnd: HWND, f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
+    let rc = EXPS.with(|v| v.try_borrow().ok().and_then(|v| v.iter().find(|(h, _)| *h == hwnd.0 as isize).map(|(_, e)| e.clone())))?;
+    let mut g = rc.try_borrow_mut().ok()?;
+    Some(f(&mut g))
+}
+
+/// A janela da frente (ou a última aberta).
+fn front_hwnd() -> Option<HWND> {
+    let f = FRONT.with(|f| f.get());
+    EXPS.with(|v| {
+        let v = v.try_borrow().ok()?;
+        v.iter().find(|(h, _)| *h == f).or(v.last()).map(|(h, _)| HWND(*h as _))
     })
+}
+
+fn all_hwnds() -> Vec<HWND> {
+    EXPS.with(|v| v.try_borrow().map(|v| v.iter().map(|(h, _)| HWND(*h as _)).collect()).unwrap_or_default())
+}
+
+fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
+    with_win(front_hwnd()?, f)
 }
 
 /// `ilhota --explorer-snapshot <png> [pasta] [nº do item, "N!" = só ele] [grid]`: desenha o explorador num PNG.
@@ -318,15 +374,13 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
             eprintln!("snapshot: {err:?}");
         }
     });
-    EXP.with(|x| x.borrow_mut().take());
+    EXPS.with(|x| x.borrow_mut().clear());
     Ok(())
 }
 
 /// Alt+X: abre; se já está na frente, fecha; se está atrás, traz para a frente.
 pub fn toggle(accent: Color) {
-    let existing = EXP.with(|e| e.try_borrow().ok().and_then(|g| g.as_ref().map(|x| x.hwnd.0 as isize)));
-    if let Some(h) = existing {
-        let hwnd = HWND(h as _);
+    if let Some(hwnd) = front_hwnd() {
         unsafe {
             if GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -346,10 +400,8 @@ pub fn toggle(accent: Color) {
 
 /// Botão da dock: traz o explorador para a frente, ou abre na última pasta.
 pub fn show() {
-    let existing = EXP.with(|e| e.try_borrow().ok().and_then(|g| g.as_ref().map(|x| x.hwnd.0 as isize)));
-    match existing {
-        Some(h) => unsafe {
-            let hwnd = HWND(h as _);
+    match front_hwnd() {
+        Some(hwnd) => unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
@@ -366,11 +418,52 @@ pub fn show() {
 
 /// A janela do explorador está aberta?
 pub fn is_open() -> bool {
-    EXP.with(|e| e.try_borrow().ok().is_some_and(|g| g.is_some()))
+    front_hwnd().is_some()
 }
 
 /// Pastas abrem aqui (e não no Explorer do Windows)?
 pub static OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// O celular da ilha (para "Enviar para o celular").
+static PHONE: std::sync::Mutex<Option<crate::phone::Handle>> = std::sync::Mutex::new(None);
+
+pub fn set_phone(h: Option<crate::phone::Handle>) {
+    if let Ok(mut p) = PHONE.lock() {
+        *p = h;
+    }
+}
+
+fn phones() -> Vec<(String, String)> {
+    PHONE.lock().ok().and_then(|p| p.as_ref().map(|h| h.ready())).unwrap_or_default()
+}
+
+/// A cesta: arquivos juntados de pastas diferentes para mover/copiar de uma vez.
+/// Vale para todas as janelas do explorador.
+static BASKET: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// "Marcador" especial na lateral que abre a cesta.
+const BASKET_TAG: u8 = 99;
+
+fn basket() -> Vec<PathBuf> {
+    let mut b = BASKET.lock().map(|b| b.clone()).unwrap_or_default();
+    b.retain(|p| p.exists());
+    b
+}
+
+fn basket_add(items: &[PathBuf]) {
+    if let Ok(mut b) = BASKET.lock() {
+        for p in items {
+            if !b.contains(p) {
+                b.push(p.clone());
+            }
+        }
+    }
+}
+
+fn basket_remove(items: &[PathBuf]) {
+    if let Ok(mut b) = BASKET.lock() {
+        b.retain(|p| !items.contains(p));
+    }
+}
+
 static ACCENT: std::sync::Mutex<Color> = std::sync::Mutex::new([0.29, 0.62, 1.0, 1.0]);
 
 /// A janela principal avisa a opção e a cor de destaque.
@@ -396,7 +489,7 @@ pub fn open_folder(folder: &std::path::Path, select: Option<&std::path::Path>) {
 /// Abre o explorador da Ilhota nesta pasta (e com este arquivo selecionado).
 /// Já aberto: navega e traz para a frente.
 pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::path::Path>) {
-    let exists = EXP.with(|e| e.try_borrow().ok().is_some_and(|g| g.is_some()));
+    let exists = front_hwnd().is_some();
     if !exists {
         LAST_PATH.with(|l| *l.borrow_mut() = Some(folder.to_path_buf()));
         if let Err(e) = create(accent) {
@@ -404,9 +497,7 @@ pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::pat
             return;
         }
     }
-    let hwnd = EXP.with(|e| {
-        let mut g = e.try_borrow_mut().ok()?;
-        let x = g.as_mut()?;
+    let hwnd = with_exp(|x| {
         if exists {
             x.navigate(Some(folder.to_path_buf()), true);
         }
@@ -420,7 +511,7 @@ pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::pat
             }
         }
         x.invalidate();
-        Some(x.hwnd)
+        x.hwnd
     });
     if let Some(h) = hwnd {
         unsafe {
@@ -430,6 +521,46 @@ pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::pat
             let _ = SetForegroundWindow(h);
         }
     }
+}
+
+/// F3: duas janelas lado a lado (abre a segunda na mesma pasta se precisar).
+/// F3 de novo com as duas abertas: volta a arrumar lado a lado.
+fn split(from: HWND) {
+    let path = with_win(from, |e| e.path.clone()).flatten();
+    if all_hwnds().len() < 2 {
+        LAST_PATH.with(|l| *l.borrow_mut() = path);
+        let accent = *ACCENT.lock().unwrap();
+        if let Err(e) = create(accent) {
+            crate::log(&format!("explorador: segunda janela não abriu: {e:?}"));
+            return;
+        }
+    }
+    let wins = all_hwnds();
+    let other = wins.iter().copied().find(|h| *h != from);
+    let Some(other) = other else { return };
+    unsafe {
+        let mon = MonitorFromWindow(from, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        let w = mi.rcWork;
+        let half = (w.right - w.left) / 2;
+        place(from, RECT { left: w.left, top: w.top, right: w.left + half, bottom: w.bottom });
+        place(other, RECT { left: w.left + half, top: w.top, right: w.right, bottom: w.bottom });
+        let _ = SetForegroundWindow(from);
+    }
+}
+
+/// Põe a janela exatamente neste retângulo (descontando a borda invisível).
+unsafe fn place(h: HWND, want: RECT) {
+    if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+        let _ = ShowWindow(h, SW_RESTORE);
+    }
+    let mut wr = RECT::default();
+    let mut fr = RECT::default();
+    let _ = GetWindowRect(h, &mut wr);
+    let ok = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS, &mut fr as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32).is_ok();
+    let (l, t, r, b) = if ok { (fr.left - wr.left, fr.top - wr.top, wr.right - fr.right, wr.bottom - fr.bottom) } else { (0, 0, 0, 0) };
+    let _ = SetWindowPos(h, None, want.left - l, want.top - t, want.right - want.left + l + r, want.bottom - want.top + t + b, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 fn create(accent: Color) -> windows::core::Result<()> {
@@ -514,12 +645,17 @@ fn create(accent: Color) -> windows::core::Result<()> {
             side_od: Vec::new(),
             side_drives: Vec::new(),
             tab_drag: None,
+            groups: Vec::new(),
+            sizes_job: None,
+            undo: None,
+            cleanup: None,
         };
         e.build_side(&onedrive);
         e.load_quick_async();
         let start = LAST_PATH.with(|l| l.borrow().clone());
         e.navigate(start, false);
-        EXP.with(|x| *x.borrow_mut() = Some(e));
+        EXPS.with(|x| x.borrow_mut().push((hwnd.0 as isize, std::rc::Rc::new(RefCell::new(e)))));
+        FRONT.with(|f| f.set(hwnd.0 as isize));
         let shown = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         crate::log(&format!("explorador: ShowWindow → {} visível={}", shown.as_bool(), IsWindowVisible(hwnd).as_bool()));
@@ -603,8 +739,12 @@ impl Explorer {
             v.push(Side::Item { label: d.label.clone(), path: Some(d.root.clone()), glyph: G_DRIVE, usage, tag: None });
         }
         let tags = batch::tags_in_use();
-        if !tags.is_empty() {
+        let in_basket = basket().len();
+        if !tags.is_empty() || in_basket > 0 {
             v.push(Side::Header("Marcadores"));
+            if in_basket > 0 {
+                v.push(Side::Item { label: format!("Cesta ({in_basket})"), path: None, glyph: '\u{E7BF}', usage: None, tag: Some(BASKET_TAG) });
+            }
             for c in tags {
                 v.push(Side::Item { label: batch::TAGS[c as usize].0.to_string(), path: None, glyph: ' ', usage: None, tag: Some(c) });
             }
@@ -723,6 +863,8 @@ impl Explorer {
         self.scroll = 0.0;
         self.r_clear_thumbs();
         self.resort();
+        self.start_sizes();
+        self.check_cleanup();
         self.watch();
         self.close_preview();
         LAST_PATH.with(|l| *l.borrow_mut() = self.path.clone());
@@ -796,7 +938,60 @@ impl Explorer {
         if self.sel.is_none() {
             self.sel = self.multi.iter().next().copied();
         }
+        self.start_sizes();
+        self.check_cleanup();
         self.invalidate();
+    }
+
+    /// Na pasta Downloads: instaladores velhos e zips já extraídos.
+    fn check_cleanup(&mut self) {
+        self.cleanup = None;
+        let Some(p) = &self.path else { return };
+        if self.deep.is_some() || batch::cleanup_snoozed() {
+            return;
+        }
+        let downloads = fs::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads);
+        if downloads.as_ref().is_none_or(|d| !d.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
+            return;
+        }
+        let list = batch::cleanup_candidates(&self.all, fs::now_ft());
+        let bytes: u64 = list.iter().map(|e| e.size).sum();
+        if list.len() >= 3 || bytes >= 300 << 20 {
+            self.cleanup = Some((list.into_iter().map(|e| e.path.clone()).collect(), bytes));
+        }
+    }
+
+    fn cleanup_now(&mut self) {
+        let Some((items, bytes)) = self.cleanup.take() else { return };
+        match shell::recycle(self.hwnd, &items) {
+            Ok(()) => {
+                let gone: Vec<PathBuf> = items.into_iter().filter(|p| !p.exists()).collect();
+                if !gone.is_empty() {
+                    self.offer_undo(format!("{} foram para a Lixeira ({} liberados)", plural(gone.len(), "item", "itens"), fs::size_text(bytes)), UndoOp::Trashed(gone));
+                }
+            }
+            Err(e) if e == "Cancelado" => {}
+            Err(e) => self.error = Some(format!("Não deu para limpar: {e}")),
+        }
+        self.refresh();
+    }
+
+    /// Começa a somar as pastas da lista (as que aparecem primeiro, antes).
+    fn start_sizes(&mut self) {
+        if let Some(c) = self.sizes_job.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.path.is_none() || self.deep.is_some() {
+            return;
+        }
+        let dirs: Vec<PathBuf> = self.view.iter().map(|&k| &self.all[k]).filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+        if dirs.is_empty() {
+            return;
+        }
+        let hwnd = self.hwnd.0 as isize;
+        self.sizes_job = Some(sizes::start(dirs, move || unsafe {
+            let _ = PostMessageW(HWND(hwnd as _), WM_SIZES, WPARAM(0), LPARAM(0));
+        }));
     }
 
     // ---------- busca nas subpastas ----------
@@ -928,6 +1123,17 @@ impl Explorer {
         fs::sort(&mut self.all, self.sort, self.desc, &ty);
         let q = self.search.to_lowercase();
         self.view = (0..self.all.len()).filter(|&k| (self.show_hidden || !self.all[k].hidden()) && (q.is_empty() || self.all[k].name.to_lowercase().contains(&q))).collect();
+        self.groups.clear();
+        if self.sort == SortKey::Modified && self.path.is_some() {
+            let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            let today = (st.wYear as i32, st.wMonth as u32, st.wDay as u32);
+            for (i, &k) in self.view.iter().enumerate() {
+                let g = fs::local_ymd(self.all[k].modified).map(|d| fs::date_group(d, today)).unwrap_or_else(|| "Sem data".into());
+                if self.groups.last().is_none_or(|(_, l)| *l != g) {
+                    self.groups.push((i, g));
+                }
+            }
+        }
         let n = self.view.len();
         self.multi.retain(|&i| i < n);
         if self.sel.is_some_and(|s| s >= n) {
@@ -1096,11 +1302,39 @@ impl Explorer {
         }
     }
 
+    /// Linha do tempo à mostra (lista, ordem por data).
+    fn grouped(&self) -> bool {
+        !self.grid() && self.path.is_some() && !self.groups.is_empty()
+    }
+
+    fn group_h(&self) -> f32 {
+        34.0 * self.s
+    }
+
+    /// Topo do item `i` na lista (sem a rolagem).
+    fn row_top(&self, i: usize, rh: f32, per: usize) -> f32 {
+        if self.grouped() {
+            let g = self.groups.partition_point(|(start, _)| *start <= i);
+            i as f32 * rh + g as f32 * self.group_h()
+        } else {
+            (i / per) as f32 * rh
+        }
+    }
+
+    fn content_h(&self, rh: f32, per: usize) -> f32 {
+        let n = self.item_count();
+        if self.grouped() {
+            n as f32 * rh + self.groups.len() as f32 * self.group_h()
+        } else {
+            n.div_ceil(per) as f32 * rh
+        }
+    }
+
     fn ensure_visible(&mut self) {
         let Some(i) = self.sel else { return };
         let l = self.layout();
         let (rh, per) = self.row_metrics(&l);
-        let top = (i / per) as f32 * rh;
+        let top = self.row_top(i, rh, per);
         if top < self.scroll {
             self.scroll = top;
         } else if top + rh > self.scroll + l.list.h {
@@ -1111,8 +1345,7 @@ impl Explorer {
     fn max_scroll(&self) -> f32 {
         let l = self.layout();
         let (rh, per) = self.row_metrics(&l);
-        let rows = self.item_count().div_ceil(per);
-        (rows as f32 * rh + 8.0 * self.s - l.list.h).max(0.0)
+        (self.content_h(rh, per) + 8.0 * self.s - l.list.h).max(0.0)
     }
 
     // ---------- prévia ----------
@@ -1244,6 +1477,7 @@ impl Explorer {
         }
         match shell::rename(self.hwnd, &e.path, &new) {
             Ok(()) => {
+                self.offer_undo(format!("\"{}\" virou \"{new}\"", e.name), UndoOp::Renamed(vec![(e.path.with_file_name(&new), e.path.clone())]));
                 self.refresh();
                 if let Some(i) = self.view.iter().position(|&k| self.all[k].name == new) {
                     self.set_single(i);
@@ -1256,12 +1490,38 @@ impl Explorer {
 
     /// Lista o que tem o marcador `c` (como uma busca: Esc ou digitar volta à pasta).
     fn show_tag(&mut self, c: u8) {
+        let name = batch::TAGS[c as usize].0.to_lowercase();
+        self.show_list(batch::tagged(c), format!("com o marcador {name}"), name);
+    }
+
+    fn show_basket(&mut self) {
+        self.show_list(basket(), "na cesta (escolha uma pasta e use \"Mover para cá\")".into(), "cesta".into());
+    }
+
+    fn basket_drop(&mut self, mv: bool) {
+        let Some(dest) = self.path.clone() else { return };
+        let items: Vec<PathBuf> = basket().into_iter().filter(|p| p.parent() != Some(dest.as_path())).collect();
+        if items.is_empty() {
+            return;
+        }
+        self.paste_files(&items, &dest, mv);
+        if mv {
+            basket_remove(&items);
+        } else if let Ok(mut b) = BASKET.lock() {
+            b.clear();
+        }
+        self.rebuild_side();
+        self.invalidate();
+    }
+
+    /// Mostra estes arquivos (de pastas quaisquer) como uma lista à parte;
+    /// `what` completa a barra de status ("12 itens {what}").
+    fn show_list(&mut self, paths: Vec<PathBuf>, what: String, query: String) {
         if self.path.is_none() {
             let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
             self.navigate(home, true);
         }
         self.stop_deep();
-        let paths = batch::tagged(c);
         let mut entries: Vec<Entry> = Vec::new();
         let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for p in paths {
@@ -1275,15 +1535,14 @@ impl Explorer {
             }
         }
         self.watch_gen += 1;
-        let name = batch::TAGS[c as usize].0.to_lowercase();
         self.deep = Some(Deep {
-            query: name.clone(),
+            query,
             gen: self.watch_gen,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inbox: std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0, true))),
             scanned: 0,
             done: true,
-            label: Some(name),
+            label: Some(what),
         });
         self.search.clear();
         self.all = entries;
@@ -1311,9 +1570,11 @@ impl Explorer {
         let mut items = self.selected_paths();
         items.sort_by(|a, b| fs::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
         match batch::batch_rename(&items, &self.text) {
-            Ok(n) => {
+            Ok(done) => {
                 self.error = None;
-                crate::log(&format!("explorador: {n} itens renomeados em lote"));
+                crate::log(&format!("explorador: {} itens renomeados em lote", done.len()));
+                let n = done.len();
+                self.offer_undo(format!("{} renomeados", plural(n, "item", "itens")), UndoOp::Renamed(done.into_iter().map(|(a, b)| (b, a)).collect()));
             }
             Err(e) => self.error = Some(e),
         }
@@ -1332,6 +1593,12 @@ impl Explorer {
             tags.push((EXTRA_FIRST + 9, "Sem marcador".into()));
         }
         v.push(MenuExtra::Sub("Marcador".into(), tags));
+        let b = basket();
+        if items.iter().all(|p| b.contains(p)) {
+            v.push(MenuExtra::Item(EXTRA_FIRST + 0x41, "Tirar da cesta".into()));
+        } else {
+            v.push(MenuExtra::Item(EXTRA_FIRST + 0x40, "Pôr na cesta (Ctrl+B)".into()));
+        }
         if items.len() >= 2 {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x10, format!("Renomear {} itens em lote…", items.len())));
         }
@@ -1339,6 +1606,11 @@ impl Explorer {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x12, "Extrair aqui".into()));
         } else {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x11, "Compactar em .zip".into()));
+        }
+        if items.iter().all(|p| p.is_file()) {
+            for (k, (_, name)) in phones().iter().take(4).enumerate() {
+                v.push(MenuExtra::Item(EXTRA_FIRST + 0x30 + k as u32, format!("Enviar para {name}")));
+            }
         }
         if items.iter().any(|p| batch::is_image(p)) {
             v.push(MenuExtra::Sub("Converter imagem".into(), vec![(EXTRA_FIRST + 0x20, "Para PNG".into()), (EXTRA_FIRST + 0x21, "Para JPG".into())]));
@@ -1356,13 +1628,47 @@ impl Explorer {
                 return;
             }
             0x11 => match batch::zip(folder, items) {
-                Ok(z) => crate::log(&format!("explorador: compactado em {}", z.display())),
+                Ok(z) => {
+                    crate::log(&format!("explorador: compactado em {}", z.display()));
+                    let name = z.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.offer_undo(format!("Criado {name}"), UndoOp::Created(vec![z]));
+                }
                 Err(e) => self.error = Some(format!("Não deu para compactar: {e}")),
             },
             0x12 => match batch::unzip(&items[0]) {
-                Ok(d) => crate::log(&format!("explorador: extraído em {}", d.display())),
+                Ok(d) => {
+                    crate::log(&format!("explorador: extraído em {}", d.display()));
+                    self.offer_undo("Extraído".into(), UndoOp::Created(vec![d]));
+                }
                 Err(e) => self.error = Some(format!("Não deu para extrair: {e}")),
             },
+            0x40 => {
+                basket_add(items);
+                self.rebuild_side();
+                self.invalidate();
+                return;
+            }
+            0x41 => {
+                basket_remove(items);
+                self.rebuild_side();
+                if self.deep.as_ref().is_some_and(|d| d.query == "cesta") {
+                    self.show_basket();
+                }
+                self.invalidate();
+                return;
+            }
+            0x30..=0x33 => {
+                let list = phones();
+                let h = PHONE.lock().ok().and_then(|p| p.clone());
+                if let (Some((id, name)), Some(h)) = (list.get((k - 0x30) as usize), h) {
+                    for p in items {
+                        h.send(crate::phone::Cmd::Share { device: id.clone(), path: p.clone() });
+                    }
+                    let what = if items.len() == 1 { items[0].file_name().map(|n| format!("\"{}\"", n.to_string_lossy())).unwrap_or_default() } else { plural(items.len(), "arquivo", "arquivos") };
+                    self.offer_undo(format!("Enviando {what} para {name}…"), UndoOp::Info);
+                }
+                return;
+            }
             0x20 | 0x21 => {
                 let mut bad = None;
                 for p in items.iter().filter(|p| batch::is_image(p)) {
@@ -1378,6 +1684,107 @@ impl Explorer {
         self.refresh();
     }
 
+    // ---------- excluir, colar e desfazer ----------
+
+    fn offer_undo(&mut self, text: String, op: UndoOp) {
+        self.undo = Some((text, op, std::time::Instant::now()));
+        unsafe { SetTimer(self.hwnd, T_UNDO, 500, None) };
+        self.invalidate();
+    }
+
+    /// Delete: vai para a Lixeira e dá para desfazer.
+    fn delete_selected(&mut self) {
+        let items = self.selected_paths();
+        if items.is_empty() {
+            return;
+        }
+        match shell::recycle(self.hwnd, &items) {
+            Ok(()) => {
+                let still: Vec<PathBuf> = items.iter().filter(|p| !p.exists()).cloned().collect();
+                if !still.is_empty() {
+                    let text = if still.len() == 1 {
+                        format!("\"{}\" foi para a Lixeira", still[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+                    } else {
+                        format!("{} foram para a Lixeira", plural(still.len(), "item", "itens"))
+                    };
+                    self.offer_undo(text, UndoOp::Trashed(still));
+                }
+            }
+            Err(e) if e == "Cancelado" => {}
+            Err(e) => self.error = Some(format!("Não deu para excluir: {e}")),
+        }
+        self.refresh();
+    }
+
+    /// Ctrl+V: cola o que foi copiado/recortado (no Explorer também) e dá para desfazer.
+    fn paste(&mut self) {
+        let Some(dest) = self.path.clone() else { return };
+        let Some((files, mv)) = shell::clipboard_files(self.hwnd) else {
+            self.verb("paste", false); // outra coisa (imagem, texto): o Windows decide
+            return;
+        };
+        self.paste_files(&files, &dest, mv);
+    }
+
+    fn paste_files(&mut self, files: &[PathBuf], dest: &Path, mv: bool) {
+        let before: std::collections::HashSet<PathBuf> = std::fs::read_dir(dest).map(|r| r.flatten().map(|d| d.path()).collect()).unwrap_or_default();
+        let res = shell::transfer(self.hwnd, files, dest, mv);
+        let after: Vec<PathBuf> = std::fs::read_dir(dest).map(|r| r.flatten().map(|d| d.path()).filter(|p| !before.contains(p)).collect()).unwrap_or_default();
+        if let Err(e) = res {
+            if e != "Cancelado" {
+                self.error = Some(format!("Não deu para colar: {e}"));
+            }
+        }
+        if !after.is_empty() {
+            let n = after.len();
+            if mv {
+                let pairs: Vec<(PathBuf, PathBuf)> = after.iter().filter_map(|now| files.iter().find(|f| f.file_name() == now.file_name()).map(|f| (now.clone(), f.clone()))).collect();
+                self.offer_undo(format!("{} {}", plural(n, "item movido", "itens movidos"), "para cá"), UndoOp::Moved(pairs));
+            } else {
+                self.offer_undo(format!("{} {}", plural(n, "item copiado", "itens copiados"), "para cá"), UndoOp::Created(after));
+            }
+        }
+        self.refresh();
+    }
+
+    fn do_undo(&mut self) {
+        let Some((_, op, _)) = self.undo.take() else { return };
+        unsafe {
+            let _ = KillTimer(self.hwnd, T_UNDO);
+        }
+        let ok = match op {
+            UndoOp::Renamed(pairs) => batch::rename_pairs(&pairs).len() == pairs.len(),
+            UndoOp::Trashed(paths) => shell::restore(self.hwnd, &paths) == paths.len(),
+            UndoOp::Created(paths) => shell::recycle(self.hwnd, &paths).is_ok(),
+            UndoOp::Info => true,
+            UndoOp::Moved(pairs) => {
+                let mut ok = true;
+                for (now, before) in &pairs {
+                    if let Some(dir) = before.parent() {
+                        ok &= shell::transfer(self.hwnd, std::slice::from_ref(now), dir, true).is_ok();
+                    }
+                }
+                ok
+            }
+        };
+        if !ok {
+            self.error = Some("Não deu para desfazer tudo".into());
+        }
+        self.refresh();
+    }
+
+    fn undo_tick(&mut self) {
+        if self.undo.as_ref().is_none_or(|(_, _, t)| t.elapsed().as_secs() >= UNDO_SECS) {
+            self.undo = None;
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_UNDO);
+            }
+        } else {
+            unsafe { SetTimer(self.hwnd, T_UNDO, 250, None) };
+        }
+        self.invalidate(); // a barrinha do tempo anda
+    }
+
     fn new_folder(&mut self) {
         let Some(dir) = self.path.clone() else { return };
         let mut name = "Nova pasta".to_string();
@@ -1387,6 +1794,7 @@ impl Explorer {
             n += 1;
         }
         if std::fs::create_dir(dir.join(&name)).is_ok() {
+            self.offer_undo("Pasta nova criada".into(), UndoOp::Created(vec![dir.join(&name)]));
             self.refresh();
             if let Some(i) = self.view.iter().position(|&k| self.all[k].name == name) {
                 self.set_single(i);
@@ -1415,10 +1823,12 @@ impl Explorer {
         } else {
             Rect::new(w - prev_w, top, prev_w, h - top - status.h)
         };
+        let banner_h = if self.cleanup.is_some() { 64.0 * s } else { 0.0 };
+        let banner = Rect::new(content.x, content.y, content.w, banner_h);
         let head_h = if self.grid() { 0.0 } else { HEAD_H * s };
-        let header = Rect::new(content.x, content.y, content.w, head_h);
-        let list = Rect::new(content.x, content.y + head_h, content.w, content.h - head_h);
-        Layout { tabs, tool, side, content, header, list, preview, status }
+        let header = Rect::new(content.x, content.y + banner_h, content.w, head_h);
+        let list = Rect::new(content.x, header.y + head_h, content.w, content.h - head_h - banner_h);
+        Layout { tabs, tool, side, content, banner, header, list, preview, status }
     }
 
     fn columns(&self, l: &Layout) -> Cols {
@@ -1596,7 +2006,9 @@ impl Explorer {
                         self.r.round_rect(rr, 8.0 * s, hover_c);
                     }
                     let line_h = SIDE_ROW * s - 2.0 * s;
-                    if let Some(c) = tag {
+                    if *tag == Some(BASKET_TAG) {
+                        self.r.icon(*glyph, Rect::new(rr.x + 8.0 * s, rr.y, 22.0 * s, line_h), 12.0 * s, accent);
+                    } else if let Some(c) = tag {
                         self.r.circle(rr.x + 19.0 * s, rr.y + line_h / 2.0, 5.5 * s, batch::TAGS[*c as usize].1);
                     } else {
                         self.r.icon(*glyph, Rect::new(rr.x + 8.0 * s, rr.y, 22.0 * s, line_h), 12.0 * s, if active { accent } else { dim });
@@ -1653,12 +2065,66 @@ impl Explorer {
             self.r.hline(l.content.x, l.header.y + l.header.h - 1.0, l.content.w, line);
         }
 
+        if let Some((items, bytes)) = &self.cleanup {
+            let b = Rect::new(l.banner.x + 12.0 * s, l.banner.y + 10.0 * s, l.banner.w - 24.0 * s, l.banner.h - 16.0 * s);
+            self.r.round_rect(b, 10.0 * s, with_alpha(accent, 0.12));
+            self.r.round_rect(Rect::new(b.x, b.y + 10.0 * s, 3.0 * s, b.h - 20.0 * s), 1.5 * s, accent);
+            self.r.icon('\u{E74D}', Rect::new(b.x + 10.0 * s, b.y, 28.0 * s, b.h), 14.0 * s, accent);
+            let msg = format!("{} para limpar · {}", plural(items.len(), "item", "itens"), fs::size_text(*bytes));
+            let btns = [(Hit::CleanNow, "Limpar", 84.0), (Hit::CleanShow, "Ver", 56.0), (Hit::CleanLater, "Agora não", 92.0)];
+            let mut bx = b.x + b.w - 8.0 * s;
+            for (h, t, w) in btns.iter().rev() {
+                let w = w * s;
+                bx -= w;
+                let r = Rect::new(bx, b.y + (b.h - 30.0 * s) / 2.0, w, 30.0 * s);
+                let main = *h == Hit::CleanNow;
+                let base = if main { with_alpha(accent, 0.55) } else { with_alpha(fg, 0.08) };
+                self.r.round_rect(r, 8.0 * s, if self.hover == Some(*h) { with_alpha(accent, if main { 0.75 } else { 0.25 }) } else { base });
+                self.r.text(t, r, 12.0 * s, fg, Align::Center, main);
+                hits.push((r, *h));
+                bx -= 6.0 * s;
+            }
+            self.r.text(&msg, Rect::new(b.x + 44.0 * s, b.y + 6.0 * s, bx - b.x - 50.0 * s, 20.0 * s), 12.5 * s, fg, Align::Left, true);
+            self.r.text("Instaladores velhos e zips já extraídos", Rect::new(b.x + 44.0 * s, b.y + 25.0 * s, bx - b.x - 50.0 * s, 18.0 * s), 11.5 * s, dim, Align::Left, false);
+        }
         let (rh, per) = self.row_metrics(&l);
         let count = self.item_count();
-        let first_row = (self.scroll / rh).floor().max(0.0) as usize;
-        let rows_vis = (l.list.h / rh).ceil() as usize + 1;
-        let first = first_row * per;
-        let last = ((first_row + rows_vis) * per).min(count);
+        let (first, last) = if self.grouped() {
+            // primeiro item que aparece e o primeiro depois da tela
+            let (mut lo, mut hi) = (0usize, count);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if self.row_top(mid, rh, per) + rh <= self.scroll {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let mut last = lo;
+            while last < count && self.row_top(last, rh, per) < self.scroll + l.list.h {
+                last += 1;
+            }
+            (lo, last)
+        } else {
+            let first_row = (self.scroll / rh).floor().max(0.0) as usize;
+            let rows_vis = (l.list.h / rh).ceil() as usize + 1;
+            ((first_row * per).min(count), ((first_row + rows_vis) * per).min(count))
+        };
+        if self.grouped() {
+            let gh = self.group_h();
+            for (start, label) in self.groups.clone() {
+                if start < first || start > last {
+                    continue;
+                }
+                let gy = l.list.y + self.row_top(start, rh, per) - gh - self.scroll;
+                let tr = Rect::new(cols.name_x, gy + 8.0 * s, l.content.w, gh - 8.0 * s);
+                self.r.text(&label, tr, 12.5 * s, fg, Align::Left, true);
+                let n = self.groups.iter().find(|g| g.0 > start).map(|g| g.0).unwrap_or(count) - start;
+                let lw = self.r.text_width(&label, 12.5 * s, true);
+                self.r.text(&n.to_string(), Rect::new(cols.name_x + lw + 8.0 * s, gy + 8.0 * s, 60.0 * s, gh - 8.0 * s), 11.5 * s, dim, Align::Left, false);
+                self.r.hline(cols.name_x + lw + 34.0 * s, gy + 8.0 * s + (gh - 8.0 * s) / 2.0, l.content.x + l.content.w - 18.0 * s - (cols.name_x + lw + 34.0 * s), line);
+            }
+        }
         let mut thumbs_made = 0;
         self.thumbs_pending = false;
         self.r.push_clip(l.list);
@@ -1788,7 +2254,7 @@ impl Explorer {
                 continue;
             }
             // ---- lista ----
-            let ry = l.list.y + i as f32 * rh - self.scroll;
+            let ry = l.list.y + self.row_top(i, rh, per) - self.scroll;
             let row = Rect::new(l.content.x + 6.0 * s, ry + 1.0 * s, l.content.w - 12.0 * s, rh - 2.0 * s);
             if selected || dropping {
                 self.r.round_rect(row, 6.0 * s, sel_c);
@@ -1829,6 +2295,13 @@ impl Explorer {
             }
             if !e.is_dir {
                 self.r.text(&fs::size_text(e.size), Rect::new(cols.size_x, ry, cols.size_w, rh), 12.0 * s, dim, Align::Right, false);
+            } else if self.deep.is_none() {
+                let t = match sizes::get(&e.path) {
+                    Some(z) if z.complete => fs::size_text(z.bytes),
+                    Some(z) => format!("+{}", fs::size_text(z.bytes)),
+                    None => "…".into(),
+                };
+                self.r.text(&t, Rect::new(cols.size_x, ry, cols.size_w, rh), 12.0 * s, with_alpha(dim, 0.8), Align::Right, false);
             }
             hits.push((row, Hit::Row(i)));
             if e.is_dir {
@@ -1849,7 +2322,7 @@ impl Explorer {
             unsafe { SetTimer(self.hwnd, T_THUMBS, 15, None) };
         }
         // barra de rolagem
-        let total = count.div_ceil(per) as f32 * rh;
+        let total = self.content_h(rh, per);
         if total > l.list.h {
             let bh = (l.list.h * l.list.h / total).max(30.0 * s);
             let byy = l.list.y + (l.list.h - bh) * (self.scroll / self.max_scroll().max(1.0)).clamp(0.0, 1.0);
@@ -1861,7 +2334,7 @@ impl Explorer {
         let mut st = format!("{count} {}", if count == 1 { "item" } else { "itens" });
         if let Some(d) = &self.deep {
             st = if let Some(lb) = &d.label {
-                format!("{count} {} {lb}", if count == 1 { "item com o marcador" } else { "itens com o marcador" })
+                format!("{count} {} {lb}", if count == 1 { "item" } else { "itens" })
             } else if d.done {
                 format!("{count} resultado(s) para \"{}\" nas subpastas ({} pastas)", d.query, d.scanned)
             } else {
@@ -1883,7 +2356,33 @@ impl Explorer {
             let base = self.text.trim();
             st = format!("Renomear {} itens: \"{base} (1)\", \"{base} (2)\"…   Enter confirma, Esc cancela", self.multi.len());
         }
-        self.r.text(&st, Rect::new(l.status.x + 14.0 * s, l.status.y, l.status.w - 28.0 * s, l.status.h), 11.5 * s, dim, Align::Left, false);
+        // cesta com coisas: ações à direita da barra de status
+        let mut st_right = l.status.x + l.status.w - 10.0 * s;
+        let nb = basket().len();
+        if nb > 0 && !computer {
+            let here = self.deep.is_none();
+            let acts: Vec<(Hit, String)> = if here {
+                vec![(Hit::BasketMove, "Mover para cá".into()), (Hit::BasketCopy, "Copiar para cá".into()), (Hit::BasketClear, "Esvaziar".into())]
+            } else {
+                vec![(Hit::BasketClear, "Esvaziar".into())]
+            };
+            for (h, t) in acts.iter().rev() {
+                let w = self.r.text_width(t, 11.5 * s, true) + 18.0 * s;
+                st_right -= w;
+                let r = Rect::new(st_right, l.status.y + 3.0 * s, w, l.status.h - 6.0 * s);
+                if self.hover == Some(*h) {
+                    self.r.round_rect(r, 6.0 * s, hover_c);
+                }
+                self.r.text(t, r, 11.5 * s, if *h == Hit::BasketClear { dim } else { accent }, Align::Center, true);
+                hits.push((r, *h));
+                st_right -= 4.0 * s;
+            }
+            let label = format!("Cesta: {}", plural(nb, "item", "itens"));
+            let w = self.r.text_width(&label, 11.5 * s, false) + 12.0 * s;
+            st_right -= w;
+            self.r.text(&label, Rect::new(st_right, l.status.y, w, l.status.h), 11.5 * s, fg, Align::Left, false);
+        }
+        self.r.text(&st, Rect::new(l.status.x + 14.0 * s, l.status.y, st_right - l.status.x - 28.0 * s, l.status.h), 11.5 * s, dim, Align::Left, false);
 
         // ----- painel de prévia -----
         if self.look {
@@ -2031,7 +2530,38 @@ impl Explorer {
             }
         }
 
-        dnd::publish(drop_map, self.path.clone().map(|p| (l.content, p)));
+        // ----- barra "Desfazer" (flutua em cima da lista) -----
+        if let Some((text, op, since)) = &self.undo {
+            let info = matches!(op, UndoOp::Info);
+            let bw = (l.list.w - 40.0 * s).min(560.0 * s);
+            let bh = 44.0 * s;
+            let br = Rect::new(l.list.x + (l.list.w - bw) / 2.0, l.list.y + l.list.h - bh - 14.0 * s, bw, bh);
+            self.r.round_rect(Rect::new(br.x - 1.0 * s, br.y - 1.0 * s, br.w + 2.0 * s, br.h + 2.0 * s), 12.0 * s, line);
+            self.r.round_rect(br, 11.0 * s, panel_c);
+            self.r.icon('\u{E73E}', Rect::new(br.x + 8.0 * s, br.y, 28.0 * s, bh), 11.0 * s, accent);
+            let close = Rect::new(br.x + br.w - 38.0 * s, br.y + 7.0 * s, 30.0 * s, 30.0 * s);
+            let ur = Rect::new(close.x - 100.0 * s, br.y + 7.0 * s, 94.0 * s, 30.0 * s);
+            let text = text.clone();
+            let text_end = if info { close.x } else { ur.x };
+            self.r.text(&text, Rect::new(br.x + 40.0 * s, br.y, text_end - br.x - 48.0 * s, bh), 12.5 * s, fg, Align::Left, false);
+            if !info {
+                self.r.round_rect(ur, 8.0 * s, if self.hover == Some(Hit::Undo) { with_alpha(accent, 0.45) } else { with_alpha(accent, 0.25) });
+                self.r.text("Desfazer", ur, 12.5 * s, fg, Align::Center, true);
+            }
+            if self.hover == Some(Hit::UndoClose) {
+                self.r.round_rect(close, 8.0 * s, hover_c);
+            }
+            self.r.icon(G_CLOSE, close, 8.0 * s, dim);
+            // quanto tempo falta
+            let left = 1.0 - (since.elapsed().as_secs_f32() / UNDO_SECS as f32).clamp(0.0, 1.0);
+            self.r.round_rect(Rect::new(br.x + 12.0 * s, br.y + bh - 3.0 * s, (br.w - 24.0 * s) * left, 2.0 * s), 1.0 * s, with_alpha(accent, 0.6));
+            if !info {
+                hits.push((ur, Hit::Undo));
+            }
+            hits.push((close, Hit::UndoClose));
+        }
+
+        dnd::publish(self.hwnd, drop_map, self.path.clone().map(|p| (l.content, p)));
         self.hits = hits;
     }
 
@@ -2059,6 +2589,34 @@ impl Explorer {
             self.edit = None;
         }
         match hit {
+            Some(Hit::Undo) => self.do_undo(),
+            Some(Hit::CleanNow) => self.cleanup_now(),
+            Some(Hit::BasketMove) => self.basket_drop(true),
+            Some(Hit::BasketCopy) => self.basket_drop(false),
+            Some(Hit::BasketClear) => {
+                if let Ok(mut b) = BASKET.lock() {
+                    b.clear();
+                }
+                self.rebuild_side();
+                if self.deep.as_ref().is_some_and(|d| d.query == "cesta") {
+                    self.end_deep();
+                }
+                self.invalidate();
+            }
+            Some(Hit::CleanShow) => {
+                if let Some((items, _)) = self.cleanup.take() {
+                    self.show_list(items, "para limpar (Delete manda para a Lixeira)".into(), "limpeza".into());
+                }
+            }
+            Some(Hit::CleanLater) => {
+                batch::snooze_cleanup();
+                self.cleanup = None;
+                self.invalidate();
+            }
+            Some(Hit::UndoClose) => {
+                self.undo = None;
+                self.invalidate();
+            }
             Some(Hit::Back) => self.go_back(),
             Some(Hit::Fwd) => self.go_fwd(),
             Some(Hit::Up) => self.go_up(),
@@ -2098,6 +2656,7 @@ impl Explorer {
             Some(Hit::TabClose(i)) => self.close_tab(i),
             Some(Hit::NewTab) => self.new_tab(self.path.clone()),
             Some(Hit::Side(i)) => match self.side.get(i).cloned() {
+                Some(Side::Item { tag: Some(BASKET_TAG), .. }) => self.show_basket(),
                 Some(Side::Item { tag: Some(c), .. }) => self.show_tag(c),
                 Some(Side::Item { path, .. }) => self.navigate(path, true),
                 _ => {}
@@ -2389,7 +2948,8 @@ impl Explorer {
             v if v == VK_BACK.0 => self.go_up(),
             v if v == VK_F5.0 => self.refresh(),
             v if v == VK_F2.0 => self.begin_rename(),
-            v if v == VK_DELETE.0 => self.verb("delete", true),
+            v if v == VK_DELETE.0 && shift => self.verb("delete", true),
+            v if v == VK_DELETE.0 => self.delete_selected(),
             v if v == VK_SPACE.0 => {
                 let on = !self.look;
                 self.set_look(on);
@@ -2421,7 +2981,13 @@ impl Explorer {
             }
             0x43 if ctrl => self.verb("copy", true),
             0x58 if ctrl => self.verb("cut", true),
-            0x56 if ctrl => self.verb("paste", false),
+            0x56 if ctrl => self.paste(),
+            0x5A if ctrl => self.do_undo(),
+            0x42 if ctrl => {
+                let sel = self.selected_paths();
+                basket_add(&sel);
+                self.rebuild_side();
+            }
             0x4E if ctrl && shift => self.new_folder(),
             0x48 if ctrl => {
                 self.show_hidden = !self.show_hidden;
@@ -2466,6 +3032,9 @@ impl Explorer {
 
 impl Drop for Explorer {
     fn drop(&mut self) {
+        if let Some(c) = self.sizes_job.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.stop_deep();
         self.preview = None;
         if self.watch_stop != 0 {
@@ -2481,6 +3050,8 @@ struct Layout {
     tool: Rect,
     side: Rect,
     content: Rect,
+    /// Aviso em cima da lista (limpeza de Downloads); altura 0 sem aviso.
+    banner: Rect,
     header: Rect,
     list: Rect,
     preview: Rect,
@@ -2605,13 +3176,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            with_exp(|e| e.paint(hdc));
+            with_win(hwnd, |e| e.paint(hdc));
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
-            with_exp(|e| e.resized());
+            with_win(hwnd, |e| e.resized());
         }
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lp.0 as *mut MINMAXINFO);
@@ -2621,7 +3192,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DPICHANGED => {
             let r = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            with_exp(|e| {
+            with_win(hwnd, |e| {
                 e.s = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
                 e.r.set_scale(e.s);
                 e.r.clear_images();
@@ -2633,25 +3204,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (x, y) = xy();
             let _ = SetFocus(hwnd);
             SetCapture(hwnd);
-            with_exp(|e| e.mouse_down(x, y));
+            with_win(hwnd, |e| e.mouse_down(x, y));
         }
         WM_LBUTTONUP => {
             let (x, y) = xy();
             let _ = ReleaseCapture();
-            with_exp(|e| e.mouse_up(x, y));
+            with_win(hwnd, |e| e.mouse_up(x, y));
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = xy();
-            with_exp(|e| e.double_click(x, y));
+            with_win(hwnd, |e| e.double_click(x, y));
         }
         WM_MBUTTONUP => {
             let (x, y) = xy();
-            with_exp(|e| e.middle_click(x, y));
+            with_win(hwnd, |e| e.middle_click(x, y));
         }
         WM_RBUTTONUP => {
             let (x, y) = xy();
             // o menu do Windows pode chamar a janela de volta: não segura o estado durante o menu
-            let target = with_exp(|e| {
+            let target = with_win(hwnd, |e| {
                 let h = e.hit(x, y);
                 match h {
                     Some(Hit::Row(i)) if !e.multi.contains(&i) => e.set_single(i),
@@ -2672,16 +3243,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut pt = POINT { x: x as i32, y: y as i32 };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                let extras = with_exp(|e| e.menu_extras(&items)).unwrap_or_default();
+                let extras = with_win(hwnd, |e| e.menu_extras(&items)).unwrap_or_default();
                 match shell::context_menu(hwnd, &folder, &items, pt, shift, &extras) {
                     shell::MenuResult::Custom(id) => {
-                        with_exp(|e| e.menu_action(id, &folder, &items));
+                        with_win(hwnd, |e| e.menu_action(id, &folder, &items));
                     }
                     shell::MenuResult::Rename => {
-                        with_exp(|e| e.begin_rename());
+                        with_win(hwnd, |e| e.begin_rename());
                     }
                     shell::MenuResult::Changed => {
                         SetTimer(hwnd, T_REFRESH, 300, None);
+                    }
+                    shell::MenuResult::Delete => {
+                        with_win(hwnd, |e| e.delete_selected());
+                    }
+                    shell::MenuResult::Paste => {
+                        with_win(hwnd, |e| e.paste());
                     }
                     shell::MenuResult::None => {}
                 }
@@ -2690,35 +3267,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let (x, y) = xy();
             let left_down = wp.0 & 0x0001 != 0;
-            let drag = if left_down { with_exp(|e| e.drag_check(x, y)).flatten() } else { None };
+            let drag = if left_down { with_win(hwnd, |e| e.drag_check(x, y)).flatten() } else { None };
             if let Some((folder, items)) = drag {
                 // fora do empréstimo: o Windows roda o laço do arrasto e chama a gente de volta
                 let _ = ReleaseCapture();
                 dnd::drag_out(hwnd, &folder, &items);
                 SetTimer(hwnd, T_REFRESH, 400, None);
             } else {
-                with_exp(|e| e.mouse_move(x, y));
+                with_win(hwnd, |e| e.mouse_move(x, y));
             }
         }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xffff) as u16 as i16;
-            with_exp(|e| e.wheel(d));
+            with_win(hwnd, |e| e.wheel(d));
         }
         WM_XBUTTONUP => {
             let b = ((wp.0 >> 16) & 0xffff) as u16;
-            with_exp(|e| if b == 1 { e.go_back() } else { e.go_fwd() });
+            with_win(hwnd, |e| if b == 1 { e.go_back() } else { e.go_fwd() });
             return LRESULT(1);
         }
         WM_CHAR => {
-            with_exp(|e| e.char_in(wp.0 as u32));
+            with_win(hwnd, |e| e.char_in(wp.0 as u32));
         }
         WM_KEYDOWN => {
-            if with_exp(|e| e.key(wp.0 as u16, false)).unwrap_or(false) {
+            if wp.0 as u16 == VK_F3.0 {
+                split(hwnd);
+                return LRESULT(0);
+            }
+            if with_win(hwnd, |e| e.key(wp.0 as u16, false)).unwrap_or(false) {
                 return LRESULT(0);
             }
         }
         WM_SYSKEYDOWN => {
-            if with_exp(|e| e.key(wp.0 as u16, true)).unwrap_or(false) {
+            if with_win(hwnd, |e| e.key(wp.0 as u16, true)).unwrap_or(false) {
                 return LRESULT(0);
             }
         }
@@ -2726,17 +3307,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(hwnd, wp.0);
             match wp.0 {
                 T_REFRESH => {
-                    with_exp(|e| e.refresh());
+                    with_win(hwnd, |e| e.refresh());
                 }
                 T_PREVIEW => {
-                    with_exp(|e| e.update_preview(false));
+                    with_win(hwnd, |e| e.update_preview(false));
                 }
                 T_THUMBS => {
-                    with_exp(|e| e.invalidate());
+                    with_win(hwnd, |e| e.invalidate());
+                }
+                T_UNDO => {
+                    with_win(hwnd, |e| e.undo_tick());
                 }
                 T_DEEP => {
                     let _ = KillTimer(hwnd, T_DEEP);
-                    with_exp(|e| {
+                    with_win(hwnd, |e| {
                         if e.edit == Some(Edit::Search) && e.deep.is_none() && e.search.trim().chars().count() >= 2 {
                             e.start_deep();
                         }
@@ -2747,22 +3331,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SEARCH => {
             let gen = wp.0 as u64;
-            with_exp(|e| e.deep_arrived(gen));
+            with_win(hwnd, |e| e.deep_arrived(gen));
         }
         WM_ACTIVATE => {
             if (wp.0 & 0xffff) != 0 {
+                FRONT.with(|f| f.set(hwnd.0 as isize));
                 // o Acesso rápido pode ter mudado em outro lugar (fixar no Explorer)
-                with_exp(|e| e.load_quick_async());
+                with_win(hwnd, |e| e.load_quick_async());
             }
+        }
+        WM_SIZES => {
+            with_win(hwnd, |e| e.invalidate());
         }
         WM_QUICK => {
             let list = *Box::from_raw(lp.0 as *mut Vec<PathBuf>);
-            with_exp(|e| e.quick_arrived(list));
+            with_win(hwnd, |e| e.quick_arrived(list));
             return LRESULT(0);
         }
         WM_DIRCHANGED => {
             let gen = wp.0 as u64;
-            with_exp(|e| {
+            with_win(hwnd, |e| {
                 if e.watch_gen == gen {
                     SetTimer(hwnd, T_REFRESH, 250, None);
                 }
@@ -2770,17 +3358,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CLOSE => {
             // solta a prévia antes da janela sumir
-            with_exp(|e| e.close_preview());
+            with_win(hwnd, |e| e.close_preview());
             let _ = RevokeDragDrop(hwnd);
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
-            EXP.with(|x| {
-                if let Ok(mut g) = x.try_borrow_mut() {
-                    *g = None; // devolve memória (renderizador, ícones, prévia)
-                }
-            });
+            // devolve memória (renderizador, ícones, prévia)
+            let gone = EXPS.with(|x| x.try_borrow_mut().ok().and_then(|mut v| v.iter().position(|(h, _)| *h == hwnd.0 as isize).map(|i| v.remove(i))));
+            drop(gone);
+            dnd::forget(hwnd);
             return LRESULT(0);
         }
         _ => {}

@@ -333,6 +333,67 @@ pub fn size_text(n: u64) -> String {
     format!("{} {}", s.replace('.', ","), units[u])
 }
 
+/// Agora como FILETIME (100 ns desde 1601, UTC).
+pub fn now_ft() -> u64 {
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 / 100).unwrap_or(0);
+    unix + 116_444_736_000_000_000
+}
+
+/// FILETIME (UTC) → (ano, mês, dia) no fuso local.
+pub fn local_ymd(ft: u64) -> Option<(i32, u32, u32)> {
+    if ft == 0 {
+        return None;
+    }
+    unsafe {
+        let utc = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+        let mut local = FILETIME::default();
+        let mut st = SYSTEMTIME::default();
+        if FileTimeToLocalFileTime(&utc, &mut local).is_err() || FileTimeToSystemTime(&local, &mut st).is_err() {
+            return None;
+        }
+        Some((st.wYear as i32, st.wMonth as u32, st.wDay as u32))
+    }
+}
+
+/// Dias desde 1970-01-01 (calendário civil).
+fn days(y: i32, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y } as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+const MONTHS: [&str; 12] = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
+
+/// Grupo da linha do tempo: "Hoje", "Ontem", "Esta semana", "Semana passada",
+/// "Este mês", "Mês passado", o nome do mês (este ano) ou o ano.
+pub fn date_group(file: (i32, u32, u32), today: (i32, u32, u32)) -> String {
+    let (fd, td) = (days(file.0, file.1, file.2), days(today.0, today.1, today.2));
+    let diff = td - fd;
+    let dow = (td + 3).rem_euclid(7); // 0 = segunda
+    let label = if diff <= 0 {
+        "Hoje"
+    } else if diff == 1 {
+        "Ontem"
+    } else if diff <= dow {
+        "Esta semana"
+    } else if diff <= dow + 7 {
+        "Semana passada"
+    } else if file.0 == today.0 && file.1 == today.1 {
+        "Este mês"
+    } else if (today.1 == 1 && file.0 == today.0 - 1 && file.1 == 12) || (file.0 == today.0 && file.1 + 1 == today.1) {
+        "Mês passado"
+    } else if file.0 == today.0 {
+        return MONTHS[(file.1.clamp(1, 12) - 1) as usize].to_string();
+    } else {
+        return file.0.to_string();
+    };
+    label.to_string()
+}
+
 /// FILETIME (UTC) → "02/12/2026 14:37" no fuso local.
 pub fn date_text(ft: u64) -> String {
     if ft == 0 {
@@ -368,6 +429,22 @@ mod tests {
         assert_eq!(v.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["novo.txt", "meio", "velha"]);
         sort(&mut v, SortKey::Name, false, &|_| String::new());
         assert_eq!(v.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["meio", "velha", "novo.txt"]);
+    }
+
+    #[test]
+    fn timeline() {
+        // 2026-12-05 é sábado
+        let t = (2026, 12, 5);
+        assert_eq!(date_group((2026, 12, 5), t), "Hoje");
+        assert_eq!(date_group((2026, 12, 4), t), "Ontem");
+        assert_eq!(date_group((2026, 11, 30), t), "Esta semana");
+        assert_eq!(date_group((2026, 11, 29), t), "Semana passada");
+        assert_eq!(date_group((2026, 11, 23), t), "Semana passada");
+        assert_eq!(date_group((2026, 11, 22), t), "Mês passado");
+        assert_eq!(date_group((2026, 3, 1), t), "Março");
+        assert_eq!(date_group((2024, 3, 1), t), "2024");
+        assert_eq!(date_group((2026, 1, 20), (2026, 1, 28)), "Semana passada");
+        assert_eq!(date_group((2025, 12, 2), (2026, 1, 28)), "Mês passado");
     }
 
     #[test]

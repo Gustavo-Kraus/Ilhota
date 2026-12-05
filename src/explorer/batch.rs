@@ -69,6 +69,52 @@ pub fn set_tag(paths: &[PathBuf], tag: Option<u8>) {
 }
 
 /// Tudo que tem o marcador `c` e ainda existe.
+// ---------- limpeza de Downloads ----------
+
+const INSTALLERS: &[&str] = &["exe", "msi", "msix", "msixbundle", "appx", "appxbundle", "iso"];
+const ARCHIVES: &[&str] = &["zip", "rar", "7z"];
+const DAY: u64 = 864_000_000_000; // em unidades de 100 ns
+
+/// Instaladores com mais de 2 semanas e compactados que já têm a pasta
+/// extraída do lado (com mais de 2 dias).
+pub fn cleanup_candidates(items: &[super::fs::Entry], now: u64) -> Vec<&super::fs::Entry> {
+    let dirs: std::collections::HashSet<String> = items.iter().filter(|e| e.is_dir).map(|e| e.name.to_lowercase()).collect();
+    items
+        .iter()
+        .filter(|e| !e.is_dir)
+        .filter(|e| {
+            let age = now.saturating_sub(e.modified);
+            if INSTALLERS.contains(&e.ext.as_str()) {
+                return age > 14 * DAY;
+            }
+            if ARCHIVES.contains(&e.ext.as_str()) && age > 2 * DAY {
+                let stem = e.name[..e.name.len() - e.ext.len() - 1].to_lowercase();
+                return dirs.contains(&stem);
+            }
+            false
+        })
+        .collect()
+}
+
+fn snooze_file() -> PathBuf {
+    crate::config::dir().join("limpeza-downloads.txt")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// "Agora não": some por uma semana.
+pub fn snooze_cleanup() {
+    if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = std::fs::write(snooze_file(), unix_now().to_string());
+    }
+}
+
+pub fn cleanup_snoozed() -> bool {
+    std::fs::read_to_string(snooze_file()).ok().and_then(|t| t.trim().parse::<u64>().ok()).is_some_and(|t| unix_now().saturating_sub(t) < 7 * 86400)
+}
+
 pub fn tagged(c: u8) -> Vec<PathBuf> {
     with_tags(|m| m.iter().filter(|(_, v)| **v == c).map(|(p, _)| PathBuf::from(p)).filter(|p| p.exists()).collect())
 }
@@ -125,7 +171,7 @@ pub fn batch_names(items: &[PathBuf], base: &str) -> Vec<(PathBuf, PathBuf)> {
 }
 
 /// Renomeia todos; devolve quantos deram certo.
-pub fn batch_rename(items: &[PathBuf], base: &str) -> Result<usize, String> {
+pub fn batch_rename(items: &[PathBuf], base: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let base = base.trim();
     if base.is_empty() || base.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
         return Err("Nome inválido".into());
@@ -134,7 +180,12 @@ pub fn batch_rename(items: &[PathBuf], base: &str) -> Result<usize, String> {
     if plan.iter().any(|(from, to)| to.exists() && !items.iter().any(|i| i == to) && from != to) {
         return Err("Já existe um arquivo com um desses nomes".into());
     }
-    // em dois passos: nomes temporários primeiro (troca A↔B não colide)
+    Ok(rename_pairs(&plan))
+}
+
+/// Renomeia cada (de, para) em dois passos (nomes temporários primeiro: troca
+/// A↔B não colide). Devolve os que deram certo.
+pub fn rename_pairs(plan: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
     let mut temp = Vec::new();
     for (k, (from, _)) in plan.iter().enumerate() {
         let t = from.with_file_name(format!(".ilhota-renomeando-{k}-{}", std::process::id()));
@@ -142,15 +193,15 @@ pub fn batch_rename(items: &[PathBuf], base: &str) -> Result<usize, String> {
             temp.push((t, k));
         }
     }
-    let mut ok = 0;
+    let mut ok = Vec::new();
     for (t, k) in temp {
         if std::fs::rename(&t, &plan[k].1).is_ok() {
-            ok += 1;
+            ok.push(plan[k].clone());
         } else {
             let _ = std::fs::rename(&t, &plan[k].0);
         }
     }
-    Ok(ok)
+    ok
 }
 
 // ---------- zip ----------
@@ -266,6 +317,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup() {
+        use super::super::fs::{Cloud, Entry};
+        let now = 400 * DAY;
+        let e = |name: &str, is_dir: bool, days_old: u64| Entry {
+            name: name.into(),
+            path: name.into(),
+            is_dir,
+            size: 10,
+            modified: now - days_old * DAY,
+            attrs: 0,
+            ext: if is_dir { String::new() } else { name.rsplit('.').next().unwrap().to_lowercase() },
+            cloud: Cloud::None,
+        };
+        let items = vec![e("Setup.exe", false, 30), e("Novo.exe", false, 3), e("Jogo.zip", false, 10), e("Jogo", true, 10), e("Fotos.zip", false, 10), e("nota.txt", false, 99)];
+        let got: Vec<&str> = cleanup_candidates(&items, now).iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(got, ["Setup.exe", "Jogo.zip"]);
+    }
+
+    #[test]
     fn names() {
         let items: Vec<PathBuf> = (0..12).map(|i| PathBuf::from(format!(r"C:\f\img{i}.JPG"))).collect();
         let plan = batch_names(&items, " Férias ");
@@ -293,7 +363,7 @@ mod tests {
         for f in &files {
             std::fs::write(f, f.file_name().unwrap().to_string_lossy().as_bytes()).unwrap();
         }
-        assert_eq!(batch_rename(&files, "Nota").unwrap(), 3);
+        assert_eq!(batch_rename(&files, "Nota").unwrap().len(), 3);
         assert_eq!(std::fs::read_to_string(dir.join("Nota (1).txt")).unwrap(), "b.txt");
         assert!(batch_rename(&[dir.join("Nota (1).txt")], "a/b").is_err());
         let renamed: Vec<PathBuf> = (1..=3).map(|i| dir.join(format!("Nota ({i}).txt"))).collect();

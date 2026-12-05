@@ -1828,6 +1828,7 @@ impl App {
         if !self.cfg.phone {
             if self.phone.take().is_some() {
                 log("celular: desligado");
+                explorer::set_phone(None);
             }
             self.phone_devs.clear();
             self.phone_reply = None;
@@ -1856,6 +1857,7 @@ impl App {
             Ok(p) => {
                 self.phone_name = p.state.lock().unwrap().my_name.clone();
                 log(&format!("celular: ligado como \"{}\"", self.phone_name));
+                explorer::set_phone(Some(p.handle()));
                 self.phone = Some(p);
                 self.phone_changed();
             }

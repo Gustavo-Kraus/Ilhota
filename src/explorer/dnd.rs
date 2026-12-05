@@ -21,18 +21,30 @@ const BHID_SFUIOBJECT: GUID = GUID::from_u128(0x3981e225_f559_11d3_8e3a_00c04f68
 thread_local! {
     /// Onde soltar cai: (área na janela, pasta). Atualizado a cada desenho, sem
     /// precisar do estado do explorador (que pode estar ocupado no meio do arrasto).
-    static DROP_MAP: RefCell<Vec<(Rect, PathBuf)>> = const { RefCell::new(Vec::new()) };
-    /// Pasta atual (soltar no vazio da lista).
-    static DROP_DEFAULT: RefCell<Option<(Rect, PathBuf)>> = const { RefCell::new(None) };
+    /// Por janela (podem ser duas lado a lado).
+    static DROP_MAP: RefCell<std::collections::HashMap<isize, Vec<(Rect, PathBuf)>>> = RefCell::new(std::collections::HashMap::new());
+    /// Pasta atual (soltar no vazio da lista), por janela.
+    static DROP_DEFAULT: RefCell<std::collections::HashMap<isize, (Rect, PathBuf)>> = RefCell::new(std::collections::HashMap::new());
     /// Pasta sob o ponteiro durante um arrasto (para destacar a linha).
     pub static DROP_HOVER: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     /// Arrasto que começou aqui: pasta de origem (soltar nela mesma não faz nada).
     static DRAG_FROM: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-pub fn publish(map: Vec<(Rect, PathBuf)>, default: Option<(Rect, PathBuf)>) {
-    DROP_MAP.with(|m| *m.borrow_mut() = map);
-    DROP_DEFAULT.with(|d| *d.borrow_mut() = default);
+pub fn publish(hwnd: HWND, map: Vec<(Rect, PathBuf)>, default: Option<(Rect, PathBuf)>) {
+    let h = hwnd.0 as isize;
+    DROP_MAP.with(|m| m.borrow_mut().insert(h, map));
+    DROP_DEFAULT.with(|d| match default {
+        Some(x) => d.borrow_mut().insert(h, x),
+        None => d.borrow_mut().remove(&h),
+    });
+}
+
+/// A janela fechou.
+pub fn forget(hwnd: HWND) {
+    let h = hwnd.0 as isize;
+    DROP_MAP.with(|m| m.borrow_mut().remove(&h));
+    DROP_DEFAULT.with(|d| d.borrow_mut().remove(&h));
 }
 
 fn folder_at(hwnd: HWND, pt: &POINTL) -> Option<PathBuf> {
@@ -41,10 +53,11 @@ fn folder_at(hwnd: HWND, pt: &POINTL) -> Option<PathBuf> {
         let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
     }
     let (x, y) = (p.x as f32, p.y as f32);
-    if let Some(f) = DROP_MAP.with(|m| m.borrow().iter().find(|(r, _)| r.contains(x, y)).map(|(_, f)| f.clone())) {
+    let h = hwnd.0 as isize;
+    if let Some(f) = DROP_MAP.with(|m| m.borrow().get(&h).and_then(|v| v.iter().find(|(r, _)| r.contains(x, y)).map(|(_, f)| f.clone()))) {
         return Some(f);
     }
-    DROP_DEFAULT.with(|d| d.borrow().as_ref().filter(|(r, _)| r.contains(x, y)).map(|(_, f)| f.clone()))
+    DROP_DEFAULT.with(|d| d.borrow().get(&h).filter(|(r, _)| r.contains(x, y)).map(|(_, f)| f.clone()))
 }
 
 fn shell_target(hwnd: HWND, folder: &Path) -> Option<IDropTarget> {
