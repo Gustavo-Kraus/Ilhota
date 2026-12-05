@@ -2114,7 +2114,14 @@ impl Dock {
         }
         p.mode = Some(Mode::Tray { apps, outs, ins });
         p.hover = None;
-        p.fade = Some((Instant::now(), true));
+        self.open_animated(cx);
+    }
+
+    /// Mostra o painel já montado subindo e acendendo.
+    fn open_animated(&mut self, cx: i32) {
+        if let Some(p) = self.panel.as_mut() {
+            p.fade = Some((Instant::now(), true));
+        }
         self.layout_panel(cx);
         self.paint_panel();
         if let Some(p) = self.panel.as_ref() {
@@ -2144,9 +2151,7 @@ impl Dock {
         let Some(p) = self.panel.as_mut() else { return };
         p.mode = Some(Mode::Calendar { year: t.wYear as i32, month: t.wMonth as u32, today: t.wDay as u32, events });
         p.hover = None;
-        self.layout_panel(cx);
-        self.paint_panel();
-        self.kick();
+        self.open_animated(cx);
     }
 
     /// Salva a ordem dos fixados e avisa a ilha.
@@ -2307,7 +2312,7 @@ impl Dock {
                 }
             }
         }
-        let animate = matches!(p.mode, Some(Mode::Tray { .. }));
+        let animate = matches!(p.mode, Some(Mode::Tray { .. } | Mode::Calendar { .. }));
         let had = p.mode.take().is_some();
         p.hover = None;
         p.away = None;
@@ -2814,16 +2819,20 @@ impl Dock {
         let top = self.rects.iter().map(|r| r.y).fold(self.bar.y, f32::min);
         let in_dock = inside(self.pos.0 + self.bar.x as i32, self.pos.1 + top as i32, self.bar.w as i32, (self.bar.y + self.bar.h - top) as i32);
         let click = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
-        if matches!(mode, Mode::Stack { .. } | Mode::Calendar { .. }) {
+        if matches!(mode, Mode::Stack { .. }) {
             if click && !in_panel && !in_dock {
                 self.close_panel();
             }
             return;
         }
-        // bandeja: só fica aberta com o mouse nela (ou na setinha); some logo que sai
-        if matches!(mode, Mode::Tray { .. }) {
+        // bandeja e calendário: só ficam abertos com o mouse neles (ou no botão); somem logo que sai
+        if let Some(btn) = match mode {
+            Mode::Tray { .. } => Some(Kind::Tray),
+            Mode::Calendar { .. } => Some(Kind::Clock),
+            _ => None,
+        } {
             let kinds = self.kinds();
-            let in_btn = kinds.iter().position(|k| *k == Kind::Tray).and_then(|i| self.rects.get(i)).is_some_and(|r| {
+            let in_btn = kinds.iter().position(|k| *k == btn).and_then(|i| self.rects.get(i)).is_some_and(|r| {
                 inside(self.pos.0 + r.x as i32, self.pos.1 + top as i32, r.w as i32, (self.bar.y + self.bar.h - top) as i32)
             });
             if in_panel || in_btn {
