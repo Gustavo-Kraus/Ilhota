@@ -239,6 +239,33 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// Altura total dos itens da lateral (com as margens de cima e de baixo).
+fn side_content_h(items: &[Side], s: f32) -> f32 {
+    let rows: f32 = items
+        .iter()
+        .map(|it| match it {
+            Side::Header(_) => 28.0 * s,
+            Side::Item { usage, .. } => SIDE_ROW * s + if usage.is_some() { 10.0 * s } else { 0.0 },
+        })
+        .sum();
+    rows + 16.0 * s
+}
+
+/// Rolagem válida: de 0 até o que sobra do conteúdo além da área visível.
+fn clamp_scroll(scroll: f32, content_h: f32, view_h: f32) -> f32 {
+    scroll.clamp(0.0, (content_h - view_h).max(0.0))
+}
+
+/// Parte de `r` que fica dentro de `area` (None se ficou toda fora).
+fn clip_rect(r: Rect, area: Rect) -> Option<Rect> {
+    if r.x >= area.x && r.y >= area.y && r.x + r.w <= area.x + area.w && r.y + r.h <= area.y + area.h {
+        return Some(r); // inteiro dentro: o mesmo retângulo, sem arredondar
+    }
+    let (x0, y0) = (r.x.max(area.x), r.y.max(area.y));
+    let (x1, y1) = ((r.x + r.w).min(area.x + area.w), (r.y + r.h).min(area.y + area.h));
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
 #[derive(Clone)]
 enum Side {
     Header(&'static str),
@@ -280,6 +307,8 @@ struct Explorer {
     multi: BTreeSet<usize>,
     anchor: Option<usize>,
     scroll: f32,
+    /// Rolagem da barra lateral (muitos favoritos/discos não cabem).
+    side_scroll: f32,
     hover: Option<Hit>,
     hits: Vec<(Rect, Hit)>,
     press: Option<(f32, f32, usize)>,
@@ -388,7 +417,14 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
         unsafe {
             let _ = ShowWindow(e.hwnd, SW_HIDE);
         }
-        let _ = e.r.resize((1240.0 * e.s) as i32, (780.0 * e.s) as i32);
+        // testes da lateral: ILHOTA_SNAP_ALTURA muda a altura; ILHOTA_SNAP_LATERAL rola a lateral (px ou "fim")
+        let alt = std::env::var("ILHOTA_SNAP_ALTURA").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(780.0);
+        let _ = e.r.resize((1240.0 * e.s) as i32, (alt * e.s) as i32);
+        e.side_scroll = match std::env::var("ILHOTA_SNAP_LATERAL").ok().as_deref() {
+            Some("fim") => f32::MAX,
+            Some(v) => v.parse::<f32>().unwrap_or(0.0) * e.s,
+            None => 0.0,
+        };
         if grid {
             e.mode = ViewMode::Grid;
         }
@@ -691,6 +727,7 @@ fn create(accent: Color) -> windows::core::Result<()> {
             multi: BTreeSet::new(),
             anchor: None,
             scroll: 0.0,
+            side_scroll: 0.0,
             hover: None,
             hits: Vec::new(),
             press: None,
@@ -2336,7 +2373,14 @@ impl Explorer {
 
         // ----- barra lateral -----
         self.r.round_rect(l.side, 0.0, side_c);
-        let mut y = l.side.y + 8.0 * s;
+        // corrige a rolagem aqui: cobre o redimensionar e a lista que mudou
+        let side_h = side_content_h(&self.side, s);
+        self.side_scroll = clamp_scroll(self.side_scroll, side_h, l.side.h);
+        let side_over = side_h > l.side.h;
+        if side_over {
+            self.r.push_clip(l.side);
+        }
+        let mut y = l.side.y + 8.0 * s - self.side_scroll;
         let side = self.side.clone();
         for (i, item) in side.iter().enumerate() {
             match item {
@@ -2374,13 +2418,23 @@ impl Explorer {
                         let col = if *u > 0.9 { [0.94, 0.33, 0.31, 1.0] } else { accent };
                         self.r.round_rect(Rect::new(br.x, br.y, br.w * u.clamp(0.02, 1.0), br.h), 2.0 * s, col);
                     }
-                    hits.push((rr, Hit::Side(i)));
-                    if let (Some(pth), None) = (path, tag) {
-                        drop_map.push((rr, pth.clone()));
+                    // só a parte visível clica e recebe arrastos (não invade a barra de cima)
+                    if let Some(vis) = clip_rect(rr, l.side) {
+                        hits.push((vis, Hit::Side(i)));
+                        if let (Some(pth), None) = (path, tag) {
+                            drop_map.push((vis, pth.clone()));
+                        }
                     }
                     y += SIDE_ROW * s + tall;
                 }
             }
+        }
+        if side_over {
+            self.r.pop_clip();
+            // barra de rolagem fina, igual à da lista
+            let bh = (l.side.h * l.side.h / side_h).max(30.0 * s);
+            let byy = l.side.y + (l.side.h - bh) * (self.side_scroll / (side_h - l.side.h).max(1.0)).clamp(0.0, 1.0);
+            self.r.round_rect(Rect::new(l.side.x + l.side.w - 6.0 * s, byy, 3.0 * s, bh), 1.5 * s, with_alpha(fg, 0.25));
         }
 
         // ----- conteúdo (cartão) -----
@@ -3203,8 +3257,17 @@ impl Explorer {
         }
     }
 
-    fn wheel(&mut self, delta: i16) {
+    fn wheel(&mut self, delta: i16, x: f32, y: f32) {
         let l = self.layout();
+        // em cima da lateral rola a lateral; se ela cabe inteira, segue rolando a lista como antes
+        let side_h = side_content_h(&self.side, self.s);
+        let on_look = self.look && l.preview.contains(x, y);
+        if l.side.contains(x, y) && !on_look && side_h > l.side.h {
+            let step = SIDE_ROW * self.s * 3.0 * (delta as f32 / 120.0);
+            self.side_scroll = clamp_scroll(self.side_scroll - step, side_h, l.side.h);
+            self.invalidate();
+            return;
+        }
         let (rh, _) = self.row_metrics(&l);
         let step = rh * if self.grid() { 1.0 } else { 3.0 } * (delta as f32 / 120.0);
         self.scroll = (self.scroll - step).clamp(0.0, self.max_scroll());
@@ -3751,7 +3814,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xffff) as u16 as i16;
-            with_win(hwnd, |e| e.wheel(d));
+            // a roda vem em coordenadas de tela
+            let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            with_win(hwnd, |e| e.wheel(d, pt.x as f32, pt.y as f32));
         }
         WM_XBUTTONUP => {
             let b = ((wp.0 >> 16) & 0xffff) as u16;
@@ -3918,6 +3984,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolagem_da_lateral() {
+        let item = |usage: Option<f32>| Side::Item { label: String::new(), path: None, glyph: ' ', usage, tag: None };
+        let v = vec![Side::Header("Favoritos"), item(None), item(None), Side::Header("Discos"), item(Some(0.5))];
+        // 2 títulos (28) + 2 linhas (30) + disco (40) + margens (16)
+        assert_eq!(side_content_h(&v, 1.0), 56.0 + 60.0 + 40.0 + 16.0);
+        assert_eq!(side_content_h(&v, 2.0), 2.0 * 172.0);
+        assert_eq!(side_content_h(&[], 1.0), 16.0);
+        // cabe inteira: nunca rola
+        assert_eq!(clamp_scroll(50.0, 172.0, 400.0), 0.0);
+        // não cabe: vai de 0 até o que sobra
+        assert_eq!(clamp_scroll(-10.0, 500.0, 300.0), 0.0);
+        assert_eq!(clamp_scroll(120.0, 500.0, 300.0), 120.0);
+        assert_eq!(clamp_scroll(f32::MAX, 500.0, 300.0), 200.0);
+        // a janela cresceu: a rolagem antiga encolhe
+        assert_eq!(clamp_scroll(200.0, 500.0, 450.0), 50.0);
+    }
+
+    #[test]
+    fn recorte_dos_itens_da_lateral() {
+        let area = Rect::new(0.0, 100.0, 200.0, 300.0);
+        // dentro: igual
+        assert_eq!(clip_rect(Rect::new(8.0, 120.0, 184.0, 28.0), area), Some(Rect::new(8.0, 120.0, 184.0, 28.0)));
+        // metade acima da lateral: só a parte de baixo
+        assert_eq!(clip_rect(Rect::new(8.0, 90.0, 184.0, 28.0), area), Some(Rect::new(8.0, 100.0, 184.0, 18.0)));
+        // passou do fim: só a parte de cima
+        assert_eq!(clip_rect(Rect::new(8.0, 390.0, 184.0, 28.0), area), Some(Rect::new(8.0, 390.0, 184.0, 10.0)));
+        // toda fora
+        assert_eq!(clip_rect(Rect::new(8.0, 40.0, 184.0, 28.0), area), None);
+        assert_eq!(clip_rect(Rect::new(8.0, 400.0, 184.0, 28.0), area), None);
+    }
 
     #[test]
     fn env() {
