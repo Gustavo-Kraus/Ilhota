@@ -21,6 +21,7 @@ mod ask;
 mod face;
 mod football;
 mod quotes;
+mod queda;
 mod home;
 mod gcal;
 mod gputemp;
@@ -86,11 +87,21 @@ include!("win_app.rs");
 
 #[cfg(target_os = "linux")]
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if queda::comecar(&args) {
+        return;
+    }
     linux::main();
 }
 
 /// Registro simples em ilhota.log na pasta da configuração (a versão final não tem console).
 pub(crate) fn log(msg: &str) {
+    log_arquivo(msg);
+    eprintln!("{msg}");
+}
+
+/// Só a linha no arquivo, sem console (o gancho de queda não pode entrar em pânico no `eprintln!`).
+pub(crate) fn log_arquivo(msg: &str) {
     use std::io::Write;
     let t = platform::local_time();
     let path = config::dir().join("ilhota.log");
@@ -101,7 +112,6 @@ pub(crate) fn log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{:02}/{:02} {:02}:{:02}:{:02}  {msg}", t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond);
     }
-    eprintln!("{msg}");
 }
 
 /// Digitação num campo simples: backspace, Ctrl+V e caracteres.

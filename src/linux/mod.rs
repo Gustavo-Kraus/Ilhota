@@ -641,6 +641,7 @@ pub fn main() {
         eprintln!("Ilhota já está aberta.");
         return;
     }
+    crate::queda::marcar_ilha();
     let cfg = load_config();
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -764,6 +765,7 @@ pub fn main() {
         }
         app.update(&qh);
     }
+    crate::queda::saindo();
 }
 
 // ---------- Wayland ----------

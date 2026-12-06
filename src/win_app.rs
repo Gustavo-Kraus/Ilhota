@@ -5095,6 +5095,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
         }
         install::WM_QUIT_APP => {
+            queda::saindo(); // instalador/atualização fechando: queda agora não reabre
             let _ = DestroyWindow(hwnd);
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_LAUNCHER => {
@@ -5431,13 +5432,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         with_app(|a| a.reload_config());
                     }
                     tray::CMD_QUIT => {
+                        queda::saindo();
                         let _ = DestroyWindow(hwnd);
                     }
                     _ => {}
                 }
             }
         }
+        WM_ENDSESSION => {
+            // fim da sessão do Windows (sair/desligar): não reabre
+            if wp.0 != 0 {
+                queda::saindo();
+            }
+        }
         WM_DESTROY => {
+            queda::saindo();
             dock_win::shutdown();
             HOOK_ON.store(false, Ordering::Relaxed);
             with_app(|a| {
@@ -5934,11 +5943,16 @@ fn register(class: PCWSTR, proc_: WNDPROC, hinst: HINSTANCE) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 {
+    // a reaberta depois de uma queda é a ilha, não um comando: nada de console
+    if args.len() > 1 && args[1] != queda::DEPOIS {
         // comandos (--install, --stats...): mostra as mensagens no console de quem chamou
         unsafe {
             let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
         }
+    }
+    // gancho de quedas o quanto antes; "--depois-da-queda" espera a velha sair e segue
+    if queda::comecar(&args) {
+        return Ok(());
     }
     if args.get(1).map(|s| s.as_str()) == Some("--media-test") {
         return media::debug(args.get(2).map(|s| s.as_str()));
@@ -6140,6 +6154,7 @@ fn main() -> Result<()> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(()); // já está rodando
         }
+        queda::marcar_ilha();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // OLE (STA): arrastar e soltar e a área de transferência do explorador precisam
         windows::Win32::System::Ole::OleInitialize(None)?;
@@ -6368,6 +6383,12 @@ fn main() -> Result<()> {
         if !with_app(|a| a.hidden).unwrap_or(false) {
             show_windows(hwnd, shadow_hwnd);
         }
+        if queda::reaberta() {
+            with_app(|a| {
+                let tab = a.tab;
+                a.show_notice(ui::G_BELL, "A Ilhota fechou por um erro e foi reaberta".into(), "Detalhes em ilhota.log".into(), tab);
+            });
+        }
 
         tray::add(hwnd);
         watch_config(hwnd);
@@ -6382,6 +6403,7 @@ fn main() -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        queda::saindo();
         APP.with(|a| a.borrow_mut().take());
     }
     Ok(())
