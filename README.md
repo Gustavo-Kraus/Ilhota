@@ -198,14 +198,20 @@ instalados (desinstalar por lá) e abre. Rodar de novo atualiza (fecha a aberta 
 troca). `ilhota.exe --uninstall` desfaz (a configuração fica).
 
 Atualização automática: a cópia instalada procura versão nova nos Releases a cada
-12 h, baixa, confere o SHA-256 e avisa na ilha — clique no aviso (ou na bandeja ›
+12 h, baixa, confere o SHA-256 e a assinatura e avisa na ilha — clique no aviso (ou na bandeja ›
 Atualizar) para trocar. Desligue em Configurações › Avançado › Atualizar sozinha;
-"Procurar atualização" fica na bandeja.
+"Procurar atualização" fica na bandeja. A assinatura (ECDSA P-256, arquivo `.sig`
+junto do executável) é o que garante que o release saiu de quem tem a chave
+privada; a chave pública está em `src/update.rs` e em `packaging/assinatura-publica.pem`.
+Release sem `.sig` ou com assinatura que não confere é ignorado.
 
 Publicar uma versão: suba o `version` do `Cargo.toml`, faça commit e
 `git tag v0.2.0 && git push origin v0.2.0` — o GitHub Actions
-(`.github/workflows/release.yml`) testa, compila e publica `ilhota.exe` +
-`ilhota.exe.sha256`.
+(`.github/workflows/release.yml`) testa, compila, assina e publica `ilhota.exe` +
+`ilhota.exe.sha256` + `ilhota.exe.sig`, com as notas montadas dos assuntos dos
+commits desde a tag anterior. O repositório precisa do segredo `ILHOTA_SIGN_KEY`
+com a chave privada (PEM); sem ele o job para antes de publicar. Como criar,
+conferir e trocar a chave: `packaging/LEIA-ME-assinatura.md`.
 
 ## Linux
 
@@ -215,7 +221,7 @@ Funciona no KDE Plasma (Wayland) e em compositores com `layer-shell` (Hyprland, 
 - Música de qualquer player MPRIS (Spotify, Firefox, Chromium, VLC, Elisa…): capa,
   título, anterior / play-pause / próxima, barra de progresso clicável
 - Aba Hoje (clima), aba Letra (LRCLIB), CPU / RAM / bateria, relógio e o rostinho
-- Atualiza sozinha pelos Releases (`ilhota-linux-x86_64` + `.sha256`)
+- Atualiza sozinha pelos Releases (`ilhota-linux-x86_64` + `.sha256` + `.sig`)
 
 Ainda só no Windows: Bluetooth/rede, notificações, prateleira, celular, explorador,
 pop-ups de volume e o painel de configurações. No Linux a engrenagem abre o

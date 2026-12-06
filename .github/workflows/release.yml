@@ -1,7 +1,9 @@
 # Publica um release quando uma tag vX.Y.Z é enviada:
 #   git tag v0.2.0 && git push origin v0.2.0
-# A Ilhota instalada procura aqui a cada 12 h: ilhota.exe(+.sha256) no Windows,
-# ilhota-linux-x86_64(+.sha256) no Linux.
+# A Ilhota instalada procura aqui a cada 12 h: ilhota.exe(+.sha256 +.sig) no Windows,
+# ilhota-linux-x86_64(+.sha256 +.sig) no Linux. O .sig é a assinatura ECDSA feita
+# com o segredo ILHOTA_SIGN_KEY (veja packaging/LEIA-ME-assinatura.md); sem ele o
+# job para antes de publicar.
 name: release
 
 on:
@@ -15,26 +17,74 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
+      # histórico e tags inteiros: as notas listam os commits desde a tag anterior
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Versão da tag confere com o Cargo.toml
         shell: bash
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml $v"; exit 1; }
+      # falha cedo, antes de gastar tempo compilando
+      - name: Segredo de assinatura presente
+        shell: bash
+        env:
+          ILHOTA_SIGN_KEY: ${{ secrets.ILHOTA_SIGN_KEY }}
+        run: |
+          test -n "$ILHOTA_SIGN_KEY" || { echo "::error::falta o segredo ILHOTA_SIGN_KEY; veja packaging/LEIA-ME-assinatura.md"; exit 1; }
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release
       - run: cargo build --release
-      - name: Publicar
+      - name: Preparar arquivos
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir dist
           cp target/release/ilhota.exe dist/ilhota.exe
           cd dist
           sha256sum ilhota.exe > ilhota.exe.sha256
-          gh release create "$GITHUB_REF_NAME" ilhota.exe ilhota.exe.sha256 \
-            --repo "$GITHUB_REPOSITORY" --title "Ilhota $GITHUB_REF_NAME" --generate-notes
+      - name: Assinar
+        shell: bash
+        env:
+          ILHOTA_SIGN_KEY: ${{ secrets.ILHOTA_SIGN_KEY }}
+        run: |
+          test -n "$ILHOTA_SIGN_KEY" || { echo "::error::falta o segredo ILHOTA_SIGN_KEY; veja packaging/LEIA-ME-assinatura.md"; exit 1; }
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$ILHOTA_SIGN_KEY" > "$key"
+          openssl dgst -sha256 -sign "$key" -out dist/ilhota.exe.sig dist/ilhota.exe
+          rm -f "$key"
+          # segredo errado (outra chave) para aqui, antes de publicar
+          openssl dgst -sha256 -verify packaging/assinatura-publica.pem -signature dist/ilhota.exe.sig dist/ilhota.exe \
+            || { echo "::error::a assinatura não confere com packaging/assinatura-publica.pem; o segredo ILHOTA_SIGN_KEY é de outra chave?"; exit 1; }
+      # notas legíveis na ilha: assuntos dos commits desde a tag anterior
+      - name: Notas do release
+        shell: bash
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          # sem tag anterior: os últimos 20
+          if [ -n "$prev" ]; then range="$prev..$GITHUB_REF_NAME"; max=100000; else range="$GITHUB_REF_NAME"; max=20; fi
+          subj=$(mktemp)
+          git log --no-merges --format='%s' "$range" > "$subj"
+          {
+            echo "## Novidades"
+            # pula os commits "Versão x.y.z" (só sobem o número)
+            sed -E '/^Vers(ão|ao) [0-9]+\.[0-9]+\.[0-9]+/d; /^[[:space:]]*$/d; s/^/- /' "$subj" | sed -n "1,${max}p"
+            if [ -n "$prev" ]; then
+              echo
+              echo "Comparar: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$GITHUB_REF_NAME"
+            fi
+          } > dist/notes.md
+          cat dist/notes.md
+      - name: Publicar
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release create "$GITHUB_REF_NAME" ilhota.exe ilhota.exe.sha256 ilhota.exe.sig \
+            --repo "$GITHUB_REPOSITORY" --title "Ilhota $GITHUB_REF_NAME" --notes-file notes.md
 
   # Linux (KDE Plasma / Wayland): mesmo release, depois do Windows criar
   linux:
@@ -45,12 +95,28 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release
       - run: cargo build --release
-      - name: Publicar
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Preparar arquivos
         run: |
           mkdir dist
           cp target/release/ilhota dist/ilhota-linux-x86_64
           cd dist
           sha256sum ilhota-linux-x86_64 > ilhota-linux-x86_64.sha256
-          gh release upload "$GITHUB_REF_NAME" ilhota-linux-x86_64 ilhota-linux-x86_64.sha256 --repo "$GITHUB_REPOSITORY"
+      - name: Assinar
+        env:
+          ILHOTA_SIGN_KEY: ${{ secrets.ILHOTA_SIGN_KEY }}
+        run: |
+          test -n "$ILHOTA_SIGN_KEY" || { echo "::error::falta o segredo ILHOTA_SIGN_KEY; veja packaging/LEIA-ME-assinatura.md"; exit 1; }
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$ILHOTA_SIGN_KEY" > "$key"
+          openssl dgst -sha256 -sign "$key" -out dist/ilhota-linux-x86_64.sig dist/ilhota-linux-x86_64
+          rm -f "$key"
+          openssl dgst -sha256 -verify packaging/assinatura-publica.pem -signature dist/ilhota-linux-x86_64.sig dist/ilhota-linux-x86_64 \
+            || { echo "::error::a assinatura não confere com packaging/assinatura-publica.pem; o segredo ILHOTA_SIGN_KEY é de outra chave?"; exit 1; }
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release upload "$GITHUB_REF_NAME" ilhota-linux-x86_64 ilhota-linux-x86_64.sha256 ilhota-linux-x86_64.sig --repo "$GITHUB_REPOSITORY"
