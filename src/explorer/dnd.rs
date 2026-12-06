@@ -15,6 +15,8 @@ use windows::Win32::UI::Shell::*;
 
 use crate::render::Rect;
 
+use super::pares;
+
 /// BHID_SFUIObject: pede ao item do shell um objeto de interface (aqui, o IDropTarget).
 const BHID_SFUIOBJECT: GUID = GUID::from_u128(0x3981e225_f559_11d3_8e3a_00c04f6837d5);
 
@@ -31,6 +33,115 @@ thread_local! {
     static DRAG_FROM: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
+/// Timer da janela que confere o que um soltar fez (o Windows pode copiar em
+/// segundo plano e terminar bem depois do `Drop`).
+pub const T_DROP: usize = 7;
+pub const WATCH_MS: u32 = 400;
+/// Quantas conferidas seguidas sem mudança contam como "terminou".
+const STABLE_TICKS: u32 = 3;
+/// Sem mudança por tanto tempo (ou faltando itens): decide com o que tem.
+const IDLE_SECS: u64 = 15;
+/// Desiste de vez (cópia gigante ainda andando).
+const MAX_SECS: u64 = 180;
+
+/// Um soltar sendo acompanhado.
+struct Pending {
+    dest: PathBuf,
+    before: std::collections::HashSet<PathBuf>,
+    srcs: Vec<pares::Src>,
+    last: Vec<(PathBuf, usize, Option<bool>)>,
+    same: u32,
+    changed: std::time::Instant,
+    started: std::time::Instant,
+}
+
+thread_local! {
+    static WATCH: RefCell<std::collections::HashMap<isize, Pending>> = RefCell::new(std::collections::HashMap::new());
+}
+
+pub enum Watch {
+    /// Ainda mudando: confira de novo daqui a pouco.
+    Wait,
+    /// Terminou: o que oferecer para desfazer (e onde caiu), se der para saber.
+    Done(Option<(pares::Outcome, PathBuf)>),
+}
+
+/// Confere a pasta de destino de um soltar. Só decide quando parou de mudar.
+pub fn watch_tick(hwnd: HWND) -> Watch {
+    let h = hwnd.0 as isize;
+    WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some(p) = w.get_mut(&h) else { return Watch::Done(None) };
+        let Some(list) = pares::listing(&p.dest) else {
+            w.remove(&h);
+            return Watch::Done(None);
+        };
+        let new: Vec<(PathBuf, pares::Meta)> = pares::new_items(&p.before, &list).into_iter().filter_map(|x| pares::Meta::of(&x).map(|m| (x, m))).collect();
+        p.srcs.iter_mut().for_each(|s| s.recheck());
+        let pairs = pares::pair(&p.srcs, &new);
+        let key: Vec<(PathBuf, usize, Option<bool>)> = pairs.iter().map(|(n, i)| (n.clone(), *i, p.srcs[*i].still)).collect();
+        if key == p.last {
+            p.same += 1;
+        } else {
+            p.last = key;
+            p.same = 0;
+            p.changed = std::time::Instant::now();
+        }
+        let stable = p.same >= STABLE_TICKS;
+        let complete = pairs.len() == p.srcs.len();
+        let idle = p.changed.elapsed().as_secs() >= IDLE_SECS;
+        let late = p.started.elapsed().as_secs() >= MAX_SECS;
+        if stable && (complete || idle || late) {
+            let out = pares::decide(&p.srcs, &pairs).map(|o| (o, p.dest.clone()));
+            w.remove(&h);
+            return Watch::Done(out);
+        }
+        if late {
+            w.remove(&h);
+            return Watch::Done(None);
+        }
+        Watch::Wait
+    })
+}
+
+/// Caminhos de arquivo no objeto de dados (CF_HDROP). Itens virtuais (celular,
+/// dentro de zip, navegador) não têm: aí não há o que desfazer.
+fn hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    let fmt = FORMATETC { cfFormat: 15, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(mut med) = data.GetData(&fmt) else { return out };
+        if med.tymed == TYMED_HGLOBAL.0 as u32 {
+            let hdrop = HDROP(med.u.hGlobal.0);
+            let n = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..n {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            }
+        }
+        ReleaseStgMedium(&mut med);
+    }
+    out
+}
+
+/// Antes de repassar o soltar: como estão o destino e as origens.
+fn prepare(dest: &Path, data: &IDataObject) -> Option<Pending> {
+    let paths = hdrop_paths(data);
+    if paths.is_empty() {
+        return None;
+    }
+    let before = pares::listing(dest)?.into_iter().collect();
+    let srcs: Vec<pares::Src> = paths.into_iter().filter_map(pares::Src::new).collect();
+    if srcs.is_empty() {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    Some(Pending { dest: dest.to_path_buf(), before, srcs, last: Vec::new(), same: 0, changed: now, started: now })
+}
+
 pub fn publish(hwnd: HWND, map: Vec<(Rect, PathBuf)>, default: Option<(Rect, PathBuf)>) {
     let h = hwnd.0 as isize;
     DROP_MAP.with(|m| m.borrow_mut().insert(h, map));
@@ -45,6 +156,7 @@ pub fn forget(hwnd: HWND) {
     let h = hwnd.0 as isize;
     DROP_MAP.with(|m| m.borrow_mut().remove(&h));
     DROP_DEFAULT.with(|d| d.borrow_mut().remove(&h));
+    WATCH.with(|w| w.borrow_mut().remove(&h));
 }
 
 fn folder_at(hwnd: HWND, pt: &POINTL) -> Option<PathBuf> {
@@ -219,7 +331,18 @@ impl IDropTarget_Impl for Target_Impl {
         let _ = self.retarget(keys, pt, effect);
         let cur = self.current.borrow_mut().take();
         let r = match (cur, data) {
-            (Some((_, t)), Some(d)) => unsafe { t.Drop(d, keys, *pt, effect) },
+            (Some((folder, t)), Some(d)) => {
+                // quem copia/move é o Windows; a gente só olha o antes e o depois
+                let watch = prepare(&folder, d);
+                let r = unsafe { t.Drop(d, keys, *pt, effect) };
+                if let (Ok(()), Some(w)) = (&r, watch) {
+                    WATCH.with(|x| x.borrow_mut().insert(self.hwnd, w));
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(self.hwnd(), T_DROP, WATCH_MS, None);
+                    }
+                }
+                r
+            }
             _ => {
                 unsafe {
                     *effect = DROPEFFECT_NONE;

@@ -463,21 +463,166 @@ pub fn recycle(hwnd: HWND, items: &[PathBuf]) -> Result<(), String> {
     run(&op)
 }
 
-/// Copia ou move `items` para `dest` (nomes repetidos viram "- Cópia").
-pub fn transfer(hwnd: HWND, items: &[PathBuf], dest: &Path, mv: bool) -> Result<(), String> {
-    let op = file_op(hwnd, FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOFX_SHOWELEVATIONPROMPT)?;
-    let d = shell_item(dest)?;
+/// Anota o que o shell copiou/moveu de verdade: (origem, onde foi parar).
+/// É o único jeito de saber o nome final quando houve colisão ("foto (2).jpg").
+#[windows::core::implement(IFileOperationProgressSink)]
+struct Sink {
+    done: std::sync::Arc<std::sync::Mutex<Vec<(PathBuf, PathBuf)>>>,
+}
+
+fn item_path(it: Option<&IShellItem>) -> Option<PathBuf> {
     unsafe {
-        for p in items {
-            let it = shell_item(p)?;
-            if mv {
-                op.MoveItem(&it, &d, None, None).map_err(|e| e.to_string())?;
-            } else {
-                op.CopyItem(&it, &d, None, None).map_err(|e| e.to_string())?;
+        let p = it?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.filter(|s| !s.is_empty()).map(PathBuf::from)
+    }
+}
+
+/// Deu certo e criou um item novo? Pular, mesclar numa pasta que já
+/// existia ou "já feito" não contam (desfazer mexeria no que não é nosso).
+fn really_done(hr: windows::core::HRESULT) -> bool {
+    hr == windows::Win32::Foundation::S_OK || hr == COPYENGINE_S_COLLISIONRESOLVED || hr == COPYENGINE_S_KEEP_BOTH || hr == COPYENGINE_S_DONT_PROCESS_CHILDREN
+}
+
+impl Sink_Impl {
+    fn note(&self, src: Option<&IShellItem>, hr: windows::core::HRESULT, made: Option<&IShellItem>) {
+        if !really_done(hr) {
+            return;
+        }
+        if let (Some(a), Some(b)) = (item_path(src), item_path(made)) {
+            if let Ok(mut d) = self.done.lock() {
+                d.push((a, b));
             }
         }
     }
-    run(&op)
+}
+
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for Sink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: windows::core::HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: windows::core::HRESULT, _: Option<&IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(&self, _: u32, item: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, hr: windows::core::HRESULT, made: Option<&IShellItem>) -> windows::core::Result<()> {
+        self.note(item, hr, made);
+        Ok(())
+    }
+    fn PreCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(&self, _: u32, item: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, hr: windows::core::HRESULT, made: Option<&IShellItem>) -> windows::core::Result<()> {
+        self.note(item, hr, made);
+        Ok(())
+    }
+    fn PreDeleteItem(&self, _: u32, _: Option<&IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(&self, _: u32, _: Option<&IShellItem>, _: windows::core::HRESULT, _: Option<&IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: windows::core::HRESULT, _: Option<&IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Resultado de copiar/mover: pares (origem, destino) do que foi feito de
+/// verdade (mesmo se no fim deu erro ou foi cancelado no meio) e o erro.
+pub struct Transfer {
+    pub done: Vec<(PathBuf, PathBuf)>,
+    pub result: Result<(), String>,
+}
+
+/// Copia ou move. Cada pedido: (item, pasta de destino, nome novo). Nome
+/// repetido nunca sobrescreve: vira "(2)" / "- Cópia".
+fn transfer_each(hwnd: HWND, jobs: &[(PathBuf, PathBuf, Option<String>)], mv: bool) -> Transfer {
+    let fail = |e: String| Transfer { done: Vec::new(), result: Err(e) };
+    let op = match file_op(hwnd, FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOFX_SHOWELEVATIONPROMPT) {
+        Ok(op) => op,
+        Err(e) => return fail(e),
+    };
+    // o que já existia em cada destino não pode ser tomado como "criado agora"
+    let mut before = std::collections::HashSet::new();
+    for (_, d, _) in jobs {
+        before.extend(super::pares::listing(d).unwrap_or_default());
+    }
+    let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink: IFileOperationProgressSink = Sink { done: done.clone() }.into();
+    unsafe {
+        let cookie = op.Advise(&sink).ok();
+        for (p, d, name) in jobs {
+            let it = match shell_item(p) {
+                Ok(i) => i,
+                Err(e) => return fail(e),
+            };
+            let di = match shell_item(d) {
+                Ok(i) => i,
+                Err(e) => return fail(e),
+            };
+            let name = name.as_deref().map(HSTRING::from);
+            let name = name.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null());
+            let r = if mv { op.MoveItem(&it, &di, name, None) } else { op.CopyItem(&it, &di, name, None) };
+            if let Err(e) = r {
+                return fail(e.to_string());
+            }
+        }
+        let result = run(&op);
+        if let Some(c) = cookie {
+            let _ = op.Unadvise(c);
+        }
+        let got = std::mem::take(&mut *done.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut kept = Vec::new();
+        for (p, d, _) in jobs {
+            kept.extend(super::pares::keep_top_level(std::slice::from_ref(p), d, &before, got.clone()));
+        }
+        Transfer { done: kept.into_iter().filter(|(_, d)| d.exists()).collect(), result }
+    }
+}
+
+/// Copia ou move `items` para `dest` (nomes repetidos viram "- Cópia" / "(2)").
+pub fn transfer(hwnd: HWND, items: &[PathBuf], dest: &Path, mv: bool) -> Transfer {
+    let jobs: Vec<(PathBuf, PathBuf, Option<String>)> = items.iter().map(|p| (p.clone(), dest.to_path_buf(), None)).collect();
+    transfer_each(hwnd, &jobs, mv)
+}
+
+/// Desfaz um mover: cada (onde está, onde estava) volta com o nome de antes.
+/// Se o nome antigo já foi tomado, o Windows dá outro ("(2)"): nunca sobrescreve.
+pub fn move_back(hwnd: HWND, pairs: &[(PathBuf, PathBuf)]) -> Transfer {
+    let jobs: Vec<(PathBuf, PathBuf, Option<String>)> = pairs
+        .iter()
+        .filter_map(|(now, before)| Some((now.clone(), before.parent()?.to_path_buf(), before.file_name().map(|n| n.to_string_lossy().to_string()))))
+        .collect();
+    let mut t = transfer_each(hwnd, &jobs, true);
+    if jobs.len() < pairs.len() && t.result.is_ok() {
+        t.result = Err("Caminho sem pasta".into());
+    }
+    t
 }
 
 /// Arquivos na área de transferência (Copiar/Recortar do Explorer) e se é para mover.
@@ -597,6 +742,65 @@ mod tests {
         assert!(!f.exists());
         assert_eq!(restore(HWND::default(), &[f.clone()]), 1);
         assert!(f.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Copia e move arquivos de verdade (numa pasta temporária) com nomes
+    /// repetidos e confere os pares que o shell devolve: rodar à mão.
+    #[test]
+    #[ignore]
+    fn transfer_with_collisions() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::temp_dir().join(format!("ilhota-colisao-{}", std::process::id()));
+        let (src, dst) = (dir.join("origem"), dir.join("destino"));
+        std::fs::create_dir_all(src.join("pasta")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), "origem a").unwrap();
+        std::fs::write(src.join("b.txt"), "origem b").unwrap();
+        std::fs::write(src.join("pasta").join("x.txt"), "x").unwrap();
+        std::fs::write(dst.join("a.txt"), "ja estava").unwrap();
+        std::fs::create_dir_all(dst.join("pasta")).unwrap();
+        let h = HWND::default();
+
+        // mover com colisão: o par aponta para o nome novo, nada sobrescrito
+        let t = transfer(h, &[src.join("a.txt"), src.join("pasta")], &dst, true);
+        println!("mover: {:?} {:?}", t.done, t.result);
+        assert!(t.result.is_ok());
+        assert_eq!(t.done.len(), 2);
+        for (s, d) in &t.done {
+            assert!(!s.exists() && d.exists() && d.parent() == Some(dst.as_path()));
+        }
+        let (_, a2) = t.done.iter().find(|(s, _)| s.ends_with("a.txt")).unwrap();
+        assert_ne!(a2, &dst.join("a.txt"));
+        assert_eq!(std::fs::read_to_string(a2).unwrap(), "origem a");
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "ja estava");
+        let (_, p2) = t.done.iter().find(|(s, _)| s.ends_with("pasta")).unwrap();
+        assert_ne!(p2, &dst.join("pasta"));
+        assert!(p2.join("x.txt").exists());
+
+        // copiar duas vezes: a segunda vira outro nome
+        let c1 = transfer(h, &[src.join("b.txt")], &dst, false);
+        let c2 = transfer(h, &[src.join("b.txt")], &dst, false);
+        println!("copiar: {:?} / {:?}", c1.done, c2.done);
+        assert_eq!(c1.done, vec![(src.join("b.txt"), dst.join("b.txt"))]);
+        assert_eq!(c2.done.len(), 1);
+        assert_ne!(c2.done[0].1, dst.join("b.txt"));
+        assert!(src.join("b.txt").exists() && c2.done[0].1.exists());
+
+        // desfazer o mover com o nome antigo já tomado: volta com outro nome
+        std::fs::write(src.join("a.txt"), "novo no lugar").unwrap();
+        let back: Vec<(PathBuf, PathBuf)> = t.done.iter().map(|(s, d)| (d.clone(), s.clone())).collect();
+        let u = move_back(h, &back);
+        println!("desfazer: {:?} {:?}", u.done, u.result);
+        assert!(u.result.is_ok());
+        assert_eq!(u.done.len(), 2);
+        assert_eq!(std::fs::read_to_string(src.join("a.txt")).unwrap(), "novo no lugar");
+        let (_, a3) = u.done.iter().find(|(s, _)| s == a2).unwrap();
+        assert_ne!(a3, &src.join("a.txt"));
+        assert_eq!(std::fs::read_to_string(a3).unwrap(), "origem a");
+        assert!(src.join("pasta").join("x.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

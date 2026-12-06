@@ -6,6 +6,7 @@ pub mod batch;
 pub mod dnd;
 pub mod fs;
 mod grade;
+mod pares;
 pub mod shell;
 pub mod sizes;
 
@@ -2012,24 +2013,45 @@ impl Explorer {
     }
 
     fn paste_files(&mut self, files: &[PathBuf], dest: &Path, mv: bool) {
-        let before: std::collections::HashSet<PathBuf> = std::fs::read_dir(dest).map(|r| r.flatten().map(|d| d.path()).collect()).unwrap_or_default();
-        let res = shell::transfer(self.hwnd, files, dest, mv);
-        let after: Vec<PathBuf> = std::fs::read_dir(dest).map(|r| r.flatten().map(|d| d.path()).filter(|p| !before.contains(p)).collect()).unwrap_or_default();
-        if let Err(e) = res {
+        let before: std::collections::HashSet<PathBuf> = pares::listing(dest).unwrap_or_default().into_iter().collect();
+        // como eram as origens (para casar pelo conteúdo se o shell não contar nada)
+        let mut srcs: Vec<pares::Src> = files.iter().filter_map(|f| pares::Src::new(f.clone())).collect();
+        let t = shell::transfer(self.hwnd, files, dest, mv);
+        if let Err(e) = &t.result {
             if e != "Cancelado" {
                 self.error = Some(format!("Não deu para colar: {e}"));
             }
         }
-        if !after.is_empty() {
-            let n = after.len();
-            if mv {
-                let pairs: Vec<(PathBuf, PathBuf)> = after.iter().filter_map(|now| files.iter().find(|f| f.file_name() == now.file_name()).map(|f| (now.clone(), f.clone()))).collect();
-                self.offer_undo(format!("{} {}", plural(n, "item movido", "itens movidos"), "para cá"), UndoOp::Moved(pairs));
-            } else {
-                self.offer_undo(format!("{} {}", plural(n, "item copiado", "itens copiados"), "para cá"), UndoOp::Created(after));
-            }
+        let outcome = if !t.done.is_empty() {
+            Some(if mv { pares::Outcome::Moved(t.done.into_iter().map(|(a, b)| (b, a)).collect()) } else { pares::Outcome::Copied(t.done.into_iter().map(|(_, b)| b).collect()) })
+        } else {
+            // o shell não contou: compara a pasta antes e depois
+            let new: Vec<(PathBuf, pares::Meta)> = pares::new_items(&before, &pares::listing(dest).unwrap_or_default()).into_iter().filter_map(|p| pares::Meta::of(&p).map(|m| (p, m))).collect();
+            srcs.iter_mut().for_each(|s| s.recheck());
+            pares::decide(&srcs, &pares::pair(&srcs, &new))
+        };
+        if let Some(o) = outcome {
+            self.offer_transfer_undo(o, None);
         }
         self.refresh();
+    }
+
+    /// Barra "Desfazer" para o que foi copiado/movido. `to`: nome da pasta,
+    /// quando não é a que está aberta.
+    fn offer_transfer_undo(&mut self, o: pares::Outcome, to: Option<String>) {
+        let place = to.map(|n| format!("para {n}")).unwrap_or_else(|| "para cá".into());
+        match o {
+            pares::Outcome::Moved(pairs) => self.offer_undo(format!("{} {place}", plural(pairs.len(), "item movido", "itens movidos")), UndoOp::Moved(pairs)),
+            pares::Outcome::Copied(made) => self.offer_undo(format!("{} {place}", plural(made.len(), "item copiado", "itens copiados")), UndoOp::Created(made)),
+        }
+    }
+
+    /// Algo foi solto aqui (arrastado de fora ou de outra pasta) e já terminou.
+    fn dropped(&mut self, o: pares::Outcome, dest: &Path) {
+        let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+        let here = self.path.as_deref().is_some_and(|p| norm(p) == norm(dest));
+        let to = (!here).then(|| shell::display_name(dest));
+        self.offer_transfer_undo(o, to);
     }
 
     fn do_undo(&mut self) {
@@ -2043,13 +2065,10 @@ impl Explorer {
             UndoOp::Created(paths) => shell::recycle(self.hwnd, &paths).is_ok(),
             UndoOp::Info => true,
             UndoOp::Moved(pairs) => {
-                let mut ok = true;
-                for (now, before) in &pairs {
-                    if let Some(dir) = before.parent() {
-                        ok &= shell::transfer(self.hwnd, std::slice::from_ref(now), dir, true).is_ok();
-                    }
-                }
-                ok
+                // o que sumiu de onde foi parar não volta (e não mexe em mais nada)
+                let here: Vec<(PathBuf, PathBuf)> = pairs.iter().filter(|(now, _)| now.exists()).cloned().collect();
+                let t = shell::move_back(self.hwnd, &here);
+                t.result.is_ok() && t.done.len() == pairs.len()
             }
         };
         if !ok {
@@ -3927,6 +3946,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_UNDO => {
                     with_win(hwnd, |e| e.undo_tick());
                 }
+                dnd::T_DROP => match dnd::watch_tick(hwnd) {
+                    dnd::Watch::Wait => {
+                        SetTimer(hwnd, dnd::T_DROP, dnd::WATCH_MS, None);
+                    }
+                    dnd::Watch::Done(Some((o, dest))) => {
+                        with_win(hwnd, |e| e.dropped(o, &dest));
+                    }
+                    dnd::Watch::Done(None) => {}
+                },
                 T_CACHES => {
                     SetTimer(hwnd, T_CACHES, CACHES_MS, None);
                     with_win(hwnd, |e| e.refresh_caches());
