@@ -71,7 +71,6 @@ pub fn saindo() {
 }
 
 /// Aberta depois de uma queda?
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn reaberta() -> bool {
     REABERTA.load(Ordering::Relaxed)
 }
@@ -202,9 +201,10 @@ fn esperar_sair(pid: u32, limite: Duration) {
     }
 }
 
-/// Linux: o processo existe e não é zumbi.
+/// Linux: o processo existe e não é zumbi. A instância única usa o mesmo critério,
+/// senão a reaberta veria a velha (zumbi) como "já aberta" e sairia.
 #[cfg(not(windows))]
-fn vivo(pid: u32) -> bool {
+pub fn vivo(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| estado_stat(&s)).is_some_and(|c| c != 'Z' && c != 'X')
 }
 

@@ -41,7 +41,8 @@ fn desktop_entry(exe: &Path) -> String {
 fn running_pid() -> Option<i32> {
     let pid: i32 = std::fs::read_to_string(pid_path()).ok()?.trim().parse().ok()?;
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    (pid != std::process::id() as i32 && comm.trim().starts_with("ilhota")).then_some(pid)
+    // zumbi (caiu e o pai ainda não recolheu) não conta como aberta
+    (pid != std::process::id() as i32 && comm.trim().starts_with("ilhota") && crate::queda::vivo(pid as u32)).then_some(pid)
 }
 
 fn stop_running() {

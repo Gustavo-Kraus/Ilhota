@@ -1458,6 +1458,8 @@ impl Dock {
         self.blur_rect = (-1, 0, 0, 0);
         self.update_spin();
         if !fs {
+            // relógio, lixeira e pilhas pararam na tela cheia: volta já com tudo em dia
+            let _ = self.tick_clock() | self.check_trash() | self.update_stacks();
             // o que ficou parado enquanto escondida (apps entrando, esconder sozinha) anda de novo
             self.kick();
         }
@@ -3616,6 +3618,10 @@ pub fn bring(hint: &str) -> bool {
 /// Win+N: o app na posição N (só apps, contando do 1).
 pub fn open_nth(n: usize) {
     let act = with(|d| {
+        // em tela cheia a lista de janelas fica parada: relê para não ativar uma janela que já fechou
+        if d.fullscreen {
+            d.refresh();
+        }
         let slot = d.slots().iter().enumerate().filter(|(_, (k, ai))| *k == Kind::App && ai.is_some_and(|i| !d.apps[i].leaving)).map(|(i, _)| i).nth(n.checked_sub(1)?)?;
         let r = d.click(slot);
         d.kick();

@@ -1413,7 +1413,7 @@ mod tests {
                 m4.lock().unwrap().insert(k.into(), v.into());
             }),
         };
-        let svc = start_on([127, 0, 0, 1], false, "PC fila", store, Box::new(|| {}), Duration::from_secs(1)).unwrap();
+        let svc = start_on([127, 0, 0, 1], false, "PC fila", store, Box::new(|| {}), Duration::from_secs(3)).unwrap();
         use p256::pkcs8::EncodePrivateKey;
         let phone_me = Me { id: pid.into(), name: "Celular".into(), spki: cert_spki(&cert).unwrap(), cert: CertificateDer::from(cert.clone()), key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(sk.to_pkcs8_der().unwrap().as_bytes().to_vec())), tcp_port: 0 };
         let tls = tls_configs(&phone_me).unwrap();
@@ -1468,7 +1468,8 @@ mod tests {
         assert_eq!(v1["payloadSize"], 16);
         assert_eq!(v1["body"]["numberOfFiles"], 3);
         assert_eq!(v1["body"]["totalPayloadSize"], total);
-        // o segundo não vem enquanto o primeiro não for baixado
+        // o segundo não vem enquanto o primeiro não for baixado (600 ms bem abaixo da espera de 3 s:
+        // com a máquina ocupada o envio não desiste do primeiro antes de o teste buscar)
         assert!(next(&mut st, Duration::from_millis(600)).is_none(), "segundo pedido chegou antes do primeiro terminar");
         assert_eq!(fetch(&v1), b"primeiro arquivo");
         let v2 = next(&mut st, Duration::from_secs(5)).expect("segundo pedido");
@@ -1478,8 +1479,8 @@ mod tests {
         assert_eq!(v2["body"]["totalPayloadSize"], total);
         // o celular não busca o segundo: depois do tempo de espera vem o terceiro
         let t0 = Instant::now();
-        let v3 = next(&mut st, Duration::from_secs(5)).expect("terceiro pedido depois do tempo de espera");
-        assert!(t0.elapsed() >= Duration::from_millis(700), "não esperou o celular");
+        let v3 = next(&mut st, Duration::from_secs(10)).expect("terceiro pedido depois do tempo de espera");
+        assert!(t0.elapsed() >= Duration::from_secs(2), "não esperou o celular");
         assert_eq!(v3["body"]["filename"], "três ç.txt");
         assert_eq!(v3["body"]["numberOfFiles"], 3);
         assert_eq!(v3["body"]["totalPayloadSize"], total);

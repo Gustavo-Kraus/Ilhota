@@ -638,6 +638,9 @@ pub fn main() {
         _ => {}
     }
     if !install::claim_single_instance() {
+        if crate::queda::reaberta() {
+            crate::log("QUEDA: a Ilhota velha não saiu; não reabri");
+        }
         eprintln!("Ilhota já está aberta.");
         return;
     }

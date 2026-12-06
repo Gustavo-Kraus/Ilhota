@@ -6152,7 +6152,18 @@ fn main() -> Result<()> {
     unsafe {
         let _mutex = CreateMutexW(None, true, w!("Local\\Ilhota.Instancia"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            return Ok(()); // já está rodando
+            // reaberta: a velha pode seguir presa no WerFault (relatório/dump) depois dos 10 s.
+            // Espera o mutex dela: quando ela some ele volta "abandonado" e fica com esta.
+            let pegou = queda::reaberta() && {
+                let r = WaitForSingleObject(_mutex, 60_000);
+                r == windows::Win32::Foundation::WAIT_OBJECT_0 || r == windows::Win32::Foundation::WAIT_ABANDONED
+            };
+            if !pegou {
+                if queda::reaberta() {
+                    crate::log("QUEDA: a Ilhota velha não saiu; não reabri");
+                }
+                return Ok(()); // já está rodando
+            }
         }
         queda::marcar_ilha();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
