@@ -5,6 +5,7 @@
 pub mod batch;
 pub mod dnd;
 pub mod fs;
+mod grade;
 pub mod shell;
 pub mod sizes;
 
@@ -433,6 +434,10 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
         }
         e.new_tab(None);
         e.switch_tab(0);
+        // ILHOTA_SNAP_ORDEM=nome: sem a linha do tempo (a ordem padrão é por data)
+        if std::env::var("ILHOTA_SNAP_ORDEM").is_ok_and(|v| v == "nome") {
+            e.sort_by(SortKey::Name, false);
+        }
         if let Some(i) = select {
             let i = i.min(e.item_count().saturating_sub(1));
             e.click_item(i, false, false);
@@ -441,6 +446,11 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
             }
             e.update_preview(false);
             e.preview = None; // a prévia do Windows é outra janela: fica fora do PNG
+        }
+        // ILHOTA_SNAP_ROLAGEM rola a lista (px ou "fim"), para ver o meio de pastas grandes
+        if let Ok(v) = std::env::var("ILHOTA_SNAP_ROLAGEM") {
+            let px = if v == "fim" { f32::MAX } else { v.parse::<f32>().unwrap_or(0.0) * e.s };
+            e.scroll = px.clamp(0.0, e.max_scroll());
         }
         e.hover = None;
         for _ in 0..6 {
@@ -1563,6 +1573,17 @@ impl Explorer {
         34.0 * self.s
     }
 
+    /// Linha do tempo na grade (ordem por data): título de cada data na largura
+    /// toda e os cartões do grupo começando numa linha nova. None = grade de sempre.
+    fn grid_groups(&self, l: &Layout) -> Option<grade::GradeGrupos> {
+        if !self.grid() || self.groups.is_empty() {
+            return None;
+        }
+        let starts: Vec<usize> = self.groups.iter().map(|g| g.0).collect();
+        let sizes = grade::GradeGrupos::sizes(&starts, self.view.len());
+        Some(grade::GradeGrupos::new(&sizes, self.grid_cols(l), TILE_H * self.s, self.group_h(), 6.0 * self.s))
+    }
+
     /// Topo do item `i` na lista (sem a rolagem).
     fn row_top(&self, i: usize, rh: f32, per: usize) -> f32 {
         if self.grouped() {
@@ -1573,9 +1594,11 @@ impl Explorer {
         }
     }
 
-    fn content_h(&self, rh: f32, per: usize) -> f32 {
+    fn content_h(&self, l: &Layout, rh: f32, per: usize) -> f32 {
         let n = self.item_count();
-        if self.grouped() {
+        if let Some(gg) = self.grid_groups(l) {
+            gg.height()
+        } else if self.grouped() {
             n as f32 * rh + self.groups.len() as f32 * self.group_h()
         } else {
             n.div_ceil(per) as f32 * rh
@@ -1586,6 +1609,16 @@ impl Explorer {
         let Some(i) = self.sel else { return };
         let l = self.layout();
         let (rh, per) = self.row_metrics(&l);
+        if let Some(gg) = self.grid_groups(&l) {
+            // na primeira linha do grupo mostra o título junto
+            let (Some(top), Some((y, _))) = (gg.reveal_top(i), gg.pos(i)) else { return };
+            if top < self.scroll {
+                self.scroll = top;
+            } else if y + rh > self.scroll + l.list.h {
+                self.scroll = y + rh - l.list.h;
+            }
+            return;
+        }
         let top = self.row_top(i, rh, per);
         if top < self.scroll {
             self.scroll = top;
@@ -1597,7 +1630,7 @@ impl Explorer {
     fn max_scroll(&self) -> f32 {
         let l = self.layout();
         let (rh, per) = self.row_metrics(&l);
-        (self.content_h(rh, per) + 8.0 * self.s - l.list.h).max(0.0)
+        (self.content_h(&l, rh, per) + 8.0 * self.s - l.list.h).max(0.0)
     }
 
     // ---------- prévia ----------
@@ -2498,7 +2531,11 @@ impl Explorer {
         }
         let (rh, per) = self.row_metrics(&l);
         let count = self.item_count();
-        let (first, last) = if self.grouped() {
+        let gg = self.grid_groups(&l);
+        let (first, last) = if let Some(gg) = &gg {
+            let r = gg.visible(self.scroll, self.scroll + l.list.h);
+            (r.start.min(count), r.end.min(count))
+        } else if self.grouped() {
             // primeiro item que aparece e o primeiro depois da tela
             let (mut lo, mut hi) = (0usize, count);
             while lo < hi {
@@ -2537,6 +2574,21 @@ impl Explorer {
         let mut thumbs_made = 0;
         self.thumbs_pending = false;
         self.r.push_clip(l.list);
+        if let Some(gg) = &gg {
+            // títulos da linha do tempo na grade: o mesmo visual da lista, na largura toda
+            let gh = self.group_h();
+            for ((_, n, hy), (_, label)) in gg.heads().zip(self.groups.clone()) {
+                let gy = l.list.y + hy - self.scroll;
+                if gy + gh <= l.list.y || gy >= l.list.y + l.list.h {
+                    continue;
+                }
+                let tr = Rect::new(cols.name_x, gy + 8.0 * s, l.content.w, gh - 8.0 * s);
+                self.r.text(&label, tr, 12.5 * s, fg, Align::Left, true);
+                let lw = self.r.text_width(&label, 12.5 * s, true);
+                self.r.text(&n.to_string(), Rect::new(cols.name_x + lw + 8.0 * s, gy + 8.0 * s, 60.0 * s, gh - 8.0 * s), 11.5 * s, dim, Align::Left, false);
+                self.r.hline(cols.name_x + lw + 34.0 * s, gy + 8.0 * s + (gh - 8.0 * s) / 2.0, l.content.x + l.content.w - 18.0 * s - (cols.name_x + lw + 34.0 * s), line);
+            }
+        }
         for i in first..last {
             if computer {
                 // cada disco é um cartão: ícone, nome, barra de espaço e quanto sobra
@@ -2598,12 +2650,15 @@ impl Explorer {
             };
             if self.grid() {
                 // ---- grade ----
-                let gi = i / per;
-                let gj = i % per;
+                // com a linha do tempo cada grupo começa numa linha nova
+                let (ry, gj) = match gg.as_ref().and_then(|gg| gg.pos(i)) {
+                    Some((y, c)) => (y, c),
+                    None => (6.0 * s + (i / per) as f32 * rh, i % per),
+                };
                 // as colunas se espalham pela largura toda
                 let tw = (l.list.w - 16.0 * s) / per as f32;
                 let tx = l.list.x + 8.0 * s + gj as f32 * tw;
-                let ty = l.list.y + 6.0 * s + gi as f32 * rh - self.scroll;
+                let ty = l.list.y + ry - self.scroll;
                 let tile = Rect::new(tx + 2.0 * s, ty + 2.0 * s, tw - 4.0 * s, rh - 6.0 * s);
                 if selected || dropping {
                     self.r.round_rect(tile, 10.0 * s, sel_c);
@@ -2732,7 +2787,7 @@ impl Explorer {
             unsafe { SetTimer(self.hwnd, T_THUMBS, 15, None) };
         }
         // barra de rolagem
-        let total = self.content_h(rh, per);
+        let total = self.content_h(&l, rh, per);
         if total > l.list.h {
             let bh = (l.list.h * l.list.h / total).max(30.0 * s);
             let byy = l.list.y + (l.list.h - bh) * (self.scroll / self.max_scroll().max(1.0)).clamp(0.0, 1.0);
@@ -3408,6 +3463,22 @@ impl Explorer {
         let page = ((l.list.h / rh).floor().max(1.0) as usize) * per;
         let cur = self.sel;
         let last = n.saturating_sub(1);
+        // grade com a linha do tempo: as linhas mudam de tamanho a cada grupo
+        if let Some(gg) = self.grid_groups(&l).filter(|_| n > 0) {
+            let rows = (l.list.h / rh).floor().max(1.0) as usize;
+            let to = match vk {
+                v if v == VK_DOWN.0 => Some(cur.map(|i| gg.down(i).unwrap_or(i)).unwrap_or(0)),
+                v if v == VK_UP.0 => Some(cur.map(|i| gg.up(i).unwrap_or(i)).unwrap_or(0)),
+                v if v == VK_NEXT.0 => Some(cur.map(|i| gg.page(i, rows, true)).unwrap_or(0)),
+                v if v == VK_PRIOR.0 => Some(cur.map(|i| gg.page(i, rows, false)).unwrap_or(0)),
+                _ => None,
+            };
+            if let Some(to) = to {
+                self.move_focus(to.min(last), shift);
+                self.invalidate();
+                return true;
+            }
+        }
         match vk {
             v if v == VK_DOWN.0 && n > 0 => self.move_focus(cur.map(|i| (i + per).min(last)).unwrap_or(0), shift),
             v if v == VK_UP.0 && n > 0 => self.move_focus(cur.map(|i| i.saturating_sub(per)).unwrap_or(0), shift),
