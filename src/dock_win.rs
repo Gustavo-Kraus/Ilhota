@@ -56,6 +56,13 @@ const T_LIVE: usize = 8;
 const T_FADE: usize = 9;
 /// Arrastando parado em cima de um ícone: acende o alvo da pasta.
 const T_MERGE: usize = 10;
+/// A lista inteira de janelas é relida a cada tantos tiques de 1 s: abrir, fechar, foco e
+/// título já chegam na hora pelo gancho do shell (T_SOON); isto só pega o que escapar.
+const WINDOWS_EVERY: u64 = 3;
+/// Em tela cheia, a cada tantos tiques confere se a barra do Windows continua escondida.
+const FS_TASKBAR_EVERY: u64 = 5;
+/// Quanto tempo lembra como um fixado se resolve (atalho, pasta nova de versão).
+const PIN_TTL_SECS: u64 = 30;
 const FADE_IN_MS: f32 = 170.0;
 const FADE_OUT_MS: f32 = 130.0;
 const SLIDE_MS: f32 = 150.0;
@@ -387,6 +394,35 @@ struct Dock {
     stack_at: Option<Instant>,
     /// Clicou num arquivo da pilha (para arrastar): índice e ponto.
     panel_press: Option<(usize, f32, f32)>,
+    /// Tiques de 1 s (decide o que roda em cada um).
+    ticks: u64,
+    /// Fixado da config → (quando, forma guardada, destino do atalho). Evita ler o disco a cada tique.
+    pin_cache: std::collections::HashMap<String, (Instant, String, String)>,
+}
+
+/// O que o tique de 1 s faz agora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickPlan {
+    /// Confere se a barra do Windows escondida voltou sozinha.
+    pub taskbar: bool,
+    /// Relógio, lixeira, CPU/RAM, pilhas, capa girando, pintar.
+    pub work: bool,
+    /// Relê a lista de janelas abertas.
+    pub windows: bool,
+}
+
+/// Plano do tique `n`. Em tela cheia a dock está escondida: quase nada roda (só a olhada na
+/// barra, de vez em quando). `back` = acabou de sair da tela cheia: faz tudo de uma vez.
+pub fn tick_plan(n: u64, fullscreen: bool, back: bool) -> TickPlan {
+    if fullscreen {
+        return TickPlan { taskbar: n % FS_TASKBAR_EVERY == 0, work: false, windows: false };
+    }
+    TickPlan { taskbar: true, work: true, windows: back || n % WINDOWS_EVERY == 0 }
+}
+
+/// A janela da frente cobre o monitor inteiro? (jogo, vídeo em tela cheia)
+pub fn covers_monitor(win: &RECT, mon: &RECT) -> bool {
+    mon.right > mon.left && win.left <= mon.left && win.top <= mon.top && win.right >= mon.right && win.bottom >= mon.bottom
 }
 
 thread_local! {
@@ -490,6 +526,7 @@ pub fn configure(main: HWND, cfg: &Config) {
         }
         d.cfg = cfg.clone();
         d.tried.clear();
+        d.pin_cache.clear();
         d.blur_rect = (0, 0, 0, 0);
         d.refresh();
         d.place();
@@ -602,6 +639,8 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
             load_at: None,
             stack_at: None,
             panel_press: None,
+            ticks: 0,
+            pin_cache: std::collections::HashMap::new(),
         };
         DOCK.with(|x| *x.borrow_mut() = Some(d));
         with(|d| {
@@ -622,6 +661,8 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
         // soltar arquivos em cima de um app abre com ele
         let target: IDropTarget = DropT { ok: Cell::new(false) }.into();
         let _ = RegisterDragDrop(hwnd, &target);
+        // abriu com um jogo em tela cheia na frente: já começa escondida
+        with(|d| d.update_fullscreen());
     }
     Ok(())
 }
@@ -1246,21 +1287,11 @@ impl Dock {
                 list.push(a);
                 continue;
             }
-            // loja: guarda pelo id do pacote; pasta de versão que sumiu: acha a nova
-            let p = match pin_form(&p) {
-                f if f != p => {
-                    heal = true;
-                    f
-                }
-                _ => match repair_path(&p) {
-                    Some(f) => {
-                        heal = true;
-                        f
-                    }
-                    None => p,
-                },
-            };
-            let target = if p.to_lowercase().ends_with(".lnk") { lnk_target(&p).unwrap_or_default() } else { p.clone() };
+            let (form, target) = self.resolve_pin(&p);
+            if form != p {
+                heal = true;
+            }
+            let p = form;
             let key = if target.is_empty() { app_key(&p) } else { app_key(&target) };
             if list.iter().any(|a| a.key == key) {
                 continue;
@@ -1367,26 +1398,70 @@ impl Dock {
         if anim {
             self.kick();
         }
-        // tela cheia (jogo, vídeo): some
+        changed
+    }
+
+    /// Fixado da config → (forma guardada, destino do atalho). Loja: guarda pelo id do pacote;
+    /// pasta de versão que sumiu: acha a nova. Lembra por um tempo: ler o .lnk e olhar o disco
+    /// a cada tique, para cada fixado, era trabalho à toa (quase nunca muda).
+    fn resolve_pin(&mut self, p: &str) -> (String, String) {
+        if let Some((t, form, target)) = self.pin_cache.get(p) {
+            if t.elapsed().as_secs() < PIN_TTL_SECS {
+                return (form.clone(), target.clone());
+            }
+        }
+        let form = match pin_form(p) {
+            f if f != p => f,
+            _ => repair_path(p).unwrap_or_else(|| p.to_string()),
+        };
+        let target = if form.to_lowercase().ends_with(".lnk") { lnk_target(&form).unwrap_or_default() } else { form.clone() };
+        // fixados que saíram da lista não ficam guardados para sempre
+        self.pin_cache.retain(|_, v| v.0.elapsed().as_secs() < PIN_TTL_SECS);
+        self.pin_cache.insert(p.to_string(), (Instant::now(), form.clone(), target.clone()));
+        (form, target)
+    }
+
+    /// Tela cheia (jogo, vídeo) na frente? Barato (só a janela da frente): roda até com a dock
+    /// escondida, para ela voltar logo. Some/volta e liga/desliga os timers. `true` se mudou.
+    fn update_fullscreen(&mut self) -> bool {
         let fs = unsafe {
             let fgw = GetForegroundWindow();
             let mut cls = [0u16; 32];
             let n = GetClassNameW(fgw, &mut cls);
             let cls = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
             let mut rc = RECT::default();
-            !fgw.is_invalid() && fgw != self.hwnd && !["Progman", "WorkerW", "Shell_TrayWnd"].contains(&cls.as_str()) && GetWindowRect(fgw, &mut rc).is_ok() && rc.left <= self.mon.left && rc.top <= self.mon.top && rc.right >= self.mon.right && rc.bottom >= self.mon.bottom && self.mon.right > self.mon.left
+            !fgw.is_invalid() && fgw != self.hwnd && !["Progman", "WorkerW", "Shell_TrayWnd"].contains(&cls.as_str()) && GetWindowRect(fgw, &mut rc).is_ok() && covers_monitor(&rc, &self.mon)
         };
-        if fs != self.fullscreen {
-            self.fullscreen = fs;
-            unsafe {
-                let _ = ShowWindow(self.hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
-            }
-            if fs {
-                self.close_panel();
-            }
-            self.blur_rect = (-1, 0, 0, 0);
+        if fs == self.fullscreen {
+            return false;
         }
-        changed
+        self.fullscreen = fs;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            if fs {
+                // escondida: nada de borda, animação nem vidro (o vidro é outra janela, some junto)
+                let _ = KillTimer(self.hwnd, T_EDGE);
+                let _ = KillTimer(self.hwnd, T_PEEK);
+                let _ = KillTimer(self.hwnd, T_ANIM);
+                self.anim = false;
+                if !self.blur.is_invalid() {
+                    let _ = ShowWindow(self.blur, SW_HIDE);
+                }
+            } else {
+                SetTimer(self.hwnd, T_EDGE, 120, None);
+            }
+        }
+        if fs {
+            self.close_panel();
+        }
+        // o vidro se reposiciona no próximo desenho
+        self.blur_rect = (-1, 0, 0, 0);
+        self.update_spin();
+        if !fs {
+            // o que ficou parado enquanto escondida (apps entrando, esconder sozinha) anda de novo
+            self.kick();
+        }
+        true
     }
 
     fn hidden_drop(&self) -> f32 {
@@ -1484,7 +1559,8 @@ impl Dock {
         v
     }
 
-    /// CPU e memória de cada app (a cada 2 s, somando os processos com o mesmo exe).
+    /// CPU e memória de cada app (a cada 3 s, somando os processos com o mesmo exe).
+    /// A foto de todos os processos custa; 3 s ainda acompanha bem a barrinha.
     fn sample_load(&mut self) -> bool {
         use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
         use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -1498,7 +1574,7 @@ impl Dock {
             return any;
         }
         let wall = match self.load_at {
-            Some(t) if t.elapsed().as_secs_f32() < 2.0 => return false,
+            Some(t) if t.elapsed().as_secs_f32() < 2.9 => return false,
             Some(t) => t.elapsed().as_secs_f32(),
             None => 0.0,
         };
@@ -1605,7 +1681,8 @@ impl Dock {
     }
 
     fn paint(&mut self) {
-        if self.size.0 <= 0 {
+        // escondida pela tela cheia: ninguém vê (ao sair dela, pinta de novo)
+        if self.size.0 <= 0 || self.fullscreen {
             return;
         }
         let m = self.metrics();
@@ -1894,7 +1971,8 @@ impl Dock {
     }
 
     fn kick(&mut self) {
-        if !self.anim {
+        // escondida pela tela cheia: animar seria trabalho à toa (volta ao sair dela)
+        if !self.anim && !self.fullscreen {
             self.anim = true;
             self.last = Instant::now();
             unsafe {
@@ -4460,6 +4538,13 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     }
                 }
                 T_REFRESH => {
+                    // tela cheia primeiro: é barato e decide o resto do tique
+                    let (plan, back) = with(|d| {
+                        d.ticks += 1;
+                        let back = d.update_fullscreen() && !d.fullscreen;
+                        (tick_plan(d.ticks, d.fullscreen, back), back)
+                    })
+                    .unwrap_or((tick_plan(0, false, false), false));
                     // bandeja: a barra do Windows aparece um pouco (enquanto o mouse estiver nela)
                     let peek = *TRAY_PEEK.lock().unwrap();
                     if let Some(t) = peek {
@@ -4475,22 +4560,25 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                                 set_taskbar(true);
                             }
                         }
-                    } else if TASKBAR_HIDDEN.load(Ordering::Relaxed) {
+                    } else if plan.taskbar && TASKBAR_HIDDEN.load(Ordering::Relaxed) {
                         // o Explorer às vezes mostra a barra de novo (reiniciou, mudou a tela)
                         set_taskbar(true);
                     }
-                    with(|d| {
-                        let files = d.cfg.dock_files && crate::explorer::is_open() != d.files_open;
-                        d.files_open = crate::explorer::is_open();
-                        let tick = d.tick_clock() | d.check_trash() | d.sample_load() | d.update_stacks() | files;
-                        if d.refresh() {
-                            d.place();
-                            d.paint();
-                        } else if tick && !d.anim {
-                            d.paint();
-                        }
-                        d.update_spin();
-                    });
+                    if plan.work {
+                        with(|d| {
+                            let files = d.cfg.dock_files && crate::explorer::is_open() != d.files_open;
+                            d.files_open = crate::explorer::is_open();
+                            let tick = d.tick_clock() | d.check_trash() | d.sample_load() | d.update_stacks() | files;
+                            // voltou da tela cheia: lugar e desenho de novo (ficaram parados)
+                            if (plan.windows && d.refresh()) || back {
+                                d.place();
+                                d.paint();
+                            } else if tick && !d.anim {
+                                d.paint();
+                            }
+                            d.update_spin();
+                        });
+                    }
                 }
                 T_FADE => {
                     with(|d| d.fade_step());
@@ -4511,7 +4599,13 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 T_SOON => {
                     let _ = KillTimer(hwnd, T_SOON);
                     with(|d| {
-                        if d.refresh() {
+                        // trocou o foco: entra/sai da tela cheia na hora. Escondida, a lista
+                        // de janelas espera (ao sair da tela cheia ela é relida inteira).
+                        let changed = d.update_fullscreen();
+                        if d.fullscreen {
+                            return;
+                        }
+                        if d.refresh() || changed {
                             d.place();
                             d.update_spin();
                             d.paint();
@@ -4732,6 +4826,40 @@ unsafe extern "system" fn blur_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tick_plan_normal() {
+        // fora da tela cheia: o trabalho leve todo tique, as janelas a cada 3
+        let p: Vec<TickPlan> = (1..=6).map(|n| tick_plan(n, false, false)).collect();
+        assert!(p.iter().all(|t| t.work && t.taskbar));
+        assert_eq!(p.iter().map(|t| t.windows).collect::<Vec<_>>(), [false, false, true, false, false, true]);
+        // acabou de sair da tela cheia: relê tudo na hora
+        assert_eq!(tick_plan(1, false, true), TickPlan { taskbar: true, work: true, windows: true });
+    }
+
+    #[test]
+    fn tick_plan_fullscreen() {
+        // tela cheia: nada de trabalho; a barra do Windows só de vez em quando
+        let p: Vec<TickPlan> = (1..=10).map(|n| tick_plan(n, true, false)).collect();
+        assert!(p.iter().all(|t| !t.work && !t.windows));
+        assert_eq!(p.iter().filter(|t| t.taskbar).count(), 2);
+        assert!(tick_plan(5, true, false).taskbar && !tick_plan(4, true, false).taskbar);
+    }
+
+    #[test]
+    fn covers_monitor_rect() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(covers_monitor(&mon, &mon));
+        // jogo com borda passando um pouco da tela
+        assert!(covers_monitor(&RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, &mon));
+        // janela maximizada (sobra a barra) não é tela cheia
+        assert!(!covers_monitor(&RECT { left: 0, top: 0, right: 1920, bottom: 1040 }, &mon));
+        // outro monitor
+        let second = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert!(!covers_monitor(&mon, &second));
+        // monitor ainda não lido (vazio): nunca é tela cheia
+        assert!(!covers_monitor(&mon, &RECT::default()));
+    }
 
     #[test]
     fn pin_list() {
