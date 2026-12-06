@@ -237,7 +237,7 @@ struct App {
     /// Vídeo em tela cheia: ilha fechada vira só o rostinho.
     video: bool,
     /// Placa de vídeo fora do jogo (aberta quando precisa).
-    nvml: Option<gputemp::Nvml>,
+    nvml: Option<gputemp::Gpu>,
     nvml_tried: bool,
     temps: Option<ui::Temps>,
     /// Último aviso de GPU quente (não repete em 10 min).
@@ -3479,7 +3479,7 @@ impl App {
     fn sample_temps(&mut self) {
         if self.nvml.is_none() && !self.nvml_tried {
             self.nvml_tried = true;
-            self.nvml = gputemp::Nvml::open();
+            self.nvml = gputemp::Gpu::open();
         }
         self.temps = self.nvml.as_ref().map(|n| ui::Temps { gpu_c: n.temp(), gpu_util: n.util(), vram: n.vram() });
     }
@@ -3870,7 +3870,7 @@ impl App {
         };
         // desliga a sessão antiga antes (se trocou de jogo)
         self.game = None;
-        let nvml = gputemp::Nvml::open();
+        let nvml = gputemp::Gpu::open();
         let gpu_temp = nvml.as_ref().and_then(|n| n.temp());
         let name = foreground_exe(pid).map(|n| game_name(&n)).unwrap_or_default();
         self.game = Some(Game { pid, fps, err, nvml, gpu_temp, gpu_util: None, vram: None, voice: None, msg: None, ticks: 0, name, started: Instant::now(), fps_sum: 0.0, fps_n: 0, low_sum: 0.0, low_n: 0 });
@@ -4736,7 +4736,7 @@ struct Game {
     pid: u32,
     fps: Option<fps::Fps>,
     err: Option<fps::Error>,
-    nvml: Option<gputemp::Nvml>,
+    nvml: Option<gputemp::Gpu>,
     gpu_temp: Option<u32>,
     gpu_util: Option<f32>,
     vram: Option<(u64, u64)>,
