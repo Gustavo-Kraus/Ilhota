@@ -15,7 +15,7 @@
 //! Só Rust puro (rustls + RustCrypto): serve igual no Linux. O que é do
 //! sistema (onde guardar a chave, como avisar a janela) vem de fora.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -497,6 +497,8 @@ struct Shared {
     notify: Box<dyn Fn() + Send + Sync>,
     conns: Mutex<HashMap<String, Sender<Conn>>>,
     stop: Arc<AtomicBool>,
+    /// Quanto esperar o celular vir buscar um arquivo antes de desistir dele.
+    share_wait: Duration,
 }
 
 impl Shared {
@@ -537,11 +539,11 @@ impl Shared {
 /// Liga o serviço: escuta a rede e procura o celular. `notify` roda (em outra
 /// thread) sempre que algo muda em `state`.
 pub fn start(name: &str, store: Storage, notify: Box<dyn Fn() + Send + Sync>) -> Result<Phone, String> {
-    start_on([0, 0, 0, 0], true, name, store, notify)
+    start_on([0, 0, 0, 0], true, name, store, notify, SHARE_WAIT)
 }
 
 /// `lan = false`: só em 127.0.0.1 e sem UDP (testes).
-fn start_on(ip: [u8; 4], lan: bool, name: &str, store: Storage, notify: Box<dyn Fn() + Send + Sync>) -> Result<Phone, String> {
+fn start_on(ip: [u8; 4], lan: bool, name: &str, store: Storage, notify: Box<dyn Fn() + Send + Sync>, share_wait: Duration) -> Result<Phone, String> {
     let mut me = load_me(&store, clean_device_name(name))?;
     // TCP primeiro: a porta vai na identidade
     let listener = TCP_PORTS.clone().find_map(|p| TcpListener::bind((IpAddr::from(ip), p)).ok()).ok_or("nenhuma porta livre entre 1716 e 1764")?;
@@ -550,7 +552,7 @@ fn start_on(ip: [u8; 4], lan: bool, name: &str, store: Storage, notify: Box<dyn 
     let tls = tls_configs(&me)?;
     let state = Arc::new(Mutex::new(State { my_name: me.name.clone(), ..Default::default() }));
     let stop = Arc::new(AtomicBool::new(false));
-    let sh = Arc::new(Shared { ip, me, tls, state: state.clone(), store, notify, conns: Mutex::new(HashMap::new()), stop: stop.clone() });
+    let sh = Arc::new(Shared { ip, me, tls, state: state.clone(), store, notify, conns: Mutex::new(HashMap::new()), stop: stop.clone(), share_wait });
     // aparelhos já pareados aparecem mesmo fora de alcance
     {
         let mut st = state.lock().unwrap();
@@ -559,6 +561,11 @@ fn start_on(ip: [u8; 4], lan: bool, name: &str, store: Storage, notify: Box<dyn 
         }
     }
     let (tx, rx) = channel();
+    let (share_tx, share_rx) = channel();
+    {
+        let sh = sh.clone();
+        let _ = std::thread::Builder::new().name("celular-envio".into()).spawn(move || share_loop(sh, share_rx));
+    }
     {
         let sh = sh.clone();
         let _ = std::thread::Builder::new().name("celular-tcp".into()).spawn(move || accept_loop(sh, listener));
@@ -569,12 +576,12 @@ fn start_on(ip: [u8; 4], lan: bool, name: &str, store: Storage, notify: Box<dyn 
     }
     {
         let sh = sh.clone();
-        let _ = std::thread::Builder::new().name("celular".into()).spawn(move || cmd_loop(sh, rx, lan));
+        let _ = std::thread::Builder::new().name("celular".into()).spawn(move || cmd_loop(sh, rx, share_tx, lan));
     }
     Ok(Phone { state, port, tx, stop })
 }
 
-fn cmd_loop(sh: Arc<Shared>, rx: Receiver<Cmd>, lan: bool) {
+fn cmd_loop(sh: Arc<Shared>, rx: Receiver<Cmd>, share_tx: Sender<ShareJob>, lan: bool) {
     let mut last_announce = Instant::now() - Duration::from_secs(3600);
     loop {
         if sh.stop.load(Ordering::Relaxed) {
@@ -621,45 +628,143 @@ fn cmd_loop(sh: Arc<Shared>, rx: Receiver<Cmd>, lan: bool) {
                 sh.update(&device, |d| d.notifs.retain(|n| n.id != id));
             }
             Cmd::Mute(id) => send(&id, Conn::Send(packet("kdeconnect.telephony.request_mute", json!({})))),
+            // vai para a fila: um arquivo por vez (vários juntos no Wi-Fi falham e gastam as portas)
             Cmd::Share { device, path } => {
-                let sh = sh.clone();
-                let _ = std::thread::Builder::new().name("celular-envio".into()).spawn(move || {
-                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    match share_file(&sh, &device, &path) {
-                        Ok(()) => crate::log(&format!("celular: enviado {name}")),
-                        Err(e) => crate::log(&format!("celular: não deu para enviar {name}: {e}")),
-                    }
-                });
+                let _ = share_tx.send(ShareJob { device, path });
             }
         }
     }
 }
 
-/// Envio de arquivo (como o KDE Connect): abrimos uma porta, avisamos o
-/// celular com o tamanho e a porta, ele conecta (nós somos o servidor TLS) e
-/// recebe os bytes. Só o celular pareado (mesmo certificado) recebe.
-fn share_file(sh: &Arc<Shared>, device: &str, path: &std::path::Path) -> Result<(), String> {
+/// Quanto esperar o celular vir buscar o arquivo depois do aviso.
+const SHARE_WAIT: Duration = Duration::from_secs(30);
+/// Pedidos que chegam até esse tempo um do outro entram no mesmo lote (o
+/// explorador manda um comando por arquivo, todos de uma vez).
+const SHARE_GATHER: Duration = Duration::from_millis(150);
+
+/// Um arquivo esperando a vez de ir para o celular.
+struct ShareJob {
+    device: String,
+    path: std::path::PathBuf,
+}
+
+/// Arquivos e bytes de um lote para um celular.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Batch {
+    files: u64,
+    bytes: u64,
+}
+
+/// O que o pedido do arquivo atual anuncia para o lote todo: os já avisados,
+/// este e os que ainda estão na fila (o celular mostra o progresso do lote).
+fn batch_totals(done: Batch, current: u64, pending: &[u64]) -> Batch {
+    Batch { files: done.files + 1 + pending.len() as u64, bytes: pending.iter().fold(done.bytes.saturating_add(current), |a, b| a.saturating_add(*b)) }
+}
+
+/// Tamanho de um arquivo que dá para mandar (pasta ou sumido: `None`).
+fn share_size(p: &std::path::Path) -> Option<u64> {
+    std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len())
+}
+
+/// Fila única de envios (para todos os celulares): um por vez, o próximo só
+/// começa quando o anterior terminou, falhou ou o celular não veio buscar.
+/// Uma fila só porque o gargalo é o Wi-Fi e a faixa de portas deste PC, e
+/// quase sempre há um celular só.
+fn share_loop(sh: Arc<Shared>, rx: Receiver<ShareJob>) {
+    let mut queue: VecDeque<ShareJob> = VecDeque::new();
+    // lote em andamento por celular: o que já foi avisado
+    let mut batches: HashMap<String, Batch> = HashMap::new();
+    loop {
+        if sh.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if queue.is_empty() {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(j) => queue.push_back(j),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return,
+            }
+            // espera os outros do mesmo lote chegarem
+            while let Ok(j) = rx.recv_timeout(SHARE_GATHER) {
+                queue.push_back(j);
+            }
+        }
+        while let Ok(j) = rx.try_recv() {
+            queue.push_back(j);
+        }
+        let Some(job) = queue.pop_front() else { continue };
+        let name = job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let pending: Vec<u64> = queue.iter().filter(|j| j.device == job.device).filter_map(|j| share_size(&j.path)).collect();
+        let done = batches.get(&job.device).copied().unwrap_or_default();
+        let res = match share_offer(&sh, &job.device, &job.path, done, &pending) {
+            Ok(offer) => {
+                // o celular já foi avisado: conta no lote mesmo se falhar depois
+                let e = batches.entry(job.device.clone()).or_default();
+                e.files += 1;
+                e.bytes = e.bytes.saturating_add(offer.size);
+                share_send(&sh, offer)
+            }
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(()) => crate::log(&format!("celular: enviado {name}")),
+            Err(e) => crate::log(&format!("celular: não deu para enviar {name}: {e}")),
+        }
+        while let Ok(j) = rx.try_recv() {
+            queue.push_back(j);
+        }
+        if !queue.iter().any(|j| j.device == job.device) {
+            batches.remove(&job.device); // lote acabou
+        }
+    }
+}
+
+/// Arquivo já anunciado, esperando o celular conectar na porta.
+struct ShareOffer {
+    file: std::fs::File,
+    size: u64,
+    listener: TcpListener,
+    cert: Vec<u8>,
+}
+
+/// Envio de arquivo (como o KDE Connect): abrimos uma porta e avisamos o
+/// celular com o tamanho, a porta e o total do lote.
+fn share_offer(sh: &Shared, device: &str, path: &std::path::Path, done: Batch, pending: &[u64]) -> Result<ShareOffer, String> {
     let cert = sh.paired().remove(device).map(|(_, c)| c).ok_or("celular não pareado")?;
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("não é um arquivo".into());
+    }
+    let size = meta.len();
     let listener = (1739..=1764u16).find_map(|p| TcpListener::bind((IpAddr::from(sh.ip), p)).ok()).ok_or("nenhuma porta livre para o envio")?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "arquivo".into());
-    let mut pkt = json!({ "id": 0, "type": "kdeconnect.share.request", "body": {"filename": name, "open": false}, "payloadSize": size, "payloadTransferInfo": {"port": port} }).to_string();
+    let total = batch_totals(done, size, pending);
+    let mut pkt = json!({ "id": 0, "type": "kdeconnect.share.request", "body": {"filename": name, "open": false, "numberOfFiles": total.files, "totalPayloadSize": total.bytes}, "payloadSize": size, "payloadTransferInfo": {"port": port} }).to_string();
     pkt.push('\n');
     {
         let conns = sh.conns.lock().unwrap();
         let t = conns.get(device).ok_or("celular desconectado")?;
         t.send(Conn::Send(pkt)).map_err(|_| "celular desconectado".to_string())?;
     }
-    // espera o celular conectar (até 30 s)
+    Ok(ShareOffer { file, size, listener, cert })
+}
+
+/// O celular conecta (nós somos o servidor TLS) e recebe os bytes. Só o
+/// celular pareado (mesmo certificado) recebe.
+fn share_send(sh: &Shared, offer: ShareOffer) -> Result<(), String> {
+    let ShareOffer { file, size, listener, cert } = offer;
+    // nunca mais bytes que o anunciado (o arquivo pode ter crescido)
+    let mut file = file.take(size);
+    // espera o celular conectar; se não vier, desiste e a fila anda
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let start = Instant::now();
     let sock = loop {
         match listener.accept() {
             Ok((s, _)) => break s,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if start.elapsed() > Duration::from_secs(30) || sh.stop.load(Ordering::Relaxed) {
+                if start.elapsed() > sh.share_wait || sh.stop.load(Ordering::Relaxed) {
                     return Err("o celular não buscou o arquivo".into());
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -667,6 +772,7 @@ fn share_file(sh: &Arc<Shared>, device: &str, path: &std::path::Path) -> Result<
             Err(e) => return Err(e.to_string()),
         }
     };
+    drop(listener); // a porta volta para a faixa
     sock.set_nonblocking(false).ok();
     sock.set_read_timeout(Some(Duration::from_secs(20))).ok();
     sock.set_write_timeout(Some(Duration::from_secs(20))).ok();
@@ -678,6 +784,9 @@ fn share_file(sh: &Arc<Shared>, device: &str, path: &std::path::Path) -> Result<
     }
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        if sh.stop.load(Ordering::Relaxed) {
+            return Err("serviço parado".into());
+        }
         let n = file.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -1186,7 +1295,7 @@ mod tests {
                 m4.lock().unwrap().insert(k.into(), v.into());
             }),
         };
-        let svc = start_on([127, 0, 0, 1], false, "PC de teste", store, Box::new(|| {})).unwrap();
+        let svc = start_on([127, 0, 0, 1], false, "PC de teste", store, Box::new(|| {}), SHARE_WAIT).unwrap();
         let port = svc.port;
         assert!(port > 0);
         // o celular: certificado próprio, abre TCP, manda identidade, vira servidor TLS
@@ -1266,5 +1375,122 @@ mod tests {
         let _ = std::fs::remove_file(&f);
         drop(st);
         assert!(wait(&|s| s.devices.first().is_some_and(|d| !d.connected)));
+    }
+
+    #[test]
+    fn batch_counts() {
+        let none = Batch::default();
+        assert_eq!(batch_totals(none, 10, &[]), Batch { files: 1, bytes: 10 });
+        assert_eq!(batch_totals(none, 10, &[5, 7]), Batch { files: 3, bytes: 22 });
+        // já avisados contam; nada estoura com arquivo enorme
+        assert_eq!(batch_totals(Batch { files: 2, bytes: 30 }, 4, &[1]), Batch { files: 4, bytes: 35 });
+        assert_eq!(batch_totals(Batch { files: 1, bytes: u64::MAX }, 1, &[u64::MAX]).bytes, u64::MAX);
+        assert_eq!(share_size(std::path::Path::new("sem/arquivo/aqui.txt")), None);
+        assert_eq!(share_size(&std::env::temp_dir()), None, "pasta não vai");
+    }
+
+    /// Vários arquivos de uma vez vão um por vez: o próximo pedido só chega
+    /// depois que o anterior foi baixado, e se o celular não buscar um a fila
+    /// anda depois do tempo de espera.
+    #[test]
+    fn fake_phone_share_queue() {
+        use std::collections::HashMap;
+        let sk = p256::SecretKey::from_slice(&[11u8; 32]).unwrap();
+        let pid = "dddddddddddddddddddddddddddddddd";
+        let cert = make_cert(pid, &sk).unwrap();
+        // já pareado: o certificado do celular está guardado
+        let mut mem0 = HashMap::new();
+        mem0.insert("phone-paired".to_string(), json!({ pid: {"name": "Pixel", "cert": hex(&cert)} }).to_string());
+        let mem: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(mem0));
+        let (m1, m2, m3, m4) = (mem.clone(), mem.clone(), mem.clone(), mem.clone());
+        let store = Storage {
+            load: Box::new(move |k| m1.lock().unwrap().get(k).cloned()),
+            save: Box::new(move |k, v| {
+                m2.lock().unwrap().insert(k.into(), v.into());
+            }),
+            load_secret: Box::new(move |k| m3.lock().unwrap().get(k).cloned()),
+            save_secret: Box::new(move |k, v| {
+                m4.lock().unwrap().insert(k.into(), v.into());
+            }),
+        };
+        let svc = start_on([127, 0, 0, 1], false, "PC fila", store, Box::new(|| {}), Duration::from_secs(1)).unwrap();
+        use p256::pkcs8::EncodePrivateKey;
+        let phone_me = Me { id: pid.into(), name: "Celular".into(), spki: cert_spki(&cert).unwrap(), cert: CertificateDer::from(cert.clone()), key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(sk.to_pkcs8_der().unwrap().as_bytes().to_vec())), tcp_port: 0 };
+        let tls = tls_configs(&phone_me).unwrap();
+        let mut sock = TcpStream::connect(("127.0.0.1", svc.port)).unwrap();
+        let ident = json!({"deviceId": pid, "deviceName": "Pixel", "deviceType": "phone", "protocolVersion": 8, "incomingCapabilities": [], "outgoingCapabilities": [], "tcpPort": 1716});
+        sock.write_all(packet("kdeconnect.identity", ident.clone()).as_bytes()).unwrap();
+        let mut st = Stream::S(rustls::StreamOwned::new(rustls::ServerConnection::new(tls.server.clone()).unwrap(), sock));
+        st.sock().set_read_timeout(Some(Duration::from_secs(5))).ok();
+        st.handshake().unwrap();
+        st.write_all(packet("kdeconnect.identity", ident).as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let mut next = |st: &mut Stream, wait: Duration| -> Option<Value> {
+            let t0 = Instant::now();
+            loop {
+                let left = wait.saturating_sub(t0.elapsed());
+                let l = read_line(st, &mut buf, left)?;
+                let v: Value = serde_json::from_slice(&l).unwrap();
+                if v["type"] == "kdeconnect.share.request" {
+                    return Some(v);
+                }
+                assert!(buf != [0xff], "conexão caiu");
+            }
+        };
+        // identidade, bateria e notificações chegam antes; a conexão já está registrada
+        let _ = next(&mut st, Duration::from_millis(500));
+        st.sock().set_read_timeout(Some(Duration::from_millis(100))).ok();
+        let dir = std::env::temp_dir().join(format!("ilhota-fila-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("um.txt"), dir.join("dois.bin"), dir.join("três ç.txt"));
+        std::fs::write(&a, b"primeiro arquivo").unwrap();
+        std::fs::write(&b, vec![7u8; 100_000]).unwrap();
+        std::fs::write(&c, b"terceiro").unwrap();
+        let total = 16 + 100_000 + 8;
+        let send = |p: &std::path::Path| svc.send(Cmd::Share { device: pid.into(), path: p.to_path_buf() });
+        // um que sumiu no meio: não trava nem conta no lote
+        send(&a);
+        send(&dir.join("sumiu.txt"));
+        send(&b);
+        send(&c);
+        let fetch = |v: &Value| -> Vec<u8> {
+            let pport = v["payloadTransferInfo"]["port"].as_u64().unwrap() as u16;
+            let ps = TcpStream::connect(("127.0.0.1", pport)).unwrap();
+            ps.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut pst = rustls::StreamOwned::new(rustls::ClientConnection::new(tls.client.clone(), ServerName::try_from("kdeconnect").unwrap()).unwrap(), ps);
+            let mut got = Vec::new();
+            let _ = pst.read_to_end(&mut got);
+            got
+        };
+        let v1 = next(&mut st, Duration::from_secs(5)).expect("primeiro pedido");
+        assert_eq!(v1["body"]["filename"], "um.txt");
+        assert_eq!(v1["payloadSize"], 16);
+        assert_eq!(v1["body"]["numberOfFiles"], 3);
+        assert_eq!(v1["body"]["totalPayloadSize"], total);
+        // o segundo não vem enquanto o primeiro não for baixado
+        assert!(next(&mut st, Duration::from_millis(600)).is_none(), "segundo pedido chegou antes do primeiro terminar");
+        assert_eq!(fetch(&v1), b"primeiro arquivo");
+        let v2 = next(&mut st, Duration::from_secs(5)).expect("segundo pedido");
+        assert_eq!(v2["body"]["filename"], "dois.bin");
+        assert_eq!(v2["payloadSize"], 100_000);
+        assert_eq!(v2["body"]["numberOfFiles"], 3);
+        assert_eq!(v2["body"]["totalPayloadSize"], total);
+        // o celular não busca o segundo: depois do tempo de espera vem o terceiro
+        let t0 = Instant::now();
+        let v3 = next(&mut st, Duration::from_secs(5)).expect("terceiro pedido depois do tempo de espera");
+        assert!(t0.elapsed() >= Duration::from_millis(700), "não esperou o celular");
+        assert_eq!(v3["body"]["filename"], "três ç.txt");
+        assert_eq!(v3["body"]["numberOfFiles"], 3);
+        assert_eq!(v3["body"]["totalPayloadSize"], total);
+        assert_eq!(fetch(&v3), b"terceiro");
+        // fila vazia (dá tempo do envio fechar): o próximo envio é um lote novo
+        std::thread::sleep(Duration::from_millis(500));
+        send(&a);
+        let v4 = next(&mut st, Duration::from_secs(5)).expect("lote novo");
+        assert_eq!(v4["body"]["numberOfFiles"], 1);
+        assert_eq!(v4["body"]["totalPayloadSize"], 16);
+        assert_eq!(fetch(&v4), b"primeiro arquivo");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
