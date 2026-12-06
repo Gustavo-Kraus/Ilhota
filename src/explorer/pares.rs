@@ -3,7 +3,7 @@
 //! aqui casamos origem e destino pelo nome-base, tamanho e data. Na dúvida,
 //! nada de par: melhor não oferecer desfazer do que desfazer a coisa errada.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -150,22 +150,93 @@ impl Src {
     }
 }
 
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// Chave do índice das origens: (pasta?, extensão, nome-base), tudo minúsculo.
+type Key = (bool, String, String);
+
+fn index(srcs: &[Src]) -> HashMap<Key, Vec<usize>> {
+    let mut by: HashMap<Key, Vec<usize>> = HashMap::new();
+    for (i, s) in srcs.iter().enumerate() {
+        let n = file_name(&s.path).to_lowercase();
+        let (stem, ext) = split(&n, s.meta.dir);
+        by.entry((s.meta.dir, ext.to_string(), stem.to_string())).or_default().push(i);
+    }
+    by
+}
+
+/// Nomes-base de onde `stem` pode ter vindo: ele mesmo, sem " (N)", sem
+/// " - Cópia" ou sem os dois. Pode sobrar candidato a mais (o `same_name` confere).
+fn base_stems(stem: &str) -> Vec<&str> {
+    let paren = |s: &str| -> Option<usize> { s.strip_suffix(')')?.rfind(" (") };
+    let dash = |s: &str| s.rfind(" - ");
+    let mut out = vec![stem];
+    if let Some(i) = paren(stem) {
+        out.push(&stem[..i]);
+        if let Some(j) = dash(&stem[..i]) {
+            out.push(&stem[..j]);
+        }
+    }
+    if let Some(j) = dash(stem) {
+        out.push(&stem[..j]);
+    }
+    out
+}
+
+/// Origens cujo nome serve para este item novo (o mesmo ou com sufixo de
+/// colisão). Procura no índice em vez de comparar com todas.
+fn by_name(srcs: &[Src], by: &HashMap<Key, Vec<usize>>, p: &Path, dir: bool) -> Vec<usize> {
+    let n = file_name(p);
+    let low = n.to_lowercase();
+    let (stem, ext) = split(&low, dir);
+    let mut out: Vec<usize> = base_stems(stem)
+        .into_iter()
+        .filter_map(|b| by.get(&(dir, ext.to_string(), b.to_string())))
+        .flatten()
+        .copied()
+        .filter(|&i| same_name(&file_name(&srcs[i].path), &n, dir))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Casa itens novos com as origens: (novo, origem). Só fica o par em que
 /// cada lado tem um único candidato possível.
 pub fn pair(srcs: &[Src], new: &[(PathBuf, Meta)]) -> Vec<(PathBuf, usize)> {
-    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let ok = |s: &Src, (p, m): &(PathBuf, Meta)| s.still.is_some() && same_name(&name(&s.path), &name(p), s.meta.dir) && same_content(&s.meta, m, s.still == Some(false));
-    let mut out = Vec::new();
-    for n in new {
-        let cands: Vec<usize> = (0..srcs.len()).filter(|&i| ok(&srcs[i], n)).collect();
-        if let [i] = cands[..] {
-            // e a origem não serve para nenhum outro novo
-            if new.iter().filter(|o| ok(&srcs[i], o)).count() == 1 {
-                out.push((n.0.clone(), i));
+    pair_wait(srcs, new).0
+}
+
+/// Como `pair`, e também se algum item novo sem par ainda pode casar quando
+/// terminar de chegar (tem o nome de uma origem, mas o conteúdo ainda não bate:
+/// cópia no meio, a data só vem no fim).
+pub fn pair_wait(srcs: &[Src], new: &[(PathBuf, Meta)]) -> (Vec<(PathBuf, usize)>, bool) {
+    let by = index(srcs);
+    let mut wait = false;
+    let cands: Vec<Vec<usize>> = new
+        .iter()
+        .map(|(p, m)| {
+            let named: Vec<usize> = by_name(srcs, &by, p, m.dir).into_iter().filter(|&i| srcs[i].still.is_some()).collect();
+            let c: Vec<usize> = named.iter().copied().filter(|&i| same_content(&srcs[i].meta, m, srcs[i].still == Some(false))).collect();
+            // pasta grande demais com a origem ainda lá nunca vai casar: não espera por ela
+            if c.is_empty() && named.iter().any(|&i| !(srcs[i].meta.dir && srcs[i].meta.sig.is_none() && srcs[i].still == Some(true))) {
+                wait = true;
             }
-        }
+            c
+        })
+        .collect();
+    // e a origem não serve para nenhum outro novo
+    let mut uses = vec![0usize; srcs.len()];
+    for &i in cands.iter().flatten() {
+        uses[i] += 1;
     }
-    out
+    let out = new.iter().zip(&cands).filter_map(|((p, _), c)| match c[..] {
+        [i] if uses[i] == 1 => Some((p.clone(), i)),
+        _ => None,
+    });
+    (out.collect(), wait)
 }
 
 /// O que aconteceu com os pares.
@@ -198,14 +269,18 @@ fn norm(p: &Path) -> String {
 }
 
 /// Do que o shell contou (origem, destino), fica só o que foi pedido, caiu
-/// direto em `dest` e não existia antes (nada de assumir uma pasta mesclada).
-pub fn keep_top_level(asked: &[PathBuf], dest: &Path, before: &HashSet<PathBuf>, got: Vec<(PathBuf, PathBuf)>) -> Vec<(PathBuf, PathBuf)> {
-    let asked: HashSet<String> = asked.iter().map(|p| norm(p)).collect();
+/// direto na pasta pedida para aquele item e não existia antes (nada de
+/// assumir uma pasta mesclada). `asked`: (item, pasta de destino). Uma passada
+/// só, com tudo normalizado uma vez (colar milhares de itens não trava).
+pub fn keep_top_level(asked: &[(PathBuf, PathBuf)], before: &HashSet<PathBuf>, got: Vec<(PathBuf, PathBuf)>) -> Vec<(PathBuf, PathBuf)> {
+    let asked: HashSet<(String, String)> = asked.iter().map(|(p, d)| (norm(p), norm(d))).collect();
     let before: HashSet<String> = before.iter().map(|p| norm(p)).collect();
-    let dest = norm(dest);
     let mut seen = HashSet::new();
     got.into_iter()
-        .filter(|(s, d)| asked.contains(&norm(s)) && d.parent().map(norm).as_deref() == Some(dest.as_str()) && !before.contains(&norm(d)) && seen.insert(norm(d)))
+        .filter(|(s, d)| {
+            let nd = norm(d);
+            d.parent().is_some_and(|dp| asked.contains(&(norm(s), norm(dp)))) && !before.contains(&nd) && seen.insert(nd)
+        })
         .collect()
 }
 
@@ -295,6 +370,52 @@ mod tests {
     }
 
     #[test]
+    fn indice_acha_nomes_de_colisao() {
+        assert_eq!(base_stems("foto - cópia (3)"), vec!["foto - cópia (3)", "foto - cópia", "foto", "foto"]);
+        let srcs = vec![src(r"C:\a\Foto.JPG", file(10, 100), Some(true)), src(r"C:\a\a.tar.gz", file(5, 5), Some(true)), src(r"C:\a\x (2).txt", file(1, 1), Some(true))];
+        let by = index(&srcs);
+        assert_eq!(by_name(&srcs, &by, Path::new(r"C:\b\foto - Cópia (3).jpg"), false), vec![0]);
+        assert_eq!(by_name(&srcs, &by, Path::new(r"C:\b\a.tar (2).gz"), false), vec![1]);
+        assert_eq!(by_name(&srcs, &by, Path::new(r"C:\b\x (2) (2).txt"), false), vec![2]);
+        assert!(by_name(&srcs, &by, Path::new(r"C:\b\foto.png"), false).is_empty());
+        assert!(by_name(&srcs, &by, Path::new(r"C:\b\foto (x).jpg"), false).is_empty());
+    }
+
+    #[test]
+    fn muitos_itens_casam_rapido() {
+        // índice em vez de comparar todos com todos
+        let srcs: Vec<Src> = (0..5000).map(|i| src(&format!(r"C:\a\f{i}.txt"), file(i, i), Some(true))).collect();
+        let new: Vec<(PathBuf, Meta)> = (0..5000).map(|i| (PathBuf::from(format!(r"C:\b\f{i} (2).txt")), file(i, i))).collect();
+        let t = std::time::Instant::now();
+        let (p, wait) = pair_wait(&srcs, &new);
+        assert_eq!(p.len(), 5000);
+        assert!(!wait);
+        assert!(t.elapsed().as_secs() < 10);
+    }
+
+    #[test]
+    fn espera_quem_ainda_esta_chegando() {
+        let srcs = vec![src(r"C:\a\a.txt", file(1, 1), Some(true)), src(r"C:\a\grande.iso", file(9, 9), Some(true))];
+        // grande.iso já tem o tamanho, mas a data ainda não veio
+        let new = vec![(PathBuf::from(r"C:\b\a.txt"), file(1, 1)), (PathBuf::from(r"C:\b\grande.iso"), file(9, 500))];
+        let (p, wait) = pair_wait(&srcs, &new);
+        assert_eq!(p.len(), 1);
+        assert!(wait);
+        // chegou inteira
+        let new = vec![(PathBuf::from(r"C:\b\a.txt"), file(1, 1)), (PathBuf::from(r"C:\b\grande.iso"), file(9, 9))];
+        assert_eq!(pair_wait(&srcs, &new), (vec![(PathBuf::from(r"C:\b\a.txt"), 0), (PathBuf::from(r"C:\b\grande.iso"), 1)], false));
+        // ambíguo já com o conteúdo certo não faz esperar
+        let two = vec![src(r"C:\a\foto.jpg", file(10, 100), Some(true)), src(r"C:\x\foto.jpg", file(10, 100), Some(true))];
+        assert_eq!(pair_wait(&two, &[(PathBuf::from(r"C:\b\foto.jpg"), file(10, 100))]), (vec![], false));
+        // nome sem nada a ver também não
+        assert!(!pair_wait(&srcs, &[(PathBuf::from(r"C:\b\outro.txt"), file(1, 1))]).1);
+        // pasta grande demais com a origem ainda lá nunca casa: não espera
+        let d = Meta { dir: true, len: 0, mtime: None, sig: None };
+        let big = vec![src(r"C:\a\Fotos", d.clone(), Some(true))];
+        assert!(!pair_wait(&big, &[(PathBuf::from(r"C:\b\Fotos"), d)]).1);
+    }
+
+    #[test]
     fn lista_de_antes_e_depois() {
         let before: HashSet<PathBuf> = [PathBuf::from(r"C:\b\x.txt")].into_iter().collect();
         let now = vec![PathBuf::from(r"C:\b\x.txt"), PathBuf::from(r"C:\b\x (2).txt")];
@@ -312,7 +433,10 @@ mod tests {
             (PathBuf::from(r"C:\a\Pasta"), PathBuf::from(r"C:\b\Pasta")),
             // já existia (mesclou): não entra
             (PathBuf::from(r"C:\a\foto.jpg"), PathBuf::from(r"C:\b\Velha")),
+            // pedido para outra pasta (C:\c): não entra
+            (PathBuf::from(r"C:\a\outro.txt"), PathBuf::from(r"C:\b\outro.txt")),
         ];
-        assert_eq!(keep_top_level(&asked, Path::new(r"C:\b\"), &before, got), vec![(PathBuf::from(r"C:\A\FOTO.jpg"), PathBuf::from(r"C:\b\foto (2).jpg")), (PathBuf::from(r"C:\a\Pasta"), PathBuf::from(r"C:\b\Pasta"))]);
+        let asked: Vec<(PathBuf, PathBuf)> = asked.into_iter().map(|p| (p, PathBuf::from(r"C:\b\"))).chain([(PathBuf::from(r"C:\a\outro.txt"), PathBuf::from(r"C:\c"))]).collect();
+        assert_eq!(keep_top_level(&asked, &before, got), vec![(PathBuf::from(r"C:\A\FOTO.jpg"), PathBuf::from(r"C:\b\foto (2).jpg")), (PathBuf::from(r"C:\a\Pasta"), PathBuf::from(r"C:\b\Pasta"))]);
     }
 }

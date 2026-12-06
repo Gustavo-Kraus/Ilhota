@@ -393,6 +393,14 @@ fn with_win<R>(hwnd: HWND, f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
     Some(f(&mut g))
 }
 
+/// O explorador desta janela existe mas está ocupado (`with_win` daria `None`).
+fn busy(hwnd: HWND) -> bool {
+    EXPS.with(|v| match v.try_borrow() {
+        Ok(v) => v.iter().find(|(h, _)| *h == hwnd.0 as isize).is_some_and(|(_, e)| e.try_borrow_mut().is_err()),
+        Err(_) => true,
+    })
+}
+
 /// A janela da frente (ou a última aberta).
 fn front_hwnd() -> Option<HWND> {
     let f = FRONT.with(|f| f.get());
@@ -3945,6 +3953,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 T_UNDO => {
                     with_win(hwnd, |e| e.undo_tick());
+                }
+                // no meio de colar/desfazer (janela do Windows aberta): confere depois,
+                // senão o resultado do soltar se perderia com a janela ocupada
+                dnd::T_DROP if busy(hwnd) => {
+                    SetTimer(hwnd, dnd::T_DROP, dnd::WATCH_MS, None);
                 }
                 dnd::T_DROP => match dnd::watch_tick(hwnd) {
                     dnd::Watch::Wait => {

@@ -43,13 +43,24 @@ const STABLE_TICKS: u32 = 3;
 const IDLE_SECS: u64 = 15;
 /// Desiste de vez (cópia gigante ainda andando).
 const MAX_SECS: u64 = 180;
+/// Soltar com mais itens que isso não é acompanhado: conferir tudo a cada
+/// passo travaria a janela (e o `Drop`, que confere as origens antes).
+const MAX_SRCS: usize = 300;
+/// Itens novos demais no destino (outra coisa escrevendo lá): desiste.
+const MAX_NEW: usize = 2000;
+
+/// O que conta como "mudou": pares, como estão as origens e cada item novo
+/// (tamanho/data), para uma cópia lenta andando não parecer parada.
+type Key = (Vec<(PathBuf, usize)>, Vec<Option<bool>>, Vec<(PathBuf, pares::Meta)>);
 
 /// Um soltar sendo acompanhado.
 struct Pending {
     dest: PathBuf,
     before: std::collections::HashSet<PathBuf>,
     srcs: Vec<pares::Src>,
-    last: Vec<(PathBuf, usize, Option<bool>)>,
+    /// Itens novos que já casaram: não precisam ser lidos de novo.
+    done: std::collections::HashMap<PathBuf, pares::Meta>,
+    last: Option<Key>,
     same: u32,
     changed: std::time::Instant,
     started: std::time::Instant,
@@ -66,6 +77,12 @@ pub enum Watch {
     Done(Option<(pares::Outcome, PathBuf)>),
 }
 
+/// Já dá para decidir? `stable`: nada mudou nas últimas conferidas; `wait`:
+/// tem item com nome de origem ainda chegando (aí só o limite total corta).
+fn finished(stable: bool, complete: bool, wait: bool, idle: bool, late: bool) -> bool {
+    stable && (complete || late || (idle && !wait))
+}
+
 /// Confere a pasta de destino de um soltar. Só decide quando parou de mudar.
 pub fn watch_tick(hwnd: HWND) -> Watch {
     let h = hwnd.0 as isize;
@@ -76,22 +93,31 @@ pub fn watch_tick(hwnd: HWND) -> Watch {
             w.remove(&h);
             return Watch::Done(None);
         };
-        let new: Vec<(PathBuf, pares::Meta)> = pares::new_items(&p.before, &list).into_iter().filter_map(|x| pares::Meta::of(&x).map(|m| (x, m))).collect();
-        p.srcs.iter_mut().for_each(|s| s.recheck());
-        let pairs = pares::pair(&p.srcs, &new);
-        let key: Vec<(PathBuf, usize, Option<bool>)> = pairs.iter().map(|(n, i)| (n.clone(), *i, p.srcs[*i].still)).collect();
-        if key == p.last {
+        let mut fresh = pares::new_items(&p.before, &list);
+        if fresh.len() > MAX_NEW {
+            w.remove(&h);
+            return Watch::Done(None);
+        }
+        fresh.sort();
+        // quem já casou não muda mais: só lê de novo os que faltam
+        let new: Vec<(PathBuf, pares::Meta)> = fresh.into_iter().filter_map(|x| p.done.get(&x).cloned().or_else(|| pares::Meta::of(&x)).map(|m| (x, m))).collect();
+        // origem que já sumiu (movida) não volta
+        p.srcs.iter_mut().filter(|s| s.still != Some(false)).for_each(|s| s.recheck());
+        let (pairs, wait) = pares::pair_wait(&p.srcs, &new);
+        let paired: std::collections::HashSet<&PathBuf> = pairs.iter().map(|(n, _)| n).collect();
+        p.done = new.iter().filter(|(x, _)| paired.contains(x)).cloned().collect();
+        let key: Key = (pairs.clone(), p.srcs.iter().map(|s| s.still).collect(), new);
+        if p.last.as_ref() == Some(&key) {
             p.same += 1;
         } else {
-            p.last = key;
+            p.last = Some(key);
             p.same = 0;
             p.changed = std::time::Instant::now();
         }
-        let stable = p.same >= STABLE_TICKS;
         let complete = pairs.len() == p.srcs.len();
         let idle = p.changed.elapsed().as_secs() >= IDLE_SECS;
         let late = p.started.elapsed().as_secs() >= MAX_SECS;
-        if stable && (complete || idle || late) {
+        if finished(p.same >= STABLE_TICKS, complete, wait, idle, late) {
             let out = pares::decide(&p.srcs, &pairs).map(|o| (o, p.dest.clone()));
             w.remove(&h);
             return Watch::Done(out);
@@ -130,7 +156,7 @@ fn hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
 /// Antes de repassar o soltar: como estão o destino e as origens.
 fn prepare(dest: &Path, data: &IDataObject) -> Option<Pending> {
     let paths = hdrop_paths(data);
-    if paths.is_empty() {
+    if paths.is_empty() || paths.len() > MAX_SRCS {
         return None;
     }
     let before = pares::listing(dest)?.into_iter().collect();
@@ -139,7 +165,7 @@ fn prepare(dest: &Path, data: &IDataObject) -> Option<Pending> {
         return None;
     }
     let now = std::time::Instant::now();
-    Some(Pending { dest: dest.to_path_buf(), before, srcs, last: Vec::new(), same: 0, changed: now, started: now })
+    Some(Pending { dest: dest.to_path_buf(), before, srcs, done: std::collections::HashMap::new(), last: None, same: 0, changed: now, started: now })
 }
 
 pub fn publish(hwnd: HWND, map: Vec<(Rect, PathBuf)>, default: Option<(Rect, PathBuf)>) {
@@ -352,5 +378,24 @@ impl IDropTarget_Impl for Target_Impl {
         };
         self.clear();
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finished;
+
+    #[test]
+    fn quando_decide() {
+        // tudo casou e parou de mudar
+        assert!(finished(true, true, false, false, false));
+        // ainda mudando: espera
+        assert!(!finished(false, true, false, true, true));
+        // parado há tempo, nada chegando: decide com o que tem
+        assert!(finished(true, false, false, true, false));
+        // parado há tempo, mas um arquivo grande ainda está chegando: espera
+        assert!(!finished(true, false, true, true, false));
+        // até o limite total
+        assert!(finished(true, false, true, true, true));
     }
 }

@@ -568,39 +568,51 @@ fn transfer_each(hwnd: HWND, jobs: &[(PathBuf, PathBuf, Option<String>)], mv: bo
         Err(e) => return fail(e),
     };
     // o que já existia em cada destino não pode ser tomado como "criado agora"
+    // (cada pasta lida uma vez só, mesmo com milhares de itens indo para ela)
     let mut before = std::collections::HashSet::new();
+    let mut listed = std::collections::HashSet::new();
     for (_, d, _) in jobs {
-        before.extend(super::pares::listing(d).unwrap_or_default());
+        if listed.insert(d.as_path()) {
+            before.extend(super::pares::listing(d).unwrap_or_default());
+        }
     }
     let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink: IFileOperationProgressSink = Sink { done: done.clone() }.into();
     unsafe {
         let cookie = op.Advise(&sink).ok();
+        // item cuja origem ou pasta sumiu fica de fora; o resto vai mesmo assim
+        let mut asked = Vec::new();
+        let mut skipped = None;
         for (p, d, name) in jobs {
-            let it = match shell_item(p) {
-                Ok(i) => i,
-                Err(e) => return fail(e),
-            };
-            let di = match shell_item(d) {
-                Ok(i) => i,
-                Err(e) => return fail(e),
+            let (it, di) = match (shell_item(p), shell_item(d)) {
+                (Ok(it), Ok(di)) => (it, di),
+                (Err(e), _) | (_, Err(e)) => {
+                    skipped.get_or_insert(e);
+                    continue;
+                }
             };
             let name = name.as_deref().map(HSTRING::from);
             let name = name.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null());
             let r = if mv { op.MoveItem(&it, &di, name, None) } else { op.CopyItem(&it, &di, name, None) };
-            if let Err(e) = r {
-                return fail(e.to_string());
+            match r {
+                Ok(()) => asked.push((p.clone(), d.clone())),
+                Err(e) => {
+                    skipped.get_or_insert(e.to_string());
+                }
             }
         }
-        let result = run(&op);
+        if asked.is_empty() {
+            if let Some(c) = cookie {
+                let _ = op.Unadvise(c);
+            }
+            return fail(skipped.unwrap_or_else(|| "Nada a fazer".into()));
+        }
+        let result = run(&op).and(skipped.map_or(Ok(()), Err));
         if let Some(c) = cookie {
             let _ = op.Unadvise(c);
         }
         let got = std::mem::take(&mut *done.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut kept = Vec::new();
-        for (p, d, _) in jobs {
-            kept.extend(super::pares::keep_top_level(std::slice::from_ref(p), d, &before, got.clone()));
-        }
+        let kept = super::pares::keep_top_level(&asked, &before, got);
         Transfer { done: kept.into_iter().filter(|(_, d)| d.exists()).collect(), result }
     }
 }
@@ -801,6 +813,14 @@ mod tests {
         assert_ne!(a3, &src.join("a.txt"));
         assert_eq!(std::fs::read_to_string(a3).unwrap(), "origem a");
         assert!(src.join("pasta").join("x.txt").exists());
+
+        // uma das pastas de antes sumiu: o resto volta mesmo assim
+        let (b1, b2) = (c1.done[0].1.clone(), c2.done[0].1.clone());
+        let u2 = move_back(h, &[(b2.clone(), dir.join("sumiu").join("b.txt")), (b1, src.join("b1.txt"))]);
+        println!("desfazer sem pasta: {:?} {:?}", u2.done, u2.result);
+        assert!(u2.result.is_err());
+        assert_eq!(u2.done.len(), 1);
+        assert!(src.join("b1.txt").exists() && b2.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
