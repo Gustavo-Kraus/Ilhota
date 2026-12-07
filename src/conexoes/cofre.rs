@@ -45,12 +45,18 @@ impl Cofre for WinCofre {
         unsafe {
             CredReadW(PCWSTR(alvo.as_ptr()), CRED_TYPE_GENERIC, 0, &mut cred).ok()?;
             let c = &*cred;
-            let n = c.CredentialBlobSize as usize / 2;
+            let n = c.CredentialBlobSize as usize;
             let texto = if c.CredentialBlob.is_null() || n == 0 {
                 Some(String::new())
             } else {
-                let v = std::slice::from_raw_parts(c.CredentialBlob as *const u16, n);
-                String::from_utf16(v).ok()
+                // Copia os bytes (o blob pode não estar alinhado a 2 bytes).
+                let bytes = std::slice::from_raw_parts(c.CredentialBlob as *const u8, n);
+                let v: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .collect();
+                // UTF-16 inválido conta como "sem segredo".
+                String::from_utf16(&v).ok()
             };
             CredFree(cred as *const _);
             texto
