@@ -66,21 +66,46 @@ fn agora() -> u64 {
         .unwrap_or(0)
 }
 
-/// Lê a lista. Ausente → vazia. Corrompido → vazia, e o arquivo vira
-/// `<nome>.bak-<unix>` (nunca é sobrescrito em silêncio).
-pub fn carregar_de(path: &Path) -> Vec<Conexao> {
-    let Ok(txt) = std::fs::read_to_string(path) else {
-        return Vec::new();
+/// Move o arquivo para `<nome>.bak-<unix>[-n]`, sem nunca sobrescrever um backup existente.
+fn fazer_backup(path: &Path) -> Result<(), String> {
+    let nome = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "conexoes.toml".into());
+    let base = format!("{nome}.bak-{}", agora());
+    let mut bak = path.with_file_name(&base);
+    let mut n = 1;
+    while bak.exists() {
+        bak = path.with_file_name(format!("{base}-{n}"));
+        n += 1;
+    }
+    std::fs::rename(path, &bak).map_err(|e| format!("Não foi possível guardar o backup: {e}"))
+}
+
+/// Lê e interpreta o arquivo. `Ok(None)` = não existe; `Err` = ilegível/corrompido.
+fn ler(path: &Path) -> Result<Option<Vec<Conexao>>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{e}")),
     };
-    match toml::from_str::<Arquivo>(&txt) {
-        Ok(a) => a.conexao,
-        Err(_) => {
-            let nome = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "conexoes.toml".into());
-            let bak = path.with_file_name(format!("{nome}.bak-{}", agora()));
-            let _ = std::fs::rename(path, bak);
+    let txt = String::from_utf8(bytes).map_err(|e| format!("{e}"))?;
+    toml::from_str::<Arquivo>(&txt)
+        .map(|a| Some(a.conexao))
+        .map_err(|e| format!("{e}"))
+}
+
+/// Lê a lista. Ausente → vazia. Ilegível/corrompido → vazia, e o arquivo vira
+/// `<nome>.bak-<unix>` (nunca é sobrescrito em silêncio: se o backup falhar,
+/// `salvar_em` recusa gravar por cima).
+pub fn carregar_de(path: &Path) -> Vec<Conexao> {
+    match ler(path) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            crate::log(&format!("conexoes: arquivo ilegível ({e}); guardando backup"));
+            if let Err(e) = fazer_backup(path) {
+                crate::log(&format!("conexoes: {e}"));
+            }
             Vec::new()
         }
     }
@@ -88,6 +113,10 @@ pub fn carregar_de(path: &Path) -> Vec<Conexao> {
 
 /// Grava de forma atômica: escreve `.tmp` e renomeia.
 pub fn salvar_em(path: &Path, v: &[Conexao]) -> Result<(), String> {
+    // Nunca grava por cima de um arquivo existente que não conseguimos ler.
+    if ler(path).is_err() {
+        fazer_backup(path)?;
+    }
     let txt = toml::to_string_pretty(&Arquivo { conexao: v.to_vec() })
         .map_err(|e| format!("Não foi possível gerar o arquivo: {e}"))?;
     if let Some(dir) = path.parent() {
@@ -113,11 +142,11 @@ pub fn salvar(v: &[Conexao]) -> Result<(), String> {
 
 /// Valida os campos para o formulário; mensagens em português.
 pub fn validar(c: &Conexao) -> Result<(), String> {
-    if c.nome.trim().is_empty() {
-        return Err("Dê um nome à conexão.".into());
-    }
     if c.host.is_empty() {
         return Err("Informe o host.".into());
+    }
+    if c.host.starts_with('-') {
+        return Err("Host inválido: não pode começar com hífen.".into());
     }
     if !c
         .host
@@ -252,6 +281,45 @@ mod tests {
     }
 
     #[test]
+    fn arquivo_nao_utf8_vira_bak_sem_perder() {
+        let d = tmp("utf8");
+        let p = d.join("conexoes.toml");
+        let lixo = [0xff, 0xfe, b'a', 0x80];
+        std::fs::write(&p, lixo).unwrap();
+        assert!(carregar_de(&p).is_empty());
+        assert!(!p.exists());
+        // segundo arquivo ruim no mesmo segundo: backup anterior preservado
+        std::fs::write(&p, [0xff, 0xff]).unwrap();
+        assert!(carregar_de(&p).is_empty());
+        let mut baks: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("conexoes.toml.bak-"))
+            .map(|e| std::fs::read(e.path()).unwrap())
+            .collect();
+        baks.sort();
+        assert_eq!(baks.len(), 2);
+        assert!(baks.contains(&lixo.to_vec()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn salvar_nao_sobrescreve_arquivo_ilegivel() {
+        let d = tmp("salvar");
+        let p = d.join("conexoes.toml");
+        std::fs::write(&p, [0xff, 0x00]).unwrap();
+        salvar_em(&p, &[con("A", "", 0)]).unwrap();
+        assert_eq!(carregar_de(&p).len(), 1);
+        let n = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
+            .count();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn validacao() {
         let ok = |h: &str| {
             let mut c = con("x", "", 0);
@@ -259,7 +327,10 @@ mod tests {
             validar(&c).is_ok()
         };
         assert!(ok("14.141.0.10") && ok("srv.exemplo.com") && ok("[fe80::1]"));
-        assert!(!ok("a b") && !ok("x&calc") && !ok("\"x\"") && !ok(""));
+        assert!(!ok("a b") && !ok("x&calc") && !ok("\"x\"") && !ok("") && !ok("-oProxyCommand=x"));
+        let mut c = con("", "", 0);
+        c.nome = String::new();
+        assert!(validar(&c).is_ok());
 
         let user = |u: &str| {
             let mut c = con("x", "", 0);
