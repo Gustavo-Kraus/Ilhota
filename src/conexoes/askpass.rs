@@ -13,12 +13,13 @@ pub enum Pergunta {
 
 pub fn classificar(p: &str) -> Pergunta {
     let m = p.to_lowercase();
-    if m.contains("passphrase") {
+    // chave de servidor primeiro: o nome do host pode conter "password"/"senha"
+    if m.contains("yes") && m.contains("no") && (m.contains("fingerprint") || m.contains("continue connecting")) {
+        Pergunta::ChaveServidor
+    } else if m.contains("passphrase") {
         Pergunta::Frase
     } else if m.contains("password") || m.contains("senha") {
         Pergunta::Senha
-    } else if m.contains("yes") && m.contains("no") && (m.contains("fingerprint") || m.contains("continue connecting")) {
-        Pergunta::ChaveServidor
     } else {
         Pergunta::Outra
     }
@@ -76,19 +77,35 @@ fn host_do_prompt(prompt: &str) -> Option<&str> {
     Some(&r[..r.find('\'')?])
 }
 
+/// Só Senha/Frase gastam tentativa; as outras perguntas não mexem no contador.
+pub fn responder(
+    prompt: &str,
+    token: &str,
+    dir: &Path,
+    segredo: &dyn Fn() -> Option<String>,
+    perguntar: &dyn Fn(Pergunta, &str) -> Option<String>,
+) -> Option<String> {
+    let p = classificar(prompt);
+    let (n, seg) = if matches!(p, Pergunta::Senha | Pergunta::Frase) {
+        let n = tentativa(token, dir);
+        (n, if n == 1 { segredo() } else { None })
+    } else {
+        (0, None)
+    };
+    resposta(p, n, seg.as_deref(), perguntar, prompt)
+}
+
 pub fn rodar(prompt: &str) -> i32 {
     use std::io::Write;
     let id = std::env::var("ILHOTA_SSH_ID").unwrap_or_default();
     let token = std::env::var("ILHOTA_SSH_TOKEN").unwrap_or_default();
-    let p = classificar(prompt);
-    let n = tentativa(&token, &std::env::temp_dir());
     #[cfg(windows)]
-    let segredo = {
+    let segredo = || {
         use super::Cofre;
         super::WinCofre.ler(&id)
     };
     #[cfg(not(windows))]
-    let segredo: Option<String> = None;
+    let segredo = || -> Option<String> { None };
     let host_conexao = super::carregar().into_iter().find(|c| c.id == id).map(|c| c.host);
     let perguntar = |p: Pergunta, prompt: &str| -> Option<String> {
         if let Ok(r) = std::env::var("ILHOTA_SSH_TESTE_RESPOSTA") {
@@ -112,20 +129,17 @@ pub fn rodar(prompt: &str) -> i32 {
             None
         }
     };
-    match resposta(p, n, segredo.as_deref(), &perguntar, prompt) {
+    match responder(prompt, &token, &std::env::temp_dir(), &segredo, &perguntar) {
         Some(s) => {
             let mut o = std::io::stdout();
-            let ok = o.write_all(s.as_bytes()).and_then(|_| o.write_all(b"\n")).and_then(|_| o.flush());
-            if ok.is_err() {
+            if let Err(e) = o.write_all(s.as_bytes()).and_then(|_| o.write_all(b"
+")).and_then(|_| o.flush()) {
+                crate::log(&format!("askpass: falha ao escrever na saída padrão ({e})"));
                 return 1;
             }
-            crate::log(&format!("askpass: resposta entregue (tentativa {n})"));
             0
         }
-        None => {
-            crate::log(&format!("askpass: sem resposta (tentativa {n})"));
-            1
-        }
+        None => 1,
     }
 }
 
@@ -278,6 +292,25 @@ mod tests {
     fn senha_especial_intacta() {
         let s = "p@%!&\"ç🙂 x";
         assert_eq!(resposta(Pergunta::Senha, 1, Some(s), &nada, "").as_deref(), Some(s));
+    }
+
+    #[test]
+    fn chave_depois_senha() {
+        let tmp = std::env::temp_dir().join(format!("ilhota-askpass-f-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sim = |_: Pergunta, _: &str| Some("yes".to_string());
+        let seg = || Some("segredo".to_string());
+        let chave = "Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+        assert_eq!(responder(chave, "tf", &tmp, &seg, &sim), Some("yes".into()));
+        assert_eq!(responder("u@h's password: ", "tf", &tmp, &seg, &sim), Some("segredo".into()));
+        assert_eq!(responder("u@h's password: ", "tf", &tmp, &seg, &sim), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_com_password_no_nome_e_chave() {
+        let p = "The authenticity of host 'password.example.com (1.2.3.4)' can't be established. Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+        assert_eq!(classificar(p), Pergunta::ChaveServidor);
     }
 
     #[test]
