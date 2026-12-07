@@ -240,6 +240,12 @@ fn run(auto: Arc<AtomicBool>, rx: Receiver<Cmd>, events: Arc<Mutex<Vec<Event>>>,
 }
 
 fn check_and_download() -> Result<Option<(Release, PathBuf)>, String> {
+    check_and_download_into(CURRENT, &staging_dir())
+}
+
+/// Procura um release mais novo que `current`, baixa, confere hash e assinatura
+/// e grava em `dir`.
+fn check_and_download_into(current: &str, dir: &std::path::Path) -> Result<Option<(Release, PathBuf)>, String> {
     let ua = [("User-Agent", "Ilhota"), ("Accept", "application/vnd.github+json")];
     let r = crate::http::get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), &ua)?;
     if r.status == 404 {
@@ -251,12 +257,12 @@ fn check_and_download() -> Result<Option<(Release, PathBuf)>, String> {
     let j = r.json().ok_or("resposta do GitHub ilegível")?;
     let Some(rel) = pick(&j) else {
         // só reclama de release mais novo (os antigos não importam)
-        if unsigned(&j) && j["tag_name"].as_str().is_some_and(|t| newer(t, CURRENT)) {
+        if unsigned(&j) && j["tag_name"].as_str().is_some_and(|t| newer(t, current)) {
             crate::log(&format!("atualização: {} não tem {ASSET}.sig (assinatura); ignorei", j["tag_name"].as_str().unwrap_or("?")));
         }
         return Ok(None);
     };
-    if !newer(&rel.tag, CURRENT) {
+    if !newer(&rel.tag, current) {
         return Ok(None);
     }
     let sha = crate::http::get(&rel.sha_url, &ua[..1])?;
@@ -277,8 +283,7 @@ fn check_and_download() -> Result<Option<(Release, PathBuf)>, String> {
     if !verify_sig(&key, &exe.body, &sig.body) {
         return Err("a assinatura do arquivo baixado não confere; ignorei".into());
     }
-    let dir = staging_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let ext = if cfg!(windows) { ".exe" } else { "" };
     let path = dir.join(format!("ilhota-{}{ext}", rel.tag.trim_start_matches('v')));
     std::fs::write(&path, &exe.body).map_err(|e| e.to_string())?;
@@ -461,5 +466,18 @@ mod live {
     #[ignore]
     fn check() {
         println!("{:?}", super::check_and_download().map(|o| o.map(|(r, p)| (r.tag, p))));
+    }
+
+    /// Faz de conta que é `ILHOTA_TESTE_DE` (ex.: 0.6.1) e baixa o release
+    /// publicado para `ILHOTA_TESTE_PASTA`, conferindo hash e assinatura.
+    #[test]
+    #[ignore]
+    fn atualiza_de_versao_antiga() {
+        let de = std::env::var("ILHOTA_TESTE_DE").unwrap_or_else(|_| "0.0.1".into());
+        let dir = std::path::PathBuf::from(std::env::var("ILHOTA_TESTE_PASTA").expect("ILHOTA_TESTE_PASTA"));
+        let r = super::check_and_download_into(&de, &dir).expect("atualização falhou");
+        let (rel, path) = r.expect("não achou versão mais nova");
+        println!("de {de} para {}: {} ({} bytes)", rel.tag, path.display(), std::fs::metadata(&path).unwrap().len());
+        println!("notas: {}", rel.notes);
     }
 }

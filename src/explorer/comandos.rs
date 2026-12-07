@@ -166,6 +166,9 @@ impl Explorer {
         } else {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x40, "Pôr na cesta (Ctrl+B)".into()));
         }
+        if let Some(label) = pin_label(items, &self.pinned_quick) {
+            v.push(MenuExtra::Item(EXTRA_FIRST + 0x50, label.into()));
+        }
         if items.len() >= 2 {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x10, format!("Renomear {} itens em lote…", items.len())));
         }
@@ -224,6 +227,25 @@ impl Explorer {
                 self.invalidate();
                 return;
             }
+            0x50 => {
+                let pin = !self.pinned_quick.contains(&items[0]);
+                if shell::pin_quick(self.hwnd, &items[0], pin) {
+                    crate::log(&format!("explorador: {} {}", if pin { "fixada no Acesso rápido" } else { "desafixada do Acesso rápido" }, items[0].display()));
+                    // mostra já; a leitura do Windows confirma logo depois
+                    if pin {
+                        self.pinned_quick.push(items[0].clone());
+                    } else {
+                        self.pinned_quick.retain(|p| *p != items[0]);
+                    }
+                    self.quick_loading = false;
+                    self.load_quick_async();
+                } else {
+                    self.error = Some(if pin { "Não deu para fixar no Acesso rápido".into() } else { "Não deu para desafixar do Acesso rápido".into() });
+                }
+                self.rebuild_side();
+                self.invalidate();
+                return;
+            }
             0x30..=0x33 => {
                 let list = phones();
                 let h = PHONE.lock().ok().and_then(|p| p.clone());
@@ -249,5 +271,31 @@ impl Explorer {
         }
         self.rebuild_side();
         self.refresh();
+    }
+}
+
+/// Texto do item de fixar no menu: só para uma pasta (não um disco).
+fn pin_label(items: &[PathBuf], pinned: &[PathBuf]) -> Option<&'static str> {
+    let [p] = items else { return None };
+    if p.parent().is_none() || !p.is_dir() {
+        return None;
+    }
+    Some(if pinned.contains(p) { "Desafixar do Acesso rápido" } else { "Fixar no Acesso rápido" })
+}
+
+#[cfg(test)]
+mod testes_fixar {
+    use super::*;
+
+    #[test]
+    fn rotulo_de_fixar() {
+        let dir = std::env::temp_dir();
+        let file = std::env::current_exe().unwrap();
+        assert_eq!(pin_label(&[dir.clone()], &[]), Some("Fixar no Acesso rápido"));
+        assert_eq!(pin_label(&[dir.clone()], &[dir.clone()]), Some("Desafixar do Acesso rápido"));
+        assert_eq!(pin_label(&[file], &[]), None);
+        assert_eq!(pin_label(&[dir.clone(), dir.clone()], &[]), None);
+        assert_eq!(pin_label(&[PathBuf::from("C:\\")], &[]), None);
+        assert_eq!(pin_label(&[], &[]), None);
     }
 }

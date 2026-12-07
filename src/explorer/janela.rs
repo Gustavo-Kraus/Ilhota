@@ -264,15 +264,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     _ => {}
                 }
                 e.invalidate();
-                (e.path.clone(), e.selected_paths(), h)
+                match h {
+                    Some(Hit::Row(_)) => e.path.clone().map(|f| (f, e.selected_paths())),
+                    Some(Hit::Content) => e.path.clone().map(|f| (f, Vec::new())),
+                    // pasta da lateral: o menu dela (com fixar/desafixar no Acesso rápido)
+                    Some(Hit::Side(i)) => match e.side.get(i) {
+                        Some(Side::Item { path: Some(p), tag: None, .. }) => p.parent().map(|f| (f.to_path_buf(), vec![p.clone()])),
+                        _ => None,
+                    },
+                    _ => None,
+                }
             });
             let _ = UpdateWindow(hwnd);
-            if let Some((Some(folder), sel, h)) = target {
-                let items = match h {
-                    Some(Hit::Row(_)) => sel,
-                    Some(Hit::Content) => Vec::new(),
-                    _ => return LRESULT(0),
-                };
+            if let Some(Some((folder, items))) = target {
                 let mut pt = POINT { x: x as i32, y: y as i32 };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -286,6 +290,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     shell::MenuResult::Changed => {
                         SetTimer(hwnd, T_REFRESH, 300, None);
+                        // "Fixar no Acesso rápido" do próprio menu do Windows também
+                        with_win(hwnd, |e| e.load_quick_async());
                     }
                     shell::MenuResult::Delete => {
                         with_win(hwnd, |e| e.delete_selected());

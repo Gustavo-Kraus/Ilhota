@@ -651,7 +651,7 @@ impl Renderer {
     /// Guarda uma miniatura (HBITMAP de 32 bits com alfa) e libera o HBITMAP.
     pub fn add_hbitmap(&mut self, key: &str, bmp: HBITMAP) -> bool {
         unsafe {
-            let r = self.wic.CreateBitmapFromHBITMAP(bmp, None, WICBitmapUsePremultipliedAlpha);
+            let r = self.wic.CreateBitmapFromHBITMAP(bmp, None, hbitmap_alpha(bmp));
             let _ = DeleteObject(bmp);
             match r {
                 Ok(b) => {
@@ -695,7 +695,11 @@ impl Renderer {
             let k = (r.w / sz.width).min(r.h / sz.height);
             let (w, h) = (sz.width * k, sz.height * k);
             let dst = D2D_RECT_F { left: r.x + (r.w - w) / 2.0, top: r.y + (r.h - h) / 2.0, right: r.x + (r.w + w) / 2.0, bottom: r.y + (r.h + h) / 2.0 };
-            self.target.DrawBitmap(b, Some(&dst), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            // reduzido (ícones grandes na dock em repouso): cúbica fica nítida sem serrilhar
+            match self.target.cast::<ID2D1DeviceContext>() {
+                Ok(dc) => dc.DrawBitmap(b, Some(&dst), alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None),
+                Err(_) => self.target.DrawBitmap(b, Some(&dst), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+            }
         }
     }
 
@@ -743,6 +747,70 @@ impl Renderer {
         unsafe {
             self.target.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + 1.0, bottom: y + h }, self.color(col));
         }
+    }
+}
+
+/// Como o WIC deve ler o alfa de um HBITMAP de 32 bits. Os ícones do shell vêm
+/// com alfa "puro" (cor maior que o alfa): lidos como pré-multiplicados, a borda
+/// semitransparente clareia e vira um halo branco. Miniaturas de foto às vezes
+/// vêm com alfa todo zero (sem transparência nenhuma): aí ignora o alfa.
+unsafe fn hbitmap_alpha(bmp: HBITMAP) -> WICBitmapAlphaChannelOption {
+    let mut bm = BITMAP::default();
+    if GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 || bm.bmBitsPixel != 32 || bm.bmBits.is_null() {
+        return WICBitmapUsePremultipliedAlpha;
+    }
+    let px = std::slice::from_raw_parts(bm.bmBits as *const u8, (bm.bmWidthBytes * bm.bmHeight.abs()) as usize);
+    match alpha_kind(px) {
+        AlphaKind::None => WICBitmapIgnoreAlpha,
+        AlphaKind::Straight => WICBitmapUseAlpha,
+        AlphaKind::Premultiplied => WICBitmapUsePremultipliedAlpha,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum AlphaKind {
+    None,
+    Straight,
+    Premultiplied,
+}
+
+/// BGRA: alfa todo zero = sem alfa; alguma cor acima do alfa = puro; senão pré-multiplicado.
+fn alpha_kind(px: &[u8]) -> AlphaKind {
+    let mut any_alpha = false;
+    for c in px.chunks_exact(4) {
+        let a = c[3];
+        if a != 0 {
+            any_alpha = true;
+        }
+        if c[0] > a || c[1] > a || c[2] > a {
+            if a != 0 {
+                return AlphaKind::Straight;
+            }
+        }
+    }
+    if any_alpha {
+        AlphaKind::Premultiplied
+    } else {
+        AlphaKind::None
+    }
+}
+
+#[cfg(test)]
+mod testes_alfa {
+    use super::*;
+
+    #[test]
+    fn tipo_de_alfa() {
+        // borda de ícone: azul cheio com alfa 128 (puro)
+        assert_eq!(alpha_kind(&[255, 120, 0, 128, 0, 0, 0, 0]), AlphaKind::Straight);
+        // a mesma borda pré-multiplicada
+        assert_eq!(alpha_kind(&[128, 60, 0, 128, 0, 0, 0, 0]), AlphaKind::Premultiplied);
+        // foto sem alfa (tudo zero, mas com cor)
+        assert_eq!(alpha_kind(&[10, 200, 30, 0, 90, 90, 90, 0]), AlphaKind::None);
+        // opaco
+        assert_eq!(alpha_kind(&[10, 200, 30, 255]), AlphaKind::Premultiplied);
+        // pixel transparente com lixo de cor não decide sozinho
+        assert_eq!(alpha_kind(&[9, 9, 9, 0, 100, 50, 0, 200]), AlphaKind::Premultiplied);
     }
 }
 
