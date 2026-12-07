@@ -1,0 +1,525 @@
+//! Entrada: mouse (clique, arrasto, roda) e teclado, inclusive a digitação nos
+//! campos (endereço, busca, renomear).
+
+use super::*;
+
+impl Explorer {
+    // ---------- entrada ----------
+
+    pub(super) fn mouse_down(&mut self, x: f32, y: f32) {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let hit = self.hit(x, y);
+        if let Some(Edit::Rename(_)) = self.edit {
+            if !matches!(hit, Some(Hit::Row(i)) if Some(Edit::Rename(i)) == self.edit) {
+                self.commit_rename();
+            }
+        } else if self.edit.is_some() && !matches!(hit, Some(Hit::Address) | Some(Hit::Search)) {
+            self.edit = None;
+        }
+        // um botão da janela apertado antes e solto fora não age mais
+        self.win_press = None;
+        match hit {
+            Some(h @ (Hit::WinMin | Hit::WinMax | Hit::WinClose)) => self.win_press = Some(h),
+            Some(Hit::Undo) => self.do_undo(),
+            Some(Hit::Crumb(k)) => {
+                if let Some(Some(p)) = self.crumb_paths.get(k).cloned() {
+                    if Some(&p) != self.path.as_ref() {
+                        self.navigate(Some(p), true);
+                    }
+                } else if self.path.is_some() && self.crumb_paths.get(k).is_some_and(|p| p.is_none()) && k == 0 && self.crumbs().first().is_some_and(|c| c.1.is_none()) {
+                    self.navigate(None, true);
+                }
+            }
+            Some(Hit::Cmd(c)) => match c {
+                0 => self.new_folder(),
+                1 => self.verb("cut", true),
+                2 => self.verb("copy", true),
+                3 => self.paste(),
+                4 => self.begin_rename(),
+                5 => {
+                    if let Some(folder) = self.path.clone() {
+                        let items = self.selected_paths();
+                        self.menu_action(shell::EXTRA_FIRST + 0x30, &folder, &items);
+                    }
+                }
+                6 => self.delete_selected(),
+                7 => {
+                    let sel = self.selected_paths();
+                    basket_add(&sel);
+                    self.refresh_caches();
+                }
+                _ => {}
+            },
+            Some(Hit::Sort) => unsafe {
+                let _ = PostMessageW(self.hwnd, WM_SORTMENU, WPARAM(0), LPARAM(0));
+            },
+            Some(Hit::CleanNow) => self.cleanup_now(),
+            Some(Hit::BasketMove) => self.basket_drop(true),
+            Some(Hit::BasketCopy) => self.basket_drop(false),
+            Some(Hit::BasketClear) => {
+                basket_clear();
+                self.refresh_caches();
+                if self.deep.as_ref().is_some_and(|d| d.query == "cesta") {
+                    self.end_deep();
+                }
+                self.invalidate();
+            }
+            Some(Hit::CleanShow) => {
+                if let Some((items, _)) = self.cleanup.take() {
+                    self.show_list(items, "para limpar (Delete manda para a Lixeira)".into(), "limpeza".into());
+                }
+            }
+            Some(Hit::CleanLater) => {
+                batch::snooze_cleanup();
+                self.cleanup = None;
+                self.invalidate();
+            }
+            Some(Hit::UndoClose) => {
+                self.undo = None;
+                self.invalidate();
+            }
+            Some(Hit::Back) => self.go_back(),
+            Some(Hit::Fwd) => self.go_fwd(),
+            Some(Hit::Up) => self.go_up(),
+            Some(Hit::Refresh) => {
+                self.refresh();
+                self.preview_path = None;
+                self.update_preview(false);
+            }
+            Some(Hit::Address) => {
+                if self.edit != Some(Edit::Address) {
+                    self.text = self.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                    self.caret = self.text.chars().count();
+                    self.edit = Some(Edit::Address);
+                }
+            }
+            Some(Hit::Search) => {
+                if self.edit != Some(Edit::Search) {
+                    self.caret = self.search.chars().count();
+                    self.edit = Some(Edit::Search);
+                }
+            }
+            Some(Hit::ToggleHidden) => {
+                self.show_hidden = !self.show_hidden;
+                self.resort();
+            }
+            Some(Hit::ToggleView) => self.toggle_view(),
+            Some(Hit::TogglePreview) => self.set_preview_visible(!self.show_preview),
+            Some(Hit::ClosePreview) if self.look => self.set_look(false),
+            Some(Hit::LookBg) => self.set_look(false),
+            Some(Hit::ClosePreview) => self.set_preview_visible(false),
+            Some(Hit::Tab(i)) => {
+                if i != self.active {
+                    self.switch_tab(i);
+                }
+                self.tab_drag = Some(i);
+            }
+            Some(Hit::TabClose(i)) => self.close_tab(i),
+            Some(Hit::NewTab) => self.new_tab(self.path.clone()),
+            Some(Hit::Side(i)) => match self.side.get(i).cloned() {
+                Some(Side::Item { tag: Some(BASKET_TAG), .. }) => self.show_basket(),
+                Some(Side::Item { tag: Some(c), .. }) => self.show_tag(c),
+                Some(Side::Item { path, .. }) => self.navigate(path, true),
+                _ => {}
+            },
+            Some(Hit::Header(k)) => {
+                if self.sort == k {
+                    self.desc = !self.desc;
+                } else {
+                    self.sort = k;
+                    self.desc = matches!(k, SortKey::Modified | SortKey::Size);
+                }
+                LAST_SORT.with(|m| *m.borrow_mut() = Some((self.sort, self.desc)));
+                let keep = self.selected_paths();
+                let focus = self.focused().map(|e| e.path.clone());
+                self.resort();
+                self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
+                self.sel = focus.and_then(|p| self.view.iter().position(|&k| self.all[k].path == p));
+            }
+            Some(Hit::Row(i)) => {
+                // clicar num item já selecionado (sem Ctrl/Shift) pode ser o começo de um arrasto
+                if self.multi.contains(&i) && !ctrl && !shift {
+                    self.sel = Some(i);
+                } else {
+                    self.click_item(i, ctrl, shift);
+                }
+                self.press = Some((x, y, i));
+            }
+            Some(Hit::Drive(i)) => self.set_single(i),
+            Some(Hit::Content) => {
+                if !ctrl {
+                    self.clear_sel();
+                    unsafe { SetTimer(self.hwnd, T_PREVIEW, 60, None) };
+                }
+            }
+            Some(Hit::DownloadPreview) => self.update_preview(true),
+            Some(Hit::PeekItem(j)) => {
+                // pasta: entra nela; arquivo: abre no app padrão
+                if let PreviewKind::Folder(peek) = &self.preview_kind {
+                    if let Some(e) = peek.items.get(j).cloned() {
+                        if e.is_dir {
+                            self.navigate(Some(e.path), true);
+                        } else {
+                            shell::open(&e.path);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        self.invalidate();
+    }
+
+    pub(super) fn mouse_up(&mut self, x: f32, y: f32) {
+        self.tab_drag = None;
+        // botões da janela: age ao soltar em cima (como os do Windows)
+        let pressed = self.win_press.take();
+        if let (Some(h), Some(now)) = (pressed, self.hit(x, y)) {
+            if h == now {
+                self.win_action(h);
+            }
+        }
+        // clique simples num item que já fazia parte da seleção: fica só ele
+        if let Some((px, py, i)) = self.press.take() {
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            if !ctrl && !shift && (x - px).abs() < DRAG_START * self.s && (y - py).abs() < DRAG_START * self.s && self.multi.len() > 1 && self.multi.contains(&i) {
+                self.set_single(i);
+            }
+        }
+    }
+
+    /// Devolve os arquivos a arrastar quando o mouse andou o bastante com o botão apertado.
+    pub(super) fn drag_check(&mut self, x: f32, y: f32) -> Option<(PathBuf, Vec<PathBuf>)> {
+        // arrastando uma aba: troca de lugar com a que está embaixo
+        if let Some(i) = self.tab_drag {
+            if let Some(Hit::Tab(j)) = self.hit(x, y) {
+                if j != i && j < self.tabs.len() {
+                    self.save_tab();
+                    self.tabs.swap(i, j);
+                    if self.active == i {
+                        self.active = j;
+                    } else if self.active == j {
+                        self.active = i;
+                    }
+                    self.tab_drag = Some(j);
+                    self.invalidate();
+                }
+            }
+            return None;
+        }
+        let (px, py, _) = self.press?;
+        if (x - px).abs() < DRAG_START * self.s && (y - py).abs() < DRAG_START * self.s {
+            return None;
+        }
+        self.press = None;
+        let folder = self.path.clone()?;
+        let items = self.selected_paths();
+        (!items.is_empty()).then_some((folder, items))
+    }
+
+    fn toggle_view(&mut self) {
+        self.mode = if self.mode == ViewMode::List { ViewMode::Grid } else { ViewMode::List };
+        LAST_MODE.with(|m| *m.borrow_mut() = Some(self.mode));
+        self.scroll = 0.0;
+        self.ensure_visible();
+        self.invalidate();
+    }
+
+    pub(super) fn double_click(&mut self, x: f32, y: f32) {
+        if let Some(Hit::Row(i)) | Some(Hit::Drive(i)) = self.hit(x, y) {
+            self.set_single(i);
+            self.open_selected();
+        } else if self.hit(x, y).is_none() || matches!(self.hit(x, y), Some(Hit::Tab(_))) {
+            // duplo clique no vazio da barra de abas: nova aba
+            if y < TABS_H * self.s {
+                self.new_tab(self.path.clone());
+            }
+        }
+    }
+
+    pub(super) fn middle_click(&mut self, x: f32, y: f32) {
+        match self.hit(x, y) {
+            Some(Hit::Row(i)) => {
+                if let Some(e) = self.view.get(i).map(|&k| self.all[k].clone()) {
+                    if e.is_dir {
+                        let keep = self.active;
+                        self.new_tab(Some(e.path));
+                        self.switch_tab(keep); // abre em segundo plano
+                    }
+                }
+            }
+            Some(Hit::Side(i)) => {
+                if let Some(Side::Item { path, tag: None, .. }) = self.side.get(i).cloned() {
+                    let keep = self.active;
+                    self.new_tab(path);
+                    self.switch_tab(keep);
+                }
+            }
+            Some(Hit::Tab(i)) => self.close_tab(i),
+            _ => {}
+        }
+    }
+
+    pub(super) fn wheel(&mut self, delta: i16, x: f32, y: f32) {
+        let l = self.layout();
+        // em cima da lateral rola a lateral; se ela cabe inteira, segue rolando a lista como antes
+        let side_h = side_content_h(&self.side, self.s);
+        let on_look = self.look && l.preview.contains(x, y);
+        if l.side.contains(x, y) && !on_look && side_h > l.side.h {
+            let step = SIDE_ROW * self.s * 3.0 * (delta as f32 / 120.0);
+            self.side_scroll = clamp_scroll(self.side_scroll - step, side_h, l.side.h);
+            self.invalidate();
+            return;
+        }
+        let (rh, _) = self.row_metrics(&l);
+        let step = rh * if self.grid() { 1.0 } else { 3.0 } * (delta as f32 / 120.0);
+        self.scroll = (self.scroll - step).clamp(0.0, self.max_scroll());
+        self.invalidate();
+    }
+
+    pub(super) fn mouse_move(&mut self, x: f32, y: f32) {
+        let h = self.hit(x, y).filter(|h| *h != Hit::Content);
+        if h != self.hover {
+            self.hover = h;
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn char_in(&mut self, ch: u32) {
+        let Some(edit) = self.edit else {
+            // digitar com a lista em foco pula para o primeiro nome que começa assim
+            // (o espaço é da visualização rápida)
+            if let Some(c) = char::from_u32(ch).filter(|c| !c.is_control() && *c != ' ') {
+                let c = c.to_lowercase().next().unwrap_or(c);
+                if self.path.is_some() && !self.view.is_empty() {
+                    let start = self.sel.map(|i| i + 1).unwrap_or(0);
+                    let n = self.view.len();
+                    if let Some(i) = (0..n).map(|j| (start + j) % n).find(|&i| self.all[self.view[i]].name.to_lowercase().starts_with(c)) {
+                        self.set_single(i);
+                    }
+                }
+            }
+            return;
+        };
+        match ch {
+            0x0D => match edit {
+                Edit::Address => {
+                    let t = self.text.trim().trim_matches('"').to_string();
+                    self.edit = None;
+                    let expanded = expand_env(&t);
+                    if t.is_empty() || t.eq_ignore_ascii_case("este computador") {
+                        self.navigate(None, true);
+                    } else if Path::new(&expanded).is_dir() {
+                        self.navigate(Some(PathBuf::from(expanded)), true);
+                    } else if Path::new(&expanded).exists() {
+                        shell::open(Path::new(&expanded));
+                    } else {
+                        self.error = Some(format!("Não encontrei \"{t}\""));
+                    }
+                }
+                Edit::Search => {
+                    // Enter: procura também em todas as subpastas
+                    self.edit = None;
+                    self.start_deep();
+                }
+                Edit::Rename(_) => self.commit_rename(),
+                Edit::Batch => self.commit_batch(),
+            },
+            0x1B => {
+                if edit == Edit::Search {
+                    self.search.clear();
+                    if self.deep.is_some() {
+                        self.end_deep();
+                    }
+                    self.resort();
+                }
+                self.edit = None;
+            }
+            _ => {
+                if edit == Edit::Search {
+                    crate::edit_char(&mut self.search, &mut self.caret, ch);
+                    if self.deep.is_some() {
+                        self.end_deep(); // voltou a digitar: filtra a pasta de novo
+                    }
+                    self.clear_sel();
+                    self.scroll = 0.0;
+                    self.resort();
+                    // parou de digitar: procura nas subpastas também
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, T_DEEP);
+                        if self.search.trim().chars().count() >= 2 {
+                            SetTimer(self.hwnd, T_DEEP, 600, None);
+                        }
+                    }
+                } else {
+                    crate::edit_char(&mut self.text, &mut self.caret, ch);
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Teclas especiais. Devolve true se tratou.
+    pub(super) fn key(&mut self, vk: u16, alt: bool) -> bool {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        if alt {
+            match vk {
+                v if v == VK_LEFT.0 => self.go_back(),
+                v if v == VK_RIGHT.0 => self.go_fwd(),
+                v if v == VK_UP.0 => self.go_up(),
+                v if v == VK_RETURN.0 => {
+                    if let Some(e) = self.focused() {
+                        shell::show_properties(self.hwnd, &e.path.clone());
+                    }
+                }
+                v if v == 0x50 => self.set_preview_visible(!self.show_preview), // Alt+P (como o Explorer)
+                _ => return false,
+            }
+            return true;
+        }
+        if let Some(edit) = self.edit {
+            let target = match edit {
+                Edit::Search => &mut self.search,
+                _ => &mut self.text,
+            };
+            let n = target.chars().count();
+            match vk {
+                v if v == VK_LEFT.0 => self.caret = self.caret.saturating_sub(1),
+                v if v == VK_RIGHT.0 => self.caret = (self.caret + 1).min(n),
+                v if v == VK_HOME.0 => self.caret = 0,
+                v if v == VK_END.0 => self.caret = n,
+                v if v == VK_DELETE.0 => {
+                    if self.caret < n {
+                        let mut c: Vec<char> = target.chars().collect();
+                        c.remove(self.caret);
+                        *target = c.into_iter().collect();
+                        if edit == Edit::Search {
+                            self.resort();
+                        }
+                    }
+                }
+                0x41 if ctrl => self.caret = n, // Ctrl+A no campo: vai para o fim
+                _ => return false,
+            }
+            self.invalidate();
+            return true;
+        }
+        let n = self.item_count();
+        let l = self.layout();
+        let (rh, per) = self.row_metrics(&l);
+        let page = ((l.list.h / rh).floor().max(1.0) as usize) * per;
+        let cur = self.sel;
+        let last = n.saturating_sub(1);
+        // grade com a linha do tempo: as linhas mudam de tamanho a cada grupo
+        if let Some(gg) = self.grid_groups(&l).filter(|_| n > 0) {
+            let rows = (l.list.h / rh).floor().max(1.0) as usize;
+            let to = match vk {
+                v if v == VK_DOWN.0 => Some(cur.map(|i| gg.down(i).unwrap_or(i)).unwrap_or(0)),
+                v if v == VK_UP.0 => Some(cur.map(|i| gg.up(i).unwrap_or(i)).unwrap_or(0)),
+                v if v == VK_NEXT.0 => Some(cur.map(|i| gg.page(i, rows, true)).unwrap_or(0)),
+                v if v == VK_PRIOR.0 => Some(cur.map(|i| gg.page(i, rows, false)).unwrap_or(0)),
+                _ => None,
+            };
+            if let Some(to) = to {
+                self.move_focus(to.min(last), shift);
+                self.invalidate();
+                return true;
+            }
+        }
+        match vk {
+            v if v == VK_DOWN.0 && n > 0 => self.move_focus(cur.map(|i| (i + per).min(last)).unwrap_or(0), shift),
+            v if v == VK_UP.0 && n > 0 => self.move_focus(cur.map(|i| i.saturating_sub(per)).unwrap_or(0), shift),
+            v if v == VK_RIGHT.0 && n > 0 && self.grid() => self.move_focus(cur.map(|i| (i + 1).min(last)).unwrap_or(0), shift),
+            v if v == VK_LEFT.0 && n > 0 && self.grid() => self.move_focus(cur.map(|i| i.saturating_sub(1)).unwrap_or(0), shift),
+            v if v == VK_NEXT.0 && n > 0 => self.move_focus(cur.map(|i| (i + page).min(last)).unwrap_or(0), shift),
+            v if v == VK_PRIOR.0 && n > 0 => self.move_focus(cur.map(|i| i.saturating_sub(page)).unwrap_or(0), shift),
+            v if v == VK_HOME.0 && n > 0 => self.move_focus(0, shift),
+            v if v == VK_END.0 && n > 0 => self.move_focus(last, shift),
+            v if v == VK_RETURN.0 => self.open_selected(),
+            v if v == VK_BACK.0 => self.go_up(),
+            v if v == VK_F5.0 => self.refresh(),
+            v if v == VK_F2.0 => self.begin_rename(),
+            v if v == VK_DELETE.0 && shift => self.verb("delete", true),
+            v if v == VK_DELETE.0 => self.delete_selected(),
+            v if v == VK_SPACE.0 => {
+                let on = !self.look;
+                self.set_look(on);
+            }
+            v if v == VK_ESCAPE.0 && self.look => self.set_look(false),
+            v if v == VK_ESCAPE.0 => {
+                if self.preview.is_some() {
+                    self.close_preview(); // tira uma prévia que travou
+                } else {
+                    self.clear_sel();
+                }
+            }
+            v if v == VK_TAB.0 && ctrl => {
+                let n = self.tabs.len();
+                let next = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                self.switch_tab(next);
+            }
+            0x41 if ctrl => self.select_all(),
+            0x4C if ctrl => {
+                self.text = self.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                self.caret = self.text.chars().count();
+                self.edit = Some(Edit::Address);
+            }
+            0x45 | 0x46 if ctrl => {
+                if self.path.is_some() {
+                    self.caret = self.search.chars().count();
+                    self.edit = Some(Edit::Search);
+                }
+            }
+            0x43 if ctrl => self.verb("copy", true),
+            0x58 if ctrl => self.verb("cut", true),
+            0x56 if ctrl => self.paste(),
+            0x5A if ctrl => self.do_undo(),
+            0x42 if ctrl => {
+                let sel = self.selected_paths();
+                basket_add(&sel);
+                self.refresh_caches();
+            }
+            0x4E if ctrl && shift => self.new_folder(),
+            0x48 if ctrl => {
+                self.show_hidden = !self.show_hidden;
+                self.resort();
+            }
+            0x50 if ctrl => self.set_preview_visible(!self.show_preview),
+            0x54 if ctrl => self.new_tab(self.path.clone()),
+            0x57 if ctrl => self.close_tab(self.active),
+            0x31 if ctrl && shift => {
+                if self.mode != ViewMode::Grid {
+                    self.toggle_view();
+                }
+            }
+            0x36 if ctrl && shift => {
+                if self.mode != ViewMode::List {
+                    self.toggle_view();
+                }
+            }
+            _ => return false,
+        }
+        self.invalidate();
+        true
+    }
+
+    pub(super) fn resized(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let _ = self.r.resize((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+        self.scroll = self.scroll.min(self.max_scroll());
+        if self.layout().preview.w <= 0.0 {
+            if self.preview.is_some() {
+                self.close_preview();
+            }
+        } else if let Some(p) = &self.preview {
+            p.set_rect(self.preview_host_rect());
+        }
+        self.invalidate();
+    }
+}
