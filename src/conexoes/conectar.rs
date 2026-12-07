@@ -1,0 +1,278 @@
+//! Monta o comando `ssh` e abre a aba do terminal (Windows Terminal ou console).
+//! Nenhum segredo entra aqui: a senha só sai pelo askpass (stdout).
+
+use super::{validar, Auth, Conexao};
+use std::path::Path;
+
+/// Argumentos do `ssh.exe` (sem o executável).
+pub fn ssh_args(c: &Conexao) -> Vec<String> {
+    let mut v = vec!["-p".to_string(), c.porta.to_string()];
+    if c.auth == Auth::Chave && !c.chave.is_empty() {
+        v.push("-i".into());
+        v.push(c.chave.clone());
+    }
+    v.push(format!("{}@{}", c.usuario, c.host));
+    v
+}
+
+/// Texto que vem depois de `cmd.exe /d /c`.
+pub fn linha_cmd(c: &Conexao, exe: &Path, token: &str) -> String {
+    let args: Vec<String> = ssh_args(c)
+        .into_iter()
+        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a })
+        .collect();
+    format!(
+        "set SSH_ASKPASS={}&& set SSH_ASKPASS_REQUIRE=force&& set DISPLAY=ilhota&& set ILHOTA_SSH_ID={}&& set ILHOTA_SSH_TOKEN={}&& ssh.exe {}",
+        exe.display(),
+        c.id,
+        token,
+        args.join(" ")
+    )
+}
+
+/// Título da aba: nome sem aspas (acentos mantidos); vazio → `usuario@host`.
+pub fn titulo(c: &Conexao) -> String {
+    let t: String = c.nome.chars().filter(|&ch| ch != '"').collect();
+    let t = t.trim();
+    if t.is_empty() {
+        format!("{}@{}", c.usuario, c.host)
+    } else {
+        t.to_string()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Abrir {
+    Terminal { args: Vec<String> },
+    Console { linha: String },
+}
+
+/// O Windows Terminal trata `;` como separador de comandos próprio;
+/// `\;` o entrega literal ao programa.
+fn esc_wt(s: &str) -> String {
+    s.replace(';', r"\;")
+}
+
+pub fn plano(c: &Conexao, exe: &Path, token: &str, tem_wt: bool) -> Result<Abrir, String> {
+    validar(c)?;
+    let linha = linha_cmd(c, exe, token);
+    if !tem_wt {
+        return Ok(Abrir::Console { linha });
+    }
+    let args = [
+        "new-tab",
+        "--title",
+        &titulo(c),
+        "--suppressApplicationTitle",
+        "cmd.exe",
+        "/d",
+        "/c",
+        &linha,
+    ]
+    .iter()
+    .map(|a| esc_wt(a))
+    .collect();
+    Ok(Abrir::Terminal { args })
+}
+
+#[cfg(windows)]
+fn tem_wt() -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join("wt.exe").is_file()))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn novo_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CONTADOR: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let n = CONTADOR.fetch_add(1, Ordering::Relaxed);
+    let mix = nanos ^ ((std::process::id() as u64) << 32) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("{mix:016x}")
+}
+
+/// Abre a aba e marca o último uso. Casca fina sobre `plano`.
+#[cfg(windows)]
+pub fn conectar(id: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    let mut lista = super::carregar();
+    let c = lista
+        .iter()
+        .find(|c| c.id == id)
+        .cloned()
+        .ok_or_else(|| "conexão não encontrada".to_string())?;
+    let exe = std::env::current_exe().map_err(|e| format!("exe: {e}"))?;
+    match plano(&c, &exe, &novo_token(), tem_wt())? {
+        Abrir::Terminal { args } => {
+            Command::new("wt.exe")
+                .args(&args)
+                .spawn()
+                .map_err(|e| format!("wt.exe: {e}"))?;
+        }
+        Abrir::Console { linha } => {
+            // raw_arg: o cmd.exe não entende o escape de aspas do Rust.
+            Command::new("cmd.exe")
+                .raw_arg(format!("/d /c \"{linha}\""))
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+                .map_err(|e| format!("cmd.exe: {e}"))?;
+        }
+    }
+    if let Some(x) = lista.iter_mut().find(|x| x.id == id) {
+        x.ultimo_uso = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+    }
+    super::salvar(&lista)?;
+    crate::log(&format!("ssh: conectando em {}", titulo(&c)));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conexoes::{Cofre, MemCofre};
+    use std::path::PathBuf;
+
+    fn con() -> Conexao {
+        Conexao {
+            id: "abc123".into(),
+            tipo: "ssh".into(),
+            nome: "Fafa".into(),
+            grupo: String::new(),
+            host: "14.141.0.10".into(),
+            porta: 22,
+            usuario: "fafa".into(),
+            auth: Auth::Senha,
+            chave: String::new(),
+            obs: String::new(),
+            ultimo_uso: 0,
+        }
+    }
+
+    fn exe() -> PathBuf {
+        PathBuf::from(r"C:\Program Files\Ilhota\ilhota.exe")
+    }
+
+    #[test]
+    fn args_basicos() {
+        assert_eq!(ssh_args(&con()), ["-p", "22", "fafa@14.141.0.10"]);
+        let mut c = con();
+        c.auth = Auth::Chave;
+        c.chave = r"C:\Users\x\.ssh\id_rsa".into();
+        assert_eq!(
+            ssh_args(&c),
+            ["-p", "22", "-i", r"C:\Users\x\.ssh\id_rsa", "fafa@14.141.0.10"]
+        );
+    }
+
+    #[test]
+    fn linha_exata() {
+        assert_eq!(
+            linha_cmd(&con(), &exe(), "tok0123456789abc"),
+            r"set SSH_ASKPASS=C:\Program Files\Ilhota\ilhota.exe&& set SSH_ASKPASS_REQUIRE=force&& set DISPLAY=ilhota&& set ILHOTA_SSH_ID=abc123&& set ILHOTA_SSH_TOKEN=tok0123456789abc&& ssh.exe -p 22 fafa@14.141.0.10"
+        );
+    }
+
+    #[test]
+    fn chave_com_espaco_entre_aspas() {
+        let mut c = con();
+        c.auth = Auth::Chave;
+        c.chave = r"C:\Meus Docs\id".into();
+        assert!(linha_cmd(&c, &exe(), "t").ends_with(r#"-i "C:\Meus Docs\id" fafa@14.141.0.10"#));
+    }
+
+    #[test]
+    fn titulo_sem_aspas() {
+        let mut c = con();
+        c.nome = r#"Cliente "Fafa" Ltda"#.into();
+        assert_eq!(titulo(&c), "Cliente Fafa Ltda");
+        c.nome = "Conexão ção".into();
+        assert_eq!(titulo(&c), "Conexão ção");
+        c.nome = String::new();
+        assert_eq!(titulo(&c), "fafa@14.141.0.10");
+    }
+
+    #[test]
+    fn invalida_nao_abre() {
+        let mut c = con();
+        c.host = "x&calc".into();
+        assert!(plano(&c, &exe(), "t", true).is_err());
+        assert!(plano(&c, &exe(), "t", false).is_err());
+    }
+
+    #[test]
+    fn terminal_args_exatos() {
+        let c = con();
+        let linha = linha_cmd(&c, &exe(), "t");
+        assert_eq!(
+            plano(&c, &exe(), "t", true).unwrap(),
+            Abrir::Terminal {
+                args: vec![
+                    "new-tab".into(),
+                    "--title".into(),
+                    "Fafa".into(),
+                    "--suppressApplicationTitle".into(),
+                    "cmd.exe".into(),
+                    "/d".into(),
+                    "/c".into(),
+                    linha
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn sem_wt_usa_console() {
+        let c = con();
+        assert_eq!(
+            plano(&c, &exe(), "t", false).unwrap(),
+            Abrir::Console { linha: linha_cmd(&c, &exe(), "t") }
+        );
+    }
+
+    #[test]
+    fn ponto_e_virgula_escapado_para_wt() {
+        let mut c = con();
+        c.nome = "a;b".into();
+        let exe = PathBuf::from(r"C:\a;b\ilhota.exe");
+        match plano(&c, &exe, "t", true).unwrap() {
+            Abrir::Terminal { args } => {
+                assert_eq!(args[2], r"a\;b");
+                assert!(args[7].contains(r"C:\a\;b\ilhota.exe"));
+                // todo `;` restante vem precedido de `\`
+                for a in &args {
+                    for (i, _) in a.match_indices(';') {
+                        assert_eq!(&a[i - 1..i], "\\");
+                    }
+                }
+            }
+            _ => panic!("esperava Terminal"),
+        }
+        // No console (cmd) a linha segue sem escape.
+        match plano(&c, &exe, "t", false).unwrap() {
+            Abrir::Console { linha } => assert!(linha.contains(r"C:\a;b\ilhota.exe")),
+            _ => panic!("esperava Console"),
+        }
+    }
+
+    #[test]
+    fn nada_secreto_na_linha() {
+        let c = con();
+        let cofre = MemCofre::default();
+        cofre.gravar(&c.id, "segredo123").unwrap();
+        assert!(!linha_cmd(&c, &exe(), "t").contains("segredo123"));
+        match plano(&c, &exe(), "t", true).unwrap() {
+            Abrir::Terminal { args } => assert!(args.iter().all(|a| !a.contains("segredo123"))),
+            _ => panic!("esperava Terminal"),
+        }
+    }
+}

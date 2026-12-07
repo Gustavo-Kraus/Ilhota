@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod cofre;
+pub mod conectar;
 pub mod modelo;
 
 #[allow(unused_imports)]
