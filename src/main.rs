@@ -14,6 +14,7 @@ mod claude;
 mod battery;
 mod compose;
 mod config;
+mod conexoes;
 mod countdown;
 mod discord;
 mod dock;
