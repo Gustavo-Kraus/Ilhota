@@ -6,7 +6,8 @@ use std::path::Path;
 
 /// Argumentos do `ssh.exe` (sem o executável).
 pub fn ssh_args(c: &Conexao) -> Vec<String> {
-    let mut v = vec!["-p".to_string(), c.porta.to_string()];
+    // uma tentativa só: senha salva errada custa uma falha no servidor, não três
+    let mut v = vec!["-p".to_string(), c.porta.to_string(), "-o".to_string(), "NumberOfPasswordPrompts=1".to_string()];
     if c.auth == Auth::Chave && !c.chave.is_empty() {
         v.push("-i".into());
         v.push(c.chave.clone());
@@ -204,13 +205,13 @@ mod tests {
 
     #[test]
     fn args_basicos() {
-        assert_eq!(ssh_args(&con()), ["-p", "22", "fafa@14.141.0.10"]);
+        assert_eq!(ssh_args(&con()), ["-p", "22", "-o", "NumberOfPasswordPrompts=1", "fafa@14.141.0.10"]);
         let mut c = con();
         c.auth = Auth::Chave;
         c.chave = r"C:\Users\x\.ssh\id_rsa".into();
         assert_eq!(
             ssh_args(&c),
-            ["-p", "22", "-i", r"C:\Users\x\.ssh\id_rsa", "fafa@14.141.0.10"]
+            ["-p", "22", "-o", "NumberOfPasswordPrompts=1", "-i", r"C:\Users\x\.ssh\id_rsa", "fafa@14.141.0.10"]
         );
     }
 
@@ -218,7 +219,7 @@ mod tests {
     fn linha_exata() {
         assert_eq!(
             linha_cmd(&con(), &exe(), "tok0123456789abc"),
-            r"set SSH_ASKPASS=C:\Program Files\Ilhota\ilhota.exe&& set SSH_ASKPASS_REQUIRE=force&& set DISPLAY=ilhota&& set ILHOTA_SSH_ID=abc123&& set ILHOTA_SSH_TOKEN=tok0123456789abc&& ssh.exe -p 22 fafa@14.141.0.10"
+            r"set SSH_ASKPASS=C:\Program Files\Ilhota\ilhota.exe&& set SSH_ASKPASS_REQUIRE=force&& set DISPLAY=ilhota&& set ILHOTA_SSH_ID=abc123&& set ILHOTA_SSH_TOKEN=tok0123456789abc&& ssh.exe -p 22 -o NumberOfPasswordPrompts=1 fafa@14.141.0.10"
         );
     }
 
@@ -331,7 +332,7 @@ mod tests {
         };
         let k = c.chave.clone();
         let esperado = format!(
-            r#"new-tab --title "Meu Servidor" --suppressApplicationTitle cmd.exe /d /c "set SSH_ASKPASS=C:\Program Files\Ilhota\ilhota.exe&& set SSH_ASKPASS_REQUIRE=force&& set DISPLAY=ilhota&& set ILHOTA_SSH_ID=abc123&& set ILHOTA_SSH_TOKEN=t&& ssh.exe -p 22 -i \"{k}\" fafa@14.141.0.10""#
+            r#"new-tab --title "Meu Servidor" --suppressApplicationTitle cmd.exe /d /c "set SSH_ASKPASS=C:\Program Files\Ilhota\ilhota.exe&& set SSH_ASKPASS_REQUIRE=force&& set DISPLAY=ilhota&& set ILHOTA_SSH_ID=abc123&& set ILHOTA_SSH_TOKEN=t&& ssh.exe -p 22 -o NumberOfPasswordPrompts=1 -i \"{k}\" fafa@14.141.0.10""#
         );
         assert_eq!(linha_wt(&args), esperado);
         let _ = std::fs::remove_dir_all(&dir);

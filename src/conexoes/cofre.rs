@@ -95,10 +95,15 @@ impl Cofre for WinCofre {
     }
 }
 
-/// Remove a conexão da lista e a credencial do cofre.
-pub fn apagar_conexao(lista: &mut Vec<Conexao>, id: &str, cofre: &dyn Cofre) {
-    lista.retain(|c| c.id != id);
+/// Remove a conexão da lista e a credencial do cofre. Grava o arquivo primeiro:
+/// se a gravação falhar, a lista e a credencial ficam como estavam.
+pub fn apagar_conexao(lista: &mut Vec<Conexao>, id: &str, cofre: &dyn Cofre, path: &std::path::Path) -> Result<(), String> {
+    let mut nova = lista.clone();
+    nova.retain(|c| c.id != id);
+    super::modelo::salvar_em(path, &nova)?;
+    *lista = nova;
     cofre.apagar(id);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -137,12 +142,29 @@ mod testes {
         let c = MemCofre::default();
         c.gravar("a", "sa").unwrap();
         c.gravar("b", "sb").unwrap();
+        let dir = std::env::temp_dir().join(format!("ilhota-cofre-apagar-{}", std::process::id()));
+        let path = dir.join("conexoes.toml");
         let mut lista = vec![conn("a"), conn("b")];
-        apagar_conexao(&mut lista, "a", &c);
+        apagar_conexao(&mut lista, "a", &c, &path).unwrap();
         assert_eq!(lista.len(), 1);
         assert_eq!(lista[0].id, "b");
         assert_eq!(c.ler("a"), None);
         assert_eq!(c.ler("b").as_deref(), Some("sb"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apagar_com_falha_na_gravacao_mantem_credencial() {
+        let c = MemCofre::default();
+        c.gravar("a", "sa").unwrap();
+        // o "diretório" do toml é um arquivo: a gravação falha
+        let arq = std::env::temp_dir().join(format!("ilhota-cofre-falha-{}", std::process::id()));
+        std::fs::write(&arq, "x").unwrap();
+        let mut lista = vec![conn("a")];
+        assert!(apagar_conexao(&mut lista, "a", &c, &arq.join("conexoes.toml")).is_err());
+        assert_eq!(lista.len(), 1, "a lista não muda");
+        assert_eq!(c.ler("a").as_deref(), Some("sa"), "a credencial fica");
+        let _ = std::fs::remove_file(&arq);
     }
 
     #[test]

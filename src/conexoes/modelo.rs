@@ -161,6 +161,9 @@ pub fn validar(c: &Conexao) -> Result<(), String> {
     if c.usuario.is_empty() {
         return Err("Informe o usuário.".into());
     }
+    if c.usuario.starts_with('-') {
+        return Err("Usuário inválido: não pode começar com hífen.".into());
+    }
     if !c
         .usuario
         .chars()
@@ -338,7 +341,7 @@ mod tests {
             validar(&c).is_ok()
         };
         assert!(user("fafa") && user("deploy.bot"));
-        assert!(!user("a;b") && !user(""));
+        assert!(!user("a;b") && !user("") && !user("-Fx") && !user("-oProxyCommand=x"));
 
         let mut c = con("x", "", 0);
         c.porta = 0;

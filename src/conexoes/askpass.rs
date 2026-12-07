@@ -1,6 +1,7 @@
 //! Modo askpass: o `ssh.exe` chama `ilhota.exe "<pergunta>"` e lê a resposta da saída padrão.
 //! A resposta (senha, frase) nunca é logada.
 
+use super::Auth;
 use std::path::Path;
 
 #[derive(Debug, PartialEq)]
@@ -49,6 +50,17 @@ pub fn tentativa(token: &str, dir: &Path) -> u32 {
     n
 }
 
+/// O segredo do cofre só vale para a pergunta que combina com a autenticação:
+/// senha com `Senha`, frase da chave com `Chave`. Qualquer outra combinação não entrega nada.
+pub fn segredo_para(p: &Pergunta, auth: Option<Auth>, do_cofre: Option<String>) -> Option<String> {
+    match (p, auth) {
+        (Pergunta::Senha, Some(Auth::Senha)) | (Pergunta::Frase, Some(Auth::Chave)) => do_cofre.filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+/// Senha/frase: o segredo salvo na primeira tentativa; sem ele (ou nas demais), pergunta
+/// ao usuário numa caixa com máscara. As outras perguntas sempre vão ao usuário.
 pub fn resposta(
     p: Pergunta,
     n: u32,
@@ -57,8 +69,20 @@ pub fn resposta(
     prompt: &str,
 ) -> Option<String> {
     match p {
-        Pergunta::Senha | Pergunta::Frase => if n == 1 { segredo.map(str::to_string) } else { None },
+        Pergunta::Senha | Pergunta::Frase => match segredo {
+            Some(s) if n == 1 => Some(s.to_string()),
+            _ => perguntar(p, prompt),
+        },
         Pergunta::ChaveServidor | Pergunta::Outra => perguntar(p, prompt),
+    }
+}
+
+/// Gancho de teste (`ILHOTA_SSH_TESTE_RESPOSTA`): só vale `no` e só para a chave do servidor;
+/// nunca responde `yes` nem entrega texto a outras perguntas.
+pub fn resposta_de_teste(p: &Pergunta, valor: Option<&str>) -> Option<String> {
+    match (p, valor) {
+        (Pergunta::ChaveServidor, Some("no")) => Some("no".into()),
+        _ => None,
     }
 }
 
@@ -82,13 +106,13 @@ pub fn responder(
     prompt: &str,
     token: &str,
     dir: &Path,
-    segredo: &dyn Fn() -> Option<String>,
+    segredo: &dyn Fn(&Pergunta) -> Option<String>,
     perguntar: &dyn Fn(Pergunta, &str) -> Option<String>,
 ) -> Option<String> {
     let p = classificar(prompt);
     let (n, seg) = if matches!(p, Pergunta::Senha | Pergunta::Frase) {
         let n = tentativa(token, dir);
-        (n, if n == 1 { segredo() } else { None })
+        (n, if n == 1 { segredo(&p) } else { None })
     } else {
         (0, None)
     };
@@ -106,9 +130,12 @@ pub fn rodar(prompt: &str) -> i32 {
     };
     #[cfg(not(windows))]
     let segredo = || -> Option<String> { None };
-    let host_conexao = super::carregar().into_iter().find(|c| c.id == id).map(|c| c.host);
+    let conexao = super::carregar().into_iter().find(|c| c.id == id);
+    let auth = conexao.as_ref().map(|c| c.auth);
+    let host_conexao = conexao.map(|c| c.host);
+    let segredo = |p: &Pergunta| segredo_para(p, auth, segredo());
     let perguntar = |p: Pergunta, prompt: &str| -> Option<String> {
-        if let Ok(r) = std::env::var("ILHOTA_SSH_TESTE_RESPOSTA") {
+        if let Some(r) = resposta_de_teste(&p, std::env::var("ILHOTA_SSH_TESTE_RESPOSTA").ok().as_deref()) {
             return Some(r);
         }
         #[cfg(windows)]
@@ -121,7 +148,7 @@ pub fn rodar(prompt: &str) -> i32 {
                 );
                 return if win::sim_nao(&msg) { Some("yes".into()) } else { Some("no".into()) };
             }
-            win::pedir_texto(prompt)
+            win::pedir_texto(prompt, matches!(p, Pergunta::Senha | Pergunta::Frase))
         }
         #[cfg(not(windows))]
         {
@@ -176,6 +203,7 @@ mod win {
                         let mut b = vec![0u16; GetWindowTextLengthW(ed) as usize + 1];
                         let n = GetWindowTextW(ed, &mut b) as usize;
                         RES.with(|r| *r.borrow_mut() = Some(String::from_utf16_lossy(&b[..n])));
+                        b.fill(0);
                     }
                     let _ = DestroyWindow(h);
                     LRESULT(0)
@@ -198,8 +226,9 @@ mod win {
         }
     }
 
-    /// Janelinha modal com o prompt, um campo de texto (sem máscara), OK e Cancelar.
-    pub fn pedir_texto(prompt: &str) -> Option<String> {
+    /// Janelinha modal com o prompt, um campo de texto, OK e Cancelar.
+    /// Com `mascarar` o campo mostra bolinhas (senha/frase); sem, mostra o texto (códigos 2FA etc.).
+    pub fn pedir_texto(prompt: &str, mascarar: bool) -> Option<String> {
         RES.with(|r| *r.borrow_mut() = None);
         unsafe {
             let hi: HINSTANCE = GetModuleHandleW(None).ok()?.into();
@@ -233,7 +262,12 @@ mod win {
             let vazio = HSTRING::new();
             let ctrls = [
                 filho(w!("STATIC"), &txt, WINDOW_STYLE(0), 12, 10, 425, 60, 99),
-                filho(w!("EDIT"), &vazio, WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 12, 78, 425, 24, ID_EDIT),
+                filho(
+                    w!("EDIT"),
+                    &vazio,
+                    WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | if mascarar { ES_PASSWORD as u32 } else { 0 }),
+                    12, 78, 425, 24, ID_EDIT,
+                ),
                 filho(w!("BUTTON"), &HSTRING::from("OK"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 270, 112, 80, 26, 1),
                 filho(w!("BUTTON"), &HSTRING::from("Cancelar"), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 357, 112, 80, 26, 2),
             ];
@@ -278,9 +312,42 @@ mod tests {
 
     #[test]
     fn senha_so_uma_vez() {
-        assert_eq!(resposta(Pergunta::Senha, 1, Some("x"), &nada, ""), Some("x".into()));
+        let ninguem = |_: Pergunta, _: &str| -> Option<String> { panic!("não deveria perguntar") };
+        assert_eq!(resposta(Pergunta::Senha, 1, Some("x"), &ninguem, ""), Some("x".into()));
         assert_eq!(resposta(Pergunta::Senha, 2, Some("x"), &nada, ""), None);
-        assert_eq!(resposta(Pergunta::Frase, 1, None, &nada, ""), None);
+    }
+
+    #[test]
+    fn sem_segredo_pergunta_ao_usuario() {
+        let digitou = |p: Pergunta, _: &str| if matches!(p, Pergunta::Senha | Pergunta::Frase) { Some("digitada".to_string()) } else { None };
+        assert_eq!(resposta(Pergunta::Senha, 1, None, &digitou, "p: ").as_deref(), Some("digitada"));
+        assert_eq!(resposta(Pergunta::Frase, 1, None, &digitou, "p: ").as_deref(), Some("digitada"));
+        // cancelou a caixa: nada vai ao ssh
+        assert_eq!(resposta(Pergunta::Senha, 1, None, &nada, "p: "), None);
+    }
+
+    #[test]
+    fn segredo_so_com_autenticacao_que_combina() {
+        let s = || Some("cofre".to_string());
+        assert_eq!(segredo_para(&Pergunta::Senha, Some(Auth::Senha), s()).as_deref(), Some("cofre"));
+        assert_eq!(segredo_para(&Pergunta::Frase, Some(Auth::Chave), s()).as_deref(), Some("cofre"));
+        assert_eq!(segredo_para(&Pergunta::Senha, Some(Auth::Chave), s()), None);
+        assert_eq!(segredo_para(&Pergunta::Senha, Some(Auth::Nenhuma), s()), None);
+        assert_eq!(segredo_para(&Pergunta::Frase, Some(Auth::Senha), s()), None);
+        assert_eq!(segredo_para(&Pergunta::Frase, Some(Auth::Nenhuma), s()), None);
+        assert_eq!(segredo_para(&Pergunta::Senha, None, s()), None, "conexão desconhecida");
+        assert_eq!(segredo_para(&Pergunta::Senha, Some(Auth::Senha), None), None);
+    }
+
+    #[test]
+    fn gancho_de_teste_so_aceita_no() {
+        let ck = Pergunta::ChaveServidor;
+        assert_eq!(resposta_de_teste(&ck, Some("no")).as_deref(), Some("no"));
+        assert_eq!(resposta_de_teste(&ck, Some("yes")), None);
+        assert_eq!(resposta_de_teste(&ck, Some("qualquer")), None);
+        assert_eq!(resposta_de_teste(&ck, None), None);
+        assert_eq!(resposta_de_teste(&Pergunta::Senha, Some("no")), None);
+        assert_eq!(resposta_de_teste(&Pergunta::Outra, Some("no")), None);
     }
 
     #[test]
@@ -299,11 +366,11 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("ilhota-askpass-f-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let sim = |_: Pergunta, _: &str| Some("yes".to_string());
-        let seg = || Some("segredo".to_string());
+        let seg = |_: &Pergunta| Some("segredo".to_string());
         let chave = "Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
         assert_eq!(responder(chave, "tf", &tmp, &seg, &sim), Some("yes".into()));
         assert_eq!(responder("u@h's password: ", "tf", &tmp, &seg, &sim), Some("segredo".into()));
-        assert_eq!(responder("u@h's password: ", "tf", &tmp, &seg, &sim), None);
+        assert_eq!(responder("u@h's password: ", "tf", &tmp, &seg, &|_, _| None), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

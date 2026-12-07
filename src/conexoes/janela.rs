@@ -4,7 +4,7 @@
 use super::cofre::{apagar_conexao, Cofre, MemCofre, WinCofre};
 use super::conectar::{conectar, ssh_args};
 use super::desenho::*;
-use super::modelo::{arquivo, carregar, carregar_de, ordenar, salvar_em, Auth, Conexao};
+use super::modelo::{arquivo, carregar, carregar_de, ordenar, Auth, Conexao};
 use crate::render::{Color, Rect, Renderer};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -124,8 +124,7 @@ impl Estado {
     fn apagar(&mut self, i: usize) {
         let Some(c) = self.v.lista.get(i).cloned() else { return };
         let mut nova = self.v.lista.clone();
-        apagar_conexao(&mut nova, &c.id, self.cofre.as_ref());
-        match salvar_em(&self.path, &nova) {
+        match apagar_conexao(&mut nova, &c.id, self.cofre.as_ref(), &self.path) {
             Ok(()) => {
                 self.v.lista = nova;
                 self.v.sel = None;
@@ -603,7 +602,7 @@ fn dados_falsos() -> (Vec<Conexao>, MemCofre) {
     let mut lista = vec![
         mk("demo-matriz", "Matriz · Fafa", "Cliente Fafa", "200.14.141.7", 22, "fafa", agora - 2 * 3600 - 30),
         mk("demo-filial", "Filial São Paulo", "Cliente Fafa", "10.20.0.5", 2222, "root", agora - 3 * 86_400 - 60),
-        mk("demo-vps", "VPS pessoal", "", "meu-vps.exemplo.net", 22, "gustavo", 0),
+        mk("demo-vps", "VPS pessoal", "", "meu-vps.exemplo.net", 22, "admin", 0),
     ];
     ordenar(&mut lista);
     let cofre = MemCofre::default();

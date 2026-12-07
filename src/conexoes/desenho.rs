@@ -22,11 +22,15 @@ const G_TERMINAL: char = '\u{E756}';
 const SENHA_MAX_UNIDADES: usize = 1280;
 
 /// Rótulos dos campos do formulário, na ordem de `Form::texto`.
-pub const CAMPOS: [&str; 8] = ["Nome", "Grupo", "Endereço", "Porta", "Usuário", "Autenticação", "Senha", "Observação"];
+pub const CAMPOS: [&str; 9] = ["Nome", "Grupo", "Endereço", "Porta", "Usuário", "Autenticação", "Senha", "Frase da chave", "Observação"];
 /// Índice do campo de autenticação (Senha/Chave/Nenhuma).
 pub const CAMPO_AUTH: usize = 5;
 /// Índice do campo "Senha" ou "Arquivo da chave".
 pub const CAMPO_SEGREDO: usize = 6;
+/// Índice da frase da chave (só com autenticação por chave).
+pub const CAMPO_FRASE: usize = 7;
+/// Índice da observação.
+pub const CAMPO_OBS: usize = 8;
 
 /// Cores da janela (as mesmas do explorador).
 pub struct Pal {
@@ -71,15 +75,20 @@ pub struct Form {
     /// guarda o arquivo da chave (a senha digitada vai em `senha_nova`).
     pub texto: Vec<String>,
     pub caret: usize,
-    /// Já existe senha no cofre para esta conexão.
+    /// Já existe senha no cofre para esta conexão (autenticação por senha).
     pub tem_senha: bool,
     /// Senha digitada agora. `None` ou vazia: mantém a que já está no cofre.
     pub senha_nova: Option<String>,
+    /// Já existe frase da chave no cofre (autenticação por chave).
+    pub tem_frase: bool,
+    /// Frase digitada agora. `None` ou vazia: mantém a do cofre.
+    pub frase_nova: Option<String>,
     pub novo: bool,
 }
 
 impl Form {
-    fn montar(c: Conexao, tem_senha: bool, novo: bool) -> Form {
+    fn montar(c: Conexao, tem_segredo: bool, novo: bool) -> Form {
+        let (tem_senha, tem_frase) = (tem_segredo && c.auth == Auth::Senha, tem_segredo && c.auth == Auth::Chave);
         let texto = vec![
             c.nome.clone(),
             c.grupo.clone(),
@@ -88,10 +97,11 @@ impl Form {
             c.usuario.clone(),
             String::new(),
             c.chave.clone(),
+            String::new(),
             c.obs.clone(),
         ];
         let caret = texto[0].chars().count();
-        Form { c, campo: 0, texto, caret, tem_senha, senha_nova: None, novo }
+        Form { c, campo: 0, texto, caret, tem_senha, senha_nova: None, tem_frase, frase_nova: None, novo }
     }
 
     pub fn novo() -> Form {
@@ -122,7 +132,12 @@ impl Form {
         n.ultimo_uso = 0;
         n.nome = if n.nome.is_empty() { String::new() } else { format!("{} (cópia)", n.nome) };
         let mut f = Form::montar(n, false, true);
-        f.senha_nova = cofre.ler(&c.id).filter(|s| !s.is_empty());
+        let segredo = cofre.ler(&c.id).filter(|s| !s.is_empty());
+        match c.auth {
+            Auth::Senha => f.senha_nova = segredo,
+            Auth::Chave => f.frase_nova = segredo,
+            Auth::Nenhuma => {}
+        }
         f
     }
 
@@ -134,6 +149,10 @@ impl Form {
                 Auth::Senha => Some(self.senha_nova.get_or_insert_with(String::new)),
                 Auth::Chave => Some(&mut self.texto[CAMPO_SEGREDO]),
                 Auth::Nenhuma => None,
+            },
+            CAMPO_FRASE => match self.c.auth {
+                Auth::Chave => Some(self.frase_nova.get_or_insert_with(String::new)),
+                _ => None,
             },
             i => self.texto.get_mut(i),
         }
@@ -147,7 +166,16 @@ impl Form {
 
     /// Campos que o Tab visita.
     fn ordem(&self) -> Vec<usize> {
-        (0..CAMPOS.len()).filter(|&i| i != CAMPO_SEGREDO || self.c.auth != Auth::Nenhuma).collect()
+        (0..CAMPOS.len()).filter(|&i| self.visivel(i)).collect()
+    }
+
+    /// Campos que aparecem no formulário com a autenticação atual.
+    pub fn visivel(&self, i: usize) -> bool {
+        match i {
+            CAMPO_SEGREDO => self.c.auth != Auth::Nenhuma,
+            CAMPO_FRASE => self.c.auth == Auth::Chave,
+            _ => true,
+        }
     }
 
     pub fn proximo(&mut self, delta: i32) {
@@ -212,14 +240,18 @@ pub fn salvar_form(f: &Form, lista: &mut Vec<Conexao>, cofre: &dyn Cofre, path: 
     c.porta = porta;
     c.usuario = t(4);
     c.chave = if c.auth == Auth::Chave { t(CAMPO_SEGREDO) } else { String::new() };
-    c.obs = t(7);
+    c.obs = t(CAMPO_OBS);
     validar(&c)?;
 
-    // senha só vale com autenticação por senha; vazia = manter a do cofre
-    let senha = f.senha_nova.as_deref().filter(|s| !s.is_empty() && c.auth == Auth::Senha);
-    if let Some(s) = senha {
+    // o segredo depende da autenticação (senha ou frase da chave); vazio = manter o do cofre
+    let (novo_segredo, tinha, nome_segredo) = match c.auth {
+        Auth::Senha => (f.senha_nova.as_deref().filter(|s| !s.is_empty()), f.tem_senha, "Senha"),
+        Auth::Chave => (f.frase_nova.as_deref().filter(|s| !s.is_empty()), f.tem_frase, "Frase"),
+        Auth::Nenhuma => (None, false, ""),
+    };
+    if let Some(s) = novo_segredo {
         if s.encode_utf16().count() > SENHA_MAX_UNIDADES {
-            return Err(format!("Senha longa demais: o cofre do Windows aceita até {SENHA_MAX_UNIDADES} caracteres."));
+            return Err(format!("{nome_segredo} longa demais: o cofre do Windows aceita até {SENHA_MAX_UNIDADES} caracteres."));
         }
     }
 
@@ -229,14 +261,25 @@ pub fn salvar_form(f: &Form, lista: &mut Vec<Conexao>, cofre: &dyn Cofre, path: 
         None => nova.push(c.clone()),
     }
     ordenar(&mut nova);
-    if let Some(s) = senha {
+    // credencial anterior, para desfazer se o arquivo não gravar
+    let anterior = cofre.ler(&c.id);
+    if let Some(s) = novo_segredo {
         cofre.gravar(&c.id, s)?;
     }
     if let Err(e) = salvar_em(path, &nova) {
-        if f.novo {
-            cofre.apagar(&c.id);
+        if novo_segredo.is_some() {
+            match anterior {
+                Some(a) => {
+                    let _ = cofre.gravar(&c.id, &a);
+                }
+                None => cofre.apagar(&c.id),
+            }
         }
         return Err(e);
+    }
+    // sem segredo que combine com a autenticação: tira o antigo (só depois de gravar o arquivo)
+    if novo_segredo.is_none() && !tinha {
+        cofre.apagar(&c.id);
     }
     *lista = nova;
     Ok(())
@@ -453,6 +496,13 @@ fn exibir(f: &Form, i: usize) -> (String, bool) {
             _ => (String::new(), true),
         };
     }
+    if i == CAMPO_FRASE {
+        return match f.frase_nova.as_deref() {
+            Some(s) if !s.is_empty() => ("•".repeat(s.chars().count()), false),
+            _ if f.tem_frase => ("••••••".into(), true),
+            _ => (String::new(), true),
+        };
+    }
     (f.texto[i].clone(), false)
 }
 
@@ -465,7 +515,8 @@ fn modelo(f: &Form, i: usize) -> &'static str {
         4 => "usuário no servidor",
         6 if f.c.auth == Auth::Chave => "caminho do arquivo da chave privada",
         6 => "senha (fica no cofre do Windows)",
-        7 => "Opcional",
+        CAMPO_FRASE => "Opcional: só se a chave tiver frase (fica no cofre)",
+        CAMPO_OBS => "Opcional",
         _ => "",
     }
 }
@@ -478,8 +529,10 @@ fn desenhar_form(r: &mut Renderer, pal: &Pal, f: &Form, erro: Option<&str>, hove
     let titulo_h = 52.0 * s;
     let rodape_h = 62.0 * s;
     let erro_h = 38.0 * s;
-    let linha_h = ((h - 24.0 * s - titulo_h - rodape_h - erro_h) / CAMPOS.len() as f32).clamp(30.0 * s, 44.0 * s);
-    let ph = titulo_h + linha_h * CAMPOS.len() as f32 + erro_h + rodape_h;
+    let visiveis: Vec<usize> = (0..CAMPOS.len()).filter(|&i| f.visivel(i)).collect();
+    let nv = visiveis.len() as f32;
+    let linha_h = ((h - 24.0 * s - titulo_h - rodape_h - erro_h) / nv).clamp(30.0 * s, 44.0 * s);
+    let ph = titulo_h + linha_h * nv + erro_h + rodape_h;
     let painel = Rect::new((w - pw) / 2.0, ((h - ph) / 2.0).max(12.0 * s), pw, ph);
     r.round_rect(painel.inflate(1.0 * s), 13.0 * s, pal.line);
     r.round_rect(painel, 12.0 * s, pal.bar);
@@ -489,8 +542,8 @@ fn desenhar_form(r: &mut Renderer, pal: &Pal, f: &Form, erro: Option<&str>, hove
     let rot_w = 126.0 * s;
     let cx = painel.x + 22.0 * s + rot_w;
     let cw = painel.w - 44.0 * s - rot_w;
-    for i in 0..CAMPOS.len() {
-        let y = painel.y + titulo_h + i as f32 * linha_h;
+    for (pos, &i) in visiveis.iter().enumerate() {
+        let y = painel.y + titulo_h + pos as f32 * linha_h;
         let rot = if i == CAMPO_SEGREDO && f.c.auth == Auth::Chave { "Arquivo da chave" } else { CAMPOS[i] };
         r.text(rot, Rect::new(painel.x + 22.0 * s, y, rot_w, linha_h), 12.0 * s, pal.dim, Align::Left, false);
         let caixa = Rect::new(cx, y + 4.0 * s, cw, linha_h - 8.0 * s);
@@ -549,7 +602,7 @@ fn desenhar_form(r: &mut Renderer, pal: &Pal, f: &Form, erro: Option<&str>, hove
         hits.push((caixa_texto, Acao::Campo(i)));
     }
 
-    let ey = painel.y + titulo_h + linha_h * CAMPOS.len() as f32;
+    let ey = painel.y + titulo_h + linha_h * nv;
     if let Some(e) = erro {
         r.text_wrap_left(e, Rect::new(painel.x + 22.0 * s, ey + 4.0 * s, painel.w - 44.0 * s, erro_h - 6.0 * s), 11.5 * s, pal.erro, false);
     }
@@ -740,13 +793,101 @@ mod testes {
         assert_eq!(ha(1000, 1000 + 3 * 86_400), "há 3 d");
     }
 
+    fn chave_tmp() -> String {
+        let p = std::env::temp_dir().join(format!("ilhota-chave-{}", novo_id()));
+        std::fs::write(&p, "k").unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn trocar_para_nenhuma_apaga_credencial() {
+        let path = tmp();
+        let cofre = MemCofre::default();
+        let c = con("A", "", "srv.exemplo.com", "ana");
+        cofre.gravar(&c.id, "antiga").unwrap();
+        let mut lista = vec![c.clone()];
+        let mut f = Form::editar(&c, &cofre);
+        f.c.auth = Auth::Nenhuma;
+        salvar_form(&f, &mut lista, &cofre, &path).unwrap();
+        assert_eq!(cofre.ler(&c.id), None);
+        assert_eq!(lista[0].auth, Auth::Nenhuma);
+    }
+
+    #[test]
+    fn trocar_senha_por_chave_sem_frase_apaga_a_senha() {
+        let path = tmp();
+        let cofre = MemCofre::default();
+        let c = con("A", "", "srv.exemplo.com", "ana");
+        cofre.gravar(&c.id, "senha-antiga").unwrap();
+        let mut lista = vec![c.clone()];
+        let mut f = Form::editar(&c, &cofre);
+        f.c.auth = Auth::Chave;
+        f.texto[CAMPO_SEGREDO] = chave_tmp();
+        salvar_form(&f, &mut lista, &cofre, &path).unwrap();
+        assert_eq!(cofre.ler(&c.id), None, "a senha não vira frase");
+    }
+
+    #[test]
+    fn frase_da_chave_grava_e_mantem() {
+        let path = tmp();
+        let cofre = MemCofre::default();
+        let mut lista = Vec::new();
+        let mut f = Form::novo();
+        f.c.auth = Auth::Chave;
+        f.texto[2] = "srv.exemplo.com".into();
+        f.texto[4] = "ana".into();
+        f.texto[CAMPO_SEGREDO] = chave_tmp();
+        f.frase_nova = Some("frase secreta".into());
+        salvar_form(&f, &mut lista, &cofre, &path).unwrap();
+        assert_eq!(cofre.ler(&f.c.id).as_deref(), Some("frase secreta"));
+        let toml = std::fs::read_to_string(&path).unwrap();
+        assert!(!toml.contains("frase secreta"), "a frase não vai para o toml");
+
+        // editar sem digitar nada mantém a frase
+        let c = lista[0].clone();
+        let mut g = Form::editar(&c, &cofre);
+        assert!(g.tem_frase && !g.tem_senha);
+        g.texto[0] = "Renomeada".into();
+        salvar_form(&g, &mut lista, &cofre, &path).unwrap();
+        assert_eq!(cofre.ler(&c.id).as_deref(), Some("frase secreta"));
+        // frase vazia digitada também mantém
+        g.frase_nova = Some(String::new());
+        salvar_form(&g, &mut lista, &cofre, &path).unwrap();
+        assert_eq!(cofre.ler(&c.id).as_deref(), Some("frase secreta"));
+        // voltar para senha sem digitar: a frase não serve de senha
+        g.c.auth = Auth::Senha;
+        salvar_form(&g, &mut lista, &cofre, &path).unwrap();
+        assert_eq!(cofre.ler(&c.id), None);
+    }
+
+    #[test]
+    fn falha_no_toml_desfaz_a_credencial() {
+        let arq = std::env::temp_dir().join(format!("ilhota-form-falha-{}", novo_id()));
+        std::fs::write(&arq, "x").unwrap();
+        let path = arq.join("conexoes.toml");
+        let cofre = MemCofre::default();
+        let c = con("A", "", "srv.exemplo.com", "ana");
+        cofre.gravar(&c.id, "antiga").unwrap();
+        let mut lista = vec![c.clone()];
+        let mut f = Form::editar(&c, &cofre);
+        f.senha_nova = Some("nova".into());
+        assert!(salvar_form(&f, &mut lista, &cofre, &path).is_err());
+        assert_eq!(cofre.ler(&c.id).as_deref(), Some("antiga"));
+        // trocar para Nenhuma e falhar: a credencial fica
+        let mut g = Form::editar(&c, &cofre);
+        g.c.auth = Auth::Nenhuma;
+        assert!(salvar_form(&g, &mut lista, &cofre, &path).is_err());
+        assert_eq!(cofre.ler(&c.id).as_deref(), Some("antiga"));
+        let _ = std::fs::remove_file(&arq);
+    }
+
     #[test]
     fn tab_pula_o_segredo_sem_autenticacao() {
         let mut f = Form::novo();
         f.c.auth = Auth::Nenhuma;
         f.ir_para(CAMPO_AUTH);
         f.proximo(1);
-        assert_eq!(f.campo, 7);
+        assert_eq!(f.campo, CAMPO_OBS);
         f.proximo(-1);
         assert_eq!(f.campo, CAMPO_AUTH);
     }
