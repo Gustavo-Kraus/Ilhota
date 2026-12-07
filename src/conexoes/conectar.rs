@@ -53,8 +53,48 @@ fn esc_wt(s: &str) -> String {
     s.replace(';', r"\;")
 }
 
+/// Linha de comando completa do `wt.exe`, montada à mão (passada com `raw_arg`):
+/// o escape do `Command` do Rust não é o que o `wt`/`cmd` esperam.
+/// Cada argumento com espaço ou aspas vai entre aspas, com `"` -> `\"`
+/// (regras de CommandLineToArgvW, que o `wt` usa para ler a linha).
+pub fn linha_wt(args: &[String]) -> String {
+    args.iter().map(|a| citar(a)).collect::<Vec<_>>().join(" ")
+}
+
+fn citar(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '"']) {
+        return a.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut barras = 0;
+    for ch in a.chars() {
+        match ch {
+            '\\' => barras += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(barras * 2 + 1));
+                out.push('"');
+                barras = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(barras));
+                out.push(ch);
+                barras = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(barras * 2));
+    out.push('"');
+    out
+}
+
 pub fn plano(c: &Conexao, exe: &Path, token: &str, tem_wt: bool) -> Result<Abrir, String> {
     validar(c)?;
+    if c.id.is_empty() || !c.id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+        return Err("id da conexão inválido".into());
+    }
+    if exe.to_string_lossy().contains(['"', '&', '|', '<', '>', '^', '%', '(', ')']) {
+        return Err("caminho do Ilhota contém caracteres que o terminal não aceita".into());
+    }
     let linha = linha_cmd(c, exe, token);
     if !tem_wt {
         return Ok(Abrir::Console { linha });
@@ -112,7 +152,7 @@ pub fn conectar(id: &str) -> Result<(), String> {
     match plano(&c, &exe, &novo_token(), tem_wt())? {
         Abrir::Terminal { args } => {
             Command::new("wt.exe")
-                .args(&args)
+                .raw_arg(linha_wt(&args))
                 .spawn()
                 .map_err(|e| format!("wt.exe: {e}"))?;
         }
@@ -274,5 +314,55 @@ mod tests {
             Abrir::Terminal { args } => assert!(args.iter().all(|a| !a.contains("segredo123"))),
             _ => panic!("esperava Terminal"),
         }
+    }
+
+    #[test]
+    fn linha_wt_exata_com_espacos() {
+        let dir = std::env::temp_dir().join(format!("ilhota conectar {}", crate::conexoes::novo_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chave = dir.join("id");
+        std::fs::write(&chave, "x").unwrap();
+        let mut c = con();
+        c.nome = "Meu Servidor".into();
+        c.auth = Auth::Chave;
+        c.chave = chave.to_string_lossy().into_owned();
+        let Abrir::Terminal { args } = plano(&c, &exe(), "t", true).unwrap() else {
+            panic!("esperava Terminal")
+        };
+        let k = c.chave.clone();
+        let esperado = format!(
+            r#"new-tab --title "Meu Servidor" --suppressApplicationTitle cmd.exe /d /c "set SSH_ASKPASS=C:\Program Files\Ilhota\ilhota.exe&& set SSH_ASKPASS_REQUIRE=force&& set DISPLAY=ilhota&& set ILHOTA_SSH_ID=abc123&& set ILHOTA_SSH_TOKEN=t&& ssh.exe -p 22 -i \"{k}\" fafa@14.141.0.10""#
+        );
+        assert_eq!(linha_wt(&args), esperado);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn citar_barras_antes_de_aspas() {
+        assert_eq!(citar(r"a b\"), r#""a b\\""#);
+        assert_eq!(citar(r#"x\"y"#), r#""x\\\"y""#);
+        assert_eq!(citar(r#"x"y"#), r#""x\"y""#);
+        assert_eq!(citar("simples"), "simples");
+    }
+
+    #[test]
+    fn exe_com_metacaractere_rejeitado() {
+        for ruim in [r"C:\a&b\i.exe", r"C:\a%b\i.exe", r"C:\a(b)\i.exe", r"C:\a^b\i.exe", r#"C:\a"b\i.exe"#] {
+            let e = PathBuf::from(ruim);
+            assert!(plano(&con(), &e, "t", true).is_err(), "{ruim}");
+            assert!(plano(&con(), &e, "t", false).is_err(), "{ruim}");
+        }
+    }
+
+    #[test]
+    fn id_invalido_rejeitado() {
+        for ruim in ["", "a b", "a&b", "a%b", "ç"] {
+            let mut c = con();
+            c.id = ruim.into();
+            assert!(plano(&c, &exe(), "t", true).is_err(), "{ruim:?}");
+        }
+        let mut c = con();
+        c.id = "ab_C-9".into();
+        assert!(plano(&c, &exe(), "t", true).is_ok());
     }
 }
