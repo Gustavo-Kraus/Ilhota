@@ -418,6 +418,10 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                         let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
                         explorer::toggle(accent);
                     }
+                    tray::CMD_CONNECTIONS => {
+                        let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
+                        crate::conexoes::janela::abrir(accent);
+                    }
                     tray::CMD_SETTINGS => {
                         with_app(|a| a.open_settings());
                     }

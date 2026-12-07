@@ -29,6 +29,7 @@ impl App {
         self.learn.recent = if self.cfg.launcher_recent { launcher_sys::recent_files(4) } else { Vec::new() };
         self.learn.layouts = layouts::names();
         self.learn.countdowns = self.countdowns();
+        self.learn.conexoes = crate::conexoes::carregar();
         self.launcher_search();
         if !self.set_big {
             self.set_big = true;
@@ -79,6 +80,15 @@ impl App {
         };
         l.results = launcher::search_with(&l.query, index, clips, learn);
         drop(idx);
+        // conexões salvas entram depois de contas e comandos, antes de programas e arquivos
+        let con = launcher::connection_items(&l.query, &self.learn.conexoes);
+        if !con.is_empty() {
+            let pos = l.results.iter().take_while(|i| matches!(i.kind, launcher::Kind::Answer | launcher::Kind::Command(_))).count();
+            for (n, it) in con.into_iter().enumerate() {
+                l.results.insert(pos + n, it);
+            }
+            l.results.truncate(launcher::MAX_RESULTS);
+        }
         if let Some(it) = extra {
             l.results.insert(0, it);
             l.results.truncate(launcher::MAX_RESULTS);
@@ -314,6 +324,14 @@ impl App {
                         self.show_notice(ui::G_WINDOWS, format!("Layout \"{n}\" apagado"), String::new(), self.tab);
                     }
                 }
+                Cmd::Ssh(id) => {
+                    log(&format!("ssh: conectando em {}", item.title));
+                    if let Err(e) = crate::conexoes::conectar::conectar(&id) {
+                        log(&format!("ssh: {e}"));
+                        self.show_notice(ui::G_WARN, "Não deu para conectar".into(), e.chars().take(80).collect(), self.tab);
+                    }
+                }
+                Cmd::Conexoes => crate::conexoes::janela::abrir(self.theme.accent),
                 Cmd::Ask(_) => {}
             },
         }

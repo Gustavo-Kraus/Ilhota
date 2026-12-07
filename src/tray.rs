@@ -20,6 +20,7 @@ pub const CMD_PROFILE_NORMAL: usize = 20;
 pub const CMD_PROFILE_WORK: usize = 21;
 pub const CMD_PROFILE_GAME: usize = 22;
 pub const CMD_CAPTURE: usize = 23;
+pub const CMD_CONNECTIONS: usize = 24;
 
 thread_local! {
     static ICON: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -75,6 +76,7 @@ pub fn menu(hwnd: HWND, calendar_connected: bool, update: Option<Option<&str>>, 
             let _ = AppendMenuW(m, MF_STRING, id, text);
         };
         item(CMD_EXPLORER, w!("Explorador de arquivos"));
+        item(CMD_CONNECTIONS, w!("Conexões…"));
         item(CMD_SETTINGS, w!("Configurações…"));
         item(CMD_EDIT, w!("Editar arquivo de configuração"));
         item(CMD_FOLDER, w!("Abrir pasta da configuração"));

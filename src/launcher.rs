@@ -47,6 +47,10 @@ pub enum Cmd {
     LayoutDelete(String),
     /// Pergunta para o Claude.
     Ask(String),
+    /// Abre uma aba SSH com a conexão de id (Windows).
+    Ssh(String),
+    /// Abre a janela de conexões salvas (Windows).
+    Conexoes,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -816,6 +820,7 @@ fn commands(q: &str) -> Vec<Item> {
         (&["anterior", "prev", "voltar"], "Música anterior", "Música", Cmd::Prev),
         (&["config", "configuracoes", "ajustes", "settings"], "Configurações da Ilhota", "", Cmd::Settings),
         (&["explorador", "arquivos", "explorer"], "Explorador de arquivos", "", Cmd::Explorer),
+        (&["conexoes", "ssh", "servidores", "remoto"], "Conexões", "Servidores SSH salvos", Cmd::Conexoes),
         (&["prateleira", "shelf"], "Prateleira", "Arquivos guardados na ilha", Cmd::Shelf),
         (&["bloquear", "lock"], "Bloquear o computador", "", Cmd::Lock),
         (&["captura", "capturar", "print", "recorte", "screenshot"], "Capturar a tela", "Recorte que vai para a Prateleira", Cmd::Capture),
@@ -963,6 +968,23 @@ pub struct Learn {
     pub layouts: Vec<String>,
     /// Contagens regressivas (nome, dias).
     pub countdowns: Vec<(String, i64)>,
+    /// Conexões SSH salvas (recarregadas quando o lançador abre).
+    pub conexoes: Vec<crate::conexoes::Conexao>,
+}
+
+/// Conexões SSH salvas que casam com `q` (só com texto): até 4 itens.
+pub fn connection_items(q: &str, lista: &[crate::conexoes::Conexao]) -> Vec<Item> {
+    if q.trim().is_empty() {
+        return Vec::new();
+    }
+    crate::conexoes::desenho::filtrar(lista, q)
+        .into_iter()
+        .take(4)
+        .map(|i| {
+            let c = &lista[i];
+            Item { kind: Kind::Command(Cmd::Ssh(c.id.clone())), title: c.nome.clone(), sub: format!("SSH · {}", crate::conexoes::desenho::detalhe(c)), target: String::new() }
+        })
+        .collect()
 }
 
 /// Caminhos do config ("a|b|c") → favoritos.
@@ -1230,6 +1252,22 @@ mod tests {
         assert_eq!(r[0].kind, Kind::Command(Cmd::Spotify("daft punk".into())));
         // "tocar" sozinho continua sendo tocar/pausar
         assert_eq!(search("tocar", &idx, &[])[0].kind, Kind::Command(Cmd::PlayPause));
+    }
+
+    #[test]
+    fn conexoes_no_lancador() {
+        use crate::conexoes::{Auth, Conexao};
+        let c = Conexao { id: "abc".into(), tipo: "ssh".into(), nome: "servidor web".into(), grupo: "Cliente Fafa".into(), host: "14.141.0.10".into(), porta: 22, usuario: "fafa".into(), auth: Auth::default(), chave: String::new(), obs: String::new(), ultimo_uso: 0 };
+        let lista = vec![c];
+        let r = connection_items("fafa", &lista);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].kind, Kind::Command(Cmd::Ssh("abc".into())));
+        assert_eq!(r[0].title, "servidor web");
+        assert_eq!(r[0].sub, "SSH · fafa@14.141.0.10");
+        assert!(connection_items("", &lista).is_empty());
+        assert!(connection_items("zzz", &lista).is_empty());
+        let idx = Index::default();
+        assert!(search("conexoes", &idx, &[]).iter().any(|i| i.kind == Kind::Command(Cmd::Conexoes)));
     }
 
     #[test]
