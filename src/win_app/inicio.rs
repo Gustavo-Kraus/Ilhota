@@ -145,7 +145,7 @@ pub(super) fn main() -> Result<()> {
         println!("CPU {:.0}%  RAM {:.0}%  GPU {}", st.cpu * 100.0, st.ram * 100.0, st.gpu.map(|g| format!("{:.0}%", g * 100.0)).unwrap_or_else(|| "sem contador".into()));
         return Ok(());
     }
-    if matches!(args.get(1).map(|s| s.as_str()), Some("--install") | Some("--uninstall") | Some("--icon-png")) {
+    if matches!(args.get(1).map(|s| s.as_str()), Some("--install") | Some("--uninstall") | Some("--icon-png") | Some("--icon-ico")) {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
         match args[1].as_str() {
             "--install" => match install::install(!args.iter().any(|a| a == "--no-start")) {
@@ -156,6 +156,15 @@ pub(super) fn main() -> Result<()> {
                 }
             },
             "--uninstall" => install::tell(&install::uninstall()),
+            // gera o packaging/ilhota.ico que o build.rs embute no exe
+            "--icon-ico" => {
+                let out = std::path::PathBuf::from(args.get(2).cloned().unwrap_or_else(|| "ilhota.ico".into()));
+                let tmp = std::env::temp_dir();
+                match icon::ico_bytes(&tmp).map(|b| std::fs::write(&out, b)) {
+                    Some(Ok(())) => println!("{}", out.display()),
+                    _ => std::process::exit(1),
+                }
+            }
             _ => {
                 let out = args.get(2).cloned().unwrap_or_else(|| "ilhota-icone.png".into());
                 let _ = icon::save_png(256, std::path::Path::new(&out));
