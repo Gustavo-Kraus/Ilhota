@@ -166,7 +166,7 @@ impl Explorer {
         } else {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x40, "Pôr na cesta (Ctrl+B)".into()));
         }
-        if let Some(label) = pin_label(items, &self.pinned_quick) {
+        if let Some(label) = pin_label(items, &batch::pinned_folders()) {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x50, label.into()));
         }
         if items.len() >= 2 {
@@ -228,19 +228,10 @@ impl Explorer {
                 return;
             }
             0x50 => {
-                let pin = !self.pinned_quick.contains(&items[0]);
-                if shell::pin_quick(self.hwnd, &items[0], pin) {
-                    crate::log(&format!("explorador: {} {}", if pin { "fixada no Acesso rápido" } else { "desafixada do Acesso rápido" }, items[0].display()));
-                    // mostra já; a leitura do Windows confirma logo depois
-                    if pin {
-                        self.pinned_quick.push(items[0].clone());
-                    } else {
-                        self.pinned_quick.retain(|p| *p != items[0]);
-                    }
-                    self.quick_loading = false;
-                    self.load_quick_async();
-                } else {
-                    self.error = Some(if pin { "Não deu para fixar no Acesso rápido".into() } else { "Não deu para desafixar do Acesso rápido".into() });
+                let pin = !batch::is_pinned(&items[0]);
+                match batch::set_pinned(&items[0], pin) {
+                    Ok(()) => crate::log(&format!("explorador: {} {}", if pin { "fixada" } else { "desafixada" }, items[0].display())),
+                    Err(e) => self.error = Some(format!("Não deu para salvar os fixados: {e}")),
                 }
                 self.rebuild_side();
                 self.invalidate();
@@ -280,7 +271,8 @@ fn pin_label(items: &[PathBuf], pinned: &[PathBuf]) -> Option<&'static str> {
     if p.parent().is_none() || !p.is_dir() {
         return None;
     }
-    Some(if pinned.contains(p) { "Desafixar do Acesso rápido" } else { "Fixar no Acesso rápido" })
+    let k = p.to_string_lossy().to_lowercase();
+    Some(if pinned.iter().any(|x| x.to_string_lossy().to_lowercase() == k) { "Desafixar da lateral" } else { "Fixar na lateral" })
 }
 
 #[cfg(test)]
@@ -291,8 +283,8 @@ mod testes_fixar {
     fn rotulo_de_fixar() {
         let dir = std::env::temp_dir();
         let file = std::env::current_exe().unwrap();
-        assert_eq!(pin_label(&[dir.clone()], &[]), Some("Fixar no Acesso rápido"));
-        assert_eq!(pin_label(&[dir.clone()], &[dir.clone()]), Some("Desafixar do Acesso rápido"));
+        assert_eq!(pin_label(&[dir.clone()], &[]), Some("Fixar na lateral"));
+        assert_eq!(pin_label(&[dir.clone()], &[dir.clone()]), Some("Desafixar da lateral"));
         assert_eq!(pin_label(&[file], &[]), None);
         assert_eq!(pin_label(&[dir.clone(), dir.clone()], &[]), None);
         assert_eq!(pin_label(&[PathBuf::from("C:\\")], &[]), None);

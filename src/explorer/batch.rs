@@ -153,6 +153,74 @@ pub fn remember_folder(p: &Path) {
     let _ = std::fs::write(recent_file(), text);
 }
 
+// ---------- pastas fixadas (seção "Fixados" da lateral) ----------
+
+fn pinned_file() -> PathBuf {
+    crate::config::dir().join("pastas-fixadas.txt")
+}
+
+/// Pastas fixadas pelo usuário, na ordem em que foram fixadas. Inclui as que
+/// não existem agora (pen drive fora): quem desenha decide se mostra.
+pub fn pinned_folders() -> Vec<PathBuf> {
+    parse_pinned(&std::fs::read_to_string(pinned_file()).unwrap_or_default())
+}
+
+pub fn is_pinned(p: &Path) -> bool {
+    pinned_folders().iter().any(|x| key(x) == key(p))
+}
+
+/// Fixa (no fim) ou desafixa uma pasta; grava na hora.
+pub fn set_pinned(p: &Path, pin: bool) -> Result<(), String> {
+    if QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let v = toggle_pinned(pinned_folders(), p, pin);
+    let text: String = v.iter().map(|p| format!("{}\n", p.display())).collect();
+    std::fs::write(pinned_file(), text).map_err(|e| e.to_string())
+}
+
+fn parse_pinned(s: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    for l in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let p = PathBuf::from(l);
+        if !v.iter().any(|x| key(x) == key(&p)) {
+            v.push(p);
+        }
+    }
+    v
+}
+
+fn toggle_pinned(mut v: Vec<PathBuf>, p: &Path, pin: bool) -> Vec<PathBuf> {
+    let had = v.iter().any(|x| key(x) == key(p));
+    if pin && !had {
+        v.push(p.to_path_buf());
+    } else if !pin {
+        v.retain(|x| key(x) != key(p));
+    }
+    v
+}
+
+#[cfg(test)]
+mod testes_fixados {
+    use super::*;
+
+    #[test]
+    fn fixar_e_desafixar() {
+        let a = PathBuf::from(r"C:\Projetos");
+        let b = PathBuf::from(r"D:\Fotos");
+        let v = toggle_pinned(Vec::new(), &a, true);
+        let v = toggle_pinned(v, &b, true);
+        assert_eq!(v, vec![a.clone(), b.clone()]);
+        // de novo não duplica, nem com maiúsculas diferentes
+        let v = toggle_pinned(v, Path::new(r"c:\projetos"), true);
+        assert_eq!(v.len(), 2);
+        let v = toggle_pinned(v, Path::new(r"c:\PROJETOS"), false);
+        assert_eq!(v, vec![b.clone()]);
+        let txt = [r"C:\A", "", r"  C:\a ", r"D:\B"].join("\n");
+        assert_eq!(parse_pinned(&txt), vec![PathBuf::from(r"C:\A"), PathBuf::from(r"D:\B")]);
+    }
+}
+
 // ---------- renomear em lote ----------
 
 /// Nomes novos: "base (1).ext", "base (2).ext"... na ordem dada.

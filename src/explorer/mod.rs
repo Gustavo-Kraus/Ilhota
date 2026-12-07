@@ -690,14 +690,23 @@ impl Explorer {
                 v.push(Side::Item { label, path: Some(p), glyph, usage: None, tag: None });
             }
         }
-        // pastas abertas há pouco aqui (as que não estão no acesso rápido)
-        let shown: Vec<PathBuf> = v.iter().filter_map(|x| if let Side::Item { path: Some(p), .. } = x { Some(p.clone()) } else { None }).collect();
+        // pastas abertas há pouco aqui (as que não estão no acesso rápido nem fixadas)
+        let pinned: Vec<PathBuf> = batch::pinned_folders().into_iter().filter(|p| p.is_dir()).collect();
+        let shown: Vec<PathBuf> = v.iter().filter_map(|x| if let Side::Item { path: Some(p), .. } = x { Some(p.clone()) } else { None }).chain(pinned.iter().cloned()).collect();
         let recent: Vec<PathBuf> = batch::recent_folders().into_iter().filter(|p| !shown.contains(p) && p.parent().is_some()).take(4).collect();
         if !recent.is_empty() {
             v.push(Side::Header("Recentes"));
             for p in recent {
                 let label = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
                 v.push(Side::Item { label, path: Some(p), glyph: '\u{E81C}', usage: None, tag: None });
+            }
+        }
+        // fixadas pelo usuário (clique direito › Fixar na lateral); ficam salvas
+        if !pinned.is_empty() {
+            v.push(Side::Header("Fixados"));
+            for p in pinned {
+                let label = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                v.push(Side::Item { label, path: Some(p), glyph: '\u{E718}', usage: None, tag: None });
             }
         }
         if !onedrive.is_empty() {

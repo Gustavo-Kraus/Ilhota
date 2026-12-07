@@ -267,7 +267,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 match h {
                     Some(Hit::Row(_)) => e.path.clone().map(|f| (f, e.selected_paths())),
                     Some(Hit::Content) => e.path.clone().map(|f| (f, Vec::new())),
-                    // pasta da lateral: o menu dela (com fixar/desafixar no Acesso rápido)
+                    // pasta da lateral: o menu dela (com fixar/desafixar)
                     Some(Hit::Side(i)) => match e.side.get(i) {
                         Some(Side::Item { path: Some(p), tag: None, .. }) => p.parent().map(|f| (f.to_path_buf(), vec![p.clone()])),
                         _ => None,

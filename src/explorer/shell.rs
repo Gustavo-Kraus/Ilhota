@@ -202,18 +202,6 @@ pub fn invoke_verb(hwnd: HWND, folder: &Path, items: &[PathBuf], verb: &str) -> 
     }
 }
 
-/// Fixa/desafixa uma pasta no Acesso rápido do Windows (o mesmo do Explorer).
-/// Pastas que estão lá só por serem frequentes não têm "desafixar": aí remove.
-pub fn pin_quick(hwnd: HWND, path: &Path, pin: bool) -> bool {
-    let Some(folder) = path.parent() else { return false };
-    let items = [path.to_path_buf()];
-    if pin {
-        invoke_verb(hwnd, folder, &items, "pintohome")
-    } else {
-        invoke_verb(hwnd, folder, &items, "unpinfromhome") || invoke_verb(hwnd, folder, &items, "removefromhome")
-    }
-}
-
 /// Renomeia pelo shell (aparece no Ctrl+Z do Explorer, avisa conflitos).
 pub fn rename(hwnd: HWND, path: &Path, new_name: &str) -> Result<(), String> {
     if new_name.chars().any(|c| r#"\/:*?"<>|"#.contains(c)) {
