@@ -2,6 +2,7 @@
 // Partes só serão usadas pelas próximas tarefas (cofre, comando, UI).
 #![allow(dead_code)]
 
+pub mod askpass;
 pub mod cofre;
 pub mod conectar;
 pub mod modelo;

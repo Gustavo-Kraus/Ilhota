@@ -48,6 +48,10 @@ fn register(class: PCWSTR, proc_: WNDPROC, hinst: HINSTANCE) -> Result<()> {
 
 pub(super) fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // askpass do ssh.exe: antes de tudo, para a saída padrão continuar sendo o pipe do ssh
+    if std::env::var_os("ILHOTA_SSH_ID").is_some() && args.len() == 2 {
+        std::process::exit(crate::conexoes::askpass::rodar(&args[1]));
+    }
     // a reaberta depois de uma queda é a ilha, não um comando: nada de console
     if args.len() > 1 && args[1] != queda::DEPOIS {
         // comandos (--install, --stats...): mostra as mensagens no console de quem chamou
