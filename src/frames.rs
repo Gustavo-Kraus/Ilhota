@@ -22,6 +22,16 @@ struct Shared {
     fps: AtomicU32,
 }
 
+/// Um quadro chega na janela enquanto ela está ocupada (o `ShellExecute` do
+/// recorte processa mensagens no meio) é descartado sem `handled()`. Sem isso
+/// o `pending` ficava preso e a animação parava de vez: a ilha não fechava e
+/// nem redesenhava. Quadro na fila há tempo demais = perdido, manda outro.
+const STUCK: Duration = Duration::from_millis(500);
+
+fn should_post(pending: bool, since_last: Duration) -> bool {
+    !pending || since_last >= STUCK
+}
+
 pub struct Frames {
     shared: Arc<Shared>,
     thread: Thread,
@@ -51,7 +61,8 @@ impl Frames {
                     if last.elapsed() < gap {
                         continue;
                     }
-                    if !s.pending.swap(true, Ordering::AcqRel) {
+                    let was = s.pending.swap(true, Ordering::AcqRel);
+                    if should_post(was, last.elapsed()) {
                         last = Instant::now();
                         unsafe {
                             let _ = PostMessageW(HWND(raw as _), WM_FRAME, WPARAM(0), LPARAM(0));
@@ -77,5 +88,17 @@ impl Frames {
     /// Chamar ao tratar o WM_FRAME, para liberar o próximo.
     pub fn handled(&self) {
         self.shared.pending.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quadro_preso_e_reenviado() {
+        assert!(should_post(false, Duration::ZERO));
+        assert!(!should_post(true, Duration::from_millis(16)));
+        assert!(should_post(true, Duration::from_millis(600)));
     }
 }
