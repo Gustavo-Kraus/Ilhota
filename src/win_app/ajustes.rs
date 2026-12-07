@@ -1,0 +1,543 @@
+//! Configurações na ilha (painel, campos e controles) e o que aplica a config: recarregar, atalhos globais e gancho de teclado.
+
+use super::*;
+
+impl App {
+    // ---------- configurações na ilha ----------
+
+    /// A ilha cresce para o tamanho de painel (configurações ou novo evento).
+    pub(super) fn open_panel(&mut self) {
+        if !self.set_big {
+            self.set_big = true;
+            self.layout();
+        }
+        self.tab = Tab::Today;
+        if self.set_mix.go(1.0) {
+            self.start_anim();
+        }
+        self.animate_to(1.0);
+    }
+
+    pub(super) fn open_settings(&mut self) {
+        if self.compose.take().is_some() {
+            self.end_keyboard();
+        }
+        if !self.set_big {
+            self.set_big = true;
+            self.layout();
+        }
+        self.tab = Tab::Settings;
+        self.refresh_calendar_label();
+        if self.set_mix.go(1.0) {
+            self.start_anim();
+        }
+        self.animate_to(1.0);
+    }
+
+    pub(super) fn close_settings(&mut self) {
+        self.end_edit(true);
+        self.dragging = None;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if self.tab == Tab::Settings {
+            self.tab = Tab::Media;
+        }
+        if self.set_mix.go(0.0) {
+            self.start_anim();
+        }
+        if !self.hovering {
+            self.animate_to(0.0);
+        }
+    }
+
+    pub(super) fn settings_open(&self) -> bool {
+        self.set_mix.to > 0.5
+    }
+
+    pub(super) fn refresh_calendar_label(&mut self) {
+        let c = &self.cal_state;
+        self.set_view.calendar_label = if !c.configured {
+            "Preencha o ID acima".into()
+        } else if c.connecting {
+            "Aguardando…".into()
+        } else if c.connected {
+            "Desconectar".into()
+        } else {
+            "Conectar".into()
+        };
+    }
+
+    /// Troca uma chave: aplica já e agenda salvar no arquivo.
+    pub(super) fn apply_setting(&mut self, key: &'static str, val: serde_json::Value) {
+        let Some(new) = settings::set(&self.cfg, key, val) else { return };
+        if !self.pending_save.contains(&key) {
+            self.pending_save.push(key);
+        }
+        self.apply_config(new);
+        unsafe { SetTimer(self.hwnd, T_SAVE, 600, None) };
+    }
+
+    pub(super) fn save_settings(&mut self) {
+        if self.pending_save.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.pending_save);
+        if let Err(e) = settings::save(&self.cfg, &keys) {
+            eprintln!("salvar config: {e}");
+        }
+    }
+
+    pub(super) fn settings_click(&mut self, a: Action, rect: render::Rect, x: f32) {
+        match a {
+            Action::SettingsClose => self.close_settings(),
+            Action::SettingsCat(c) => {
+                self.end_edit(true);
+                self.set_view.cat = c as usize;
+                self.set_view.scroll = 0.0;
+                self.paint();
+            }
+            Action::SettingsItem(i) => {
+                let it = &settings::ITEMS[i as usize];
+                match it.kind {
+                    settings::Kind::Toggle => {
+                        let cur = settings::get(&self.cfg, it.key).as_bool().unwrap_or(false);
+                        self.apply_setting(it.key, serde_json::Value::from(!cur));
+                    }
+                    settings::Kind::Button(settings::Btn::OpenFile) => {
+                        self.save_settings();
+                        open(&config::path());
+                    }
+                    settings::Kind::Button(settings::Btn::Defaults) => {
+                        let _ = std::fs::write(config::path(), config::DEFAULT_FILE);
+                        self.pending_save.clear();
+                        self.reload_config();
+                    }
+                    settings::Kind::Button(settings::Btn::Spotify) => {
+                        if self.spot.connected {
+                            self.spotify.send(spotify::Cmd::Disconnect);
+                        } else if self.cfg.spotify_client_id.trim().is_empty() {
+                            self.show_notice(ui::G_INFO, "Spotify".into(), "Cole o Client ID do seu app do Spotify no campo acima".into(), self.tab);
+                        } else {
+                            self.save_settings();
+                            self.spotify.send(spotify::Cmd::SetClient(self.cfg.spotify_client_id.clone()));
+                            self.spotify.send(spotify::Cmd::Connect);
+                            self.show_notice(ui::G_INFO, "Spotify".into(), "Termine o login no navegador".into(), self.tab);
+                        }
+                    }
+                    settings::Kind::Button(settings::Btn::FpsPermission) => {
+                        fps::request_permission();
+                        self.show_notice(ui::G_INFO, "Permissão de FPS".into(), "Aceite no Windows e depois saia e entre na conta".into(), self.tab);
+                    }
+                    settings::Kind::Button(settings::Btn::Calendar) => {
+                        if self.cal_state.connected {
+                            self.cal.send(gcal::Cmd::Disconnect);
+                        } else if self.cal_state.configured {
+                            self.save_settings();
+                            self.cal.send(gcal::Cmd::Connect);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Action::SettingsChoice(i, j) => {
+                let it = &settings::ITEMS[i as usize];
+                if let settings::Kind::Choice(opts) = it.kind {
+                    if let Some((v, _)) = opts.get(j as usize) {
+                        self.apply_setting(it.key, serde_json::Value::from(*v));
+                    }
+                }
+            }
+            Action::SettingsPreset(i, j) => {
+                let key = settings::ITEMS[i as usize].key;
+                let presets = ["#5AC8FA", "#FF6B6B", "#FFD166", "#06D6A0", "#B388FF", "#FF8FAB", "#FFFFFF"];
+                if let Some(p) = presets.get(j as usize) {
+                    self.apply_setting(key, serde_json::Value::from(*p));
+                }
+            }
+            Action::SettingsSlider(i) => self.slider_to(i, rect, x),
+            Action::SettingsText(i) => self.begin_edit(i as usize),
+            _ => {}
+        }
+    }
+
+    pub(super) fn slider_to(&mut self, i: u16, rect: render::Rect, x: f32) {
+        let it = &settings::ITEMS[i as usize];
+        if let settings::Kind::Slider { min, max, step } = it.kind {
+            let inner = rect.inflate(-4.0 * self.r.scale);
+            let frac = ((x - inner.x) / inner.w.max(1.0)).clamp(0.0, 1.0);
+            let v = settings::slider_value(it.key, min + frac * (max - min), min, max, step);
+            if settings::get(&self.cfg, it.key) != v {
+                self.apply_setting(it.key, v);
+            }
+        }
+    }
+
+    // ---- campo de texto: precisa do teclado, então a ilha vira janela ativa ----
+
+    fn begin_edit(&mut self, idx: usize) {
+        if self.set_view.editing.as_ref().is_some_and(|(i, _, _)| *i == idx) {
+            return;
+        }
+        self.end_edit(true);
+        let text = settings::display(&settings::get(&self.cfg, settings::ITEMS[idx].key));
+        let caret = text.chars().count();
+        self.set_view.editing = Some((idx, text, caret));
+        self.begin_keyboard();
+        self.paint();
+    }
+
+    pub(super) fn end_edit(&mut self, commit: bool) {
+        let Some((idx, text, _)) = self.set_view.editing.take() else { return };
+        self.end_keyboard();
+        if commit {
+            let it = &settings::ITEMS[idx];
+            if let Some(v) = settings::text_value(it, &text) {
+                if settings::get(&self.cfg, it.key) != v {
+                    self.apply_setting(it.key, v);
+                    self.save_settings();
+                }
+            }
+        }
+        self.paint();
+    }
+
+    pub(super) fn key_char(&mut self, ch: u32) {
+        if let Some((text, caret)) = self.note_edit.as_mut() {
+            match ch {
+                0x1B => {
+                    self.note_edit = None;
+                    self.end_keyboard();
+                }
+                0x0D => {
+                    let t = std::mem::take(text);
+                    *caret = 0;
+                    if self.notes.add(&t) {
+                        self.notes.save();
+                    }
+                }
+                0x16 => {
+                    if let Some(p) = clipboard_text() {
+                        for c in p.chars().filter(|c| !c.is_control()) {
+                            edit_char(text, caret, c as u32);
+                        }
+                    }
+                }
+                _ => edit_char(text, caret, ch),
+            }
+            self.paint();
+            return;
+        }
+        if let Some(r) = self.phone_reply.as_mut() {
+            match ch {
+                0x1B => {
+                    self.phone_reply = None;
+                    self.end_keyboard();
+                }
+                0x0D => self.phone_send(),
+                _ => edit_char(&mut r.3, &mut r.4, ch),
+            }
+            self.paint();
+            return;
+        }
+        if self.launcher.is_some() {
+            self.launcher_char(ch);
+            return;
+        }
+        if let Some(c) = self.compose.as_mut().filter(|c| c.editing) {
+            match ch {
+                0x0D => self.compose_submit(),
+                0x1B => {
+                    c.editing = false;
+                    self.end_keyboard();
+                }
+                _ => edit_char(&mut c.title, &mut c.caret, ch),
+            }
+            self.paint();
+            return;
+        }
+        let Some((_, text, caret)) = self.set_view.editing.as_mut() else { return };
+        match ch {
+            0x08 => {
+                // backspace
+                if *caret > 0 {
+                    let mut v: Vec<char> = text.chars().collect();
+                    v.remove(*caret - 1);
+                    *text = v.into_iter().collect();
+                    *caret -= 1;
+                }
+            }
+            0x16 => {
+                // Ctrl+V
+                if let Some(p) = clipboard_text() {
+                    let p: String = p.chars().filter(|c| !c.is_control()).collect();
+                    let mut v: Vec<char> = text.chars().collect();
+                    let n = p.chars().count();
+                    for (k, c) in p.chars().enumerate() {
+                        v.insert(*caret + k, c);
+                    }
+                    *text = v.into_iter().collect();
+                    *caret += n;
+                }
+            }
+            0x0D => {
+                self.end_edit(true);
+                return;
+            }
+            0x1B => {
+                self.end_edit(false);
+                return;
+            }
+            c if c >= 0x20 => {
+                if let Some(c) = char::from_u32(c) {
+                    let mut v: Vec<char> = text.chars().collect();
+                    if v.len() < 300 {
+                        v.insert(*caret, c);
+                        *text = v.into_iter().collect();
+                        *caret += 1;
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.paint();
+    }
+
+    pub(super) fn key_down(&mut self, vk: u16) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT};
+        if self.launcher.is_some() {
+            return self.launcher_key(vk);
+        }
+        if let Some((text, caret)) = self.note_edit.as_mut() {
+            let n = text.chars().count();
+            match vk {
+                v if v == VK_LEFT.0 => *caret = caret.saturating_sub(1),
+                v if v == VK_RIGHT.0 => *caret = (*caret + 1).min(n),
+                v if v == VK_HOME.0 => *caret = 0,
+                v if v == VK_END.0 => *caret = n,
+                v if v == VK_DELETE.0 && *caret < n => {
+                    let mut v: Vec<char> = text.chars().collect();
+                    v.remove(*caret);
+                    *text = v.into_iter().collect();
+                }
+                _ => return false,
+            }
+            self.paint();
+            return true;
+        }
+        if let Some(r) = self.phone_reply.as_mut() {
+            let n = r.3.chars().count();
+            match vk {
+                v if v == VK_LEFT.0 => r.4 = r.4.saturating_sub(1),
+                v if v == VK_RIGHT.0 => r.4 = (r.4 + 1).min(n),
+                v if v == VK_HOME.0 => r.4 = 0,
+                v if v == VK_END.0 => r.4 = n,
+                v if v == VK_DELETE.0 && r.4 < n => {
+                    let mut v: Vec<char> = r.3.chars().collect();
+                    v.remove(r.4);
+                    r.3 = v.into_iter().collect();
+                }
+                _ => return false,
+            }
+            self.paint();
+            return true;
+        }
+        let target = match self.compose.as_mut().filter(|c| c.editing) {
+            Some(c) => Some((&mut c.title, &mut c.caret)),
+            None => self.set_view.editing.as_mut().map(|(_, t, c)| (t, c)),
+        };
+        let Some((text, caret)) = target else { return false };
+        let n = text.chars().count();
+        match vk {
+            v if v == VK_LEFT.0 => *caret = caret.saturating_sub(1),
+            v if v == VK_RIGHT.0 => *caret = (*caret + 1).min(n),
+            v if v == VK_HOME.0 => *caret = 0,
+            v if v == VK_END.0 => *caret = n,
+            v if v == VK_DELETE.0 => {
+                if *caret < n {
+                    let mut c: Vec<char> = text.chars().collect();
+                    c.remove(*caret);
+                    *text = c.into_iter().collect();
+                }
+            }
+            _ => return false,
+        }
+        self.paint();
+        true
+    }
+
+    pub(super) fn reload_config(&mut self) {
+        // mudanças do painel ainda não salvas vão primeiro para o arquivo; senão o
+        // recarregamento desfaria o que acabou de ser ligado
+        self.save_settings();
+        let (cfg, err) = config::load();
+        if let Some(e) = err {
+            eprintln!("config: {e}");
+        }
+        // a pasta também tem outros arquivos (log, token): nada mudou, nada faz
+        if serde_json::to_value(&cfg).ok() == serde_json::to_value(&self.cfg).ok() {
+            return;
+        }
+        self.apply_config(cfg);
+    }
+
+    fn apply_config(&mut self, cfg: Config) {
+        dock_win::configure(self.hwnd, &cfg);
+        self.push_agenda();
+        if let Some(m) = self.now.as_ref() {
+            dock_win::set_media(&m.app, &m.title, m.art.clone(), m.art_id, m.playing);
+        }
+        if cfg.spotify_client_id != self.cfg.spotify_client_id {
+            self.spotify.send(spotify::Cmd::SetClient(cfg.spotify_client_id.clone()));
+        }
+        if cfg.github_repos != self.cfg.github_repos || cfg.github_token != self.cfg.github_token || cfg.github_status != self.cfg.github_status {
+            self.github.send(github::Cmd::Config { repos: github::parse_repos(&cfg.github_repos), token: cfg.github_token.clone(), on: cfg.github_status });
+        }
+        if cfg.timer_minutes != self.cfg.timer_minutes {
+            self.timer_min = cfg.timer_minutes.max(1);
+        }
+        shelf::ENABLED.store(cfg.shelf, std::sync::atomic::Ordering::Relaxed);
+        games::ENABLED.store(cfg.game_downloads, std::sync::atomic::Ordering::Relaxed);
+        self.frames.set_fps(cfg.fps);
+        self.theme = Theme::from(&cfg);
+        self.r.set_font(&cfg.font_family);
+        if cfg.weather_city != self.cfg.weather_city {
+            self.weather.set_place(&cfg.weather_city);
+            if cfg.weather_city.trim().is_empty() {
+                self.weather_now = None;
+            }
+        }
+        if discord_keys(&cfg) != discord_keys(&self.cfg) {
+            let (id, secret) = discord_keys(&cfg);
+            self.discord.send(discord::Cmd::Config(id, secret));
+        }
+        if home_settings(&cfg) != home_settings(&self.cfg) {
+            self.home.set(home_settings(&cfg));
+        }
+        if cfg.quotes != self.cfg.quotes || cfg.quote_alerts != self.cfg.quote_alerts {
+            self.quotes.set(&cfg.quotes, &cfg.quote_alerts);
+        }
+        if cfg.football_team != self.cfg.football_team || cfg.football_leagues != self.cfg.football_leagues {
+            self.football.set(&cfg.football_team, &cfg.football_leagues);
+            if cfg.football_team.trim().is_empty() {
+                self.football_now = None;
+            }
+        }
+        if cfg.google_client_id != self.cfg.google_client_id || cfg.google_client_secret != self.cfg.google_client_secret {
+            self.cal.send(gcal::Cmd::Configure(cfg.google_client_id.clone(), cfg.google_client_secret.clone()));
+        }
+        let phone_toggled = cfg.phone != self.cfg.phone;
+        let lyrics_turned_on = cfg.lyrics && !self.cfg.lyrics;
+        if !cfg.lyrics {
+            self.lyrics_now = None;
+            self.lyr.clear();
+        }
+        if self.tab != Tab::Settings && !ui::visible_tabs(&cfg, !self.act_list.is_empty()).iter().any(|(t, _)| *t == self.tab) {
+            self.tab = Tab::Media;
+        }
+        self.cfg = cfg;
+        self.update_app_accent();
+        self.update_call();
+        if lyrics_turned_on {
+            self.request_lyrics();
+        }
+        self.update_lyrics_mix();
+        let hotkey_changed = self.hotkey_text != hotkeys_key(&self.cfg);
+        if self.autostart != self.cfg.start_with_windows {
+            self.autostart = self.cfg.start_with_windows;
+            install::set_autostart(self.autostart);
+        }
+        self.layout();
+        explorer::set_defaults(self.cfg.own_explorer, self.theme.accent);
+        self.update_hook();
+        if hotkey_changed {
+            self.hotkey_text = hotkeys_key(&self.cfg);
+            self.update_hotkey();
+        }
+        if phone_toggled {
+            self.update_phone();
+        }
+        if let Some(u) = &self.updater {
+            u.auto.store(self.cfg.auto_update, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.check_fullscreen();
+        self.paint();
+    }
+
+    /// Registra os atalhos globais: explorador (Alt+X) e lançador (Alt+Espaço).
+    pub(super) fn update_hotkey(&mut self) {
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_EXPLORER);
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHER);
+            for id in [HOTKEY_OCR, HOTKEY_COLOR, HOTKEY_AUDIO] {
+                let _ = UnregisterHotKey(self.hwnd, id);
+            }
+        }
+        // OCR, conta-gotas e saída de som (vazio = sem atalho)
+        for (id, key, what) in [(HOTKEY_OCR, self.cfg.ocr_hotkey.clone(), "texto da tela"), (HOTKEY_COLOR, self.cfg.color_hotkey.clone(), "conta-gotas"), (HOTKEY_AUDIO, self.cfg.audio_out_hotkey.clone(), "saída de som")] {
+            let Some((mods, vk)) = parse_hotkey(key.trim()) else { continue };
+            if unsafe { RegisterHotKey(self.hwnd, id, mods | MOD_NOREPEAT, vk as u32).is_err() } {
+                log(&format!("atalho {key} ({what}) já está em uso"));
+            }
+        }
+        // Alt+Espaço é o padrão, mas o PowerToys Run também usa: tenta os vizinhos
+        let wanted = self.cfg.launcher_hotkey.trim().to_string();
+        let mut tries = vec![wanted.clone()];
+        if wanted.eq_ignore_ascii_case("Alt+Space") {
+            tries.extend(["Win+Alt+Space".to_string(), "Ctrl+Alt+Space".to_string()]);
+        }
+        let mut got = None;
+        for k in tries.iter().filter(|k| !k.is_empty()) {
+            if let Some((mods, vk)) = parse_hotkey(k) {
+                if unsafe { RegisterHotKey(self.hwnd, HOTKEY_LAUNCHER, mods | MOD_NOREPEAT, vk as u32).is_ok() } {
+                    got = Some(k.clone());
+                    break;
+                }
+            }
+        }
+        self.launcher_key_text = got.clone().unwrap_or_default();
+        match got {
+            Some(k) if k != wanted => {
+                log(&format!("lançador: {wanted} já está em uso (PowerToys?); usando {k}"));
+                self.show_notice(ui::G_INFO, format!("Lançador: {}", key_label(&k)), format!("{} já é de outro programa", key_label(&wanted)), self.tab);
+            }
+            Some(k) => log(&format!("lançador: atalho {k}")),
+            None if !wanted.is_empty() => {
+                log(&format!("lançador: atalho {wanted} já está em uso"));
+                self.show_notice(ui::G_WARN, format!("Atalho {} já está em uso", key_label(&wanted)), "Escolha outro em Configurações → Avançado".into(), self.tab);
+            }
+            None => {}
+        }
+        let Some((mods, vk)) = parse_hotkey(&self.cfg.explorer_hotkey) else { return };
+        let ok = unsafe { RegisterHotKey(self.hwnd, HOTKEY_EXPLORER, mods | MOD_NOREPEAT, vk as u32).is_ok() };
+        if !ok {
+            let k = self.cfg.explorer_hotkey.clone();
+            self.show_notice(ui::G_WARN, format!("Atalho {k} já está em uso"), "Escolha outro em Configurações → Avançado".into(), self.tab);
+        }
+    }
+
+    /// Liga/desliga a captura das teclas de volume conforme a config.
+    pub(super) fn update_hook(&mut self) {
+        let vol = self.cfg.replace_volume_keys && self.audio.is_some();
+        let keys = self.cfg.dock && self.cfg.dock_hotkeys;
+        HOOK_ON.store(vol, Ordering::Relaxed);
+        HOOK_DOCK.store(keys, Ordering::Relaxed);
+        HOOK_EXPLORER.store(self.cfg.own_explorer, Ordering::Relaxed);
+        let want = vol || keys || self.cfg.own_explorer;
+        unsafe {
+            if want && self.kb_hook.is_invalid() {
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                self.kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).unwrap_or_default();
+            } else if !want && !self.kb_hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(self.kb_hook);
+                self.kb_hook = HHOOK::default();
+            }
+        }
+    }
+}
+
+/// "Alt+X", "Ctrl+Shift+E", "Win+F1" → (modificadores, tecla virtual).
+/// "Win+Alt+Space" → "Win+Alt+Espaço" (para mostrar).
+fn key_label(k: &str) -> String {
+    k.split('+').map(|p| if p.trim().eq_ignore_ascii_case("space") { "Espaço" } else { p.trim() }).collect::<Vec<_>>().join("+")
+}
