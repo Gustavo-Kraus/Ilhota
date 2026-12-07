@@ -5,6 +5,9 @@
 pub mod askpass;
 pub mod cofre;
 pub mod conectar;
+pub mod desenho;
+#[cfg(windows)]
+pub mod janela;
 pub mod modelo;
 
 #[allow(unused_imports)]

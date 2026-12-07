@@ -442,6 +442,8 @@ BTC 275,5 mil  ▼7,9%"),
             dr.save_png(&format!("{dir}/{name}.png"))?;
         }
     }
+    // janela "Conexões" (dados falsos): 70-conexoes.png e 71-conexao-editar.png
+    conexoes::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
     Ok(())
 }
 

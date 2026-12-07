@@ -189,6 +189,15 @@ pub(super) fn main() -> Result<()> {
         let grid = args.get(5).is_some_and(|s| s == "grid");
         return explorer::snapshot(&out, folder, sel, single, grid);
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--conexoes-snapshot") {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        let dir = args.get(2).cloned().unwrap_or_else(|| ".".into());
+        if let Err(e) = conexoes::janela::snapshot(&dir) {
+            eprintln!("conexoes-snapshot: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--calendar-test") {
         let (cfg, _) = config::load();
         gcal::debug(&cfg.google_client_id, &cfg.google_client_secret);
