@@ -2258,6 +2258,16 @@ impl Dock {
             let k = format!("tray:{exe}");
             // sem ícone: fica sem imagem e o painel desenha a inicial
             if !p.r.has_image(&k) {
+                // o exe da Ilhota não leva ícone: desenha o logo dela
+                if is_own_exe(exe) {
+                    if let Some(h) = crate::icon::hicon(px) {
+                        p.r.add_hicon(&k, h);
+                        unsafe {
+                            let _ = DestroyIcon(h);
+                        }
+                        continue;
+                    }
+                }
                 if let Some(b) = big_icon(exe, px) {
                     p.r.add_hbitmap(&k, b);
                 }
@@ -3343,6 +3353,9 @@ impl Dock {
                 }
                 let exe = apps.get(i)?.1.clone();
                 self.close_panel();
+                if is_own_exe(&exe) {
+                    return Some(Do::IlhotaMenu);
+                }
                 // abrir de novo um app de bandeja mostra a janela dele
                 Some(Do::Launch(pin_form(&exe)))
             }
@@ -3428,6 +3441,8 @@ enum Do {
     WinKey(u8),
     TrayPanel,
     Tray,
+    /// O menu da Ilhota (o mesmo do ícone na bandeja do Windows).
+    IlhotaMenu,
     Calendar,
     Main(usize),
     Launch(String),
@@ -3458,6 +3473,9 @@ fn run(d: Do, main: HWND) {
         Do::Calendar => {
             with(|d| d.show_calendar());
         }
+        Do::IlhotaMenu => unsafe {
+            let _ = PostMessageW(main, crate::tray::WM_TRAY, WPARAM(0), LPARAM(WM_RBUTTONUP as isize));
+        },
         Do::Main(wp) => unsafe {
             let _ = PostMessageW(main, WM_DOCK, WPARAM(wp), LPARAM(0));
         },
@@ -3841,7 +3859,20 @@ fn tray_apps() -> Vec<(String, String)> {
         let _ = RegCloseKey(key);
     }
     out.sort_by_key(|a| fold(&a.0));
+    // a própria Ilhota sempre aparece primeiro (clicar abre o menu dela)
+    if let Some(me) = own_exe() {
+        out.insert(0, ("Ilhota".into(), me));
+    }
     out
+}
+
+/// Caminho do exe da Ilhota que está rodando.
+fn own_exe() -> Option<String> {
+    std::env::current_exe().ok().map(|p| p.display().to_string())
+}
+
+fn is_own_exe(exe: &str) -> bool {
+    own_exe().is_some_and(|me| app_key(&me) == app_key(exe))
 }
 
 /// Fecha à força um app de segundo plano (todos os processos com esse exe).
@@ -4774,6 +4805,12 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             })
             .flatten();
+            if target.as_ref().is_some_and(|(_, e)| is_own_exe(e)) {
+                with(|d| d.close_panel());
+                let main = with(|d| d.main).unwrap_or(hwnd);
+                run(Do::IlhotaMenu, main);
+                return LRESULT(0);
+            }
             if let Some((name, exe)) = target {
                 let dock = with(|d| d.hwnd).unwrap_or(hwnd);
                 match popup(dock, &[(1, &format!("Abrir {name}"), true), (2, "Forçar encerrar", true)]) {
