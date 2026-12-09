@@ -22,6 +22,10 @@ impl Dock {
         }
         let m = self.metrics();
         let Some(ai) = self.drag.as_ref().map(|d| d.ai) else { return };
+        if ai >= self.apps.len() {
+            self.drag = None;
+            return;
+        }
         // no meio de outro ícone: vira pasta em vez de trocar de lugar
         if let Some(tkey) = self.merge_target(ai, x, y) {
             if let Some(dr) = self.drag.as_mut() {

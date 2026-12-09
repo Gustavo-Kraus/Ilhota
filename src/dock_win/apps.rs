@@ -253,7 +253,7 @@ pub(super) fn window_title(h: HWND) -> String {
 pub(super) fn activate(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         // o Windows só deixa trocar o foco logo depois de uma tecla: um Alt solto
         keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
@@ -350,6 +350,11 @@ pub(super) fn open_with(app: &str, files: &[PathBuf]) {
 
 /// Copia os arquivos para a pasta (nunca sobrescreve).
 pub(super) fn copy_into(dir: &Path, files: &[PathBuf]) {
+    let (dir, files) = (dir.to_path_buf(), files.to_vec());
+    std::thread::spawn(move || copy_now(&dir, &files)); // arquivo grande ou de rede não trava a dock
+}
+
+fn copy_now(dir: &Path, files: &[PathBuf]) {
     for f in files.iter().filter(|f| f.is_file()) {
         let Some(name) = f.file_name() else { continue };
         let dest = dir.join(name);

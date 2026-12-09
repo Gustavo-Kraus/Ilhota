@@ -213,10 +213,15 @@ fn trash_menu(hwnd: HWND) {
     match popup(hwnd, &[(1, "Abrir Lixeira", true), (2, "Esvaziar Lixeira…", full)]) {
         1 => launch("shell:RecycleBinFolder"),
         // o Windows pergunta antes de apagar
-        2 => unsafe {
-            let _ = SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0);
-            let _ = PostMessageW(hwnd, WM_TRASH, WPARAM(0), LPARAM(0));
-        },
+        2 => {
+            let h = hwnd.0 as isize;
+            std::thread::spawn(move || unsafe {
+                let hwnd = HWND(h as _);
+                let _ = SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0);
+                super::lista::BG_TRASH.store(trash_has_items(), std::sync::atomic::Ordering::Relaxed);
+                let _ = PostMessageW(hwnd, WM_TRASH, WPARAM(0), LPARAM(0));
+            });
+        }
         _ => {}
     }
 }
@@ -250,7 +255,7 @@ fn minimize_others(keep: &[HWND]) {
         unsafe { GetWindowThreadProcessId(l.hwnd, Some(&mut pid)) };
         if pid != own && !keep.contains(&l.hwnd) {
             unsafe {
-                let _ = ShowWindow(l.hwnd, SW_MINIMIZE);
+                let _ = ShowWindowAsync(l.hwnd, SW_MINIMIZE);
             }
         }
     }

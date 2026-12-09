@@ -114,6 +114,8 @@ pub(super) unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp:
             let (x, y) = xy(lp);
             let act = with(|d| {
                 if let Some(b) = d.player_hit(x, y) {
+                    d.drag_end();
+                    d.pressed = None;
                     // ⏮ ⏯ ⏭
                     return (b.map(|b| Do::Main(match b { 0 => 6, 1 => 4, _ => 5 })), d.main);
                 }
@@ -140,7 +142,10 @@ pub(super) unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp:
             });
             match act {
                 Some((Some(a), main)) => run(a, main),
-                None => crate::log("dock: clique ignorado (dock ocupada)"),
+                None => {
+                    crate::log("dock: clique ignorado (dock ocupada)");
+                    let _ = ReleaseCapture(); // não deixa o mouse preso à dock
+                }
                 _ => {}
             }
             LRESULT(0)

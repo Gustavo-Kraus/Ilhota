@@ -736,7 +736,7 @@ fn run(d: Do, main: HWND) {
         Do::Launch(p) => launch(&p),
         Do::Activate(h) => activate(h),
         Do::Minimize(h) => unsafe {
-            let _ = ShowWindow(h, SW_MINIMIZE);
+            let _ = ShowWindowAsync(h, SW_MINIMIZE);
         },
         Do::Close(h) => unsafe {
             let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
