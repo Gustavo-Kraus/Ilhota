@@ -564,6 +564,7 @@ impl App {
             spotify: None,
             face: face_view,
             confetti: None,
+            tour: None,
             size_mix: self.size_mix.value,
             mixer: &[],
             notes: None,
