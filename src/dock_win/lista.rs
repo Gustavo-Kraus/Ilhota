@@ -3,6 +3,28 @@
 //! o que cada app mostra (capa, selos, câmera/microfone, CPU e memória, pilhas, progresso).
 
 use super::*;
+use std::sync::Mutex;
+
+/// Lixeira e pastas das pilhas custam disco (e travam em pasta grande ou de rede): uma
+/// thread de fundo olha a cada 3 s e a dock só lê o resultado.
+static BG_TRASH: AtomicBool = AtomicBool::new(false);
+static BG_DIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static BG_NEWEST: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Option<PathBuf>>>> = std::sync::LazyLock::new(Default::default);
+
+fn bg_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("dock-fundo".into()).spawn(|| loop {
+            BG_TRASH.store(trash_has_items(), Ordering::Relaxed);
+            let dirs = BG_DIRS.lock().unwrap().clone();
+            for d in dirs {
+                let newest = recent_files(Path::new(&d), 1).into_iter().next().map(|f| f.0);
+                BG_NEWEST.lock().unwrap().insert(d, newest);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        });
+    });
+}
 
 impl Dock {
     pub(super) fn metrics(&self) -> Metrics {
@@ -87,13 +109,13 @@ impl Dock {
         false
     }
 
-    /// Lixeira cheia/vazia (olha a cada 3 s). `true` se mudou.
+    /// Lixeira cheia/vazia (a thread de fundo olha; aqui só se lê). `true` se mudou.
     pub(super) fn check_trash(&mut self) -> bool {
-        if !self.cfg.dock_trash || self.trash_seen.is_some_and(|t| t.elapsed().as_secs() < 3) {
+        if !self.cfg.dock_trash {
             return false;
         }
-        self.trash_seen = Some(Instant::now());
-        let full = trash_has_items();
+        bg_start();
+        let full = BG_TRASH.load(Ordering::Relaxed);
         let changed = full != self.trash_full;
         self.trash_full = full;
         changed
@@ -497,19 +519,22 @@ impl Dock {
         changed
     }
 
-    /// Pilhas: o arquivo mais novo de cada pasta (a cada 5 s) e a miniatura dele.
+    /// Pilhas: o arquivo mais novo de cada pasta (a thread de fundo varre) e a miniatura dele.
     pub(super) fn update_stacks(&mut self) -> bool {
-        if self.stack_at.is_some_and(|t| t.elapsed().as_secs() < 5) {
+        let dirs: Vec<String> = self.apps.iter().filter(|a| a.folder && !a.leaving).map(|a| a.path.clone()).collect();
+        if dirs.is_empty() {
             return false;
         }
-        self.stack_at = Some(Instant::now());
+        bg_start();
+        *BG_DIRS.lock().unwrap() = dirs;
         let px = (self.metrics().icon * 0.7).ceil() as i32;
         let mut changed = false;
         for i in 0..self.apps.len() {
             if !self.apps[i].folder || self.apps[i].leaving {
                 continue;
             }
-            let newest = recent_files(Path::new(&self.apps[i].path), 1).into_iter().next().map(|f| f.0);
+            // ainda não varreu esta pasta: espera (não apaga o que já tinha)
+            let Some(newest) = BG_NEWEST.lock().unwrap().get(&self.apps[i].path).cloned() else { continue };
             if newest != self.apps[i].newest {
                 if let Some(f) = &newest {
                     let k = format!("stacktop:{}", f.display());

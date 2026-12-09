@@ -135,8 +135,10 @@ pub(super) unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 d.kick();
                 (r, d.main)
             });
-            if let Some((Some(a), main)) = act {
-                run(a, main);
+            match act {
+                Some((Some(a), main)) => run(a, main),
+                None => crate::log("dock: clique ignorado (dock ocupada)"),
+                _ => {}
             }
             LRESULT(0)
         }
@@ -234,7 +236,6 @@ pub(super) unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         }
         WM_TRASH => {
             with(|d| {
-                d.trash_seen = None;
                 if d.check_trash() {
                     d.paint();
                 }

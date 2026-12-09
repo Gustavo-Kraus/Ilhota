@@ -397,7 +397,6 @@ struct Dock {
     /// Lixeira: cheia, lupa, quando olhou.
     trash_full: bool,
     trash_cur: f32,
-    trash_seen: Option<Instant>,
     clock: String,
     agenda: Vec<Agenda>,
     /// Mini player aberto em cima desta posição.
@@ -412,7 +411,6 @@ struct Dock {
     /// Amostra de CPU: tempo por processo e quando.
     cpu_prev: std::collections::HashMap<u32, u64>,
     load_at: Option<Instant>,
-    stack_at: Option<Instant>,
     /// Clicou num arquivo da pilha (para arrastar): índice e ponto.
     panel_press: Option<(usize, f32, f32)>,
     /// Tiques de 1 s (decide o que roda em cada um).
@@ -648,7 +646,6 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
             glass: (!blur.is_invalid()).then(|| Glass::new(blur)).flatten(),
             trash_full: false,
             trash_cur: 1.0,
-            trash_seen: None,
             clock: String::new(),
             agenda: Vec::new(),
             player_slot: None,
@@ -658,7 +655,6 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
             live: None,
             cpu_prev: std::collections::HashMap::new(),
             load_at: None,
-            stack_at: None,
             panel_press: None,
             ticks: 0,
             pin_cache: std::collections::HashMap::new(),

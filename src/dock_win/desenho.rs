@@ -358,6 +358,8 @@ impl Dock {
                     return Some(Do::Many(v));
                 }
                 let a = &mut self.apps[ai];
+                // a lista de janelas só é relida a cada ~3 s: uma que acabou de fechar não vale
+                a.wins.retain(|w| unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(*w).as_bool() });
                 if a.folder {
                     return Some(Do::Stack(ai));
                 }

@@ -263,15 +263,24 @@ pub(super) fn activate(h: HWND) {
 }
 
 pub(super) fn launch(path: &str) {
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(path), None, None, SW_SHOWNORMAL);
-    }
+    launch_args(path, "");
 }
 
+/// O ShellExecute pode demorar (antivírus, rede, app da Loja): numa thread a dock não congela,
+/// e se falhar fica no log em vez de o clique "não fazer nada".
 pub(super) fn launch_args(path: &str, args: &str) {
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(path), &HSTRING::from(args), None, SW_SHOWNORMAL);
-    }
+    let (path, args) = (path.to_string(), args.to_string());
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_str()), &HSTRING::from(args.as_str()), None, SW_SHOWNORMAL);
+        if r.0 as isize <= 32 {
+            crate::log(&format!("dock: não consegui abrir {path} (erro {})", r.0 as isize));
+        }
+        if com {
+            CoUninitialize();
+        }
+    });
 }
 
 /// Aperta Win+`key` (Win+A, Win+N, Win+B).
