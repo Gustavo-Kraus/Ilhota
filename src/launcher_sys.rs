@@ -238,8 +238,154 @@ pub fn icon(target: &str, size: i32) -> Option<windows::Win32::Graphics::Gdi::HB
     crate::explorer::shell::thumbnail(std::path::Path::new(target), size, false)
 }
 
+/// Um processo em execução (para `matar`).
+pub struct Proc {
+    pub pid: u32,
+    pub name: String,
+    pub ram_mb: u64,
+}
+
+/// Quem usa uma porta TCP (para `porta`): (pid, "estado endereço").
+pub struct PortUse {
+    pub pid: u32,
+    pub listen: bool,
+    pub addr: String,
+}
+
+/// Todos os processos, já sem os protegidos e sem a própria Ilhota.
+#[cfg(windows)]
+pub fn processes() -> Vec<Proc> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut out = Vec::new();
+    let own = std::process::id();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            let name = String::from_utf16_lossy(&e.szExeFile[..n]);
+            let pid = e.th32ProcessID;
+            if pid != own && !crate::launcher::protected(pid, &name) {
+                let mut ram = 0;
+                if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut mc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+                    if GetProcessMemoryInfo(h, &mut mc, mc.cb).is_ok() {
+                        ram = mc.WorkingSetSize as u64 / 1_048_576;
+                    }
+                    let _ = CloseHandle(h);
+                }
+                out.push(Proc { pid, name, ram_mb: ram });
+            }
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// Encerra o processo `pid`, se ainda for o `name` (o PID pode ter sido reaproveitado)
+/// e não for protegido. Erro: texto pronto para o aviso.
+#[cfg(windows)]
+pub fn kill(pid: u32, name: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    if !processes().iter().any(|p| p.pid == pid && p.name == name) {
+        return Err("Esse processo já fechou".into());
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|e| if e.code() == ERROR_ACCESS_DENIED.to_hresult() { "Precisa de administrador".to_string() } else { format!("Não deu: {e}") })?;
+        let r = TerminateProcess(h, 1);
+        let _ = CloseHandle(h);
+        r.map_err(|e| if e.code() == ERROR_ACCESS_DENIED.to_hresult() { "Precisa de administrador".to_string() } else { format!("Não deu: {e}") })
+    }
+}
+
+/// Quem escuta (LISTEN) ou está conectado (ESTABLISHED) na porta TCP `port`, IPv4 e IPv6.
+#[cfg(windows)]
+pub fn port_users(port: u16) -> Vec<PortUse> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL};
+    let mut out = Vec::new();
+    for af in [2u32, 23] {
+        // AF_INET = 2, AF_INET6 = 23; a tabela pode crescer entre as duas chamadas
+        let mut buf: Vec<u32> = Vec::new();
+        let mut size = 0u32;
+        let mut ok = false;
+        for _ in 0..4 {
+            let p = if buf.is_empty() { None } else { Some(buf.as_mut_ptr() as _) };
+            match unsafe { GetExtendedTcpTable(p, &mut size, false, af, TCP_TABLE_OWNER_PID_ALL, 0) } {
+                0 => {
+                    ok = true;
+                    break;
+                }
+                122 => buf = vec![0u32; (size as usize).div_ceil(4) + 16], // buffer pequeno (ou a tabela cresceu)
+                _ => break,
+            }
+            size = (buf.len() * 4) as u32;
+        }
+        if !ok {
+            continue;
+        }
+        let n = buf[0] as usize;
+        // linha em u32: v4 = estado, ip, porta, ip, porta, pid (6); v6 = ip(4), escopo, porta, ip(4), escopo, porta, estado, pid (14)
+        let (row, v6) = if af == 2 { (6, false) } else { (14, true) };
+        for i in 0..n {
+            let Some(r) = buf.get(1 + i * row..1 + (i + 1) * row) else { break };
+            let ip = |o: usize| -> String {
+                if v6 {
+                    let b: Vec<u8> = r[o..o + 4].iter().flat_map(|w| w.to_ne_bytes()).collect();
+                    format!("[{}]", std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&b[..]).unwrap()))
+                } else {
+                    std::net::Ipv4Addr::from(r[o].to_ne_bytes()).to_string()
+                }
+            };
+            let (state, lp, rp, pid, l, rm) = if v6 {
+                                (r[12], r[5], r[11], r[13], 0, 6)
+            } else {
+                (r[0], r[2], r[4], r[5], 1, 3)
+            };
+            let to_port = |w: u32| u16::from_be((w & 0xFFFF) as u16);
+            if to_port(lp) != port || !(state == 2 || state == 5) {
+                continue;
+            }
+            let addr = if state == 2 { format!("{}:{}", ip(l), port) } else { format!("{}:{} → {}:{}", ip(l), port, ip(rm), to_port(rp)) };
+            out.push(PortUse { pid, listen: state == 2, addr });
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn processes() -> Vec<Proc> {
+    Vec::new()
+}
+#[cfg(not(windows))]
+pub fn kill(_pid: u32, _name: &str) -> Result<(), String> {
+    Err("Só no Windows".into())
+}
+#[cfg(not(windows))]
+pub fn port_users(_port: u16) -> Vec<PortUse> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod live {
+    #[test]
+    #[ignore]
+    fn porta_propria() {
+        // o teste é o dono da porta: port_users acha (a busca `porta N` o esconde, como esconde a Ilhota)
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let u = super::port_users(port);
+        println!("porta {port}: {:?}", u.iter().map(|x| (x.pid, &x.addr)).collect::<Vec<_>>());
+        assert!(u.iter().any(|x| x.pid == std::process::id() && x.listen));
+        let r = crate::launcher::search(&format!("porta {port}"), &crate::launcher::Index::default(), &[]);
+        assert!(r.iter().all(|i| !matches!(i.kind, crate::launcher::Kind::Command(_))));
+    }
+
     #[test]
     #[ignore]
     fn index() {

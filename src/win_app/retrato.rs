@@ -170,7 +170,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
     let launch_demo = {
         let idx = launcher::Index { apps: vec![launcher::Entry::new("Spotify".into(), "x".into(), false), launcher::Entry::new("Speedtest".into(), "y".into(), false)], files: vec![launcher::Entry::new("specs-ilhota.pdf".into(), "C:/Users/voce/Documents/specs-ilhota.pdf".into(), false)] };
         let q = "sp".to_string();
-        launcher::State { results: launcher::search(&q, &idx, &[]), caret: 2, query: q, sel: 0, answer: None }
+        launcher::State { results: launcher::search(&q, &idx, &[]), caret: 2, query: q, sel: 0, answer: None, armed: None }
     };
     let ask_demo = launcher::State {
         query: "? como faço uma média móvel no DAX".into(),

@@ -66,6 +66,7 @@ impl App {
         let query = self.launcher.as_ref().map(|l| l.query.clone()).unwrap_or_default();
         let extra = self.online_item(&query);
         let Some(l) = self.launcher.as_mut() else { return };
+        l.armed = None; // lista nova: a confirmação de encerrar some
         let idx = self.indexer.index.lock().unwrap();
         let empty = launcher::Index::default();
         let index = idx.as_ref().map(|(i, _)| i).unwrap_or(&empty);
@@ -114,6 +115,10 @@ impl App {
     }
 
     pub(super) fn launcher_char(&mut self, ch: u32) {
+        // qualquer tecla que não seja Enter cancela o "Enter de novo para encerrar"
+        if ch != 0x0D && self.launcher.as_ref().is_some_and(|l| l.armed.is_some()) {
+            self.launcher_search();
+        }
         let Some(l) = self.launcher.as_mut() else { return };
         if let Some(ans) = &l.answer {
             match ch {
@@ -167,6 +172,9 @@ impl App {
 
     pub(super) fn launcher_key(&mut self, vk: u16) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_TAB, VK_UP};
+        if self.launcher.as_ref().is_some_and(|l| l.armed.is_some()) {
+            self.launcher_search(); // seta, Delete...: cancela a confirmação
+        }
         let Some(l) = self.launcher.as_mut() else { return false };
         let n = l.query.chars().count();
         let count = l.results.len();
@@ -269,6 +277,18 @@ impl App {
         if let Kind::Command(Cmd::Ask(q)) = &item.kind {
             return self.ask_start(q.clone()); // a resposta aparece no próprio lançador
         }
+        if let Kind::Command(Cmd::Kill(pid, name)) = &item.kind {
+            // 1º Enter: pede confirmação no próprio item; 2º Enter (abaixo) encerra
+            let Some(l) = self.launcher.as_mut() else { return };
+            if l.armed != Some(*pid) {
+                l.armed = Some(*pid);
+                if let Some(it) = l.results.get_mut(l.sel) {
+                    it.title = format!("Enter de novo para encerrar {name} ({pid})");
+                    it.sub = "Qualquer outra tecla cancela".into();
+                }
+                return self.paint();
+            }
+        }
         self.close_launcher();
         log(&format!("lançador: {:?} {}", std::mem::discriminant(&item.kind), item.title));
         // recentes do Windows (.lnk) não contam: o atalho muda de nome a cada uso
@@ -363,6 +383,13 @@ impl App {
                 }
                 Cmd::Conexoes => crate::conexoes::janela::abrir(self.theme.accent),
                 Cmd::Ask(_) => {}
+                Cmd::Kill(pid, name) => match launcher_sys::kill(pid, &name) {
+                    Ok(()) => self.show_notice(ui::G_CHECK, "Encerrado".into(), format!("{name} ({pid})"), self.tab),
+                    Err(e) => {
+                        log(&format!("lançador: matar {name} ({pid}): {e}"));
+                        self.show_notice(ui::G_WARN, e, format!("{name} ({pid})"), self.tab);
+                    }
+                },
             },
         }
     }
