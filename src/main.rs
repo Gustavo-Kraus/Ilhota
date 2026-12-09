@@ -38,6 +38,7 @@ mod phone;
 mod platform;
 mod render;
 mod settings;
+mod tour;
 mod stats;
 mod sys;
 mod ui;

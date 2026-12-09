@@ -22,6 +22,7 @@ impl App {
         if self.compose.take().is_some() {
             self.end_keyboard();
         }
+        self.tour_encerrar();
         if !self.set_big {
             self.set_big = true;
             self.layout();
@@ -32,6 +33,70 @@ impl App {
             self.start_anim();
         }
         self.animate_to(1.0);
+    }
+
+    // ---------- tour de boas-vindas ----------
+
+    /// Abre o painel no primeiro cartão (primeira execução ou comando `tour`).
+    pub(super) fn open_tour(&mut self) {
+        if self.hidden || self.game.is_some() {
+            return;
+        }
+        if self.launcher.is_some() {
+            self.close_launcher();
+        }
+        self.tour = Some(0);
+        if !self.set_big {
+            self.set_big = true;
+            self.layout();
+        }
+        if self.set_mix.go(1.0) {
+            self.start_anim();
+        }
+        self.animate_to(1.0);
+    }
+
+    /// Tira o tour da tela (sem fechar o painel) e grava que já foi feito.
+    pub(super) fn tour_encerrar(&mut self) {
+        if self.tour.take().is_none() {
+            return;
+        }
+        self.cfg.tour_feito = true;
+        if let Err(e) = settings::save(&self.cfg, &["tour_feito"]) {
+            eprintln!("salvar config: {e}");
+        }
+    }
+
+    fn tour_fechar(&mut self) {
+        self.tour_encerrar();
+        if self.set_mix.go(0.0) {
+            self.start_anim();
+        }
+        self.animate_to(0.0);
+    }
+
+    pub(super) fn tour_action(&mut self, a: Action) {
+        let Some(i) = self.tour else { return };
+        let lista = tour::passos(&self.cfg);
+        match a {
+            Action::TourNext => match tour::seguinte(i, lista.len()) {
+                Some(n) => {
+                    self.tour = Some(n);
+                    self.paint();
+                }
+                None => self.tour_fechar(),
+            },
+            // "Experimentar" dispara a ação de verdade e encerra o tour
+            Action::TourTry => match lista.get(i).map(|p| p.titulo) {
+                Some("Lançador") => self.open_launcher(),
+                Some("Explorador") => {
+                    self.tour_fechar();
+                    explorer::toggle(self.theme.accent);
+                }
+                _ => self.open_settings(),
+            },
+            _ => self.tour_fechar(),
+        }
     }
 
     pub(super) fn close_settings(&mut self) {

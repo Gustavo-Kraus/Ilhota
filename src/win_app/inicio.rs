@@ -451,6 +451,7 @@ pub(super) fn main() -> Result<()> {
             notice_app: None,
             pending_save: Vec::new(),
             compose: None,
+            tour: None,
             launcher: None,
             indexer: launcher_sys::Indexer::default(),
             launcher_key_text: String::new(),
@@ -529,6 +530,11 @@ pub(super) fn main() -> Result<()> {
                 let tab = a.tab;
                 a.show_notice(ui::G_BELL, "A Ilhota fechou por um erro e foi reaberta".into(), "Detalhes em ilhota.log".into(), tab);
             });
+        }
+
+        // primeira execução: a ilha abre sozinha mostrando o tour
+        if with_app(|a| !a.cfg.tour_feito && !a.hidden).unwrap_or(false) {
+            with_app(|a| a.open_tour());
         }
 
         tray::add(hwnd);

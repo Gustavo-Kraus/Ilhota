@@ -2,6 +2,9 @@
 
 # "island" flutua abaixo da borda; "notch" fica preso ao topo.
 mode = "notch"
+
+# Tour de boas-vindas da primeira execução (vira true sozinho; para rever, digite "tour" no lançador).
+tour_feito = false
 offset_y = 8
 # Posição na largura da tela: 0 = esquerda, 0.5 = meio, 1 = direita.
 # Também dá para arrastar a ilha com o mouse (lock_position = true trava).

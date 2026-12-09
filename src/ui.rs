@@ -202,6 +202,9 @@ pub enum Action {
     ComposeMeet,
     ComposeCancel,
     ComposeCreate,
+    TourNext,
+    TourTry,
+    TourSkip,
     /// Mixer: posição do clique na barra vira o volume do app (índice da linha).
     MixerSet(u8),
     MixerMute(u8),
@@ -311,6 +314,8 @@ pub struct Frame<'a> {
     pub settings_mix: f32,
     pub settings: &'a crate::settings::View,
     pub compose: Option<&'a Compose>,
+    /// Cartão do tour de boas-vindas (índice), se estiver aberto.
+    pub tour: Option<usize>,
     /// Claude trabalhando (conversa mais recente).
     pub claude: Option<ClaudeView<'a>>,
     /// 0..1: a ilha fechada mostra o Claude em vez da música / relógio.
@@ -1150,6 +1155,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let a = ((f.settings_mix - 0.5) / 0.5).clamp(0.0, 1.0) * ((p - 0.55) / 0.45).clamp(0.0, 1.0);
         if a > 0.0 {
             let mut h = match (f.launcher, f.compose) {
+                (None, None) if f.tour.is_some() => crate::tour::draw(r, t, accent, isl, a, f.tour.unwrap_or(0), &crate::tour::passos(cfg), f.hovered, a > 0.9),
                 (Some(l), _) => draw_launcher(r, t, accent, isl, a, l, f.hovered, a > 0.9),
                 (None, Some(cp)) => crate::compose::draw(r, t, accent, isl, a, cp, f.hovered, a > 0.9),
                 (None, None) => crate::settings::draw(r, cfg, t, isl, a, f.settings, f.hovered, a > 0.9),
@@ -2155,6 +2161,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::AudioOut(_) => '\u{E7F5}',
                     Cmd::LayoutSave(_) | Cmd::LayoutLoad(_) | Cmd::LayoutDelete(_) => '\u{E737}',
                     Cmd::Ask(_) => G_STAR,
+                    Cmd::Tour => G_STAR,
                     Cmd::Ssh(_) | Cmd::Conexoes => '\u{E968}',
                 },
             };

@@ -291,6 +291,8 @@ struct App {
     notice_app: Option<String>,
     pending_save: Vec<&'static str>,
     compose: Option<ui::Compose>,
+    /// Cartão do tour de boas-vindas aberto (índice).
+    tour: Option<usize>,
     /// Lançador aberto (Alt+Espaço).
     launcher: Option<launcher::State>,
     indexer: launcher_sys::Indexer,
@@ -679,6 +681,7 @@ impl App {
             settings_mix: self.set_mix.value,
             settings: &self.set_view,
             compose: self.compose.as_ref(),
+            tour: self.tour,
             launcher: self.launcher.as_ref(),
             discord: self.cfg.discord.then_some(&self.discord_st),
             phone: self.cfg.phone.then(|| ui::PhoneView { devices: &self.phone_devs, my_name: &self.phone_name, reply: self.phone_reply.as_ref().map(|(_, _, i, t, c)| (*i, t.as_str(), *c)) }),
