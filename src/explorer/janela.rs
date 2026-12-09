@@ -8,6 +8,17 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
+/// Relê unidades e aparelhos (lateral e "Este Computador") depois de plugar/tirar.
+fn reler_dispositivos(e: &mut Explorer) {
+    e.side_drives = fs::drives();
+    e.rebuild_side();
+    if e.path.is_none() {
+        e.drives = e.side_drives.clone();
+        e.resort();
+    }
+    e.invalidate();
+}
+
 /// F3: duas janelas lado a lado (abre a segunda na mesma pasta se precisar).
 /// F3 de novo com as duas abertas: volta a arrumar lado a lado.
 fn split(from: HWND) {
@@ -383,17 +394,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
         }
-        // pendrive/cartão entrou ou saiu: relê as unidades (lateral e "Este Computador")
-        WM_DEVICECHANGE if wp.0 == 0x8000 || wp.0 == 0x8004 => {
-            with_win(hwnd, |e| {
-                e.side_drives = fs::drives();
-                e.rebuild_side();
-                if e.path.is_none() {
-                    e.drives = e.side_drives.clone();
-                    e.resort();
-                }
-                e.invalidate();
-            });
+        // pendrive/cartão/celular entrou ou saiu. 0x8000/0x8004 são de volume; 0x0007
+        // (DBT_DEVNODES_CHANGED) é o que avisa celular (MTP não tem letra). Chega em
+        // rajada: relê uma vez, 1 s depois do último aviso
+        WM_DEVICECHANGE if matches!(wp.0, 0x8000 | 0x8004 | 0x0007) => {
+            SetTimer(hwnd, T_DEVICES, 1000, None);
             return LRESULT(1);
         }
         WM_TIMER => {
@@ -401,6 +406,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp.0 {
                 T_REFRESH => {
                     with_win(hwnd, |e| e.refresh());
+                }
+                T_DEVICES => {
+                    with_win(hwnd, |e| reler_dispositivos(e));
                 }
                 T_PREVIEW => {
                     with_win(hwnd, |e| e.update_preview(false));

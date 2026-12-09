@@ -50,6 +50,10 @@ pub fn destroy_icon(h: HICON) {
 
 /// Miniatura do shell (imagens, vídeos, PDFs...). `cached_only` não gera nem baixa nada.
 pub fn thumbnail(path: &Path, size: i32, cached_only: bool) -> Option<HBITMAP> {
+    // shortcut: sem miniaturas dentro de celular/câmera (cada uma lê o aparelho); só o ícone do tipo
+    if super::fs::is_shell(path) {
+        return None;
+    }
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
         let mut flags = SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT;
@@ -63,8 +67,53 @@ pub fn thumbnail(path: &Path, size: i32, cached_only: bool) -> Option<HBITMAP> {
 // ---------- abrir ----------
 
 pub fn open(path: &Path) {
+    if super::fs::is_shell(path) {
+        return open_shell(path);
+    }
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Item de celular/câmera: abre pelo PIDL (o shell copia para uma pasta temporária).
+fn open_shell(path: &Path) {
+    let Some(pidl) = parse(path) else { return };
+    unsafe {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST,
+            lpVerb: w!("open"),
+            lpIDList: pidl as *mut _,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut info);
+        CoTaskMemFree(Some(pidl as _));
+    }
+}
+
+/// A área de transferência tem itens do shell (Copiar num celular não põe CF_HDROP).
+pub fn clipboard_shell() -> bool {
+    use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("Shell IDList Array"))).is_ok() }
+}
+
+/// Dentro de celular/câmera não há Lixeira: Excluir, Recortar, Renomear e Colar
+/// no menu seriam definitivos (ou não teriam Desfazer). Tira esses comandos.
+fn tira_verbos_do_aparelho(cm: &IContextMenu, menu: HMENU) {
+    unsafe {
+        for pos in (0..GetMenuItemCount(menu)).rev() {
+            let id = GetMenuItemID(menu, pos);
+            if id < ID_FIRST || id == u32::MAX {
+                continue; // separador ou submenu
+            }
+            let mut verb = [0u8; 64];
+            let _ = cm.GetCommandString((id - ID_FIRST) as usize, GCS_VERBA, None, PSTR(verb.as_mut_ptr()), verb.len() as u32);
+            let verb = String::from_utf8_lossy(&verb[..verb.iter().position(|c| *c == 0).unwrap_or(0)]).to_lowercase();
+            if matches!(verb.as_str(), "delete" | "cut" | "rename" | "paste" | "pastelink") {
+                let _ = DeleteMenu(menu, pos as u32, MF_BYPOSITION);
+            }
+        }
     }
 }
 
@@ -232,6 +281,9 @@ pub fn context_menu(hwnd: HWND, folder: &Path, items: &[PathBuf], pt: POINT, ext
         if cm.QueryContextMenu(menu, 0, ID_FIRST, ID_LAST, flags).is_err() {
             let _ = DestroyMenu(menu);
             return MenuResult::None;
+        }
+        if super::fs::is_shell(folder) {
+            tira_verbos_do_aparelho(&cm, menu);
         }
         if !extra.is_empty() {
             let mut pos = 0u32;
@@ -834,6 +886,9 @@ thread_local! {
 /// Nome que o Windows mostra para a pasta ("Imagens" para Pictures, "Disco
 /// Local (C:)" para C:\). Guardado depois da primeira vez.
 pub fn display_name(path: &Path) -> String {
+    if super::fs::is_shell(path) {
+        return super::fs::shell_name(path);
+    }
     if let Some(n) = DISPLAY.with(|d| d.borrow().get(path).cloned()) {
         return n;
     }

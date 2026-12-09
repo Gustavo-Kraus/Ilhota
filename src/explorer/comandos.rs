@@ -8,6 +8,10 @@ impl Explorer {
 
     pub(super) fn verb(&mut self, verb: &str, on_selection: bool) {
         let Some(folder) = self.path.clone() else { return };
+        // dentro de celular: recortar, excluir e renomear não têm volta (sem Lixeira)
+        if fs::is_shell(&folder) && matches!(verb, "cut" | "delete" | "rename") {
+            return;
+        }
         let items: Vec<PathBuf> = if on_selection {
             let v = self.selected_paths();
             if v.is_empty() {
@@ -23,6 +27,9 @@ impl Explorer {
     }
 
     pub(super) fn begin_rename(&mut self) {
+        if self.path.as_deref().is_some_and(fs::is_shell) {
+            return;
+        }
         let Some(i) = self.sel else { return };
         let Some(e) = self.focused().cloned() else { return };
         self.set_single(i);
@@ -152,7 +159,8 @@ impl Explorer {
     pub(super) fn menu_extras(&self, items: &[PathBuf]) -> Vec<shell::MenuExtra> {
         use shell::{MenuExtra, EXTRA_FIRST};
         let mut v = Vec::new();
-        if items.is_empty() {
+        // dentro de celular, os comandos do app mexem em arquivos do disco: nenhum
+        if items.is_empty() || self.path.as_deref().is_some_and(fs::is_shell) {
             return v;
         }
         let mut tags: Vec<(u32, String)> = batch::TAGS.iter().enumerate().map(|(k, (n, _))| (EXTRA_FIRST + k as u32, format!("●  {n}"))).collect();

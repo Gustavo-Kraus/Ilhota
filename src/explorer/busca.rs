@@ -161,7 +161,8 @@ impl Explorer {
                 self.watch_stop = 0;
             }
         }
-        let Some(dir) = self.path.clone() else { return };
+        // celular: não há pasta no disco para vigiar (não atualiza sozinho; F5 relê)
+        let Some(dir) = self.path.clone().filter(|p| !fs::is_shell(p)) else { return };
         let Ok(stop) = (unsafe { CreateEventW(None, true, false, None) }) else { return };
         self.watch_gen += 1;
         let gen = self.watch_gen;

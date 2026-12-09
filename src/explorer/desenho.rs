@@ -277,6 +277,8 @@ impl Explorer {
 
         // ----- barra de comandos -----
         let computer_view = self.path.is_none();
+        // dentro de celular: sem recortar, excluir, renomear, nova pasta nem colar
+        let aparelho = self.path.as_deref().is_some_and(fs::is_shell);
         let has_sel = !self.multi.is_empty() && !computer_view;
         let only_files = has_sel && only_files(&self.multi, &self.view, &self.all);
         // o celular ligou/desligou: relê a lista (a trava só aqui, uma vez por mudança)
@@ -284,7 +286,7 @@ impl Explorer {
             self.phones_gen = PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed);
             self.phones = phones();
         }
-        let can_paste = !computer_view && unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(15).is_ok() };
+        let can_paste = !computer_view && !aparelho && (unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(15).is_ok() } || shell::clipboard_shell());
         let ch = 32.0 * s;
         let cy = l.cmd.y + (l.cmd.h - ch) / 2.0 - 2.0 * s;
         let mut x = 10.0 * s;
@@ -293,7 +295,7 @@ impl Explorer {
             let label = "Nova pasta";
             let w = self.r.text_width(label, 12.5 * s, false) + 40.0 * s;
             let r = Rect::new(x, cy, w, ch);
-            let on = !computer_view;
+            let on = !computer_view && !aparelho;
             if on && self.hover == Some(Hit::Cmd(0)) {
                 self.r.round_rect(r, 8.0 * s, hover_c);
             }
@@ -306,11 +308,11 @@ impl Explorer {
         }
         self.r.vline(x, cy + 7.0 * s, ch - 14.0 * s, line);
         x += 9.0 * s;
-        let mut cmds: Vec<(u8, char, &str, bool)> = vec![(1, '\u{E8C6}', "Recortar (Ctrl+X)", has_sel), (2, '\u{E8C8}', "Copiar (Ctrl+C)", has_sel), (3, '\u{E77F}', "Colar (Ctrl+V)", can_paste), (4, '\u{E8AC}', "Renomear (F2)", self.multi.len() == 1 && !computer_view)];
+        let mut cmds: Vec<(u8, char, &str, bool)> = vec![(1, '\u{E8C6}', "Recortar (Ctrl+X)", has_sel && !aparelho), (2, '\u{E8C8}', "Copiar (Ctrl+C)", has_sel), (3, '\u{E77F}', "Colar (Ctrl+V)", can_paste), (4, '\u{E8AC}', "Renomear (F2)", self.multi.len() == 1 && !computer_view && !aparelho)];
         if !self.phones.is_empty() {
             cmds.push((5, '\u{E8EA}', "Enviar para o celular", only_files));
         }
-        cmds.push((6, '\u{E74D}', "Excluir (Delete)", has_sel));
+        cmds.push((6, '\u{E74D}', "Excluir (Delete)", has_sel && !aparelho));
         cmds.push((7, '\u{E7BF}', "Pôr na cesta (Ctrl+B)", has_sel));
         for (id, g, label, on) in cmds {
             let r = Rect::new(x, cy, 36.0 * s, ch);
@@ -581,7 +583,10 @@ impl Explorer {
                     self.r.text(&txt, Rect::new(tx, byy + 10.0 * s, tw, 18.0 * s), 11.5 * s, dim, Align::Left, false);
                 }
                 hits.push((card, Hit::Drive(i)));
-                drop_map.push((card, d.root.clone()));
+                // celular não recebe arquivos soltos (ainda não é suportado)
+                if !fs::is_shell(&d.root) {
+                    drop_map.push((card, d.root.clone()));
+                }
                 continue;
             }
             let k = self.view[i];
