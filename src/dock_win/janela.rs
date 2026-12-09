@@ -125,6 +125,9 @@ pub(super) unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 } else {
                     let kinds = d.kinds();
                     let at = dock::hit(&d.rects, &kinds, x, y, &d.bar);
+                    if at.is_some() && at != was {
+                        crate::log("dock: clique ignorado (apertou e soltou em lugares diferentes)");
+                    }
                     let r = at.filter(|i| Some(*i) == was).and_then(|i| d.click(i));
                     // clique fecha as miniaturas (a pilha abre/fecha no próprio clique)
                     if !matches!(r, Some(Do::Stack(_) | Do::AppFolder(_) | Do::TrayPanel | Do::Calendar)) {

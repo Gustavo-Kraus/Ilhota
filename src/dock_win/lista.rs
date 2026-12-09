@@ -7,7 +7,9 @@ use std::sync::Mutex;
 
 /// Lixeira e pastas das pilhas custam disco (e travam em pasta grande ou de rede): uma
 /// thread de fundo olha a cada 3 s e a dock só lê o resultado.
-static BG_TRASH: AtomicBool = AtomicBool::new(false);
+pub(super) static BG_TRASH: AtomicBool = AtomicBool::new(false);
+/// A dock pediu desde a última volta (tela cheia ou opção desligada: ninguém pede, a thread fica quieta).
+static BG_WANT: AtomicBool = AtomicBool::new(false);
 static BG_DIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static BG_NEWEST: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Option<PathBuf>>>> = std::sync::LazyLock::new(Default::default);
 
@@ -15,6 +17,10 @@ fn bg_start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("dock-fundo".into()).spawn(|| loop {
+            if !BG_WANT.swap(false, Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
             BG_TRASH.store(trash_has_items(), Ordering::Relaxed);
             let dirs = BG_DIRS.lock().unwrap().clone();
             for d in dirs {
@@ -115,6 +121,7 @@ impl Dock {
             return false;
         }
         bg_start();
+        BG_WANT.store(true, Ordering::Relaxed);
         let full = BG_TRASH.load(Ordering::Relaxed);
         let changed = full != self.trash_full;
         self.trash_full = full;
@@ -526,6 +533,7 @@ impl Dock {
             return false;
         }
         bg_start();
+        BG_WANT.store(true, Ordering::Relaxed);
         *BG_DIRS.lock().unwrap() = dirs;
         let px = (self.metrics().icon * 0.7).ceil() as i32;
         let mut changed = false;

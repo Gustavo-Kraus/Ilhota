@@ -338,6 +338,7 @@ impl Dock {
             Kind::App => {
                 let ai = self.app_at(i)?;
                 if self.apps[ai].leaving {
+                    crate::log("dock: clique ignorado (app saindo da dock)");
                     return None;
                 }
                 if self.apps[ai].appfolder() {
@@ -368,6 +369,7 @@ impl Dock {
                 }
                 if a.wins.is_empty() {
                     if a.path.is_empty() {
+                        crate::log(&format!("dock: clique ignorado ({} sem caminho para abrir)", a.name));
                         return None;
                     }
                     a.launched = Some(Instant::now());

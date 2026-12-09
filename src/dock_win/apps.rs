@@ -273,9 +273,12 @@ pub(super) fn launch_args(path: &str, args: &str) {
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_str()), &HSTRING::from(args.as_str()), None, SW_SHOWNORMAL);
-        if r.0 as isize <= 32 {
-            crate::log(&format!("dock: não consegui abrir {path} (erro {})", r.0 as isize));
+        // NOASYNC: a thread acaba logo, e Loja/associações terminam o trabalho depois da chamada
+        use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+        let (file, par) = (HSTRING::from(path.as_str()), HSTRING::from(args.as_str()));
+        let mut info = SHELLEXECUTEINFOW { cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOASYNC, lpVerb: w!("open"), lpFile: PCWSTR(file.as_ptr()), lpParameters: PCWSTR(par.as_ptr()), nShow: SW_SHOWNORMAL.0, ..Default::default() };
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            crate::log(&format!("dock: não consegui abrir {path}: {e}"));
         }
         if com {
             CoUninitialize();
@@ -328,6 +331,7 @@ pub(super) fn to_trash(files: Vec<PathBuf>, hwnd: isize) {
         let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING).0 as u16, ..Default::default() };
         unsafe {
             let r = SHFileOperationW(&mut op);
+            super::lista::BG_TRASH.store(trash_has_items(), std::sync::atomic::Ordering::Relaxed); // o ícone muda na hora
             if r != 0 {
                 crate::log(&format!("dock: lixeira falhou ({r})"));
             }
@@ -341,9 +345,7 @@ pub(super) fn to_trash(files: Vec<PathBuf>, hwnd: isize) {
 /// Abre os arquivos com o programa (`"a.txt" "b.png"`).
 pub(super) fn open_with(app: &str, files: &[PathBuf]) {
     let args = files.iter().map(|f| format!("\"{}\"", f.display())).collect::<Vec<_>>().join(" ");
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(app), &HSTRING::from(args), None, SW_SHOWNORMAL);
-    }
+    launch_args(app, &args);
 }
 
 /// Copia os arquivos para a pasta (nunca sobrescreve).
