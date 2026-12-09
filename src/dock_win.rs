@@ -444,6 +444,11 @@ pub fn covers_monitor(win: &RECT, mon: &RECT) -> bool {
     mon.right > mon.left && win.left <= mon.left && win.top <= mon.top && win.right >= mon.right && win.bottom >= mon.bottom
 }
 
+fn center_in(rc: &RECT, mon: &RECT) -> bool {
+    let (cx, cy) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+    cx >= mon.left && cx < mon.right && cy >= mon.top && cy < mon.bottom
+}
+
 /// A janela de cima (ordem Z) que aparece em `mon`, ignorando as da Ilhota, as escondidas e
 /// as "sempre no topo" pequenas (sobreposições). Serve quando o foco está em outra tela:
 /// o vídeo em tela cheia continua lá, mesmo sem ser a janela da frente.
@@ -465,8 +470,8 @@ pub fn top_window_on(mon: &RECT) -> Option<HWND> {
             return true.into();
         }
         let m = &b.mon;
-        let cruza = rc.left < m.right && rc.right > m.left && rc.top < m.bottom && rc.bottom > m.top;
-        if !cruza || (ex & WS_EX_TOPMOST.0 != 0 && !covers_monitor(&rc, m)) {
+        // pelo centro: janela maximizada na tela vizinha passa 8 px (borda invisível) para esta
+        if !center_in(&rc, m) || (ex & WS_EX_TOPMOST.0 != 0 && !covers_monitor(&rc, m)) {
             return true.into();
         }
         let mut cls = [0u16; 32];
@@ -489,10 +494,7 @@ pub fn deciding_window(mon: &RECT) -> HWND {
     unsafe {
         let fg = GetForegroundWindow();
         let mut rc = RECT::default();
-        let aqui = !fg.is_invalid() && GetWindowRect(fg, &mut rc).is_ok() && {
-            let (cx, cy) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
-            cx >= mon.left && cx < mon.right && cy >= mon.top && cy < mon.bottom
-        };
+        let aqui = !fg.is_invalid() && GetWindowRect(fg, &mut rc).is_ok() && center_in(&rc, mon);
         if aqui {
             fg
         } else {
@@ -839,6 +841,9 @@ mod tests {
     #[test]
     fn covers_monitor_rect() {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // maximizada na tela da direita (caso real): a borda invisível entra 8 px aqui, mas não é desta tela
+        assert!(!center_in(&RECT { left: 1912, top: -8, right: 3294, bottom: 776 }, &mon));
+        assert!(center_in(&mon, &mon));
         assert!(covers_monitor(&mon, &mon));
         // jogo com borda passando um pouco da tela
         assert!(covers_monitor(&RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, &mon));
@@ -962,5 +967,50 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].1, "a.txt");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod diag {
+    use super::*;
+    fn info(h: HWND) -> String {
+        unsafe {
+            let mut cls = [0u16; 64];
+            let n = GetClassNameW(h, &mut cls);
+            let mut t = [0u16; 80];
+            let tn = GetWindowTextW(h, &mut t);
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(h, &mut rc);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            format!("{:?} pid={pid} cls={} title='{}' rc=({},{},{},{}) caption={} topmost={}", h.0, String::from_utf16_lossy(&cls[..n.max(0) as usize]), String::from_utf16_lossy(&t[..tn.max(0) as usize]), rc.left, rc.top, rc.right, rc.bottom, style & WS_CAPTION.0 == WS_CAPTION.0, ex & WS_EX_TOPMOST.0 != 0)
+        }
+    }
+    /// `cargo test --release tela_cheia_ao_vivo -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn tela_cheia_ao_vivo() {
+        unsafe {
+            let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(primary, &mut mi);
+            let m = mi.rcMonitor;
+            println!("principal ({},{},{},{})", m.left, m.top, m.right, m.bottom);
+            let mut last = String::new();
+            for _ in 0..90 {
+                let fg = GetForegroundWindow();
+                let d = deciding_window(&m);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(d, &mut rc);
+                let s = format!("frente: {}\n  decide: {} cobre={} quns={:?}", info(fg), info(d), covers_monitor(&rc, &m), SHQueryUserNotificationState().map(|q| q.0));
+                if s != last {
+                    println!("{s}");
+                    last = s;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
     }
 }
