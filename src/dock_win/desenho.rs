@@ -46,7 +46,9 @@ impl Dock {
             }
             self.tried.insert(key.clone());
             if !a.path.is_empty() {
-                if let Some(b) = big_icon(&a.path, px.max(48)) {
+                // app da Loja aberto (não fixado): o .exe às vezes não tem ícone (WhatsApp novo); o do pacote tem
+                let src = super::apps::appx_shell_path(&a.path).unwrap_or_else(|| a.path.clone());
+                if let Some(b) = big_icon(&src, px.max(48)) {
                     self.r.add_hbitmap(&key, b);
                     continue;
                 }
