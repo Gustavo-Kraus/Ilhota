@@ -73,6 +73,16 @@ pub fn pick(j: &Value) -> Option<Release> {
     Some(Release { tag, exe_url, sha_url, sig_url, notes })
 }
 
+/// Plano B quando a API do GitHub nega (403/429: limite de 60 pedidos por hora por IP, que
+/// vários programas na mesma rede esgotam): o feed público de releases diz a última tag e os
+/// arquivos têm URL previsível. Hash e assinatura são conferidos do mesmo jeito.
+pub fn from_feed(xml: &str) -> Option<Release> {
+    let tag = xml.split("/releases/tag/").nth(1)?.split(['"', '<']).next()?.trim().to_string();
+    parse_version(&tag)?;
+    let url = |name: &str| format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+    Some(Release { exe_url: url(ASSET), sha_url: url(&format!("{ASSET}.sha256")), sig_url: url(&format!("{ASSET}.sig")), notes: String::new(), tag })
+}
+
 /// Release com o executável mas sem a assinatura (só para explicar no log por que foi ignorado).
 fn unsigned(j: &Value) -> bool {
     let has = |name: &str| j["assets"].as_array().is_some_and(|a| a.iter().any(|a| a["name"].as_str() == Some(name)));
@@ -251,11 +261,20 @@ fn check_and_download_into(current: &str, dir: &std::path::Path) -> Result<Optio
     if r.status == 404 {
         return Ok(None); // nenhum release publicado ainda
     }
-    if !r.ok() {
+    let mut feed = None;
+    let j = if r.status == 403 || r.status == 429 {
+        let f = crate::http::get(&format!("https://github.com/{REPO}/releases.atom"), &ua[..1])?;
+        if !f.ok() {
+            return Err(format!("GitHub respondeu {}", r.status));
+        }
+        feed = from_feed(&String::from_utf8_lossy(&f.body));
+        Value::Null
+    } else if !r.ok() {
         return Err(format!("GitHub respondeu {}", r.status));
-    }
-    let j = r.json().ok_or("resposta do GitHub ilegível")?;
-    let Some(rel) = pick(&j) else {
+    } else {
+        r.json().ok_or("resposta do GitHub ilegível")?
+    };
+    let Some(rel) = (if j.is_null() { feed } else { pick(&j) }) else {
         // só reclama de release mais novo (os antigos não importam)
         if unsigned(&j) && j["tag_name"].as_str().is_some_and(|t| newer(t, current)) {
             crate::log(&format!("atualização: {} não tem {ASSET}.sig (assinatura); ignorei", j["tag_name"].as_str().unwrap_or("?")));
@@ -304,6 +323,15 @@ pub fn apply(path: &std::path::Path) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn feed_do_github() {
+        let xml = r#"<feed><entry><id>tag:github.com,2008:Repository/1/v0.6.3</id><link rel="alternate" type="text/html" href="https://github.com/Gustavo-Kraus/Ilhota/releases/tag/v0.6.3"/><title>Ilhota v0.6.3</title></entry><entry><link href="https://github.com/Gustavo-Kraus/Ilhota/releases/tag/v0.6.2"/></entry></feed>"#;
+        let r = from_feed(xml).unwrap();
+        assert_eq!(r.tag, "v0.6.3");
+        assert!(r.sig_url.ends_with(&format!("/releases/download/v0.6.3/{ASSET}.sig")));
+        assert!(from_feed("<feed></feed>").is_none());
+    }
 
     #[test]
     fn versions() {
