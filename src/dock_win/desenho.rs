@@ -418,9 +418,9 @@ impl Dock {
         let rc = self.rects.get(i)?;
         let (pill, btn) = dock::player_rects(*rc, self.scale, self.size.0 as f32);
         let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-        // a pílula e o vão até o disco (a mesma ponte que o desenho cobre)
+        // a pílula e o vão até o disco; o disco em si é do app (clicar nele abre o Spotify)
         let (bl, br) = (pill.x.min(rc.x), (pill.x + pill.w).max(rc.x + rc.w));
-        if !inside(&pill) && !(x >= bl && x < br && y >= pill.y && y < rc.y + rc.h) {
+        if !inside(&pill) && !(x >= bl && x < br && y >= pill.y && y < rc.y) {
             return None;
         }
         Some(btn.iter().position(inside))
