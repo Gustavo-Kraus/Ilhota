@@ -53,6 +53,8 @@ pub enum Cmd {
     Conexoes,
     /// Encerra o processo (pid, nome) depois de um segundo Enter.
     Kill(u32, String),
+    /// Tema: nome de fábrica, "copiar" ou um código "ilhota-tema:...".
+    Tema(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -757,6 +759,28 @@ fn ask_item(raw: &str) -> Option<Item> {
     Some(Item { kind: Kind::Command(Cmd::Ask(rest.to_string())), title: format!("Perguntar: {rest}"), sub: "Claude · Enter envia".into(), target: String::new() })
 }
 
+/// "tema", "tema neon", "tema copiar", "tema ilhota-tema:...". Usa o texto original (o código distingue maiúsculas).
+fn tema_items(raw: &str) -> Option<Vec<Item>> {
+    let (first, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+    if !["tema", "temas", "theme"].contains(&fold(first).as_str()) {
+        return None;
+    }
+    let rest = rest.trim();
+    let cmd = |a: &str, title: String, sub: &str| Item { kind: Kind::Command(Cmd::Tema(a.to_string())), title, sub: sub.into(), target: String::new() };
+    if rest.starts_with(crate::tema::PREFIXO) {
+        return Some(vec![match crate::tema::resolver(rest) {
+            Ok(t) => cmd(rest, "Aplicar o tema colado".into(), &format!("{} campos visuais", t.len())),
+            Err(e) => cmd(rest, "Código de tema inválido".into(), &e),
+        }]);
+    }
+    let q = fold(rest);
+    let mut out: Vec<Item> = crate::tema::nomes().filter(|n| fold(n).starts_with(&q)).map(|n| cmd(n, format!("Tema {n}"), "Aplica na hora")).collect();
+    if "copiar".starts_with(&q) {
+        out.push(cmd("copiar", "Copiar o tema atual".into(), "Código para colar em outra Ilhota (tema <código>)"));
+    }
+    Some(out)
+}
+
 /// "layout", "layout trabalho", "salvar layout jogo", "apagar layout x".
 fn layout_items(q: &str, saved: &[String]) -> Option<Vec<Item>> {
     let w: Vec<&str> = q.split_whitespace().collect();
@@ -1136,6 +1160,9 @@ pub fn search_with(query: &str, idx: &Index, clips: &[String], learn: &Learn) ->
     }
     if let Some(it) = ask_item(raw) {
         return vec![it];
+    }
+    if let Some(v) = tema_items(raw) {
+        return v;
     }
     if let Some(v) = layout_items(&q, &learn.layouts) {
         return v;

@@ -36,6 +36,7 @@ pub enum Btn {
     Defaults,
     FpsPermission,
     Spotify,
+    Tema,
 }
 
 pub struct Item {
@@ -62,6 +63,7 @@ const PROFILE: &[(&str, &str)] = &[("normal", "Normal"), ("trabalho", "Trabalho"
 pub const ITEMS: &[Item] = &[
     // Aparência
     Item { cat: 0, key: "mode", label: "Formato", kind: Kind::Choice(MODE) },
+    Item { cat: 0, key: "", label: "Tema (clique: próximo)", kind: Kind::Button(Btn::Tema) },
     Item { cat: 0, key: "colors.background", label: "Cor de fundo", kind: Kind::Color },
     Item { cat: 0, key: "colors.foreground", label: "Cor do texto", kind: Kind::Color },
     Item { cat: 0, key: "colors.accent", label: "Cor de destaque", kind: Kind::Color },
@@ -542,7 +544,12 @@ pub fn draw(r: &mut Renderer, cfg: &Config, t: &Theme, isl: Rect, alpha: f32, v:
                 }
             }
             Kind::Button(b) => {
+                let tema;
                 let label = match b {
+                    Btn::Tema => {
+                        tema = crate::tema::atual(cfg);
+                        tema
+                    }
                     Btn::Calendar => v.calendar_label.as_str(),
                     Btn::OpenFile => "Abrir arquivo",
                     Btn::Defaults => "Restaurar",

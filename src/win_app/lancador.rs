@@ -382,6 +382,7 @@ impl App {
                     }
                 }
                 Cmd::Conexoes => crate::conexoes::janela::abrir(self.theme.accent),
+                Cmd::Tema(a) => self.tema(&a),
                 Cmd::Ask(_) => {}
                 Cmd::Kill(pid, name) => match launcher_sys::kill(pid, &name) {
                     Ok(()) => self.show_notice(ui::G_CHECK, "Encerrado".into(), format!("{name} ({pid})"), self.tab),

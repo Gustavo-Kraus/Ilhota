@@ -78,6 +78,28 @@ impl App {
         unsafe { SetTimer(self.hwnd, T_SAVE, 600, None) };
     }
 
+    /// Tema de fábrica, "copiar" ou código colado: aplica na hora e agenda salvar.
+    pub(super) fn tema(&mut self, arg: &str) {
+        if arg == "copiar" {
+            set_clipboard(&tema::codigo(&self.cfg));
+            return self.show_notice(ui::G_COPY, "Tema copiado".into(), "Cole em outra Ilhota: tema <código>".into(), self.tab);
+        }
+        let pares = tema::resolver(arg);
+        let novo = pares.as_ref().ok().and_then(|p| p.iter().try_fold(self.cfg.clone(), |c, (k, v)| settings::set(&c, k, v.clone())));
+        let (Ok(pares), Some(novo)) = (pares, novo) else {
+            let e = tema::resolver(arg).err().unwrap_or_else(|| "Valor não aceito".into());
+            return self.show_notice(ui::G_INFO, "Tema recusado".into(), e, self.tab);
+        };
+        for (k, _) in pares {
+            if !self.pending_save.contains(&k) {
+                self.pending_save.push(k);
+            }
+        }
+        self.apply_config(novo);
+        unsafe { SetTimer(self.hwnd, T_SAVE, 600, None) };
+        self.show_notice(ui::G_CHECK, "Tema aplicado".into(), tema::atual(&self.cfg).into(), self.tab);
+    }
+
     pub(super) fn save_settings(&mut self) {
         if self.pending_save.is_empty() {
             return;
@@ -113,6 +135,7 @@ impl App {
                         self.pending_save.clear();
                         self.reload_config();
                     }
+                    settings::Kind::Button(settings::Btn::Tema) => self.tema(tema::proximo(&self.cfg)),
                     settings::Kind::Button(settings::Btn::Spotify) => {
                         if self.spot.connected {
                             self.spotify.send(spotify::Cmd::Disconnect);
