@@ -139,6 +139,7 @@ impl App {
             0x0D => return self.launcher_run(false),
             0x10 => return self.launcher_extra(LaunchExtra::Shelf), // Ctrl+P
             0x04 => return self.launcher_extra(LaunchExtra::Pin),   // Ctrl+D
+            0x03 => return self.launcher_copy(), // Ctrl+C
             0x0A => return self.launcher_run(true), // Ctrl+Enter
             0x7F => {
                 // Ctrl+Backspace: apaga a palavra
@@ -229,6 +230,35 @@ impl App {
                 self.paint();
             }
         }
+    }
+
+    /// Ctrl+C: arquivo/pasta vai para a área de transferência como no Explorer (Ctrl+V cola);
+    /// conta, histórico, site etc. copiam o texto.
+    fn launcher_copy(&mut self) {
+        use launcher::Kind;
+        let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
+        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with("shell:");
+        if is_path {
+            let path = std::path::PathBuf::from(launcher_sys::resolve(&item.target));
+            let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            if crate::explorer::shell::invoke_verb(self.hwnd, &dir, &[path.clone()], "copy") {
+                self.close_launcher();
+                self.show_notice(ui::G_COPY, "Arquivo copiado".into(), item.title.chars().take(60).collect(), self.tab);
+                return;
+            }
+            log(&format!("lançador: não deu para copiar {}", path.display()));
+        }
+        let text = match item.kind {
+            Kind::Answer | Kind::Clip | Kind::Site => item.target.clone(),
+            _ if is_path => launcher_sys::resolve(&item.target),
+            _ => item.title.clone(),
+        };
+        if text.is_empty() {
+            return;
+        }
+        set_clipboard(&text);
+        self.close_launcher();
+        self.show_notice(ui::G_COPY, "Copiado".into(), text.chars().take(60).collect(), self.tab);
     }
 
     /// Enter: abre/roda o resultado escolhido. `alt` (Ctrl+Enter): mostra na pasta.

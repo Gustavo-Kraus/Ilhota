@@ -2174,7 +2174,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
         }
     }
     let hint = Rect::new(sb.x, isl.y + isl.h - 26.0 * s, sb.w, 18.0 * s);
-    r.text("Enter abre · Ctrl+Enter pasta · Shift+Enter copia caminho · Ctrl+P prateleira · Ctrl+D favorito", hint, 10.5 * s, dim, Align::Center, false);
+    r.text("Enter abre · Ctrl+C copia · Ctrl+Enter pasta · Shift+Enter caminho · Ctrl+P prateleira · Ctrl+D favorito", hint, 10.5 * s, dim, Align::Center, false);
     hits
 }
 

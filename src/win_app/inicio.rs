@@ -546,6 +546,9 @@ pub(super) fn main() -> Result<()> {
         }
         queda::saindo();
         APP.with(|a| a.borrow_mut().take());
+        // sair normal (ExitProcess) caía em ntdll TpReleaseTimer com as threads de fundo
+        // ainda vivas (0xC000000D, toda vez ao fechar/atualizar); já salvamos tudo, então encerra direto
+        let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 0);
     }
     Ok(())
 }
