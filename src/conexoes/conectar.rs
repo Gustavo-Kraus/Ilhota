@@ -16,6 +16,11 @@ pub fn ssh_args(c: &Conexao) -> Vec<String> {
     v
 }
 
+/// Argumentos do `mstsc.exe` (sem o executável). A senha não entra aqui.
+pub fn rdp_args(c: &Conexao) -> Vec<String> {
+    vec![format!("/v:{}:{}", c.host, c.porta)]
+}
+
 /// Texto que vem depois de `cmd.exe /d /c`.
 pub fn linha_cmd(c: &Conexao, exe: &Path, token: &str) -> String {
     let args: Vec<String> = ssh_args(c)
@@ -36,7 +41,7 @@ pub fn titulo(c: &Conexao) -> String {
     let t: String = c.nome.chars().filter(|&ch| ch != '"').collect();
     let t = t.trim();
     if t.is_empty() {
-        format!("{}@{}", c.usuario, c.host)
+        super::desenho::detalhe(c)
     } else {
         t.to_string()
     }
@@ -136,9 +141,49 @@ fn novo_token() -> String {
     format!("{mix:016x}")
 }
 
-/// Abre a aba e marca o último uso. Casca fina sobre `plano`.
+/// Grava a credencial que o mstsc usa para `host` (alvo `TERMSRV/host`), só
+/// na sessão do Windows. A senha vai pela API, nunca na linha de comando.
+#[cfg(windows)]
+fn gravar_termsrv(host: &str, usuario: &str, senha: &str) -> Result<(), String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Security::Credentials::{CredWriteW, CREDENTIALW, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC};
+    let mut alvo: Vec<u16> = format!("TERMSRV/{host}").encode_utf16().chain(Some(0)).collect();
+    let mut user: Vec<u16> = usuario.encode_utf16().chain(Some(0)).collect();
+    let mut blob: Vec<u16> = senha.encode_utf16().collect();
+    let cred = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: PWSTR(alvo.as_mut_ptr()),
+        UserName: PWSTR(user.as_mut_ptr()),
+        CredentialBlobSize: (blob.len() * 2) as u32,
+        CredentialBlob: blob.as_mut_ptr() as *mut u8,
+        Persist: CRED_PERSIST_SESSION,
+        ..Default::default()
+    };
+    let r = unsafe { CredWriteW(&cred, 0) };
+    blob.fill(0);
+    r.map_err(|e| format!("Não foi possível guardar a senha para o mstsc: {}", e.message()))
+}
+
+/// Grava a credencial temporária (se houver senha) e abre o mstsc.
+#[cfg(windows)]
+fn abrir_rdp(c: &Conexao, senha: Option<String>) -> Result<(), String> {
+    if let Some(s) = senha.filter(|s| !s.is_empty()) {
+        if c.usuario.is_empty() {
+            return Err("Informe o usuário para usar a senha salva.".into());
+        }
+        gravar_termsrv(&c.host, &c.usuario, &s)?;
+    }
+    std::process::Command::new("mstsc.exe")
+        .args(rdp_args(c))
+        .spawn()
+        .map_err(|e| format!("mstsc.exe: {e}"))?;
+    Ok(())
+}
+
+/// Abre a aba (SSH) ou o mstsc (RDP) e marca o último uso. Casca fina sobre `plano`.
 #[cfg(windows)]
 pub fn conectar(id: &str) -> Result<(), String> {
+    use super::cofre::{Cofre, WinCofre};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -149,21 +194,26 @@ pub fn conectar(id: &str) -> Result<(), String> {
         .find(|c| c.id == id)
         .cloned()
         .ok_or_else(|| "conexão não encontrada".to_string())?;
-    let exe = std::env::current_exe().map_err(|e| format!("exe: {e}"))?;
-    match plano(&c, &exe, &novo_token(), tem_wt())? {
-        Abrir::Terminal { args } => {
-            Command::new("wt.exe")
-                .raw_arg(linha_wt(&args))
-                .spawn()
-                .map_err(|e| format!("wt.exe: {e}"))?;
-        }
-        Abrir::Console { linha } => {
-            // raw_arg: o cmd.exe não entende o escape de aspas do Rust.
-            Command::new("cmd.exe")
-                .raw_arg(format!("/d /c \"{linha}\""))
-                .creation_flags(CREATE_NEW_CONSOLE)
-                .spawn()
-                .map_err(|e| format!("cmd.exe: {e}"))?;
+    if c.rdp() {
+        validar(&c)?;
+        abrir_rdp(&c, WinCofre.ler(&c.id))?;
+    } else {
+        let exe = std::env::current_exe().map_err(|e| format!("exe: {e}"))?;
+        match plano(&c, &exe, &novo_token(), tem_wt())? {
+            Abrir::Terminal { args } => {
+                Command::new("wt.exe")
+                    .raw_arg(linha_wt(&args))
+                    .spawn()
+                    .map_err(|e| format!("wt.exe: {e}"))?;
+            }
+            Abrir::Console { linha } => {
+                // raw_arg: o cmd.exe não entende o escape de aspas do Rust.
+                Command::new("cmd.exe")
+                    .raw_arg(format!("/d /c \"{linha}\""))
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+                    .map_err(|e| format!("cmd.exe: {e}"))?;
+            }
         }
     }
     if let Some(x) = lista.iter_mut().find(|x| x.id == id) {
@@ -173,7 +223,7 @@ pub fn conectar(id: &str) -> Result<(), String> {
             .unwrap_or(0);
     }
     super::salvar(&lista)?;
-    crate::log(&format!("ssh: conectando em {}", titulo(&c)));
+    crate::log(&format!("{}: conectando em {}", if c.rdp() { "rdp" } else { "ssh" }, titulo(&c)));
     Ok(())
 }
 
@@ -353,6 +403,19 @@ mod tests {
             assert!(plano(&con(), &e, "t", true).is_err(), "{ruim}");
             assert!(plano(&con(), &e, "t", false).is_err(), "{ruim}");
         }
+    }
+
+    #[test]
+    fn mstsc_args_exatos() {
+        let mut c = con();
+        c.tipo = "rdp".into();
+        c.host = "10.0.0.1".into();
+        c.porta = 3389;
+        c.usuario = "ana".into();
+        assert_eq!(rdp_args(&c), ["/v:10.0.0.1:3389"]);
+        c.porta = 2233;
+        assert_eq!(rdp_args(&c), ["/v:10.0.0.1:2233"]);
+        assert!(rdp_args(&c).iter().all(|a| !a.contains("ana")), "usuário não vai na linha");
     }
 
     #[test]
