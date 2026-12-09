@@ -379,6 +379,8 @@ pub(super) fn main() -> Result<()> {
             in_use: in_use0,
             shelf_items: shelf::load(),
             shelf_hover: false,
+            ssh_lista: Vec::new(),
+            ssh_em: std::time::Instant::now() - std::time::Duration::from_secs(60),
             shelf_press: None,
             shelf_drag: None,
             transfer_w: transfer::Watch::start(hwnd),

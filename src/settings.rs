@@ -147,6 +147,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "timer_minutes", label: "Timer rápido (min)", kind: sl(1.0, 120.0, 1.0) },
     Item { cat: 5, key: "privacy_dots", label: "Pontinhos de câmera e microfone", kind: Kind::Toggle },
     Item { cat: 5, key: "shelf", label: "Prateleira de arquivos", kind: Kind::Toggle },
+    Item { cat: 5, key: "ssh", label: "Aba SSH (conexões salvas)", kind: Kind::Toggle },
     Item { cat: 5, key: "phone", label: "Celular (KDE Connect)", kind: Kind::Toggle },
     Item { cat: 5, key: "ha_url", label: "Home Assistant: endereço (ex.: homeassistant.local:8123)", kind: Kind::Text { secret: false } },
     Item { cat: 5, key: "ha_token", label: "Home Assistant: token de longa duração", kind: Kind::Text { secret: true } },

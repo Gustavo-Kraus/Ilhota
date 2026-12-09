@@ -147,6 +147,8 @@ pub struct Config {
     pub notice_privacy: bool,
     /// Prateleira de arquivos: solte arquivos na ilha e arraste depois.
     pub shelf: bool,
+    /// Aba SSH: lista das conexões salvas; um clique abre o terminal já conectado (só Windows).
+    pub ssh: bool,
     /// Celular pelo KDE Connect (notificações, ligações, bateria). Escuta a rede local.
     pub phone: bool,
     /// Aba do Discord (call, quem fala, mutar/ensurdecer) pelo RPC do app.
@@ -432,7 +434,7 @@ impl Default for Config {
             expanded_height: 184.0,
             list_width: 500.0,
             list_height: 290.0,
-            list_tabs: ["today", "controls", "notifs", "shelf", "activity", "phone", "notes", "discord"].iter().map(|s| s.to_string()).collect(),
+            list_tabs: ["today", "controls", "notifs", "shelf", "activity", "phone", "notes", "discord", "ssh"].iter().map(|s| s.to_string()).collect(),
             tab_button_size: 30.0,
             corner_radius: 17.0,
             expanded_corner_radius: 30.0,
@@ -462,6 +464,7 @@ impl Default for Config {
             privacy_dots: true,
             notice_privacy: true,
             shelf: true,
+            ssh: true,
             phone: false,
             discord: false,
             dock: true,

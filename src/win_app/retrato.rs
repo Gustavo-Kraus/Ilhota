@@ -86,7 +86,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 57] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 58] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -123,6 +123,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         ("34-rosto-sono", &island, 0.0, false, None),
         ("35-controles-mixer", &island, 1.0, true, None),
         ("36-notas", &island, 1.0, false, None),
+        ("72-ssh", &island, 1.0, false, None),
         ("37-reuniao-fechada", &island, 0.0, false, None),
         ("38-reuniao-aberta", &island, 1.0, true, None),
         ("39-evento-chegando", &island, 0.0, true, None),
@@ -219,6 +220,12 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
                 shelf_items.push(ui::ShelfItem { name: p.file_name().unwrap_or_default().to_string_lossy().to_string(), key });
             }
         }
+        let ssh_demo: Vec<ui::SshItem> = if name.starts_with("72-") {
+            let it = |n: &str, d: &str, q: &str| ui::SshItem { nome: n.into(), detalhe: d.into(), quando: q.into() };
+            vec![it("servidor web", "deploy@10.0.0.12", "há 2 h"), it("banco de dados", "admin@10.0.0.20:2222", "há 3 d"), it("Cliente Fafa · matriz", "fafa@14.141.0.10", "há 1 meses"), it("laboratório", "root@lab.local", "")]
+        } else {
+            Vec::new()
+        };
         let frame = ui::Frame {
             cfg,
             theme: &theme,
@@ -229,7 +236,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("57-") { Tab::Controls } else if name.starts_with("51-") { Tab::Discord } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") || name.starts_with("47-") || name.starts_with("53-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("57-") { Tab::Controls } else if name.starts_with("51-") { Tab::Discord } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("72-") { Tab::Ssh } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") || name.starts_with("47-") || name.starts_with("53-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -268,6 +275,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             },
             privacy: if name.starts_with("21-") { (false, true) } else if name.starts_with("22-") { (true, true) } else { (false, false) },
             shelf: &shelf_items,
+            ssh: &ssh_demo,
             shelf_hover: name.starts_with("24-"),
             pill_timer: if name.starts_with("26-") { ui::Focus { left: 272, running: true, active: true, ..Default::default() } } else { ui::Focus::default() },
             quick: if name.starts_with("9-") { ui::Quick { timer: Some((true, 272)), timer_min: 5, sw: Some((false, 83)) } } else { ui::Quick { timer: None, timer_min: 5, sw: None } },

@@ -368,7 +368,7 @@ pub fn rolar_para(v: &Vista, i: usize, s: f32, h: f32) -> f32 {
     v.rolagem
 }
 
-fn agora() -> i64 {
+pub fn agora() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 

@@ -408,6 +408,9 @@ impl App {
                 if tab == Tab::Controls {
                     self.refresh_mixer();
                 }
+                if tab == Tab::Ssh {
+                    self.ssh_recarregar();
+                }
                 if tab == Tab::Today && self.cal_state.connected && self.cal_state.error.is_some() {
                     self.cal.send(gcal::Cmd::Refresh); // tenta de novo na hora
                 }
@@ -438,6 +441,8 @@ impl App {
                 shelf::save(&self.shelf_items);
             }
             Action::ShelfAll => {}
+            Action::SshOpen(i) => self.ssh_abrir(i as usize),
+            Action::SshManage => crate::conexoes::janela::abrir(self.theme.accent),
             Action::QuickTimer => self.toggle_timer(),
             Action::HomeToggle(i) => {
                 if let Some(e) = self.home_now.get(i as usize) {

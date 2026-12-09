@@ -39,6 +39,8 @@ mod servicos;
 mod lancador;
 #[path = "win_app/prateleira.rs"]
 mod prateleira;
+#[path = "win_app/ssh.rs"]
+mod ssh;
 #[path = "win_app/avisos.rs"]
 mod avisos;
 #[path = "win_app/jogo.rs"]
@@ -185,6 +187,9 @@ struct App {
     in_use: privacy::InUse,
     shelf_items: Vec<std::path::PathBuf>,
     shelf_hover: bool,
+    /// Aba SSH: conexões (mais usadas primeiro) e quando foram lidas do disco.
+    ssh_lista: Vec<crate::conexoes::Conexao>,
+    ssh_em: std::time::Instant,
     /// Apertou num item da prateleira (pode virar arrasto).
     shelf_press: Option<(ui::Action, POINT)>,
     /// Arrasto pronto para começar (fora do empréstimo do App).
@@ -573,6 +578,7 @@ impl App {
         let spot_next = self.spot.next.clone();
         let spot_on = self.spot.connected && now.as_ref().is_some_and(|m| m.app.to_lowercase().contains("spotify"));
         let shelf_view = self.shelf_view();
+        let ssh_view = self.ssh_view();
         let mut bats = self.bat_list.clone();
         for d in self.phone_devs.iter().filter(|d| d.connected && d.paired) {
             if let Some((p, _)) = d.battery {
@@ -680,6 +686,7 @@ impl App {
             transfer: transfer_view.as_ref().map(|(gl, n, p, d, c, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, copy: *c, others: *o }),
             privacy: (self.cfg.privacy_dots && !self.in_use.cam.is_empty(), self.cfg.privacy_dots && !self.in_use.mic.is_empty()),
             shelf: &shelf_view,
+            ssh: &ssh_view,
             shelf_hover: self.shelf_hover,
             pill_timer,
             quick,

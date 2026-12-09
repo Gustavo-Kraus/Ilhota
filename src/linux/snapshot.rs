@@ -94,6 +94,7 @@ pub fn run(dir: &str) -> Result<(), String> {
             transfer: None,
             privacy: (false, false),
             shelf: &[],
+            ssh: &[],
             shelf_hover: false,
             pill_timer: focus,
             quick: ui::Quick::default(),

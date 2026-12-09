@@ -26,6 +26,8 @@ pub enum Tab {
     Notes,
     /// Call do Discord: quem está, quem fala, mutar/ensurdecer.
     Discord,
+    /// Conexões SSH salvas (um clique conecta).
+    Ssh,
     Settings,
 }
 
@@ -43,6 +45,7 @@ impl Tab {
             Tab::Phone => "phone",
             Tab::Notes => "notes",
             Tab::Discord => "discord",
+            Tab::Ssh => "ssh",
             Tab::Settings => "settings",
         }
     }
@@ -149,6 +152,10 @@ pub enum Action {
     ShelfClear,
     /// Alça para arrastar tudo de uma vez.
     ShelfAll,
+    /// Conexão SSH da lista (índice).
+    SshOpen(u16),
+    /// Abre a janela de gerenciar conexões.
+    SshManage,
     Prev,
     TogglePlay,
     Next,
@@ -315,6 +322,8 @@ pub struct Frame<'a> {
     /// (câmera, microfone) em uso agora.
     pub privacy: (bool, bool),
     pub shelf: &'a [ShelfItem],
+    /// Conexões SSH (aba SSH), mais usadas primeiro.
+    pub ssh: &'a [SshItem],
     /// Arrastando arquivos por cima da ilha.
     pub shelf_hover: bool,
     /// Relógio da ilha fechada: foco, timer rápido ou cronômetro (o que estiver ativo).
@@ -451,6 +460,14 @@ pub struct TransferView<'a> {
     #[allow(dead_code)]
     pub copy: bool,
     pub others: usize,
+}
+
+pub struct SshItem {
+    pub nome: String,
+    /// usuário@host.
+    pub detalhe: String,
+    /// "há 2 h", ou vazio se nunca usada.
+    pub quando: String,
 }
 
 pub struct ShelfItem {
@@ -664,6 +681,7 @@ pub const G_CODE: char = '\u{E943}';
 pub const G_ACTIVITY: char = '\u{E9D9}';
 pub const G_PHONE: char = '\u{E8EA}';
 pub const G_NOTES: char = '\u{E70B}';
+pub const G_SSH: char = '\u{E756}';
 pub const G_ADD: char = '\u{E710}';
 pub const G_EYE: char = '\u{E890}';
 pub const G_RAIN: char = G_CLOUD;
@@ -1155,6 +1173,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Controls => draw_controls(r, f, &ctx, body, &mut hits),
             Tab::Notifs => draw_notifs(r, f, &ctx, body, &mut hits),
             Tab::Shelf => draw_shelf(r, f, &ctx, body, &mut hits),
+            Tab::Ssh => draw_ssh(r, f, &ctx, body, &mut hits),
             Tab::Activity => draw_activity(r, f, &ctx, body, &mut hits),
             Tab::Phone => draw_phone(r, f, &ctx, body, &mut hits),
             Tab::Notes => draw_notes(r, f, &ctx, body, &mut hits),
@@ -1905,6 +1924,60 @@ fn draw_shelf(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     }
 }
 
+fn draw_ssh(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let fg = with_alpha(t.fg, a);
+    let dim = with_alpha(t.dim, a);
+    let head_h = 20.0 * s;
+    let n = f.ssh.len();
+    let label = match n {
+        0 => "SSH".to_string(),
+        1 => "SSH · 1 conexão".to_string(),
+        n => format!("SSH · {n} conexões"),
+    };
+    r.text(&label, Rect::new(body.x, body.y, body.w * 0.5, head_h), 12.0 * s, fg, Align::Left, true);
+    let gw = 84.0 * s;
+    let gr = Rect::new(body.x + body.w - gw, body.y, gw, head_h);
+    let hot = c.hovered == Some(Action::SshManage);
+    r.round_rect(gr, head_h / 2.0, with_alpha(t.track, a * if hot { 1.6 } else { 1.0 }));
+    r.text("Gerenciar", gr, 11.0 * s, fg, Align::Center, true);
+    if c.live {
+        hits.push((gr, Action::SshManage));
+    }
+    let top = body.y + head_h + 6.0 * s;
+    let room = body.y + body.h - top;
+    if n == 0 {
+        r.text("Nenhuma conexão salva", Rect::new(body.x, top + room * 0.25, body.w, 20.0 * s), 12.5 * s, fg, Align::Center, false);
+        r.text("Clique em Gerenciar para adicionar a primeira", Rect::new(body.x, top + room * 0.25 + 20.0 * s, body.w, 18.0 * s), 11.0 * s, dim, Align::Center, false);
+        return;
+    }
+    let rh = 34.0 * s;
+    let fit = ((room / rh).floor() as usize).max(1);
+    let show = if n > fit { fit - 1 } else { n };
+    for (i, it) in f.ssh.iter().take(show).enumerate() {
+        let row = Rect::new(body.x, top + i as f32 * rh, body.w, rh - 3.0 * s);
+        let act = Action::SshOpen(i as u16);
+        let hot = c.hovered == Some(act);
+        r.round_rect(row, 10.0 * s, with_alpha(t.track, a * if hot { 1.8 } else { 1.0 }));
+        let ic = 22.0 * s;
+        r.circle(row.x + 8.0 * s + ic / 2.0, row.y + row.h / 2.0, ic / 2.0, with_alpha(c.accent, a * if hot { 1.0 } else { 0.85 }));
+        r.icon(G_SSH, Rect::new(row.x + 8.0 * s, row.y + (row.h - ic) / 2.0, ic, ic), 10.0 * s, [0.0, 0.0, 0.0, a]);
+        let tx = row.x + 8.0 * s + ic + 10.0 * s;
+        let right_w = 70.0 * s;
+        let mid = (row.w - (tx - row.x) - right_w - 8.0 * s).max(40.0 * s);
+        r.text(&it.nome, Rect::new(tx, row.y, mid * 0.5, row.h), 12.0 * s, fg, Align::Left, true);
+        r.text(&it.detalhe, Rect::new(tx + mid * 0.5, row.y, mid * 0.5, row.h), 11.0 * s, dim, Align::Left, false);
+        r.text(&it.quando, Rect::new(row.x + row.w - right_w - 8.0 * s, row.y, right_w, row.h), 10.5 * s, dim, Align::Right, false);
+        if c.live {
+            hits.push((row, act));
+        }
+    }
+    if show < n {
+        r.text(&format!("+{}", n - show), Rect::new(body.x, top + show as f32 * rh, body.w, rh - 3.0 * s), 12.0 * s, dim, Align::Center, true);
+    }
+}
+
 fn draw_activity(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let (t, a) = (c.t, c.a);
@@ -2493,6 +2566,7 @@ pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
         (Tab::Phone, G_PHONE, cfg.phone),
         (Tab::Notes, G_NOTES, cfg.notes),
         (Tab::Discord, G_HEADSET, cfg.discord),
+        (Tab::Ssh, G_SSH, cfg!(windows) && cfg.ssh),
         (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()
