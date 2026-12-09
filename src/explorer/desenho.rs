@@ -4,6 +4,7 @@
 use super::*;
 use super::janela::caption_buttons;
 use crate::render::{with_alpha, Align};
+use icones::Resposta;
 
 impl Explorer {
     // ---------- layout ----------
@@ -54,6 +55,54 @@ impl Explorer {
 
     pub(super) fn r_clear_thumbs(&mut self) {
         self.r.remove_prefix("g:");
+    }
+
+    // ---------- ícones em segundo plano ----------
+
+    /// Pede o ícone se ainda não tem (o shell roda numa linha à parte, não trava a janela).
+    /// `ext`: guardar também o nome do tipo desta extensão.
+    pub(super) fn pedir_icone(&mut self, key: &str, path: &Path, is_dir: bool, ext: Option<String>) {
+        if !self.r.has_image(key) {
+            let real = key.starts_with("p:") || key.starts_with("d:");
+            self.icones.pedir(key, icones::Pedido::Icone { path: path.to_path_buf(), is_dir, real, ext });
+        }
+    }
+
+    /// O ícone, ou um "carregando" girando no lugar enquanto ele não chega.
+    pub(super) fn desenhar_icone(&mut self, key: &str, r: Rect, alpha: f32) {
+        if self.r.has_image(key) {
+            self.r.draw_image(key, r, alpha);
+        } else if self.icones.pendente(key) {
+            let col = self.pal.dim;
+            girando(&mut self.r, r.x + r.w / 2.0, r.y + r.h / 2.0, r.w.min(r.h) * 0.32, col);
+        }
+    }
+
+    /// Chegou um ícone ou miniatura da linha de fundo.
+    pub(super) fn icone_chegou(&mut self, resp: icones::Resposta) {
+        if !self.icones.chegou(&resp) {
+            resp.descartar(); // de uma pasta anterior
+            return;
+        }
+        if let Some((ext, ty)) = &resp.tipo {
+            self.types.entry(ext.clone()).or_insert_with(|| ty.clone());
+        }
+        if let Some(h) = resp.icone {
+            if !self.r.add_hicon(&resp.chave, h) {
+                self.r.add_marker(&resp.chave);
+            }
+        } else if let Some(b) = resp.bitmap {
+            if !self.r.add_hbitmap(&resp.chave, b) {
+                self.r.add_marker(&resp.chave);
+            }
+        } else {
+            self.r.add_marker(&resp.chave); // não tem: não pede de novo
+        }
+        let Resposta { icone, .. } = resp;
+        if let Some(h) = icone {
+            shell::destroy_icon(h);
+        }
+        self.invalidate();
     }
 
     // ---------- desenho ----------
@@ -489,8 +538,6 @@ impl Explorer {
                 self.r.hline(cols.name_x + lw + 34.0 * s, gy + 8.0 * s + (gh - 8.0 * s) / 2.0, l.content.x + l.content.w - 18.0 * s - (cols.name_x + lw + 34.0 * s), line);
             }
         }
-        let mut thumbs_made = 0;
-        self.thumbs_pending = false;
         self.r.push_clip(l.list);
         if let Some(gg) = &gg {
             // títulos da linha do tempo na grade: o mesmo visual da lista, na largura toda
@@ -518,13 +565,8 @@ impl Explorer {
                 self.r.round_rect(card, 10.0 * s, base);
                 let d = self.drives[i].clone();
                 let key = format!("d:{}", d.root.display());
-                if !self.r.has_image(&key) {
-                    if let (Some(h), _) = shell::icon_and_type(&d.root, true, true) {
-                        self.r.add_hicon(&key, h);
-                        shell::destroy_icon(h);
-                    }
-                }
-                self.r.draw_image(&key, Rect::new(card.x + 16.0 * s, card.y + (card.h - 36.0 * s) / 2.0, 36.0 * s, 36.0 * s), 1.0);
+                self.pedir_icone(&key, &d.root, true, None);
+                self.desenhar_icone(&key, Rect::new(card.x + 16.0 * s, card.y + (card.h - 36.0 * s) / 2.0, 36.0 * s, 36.0 * s), 1.0);
                 let tx = card.x + 66.0 * s;
                 let tw = card.w - 66.0 * s - 16.0 * s;
                 self.r.text(&d.label, Rect::new(tx, card.y + 12.0 * s, tw, 22.0 * s), 13.5 * s, fg, Align::Left, true);
@@ -544,18 +586,11 @@ impl Explorer {
             }
             let k = self.view[i];
             let key = icon_key(&self.all[k]);
-            if !self.r.has_image(&key) {
+            {
                 let e = &self.all[k];
-                let real = key.starts_with("p:");
-                let (icon, ty) = shell::icon_and_type(&e.path, e.is_dir, real);
-                if let Some(h) = icon {
-                    self.r.add_hicon(&key, h);
-                    shell::destroy_icon(h);
-                }
-                if !e.is_dir && !ty.is_empty() && !self.types.contains_key(&e.ext) {
-                    let ext = e.ext.clone();
-                    self.types.insert(ext, ty);
-                }
+                let (path, is_dir) = (e.path.clone(), e.is_dir);
+                let ext = (!is_dir && !self.types.contains_key(&e.ext)).then(|| e.ext.clone());
+                self.pedir_icone(&key, &path, is_dir, ext);
             }
             let e = self.all[k].clone();
             let selected = self.multi.contains(&i);
@@ -594,25 +629,13 @@ impl Explorer {
                         self.r.draw_image(&gkey, thumb_r, 1.0);
                         drawn = true;
                     } else if wants_thumb(&e.ext) {
-                        if thumbs_made < 6 {
-                            thumbs_made += 1;
-                            // só na nuvem: usa só a miniatura que já existe, sem baixar
-                            if let Some(bmp) = shell::thumbnail(&e.path, (THUMB * s) as i32, e.cloud == Cloud::Online) {
-                                if self.r.add_hbitmap(&gkey, bmp) {
-                                    self.r.draw_image(&gkey, thumb_r, 1.0);
-                                    drawn = true;
-                                }
-                            } else {
-                                self.r.add_marker(&gkey); // não tem miniatura: não tenta de novo
-                            }
-                        } else {
-                            self.thumbs_pending = true;
-                        }
+                        // só na nuvem: usa só a miniatura que já existe, sem baixar
+                        self.icones.pedir(&gkey, icones::Pedido::Miniatura { path: e.path.clone(), tam: (THUMB * s) as i32, so_cache: e.cloud == Cloud::Online });
                     }
                 }
                 if !drawn {
                     let icon_r = Rect::new(tile.x + (tile.w - 56.0 * s) / 2.0, tile.y + 8.0 * s + (THUMB - 56.0) * s / 2.0, 56.0 * s, 56.0 * s);
-                    self.r.draw_image(&key, icon_r, if e.hidden() { 0.5 } else { 1.0 });
+                    self.desenhar_icone(&key, icon_r, if e.hidden() { 0.5 } else { 1.0 });
                 }
                 if let Some((g, c)) = cloud {
                     self.r.icon(g, Rect::new(tile.x + tile.w - 22.0 * s, tile.y + 6.0 * s, 16.0 * s, 16.0 * s), 9.0 * s, c);
@@ -647,7 +670,7 @@ impl Explorer {
             if self.sel == Some(i) && self.multi.len() > 1 {
                 self.r.round_rect(Rect::new(row.x, row.y + 6.0 * s, 3.0 * s, row.h - 12.0 * s), 1.5 * s, accent);
             }
-            self.r.draw_image(&key, Rect::new(cols.name_x, ry + (rh - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s), if e.hidden() { 0.5 } else { 1.0 });
+            self.desenhar_icone(&key, Rect::new(cols.name_x, ry + (rh - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s), if e.hidden() { 0.5 } else { 1.0 });
             let name_rect = Rect::new(cols.name_x + 30.0 * s, ry, cols.name_w - 52.0 * s, rh);
             if self.edit == Some(Edit::Rename(i)) {
                 let box_r = Rect::new(name_rect.x - 4.0 * s, ry + 3.0 * s, name_rect.w + 8.0 * s, rh - 6.0 * s);
@@ -701,8 +724,8 @@ impl Explorer {
             self.r.text(&msg, Rect::new(l.list.x, l.list.y + 40.0 * s, l.list.w, 30.0 * s), 13.0 * s, dim, Align::Center, false);
         }
         self.r.pop_clip();
-        if self.thumbs_pending {
-            unsafe { SetTimer(self.hwnd, T_THUMBS, 15, None) };
+        if self.icones.ocupado() {
+            unsafe { SetTimer(self.hwnd, T_GIRAR, 80, None) };
         }
         // barra de rolagem
         let total = self.content_h(&l, rh, per);
@@ -858,15 +881,9 @@ impl Explorer {
                         }
                         hits.push((row, Hit::PeekItem(j)));
                         let key = icon_key(e);
-                        if !self.r.has_image(&key) {
-                            let (icon, _) = shell::icon_and_type(&e.path, e.is_dir, key.starts_with("p:"));
-                            if let Some(h) = icon {
-                                self.r.add_hicon(&key, h);
-                                shell::destroy_icon(h);
-                            }
-                        }
+                        self.pedir_icone(&key, &e.path, e.is_dir, None);
                         let alpha = if e.hidden() { 0.5 } else { 1.0 };
-                        self.r.draw_image(&key, Rect::new(area.x, y + (lh - 16.0 * s) / 2.0, 16.0 * s, 16.0 * s), alpha);
+                        self.desenhar_icone(&key, Rect::new(area.x, y + (lh - 16.0 * s) / 2.0, 16.0 * s, 16.0 * s), alpha);
                         let size_w = if e.is_dir { 0.0 } else { 70.0 * s };
                         self.r.text(&e.name, Rect::new(area.x + 24.0 * s, y, area.w - 24.0 * s - size_w, lh), 12.0 * s, with_alpha(fg, alpha), Align::Left, false);
                         if !e.is_dir {
@@ -1003,4 +1020,15 @@ fn draw_edit(r: &mut Renderer, text: &str, caret: usize, rect: Rect, size: f32, 
     r.text_raw(text, rect.x - shift, rect.y, rect.h, size, fg, false);
     r.round_rect(Rect::new(rect.x - shift + tw, rect.y + rect.h * 0.25, 1.5 * s, rect.h * 0.5), 0.0, accent);
     r.pop_clip();
+}
+
+/// Oito pontinhos em roda, um mais forte girando: o "carregando" do explorador.
+fn girando(r: &mut Renderer, cx: f32, cy: f32, raio: f32, col: Color) {
+    let passo = (unsafe { windows::Win32::System::SystemInformation::GetTickCount() } / 90) as usize;
+    for i in 0..8 {
+        let ang = i as f32 * std::f32::consts::FRAC_PI_4;
+        let fase = (i + 8 - passo % 8) % 8;
+        let a = 0.2 + 0.8 * (1.0 - fase as f32 / 8.0);
+        r.circle(cx + raio * ang.cos(), cy + raio * ang.sin(), (raio * 0.22).max(1.2), with_alpha(col, a));
+    }
 }

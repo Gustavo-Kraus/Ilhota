@@ -215,6 +215,7 @@ impl Explorer {
         self.clear_sel();
         self.scroll = 0.0;
         self.r_clear_thumbs();
+        self.icones.nova_geracao();
         self.resort();
         self.start_sizes();
         self.check_cleanup();

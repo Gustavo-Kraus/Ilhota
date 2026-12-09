@@ -11,6 +11,7 @@ mod editar;
 mod entrada;
 pub mod fs;
 mod grade;
+mod icones;
 mod janela;
 mod navegar;
 mod pares;
@@ -37,7 +38,8 @@ use janela::create;
 const WM_DIRCHANGED: u32 = WM_APP + 50;
 const T_REFRESH: usize = 1;
 const T_PREVIEW: usize = 2;
-const T_THUMBS: usize = 3;
+/// Gira o "carregando" enquanto há ícones/miniaturas a caminho.
+const T_GIRAR: usize = 3;
 const WM_SEARCH: u32 = WM_APP + 51;
 const WM_QUICK: u32 = WM_APP + 52;
 const WM_SIZES: u32 = WM_APP + 53;
@@ -317,7 +319,8 @@ struct Explorer {
     side: Vec<Side>,
     watch_stop: isize,
     watch_gen: u64,
-    thumbs_pending: bool,
+    /// Ícones e miniaturas carregados em segundo plano.
+    icones: icones::Carregador,
     /// Busca nas subpastas em andamento / concluída.
     deep: Option<Deep>,
     /// Acesso rápido do Windows (chega em segundo plano).
@@ -452,9 +455,21 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
             e.scroll = px.clamp(0.0, e.max_scroll());
         }
         e.hover = None;
-        for _ in 0..6 {
+        // os ícones/miniaturas chegam da linha de fundo: espera todos (até 10 s)
+        let inicio = std::time::Instant::now();
+        loop {
             e.draw();
-            let _ = e.r.save_png(out); // os primeiros quadros carregam ícones/miniaturas
+            let _ = e.r.save_png(out); // cada desenho termina num PNG (fecha o quadro)
+            if !e.icones.ocupado() || inicio.elapsed().as_secs() >= 10 {
+                break;
+            }
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, e.hwnd, icones::WM_ICONE, icones::WM_ICONE, PM_REMOVE).as_bool() {
+                    e.icone_chegou(*Box::from_raw(msg.lParam.0 as *mut icones::Resposta));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         e.draw();
         if let Err(err) = e.r.save_png(out) {

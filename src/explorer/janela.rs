@@ -124,7 +124,7 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             side: Vec::new(),
             watch_stop: 0,
             watch_gen: 0,
-            thumbs_pending: false,
+            icones: super::icones::Carregador::new(hwnd),
             deep: None,
             pinned_quick: Vec::new(),
             quick_loading: false,
@@ -392,7 +392,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_PREVIEW => {
                     with_win(hwnd, |e| e.update_preview(false));
                 }
-                T_THUMBS => {
+                T_GIRAR => {
+                    entregar_icones(hwnd, None);
                     with_win(hwnd, |e| e.invalidate());
                 }
                 T_UNDO => {
@@ -499,6 +500,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }
+        super::icones::WM_ICONE => {
+            let r = *Box::from_raw(lp.0 as *mut super::icones::Resposta);
+            entregar_icones(hwnd, Some(r));
+        }
         WM_SIZES => {
             with_win(hwnd, |e| e.invalidate());
         }
@@ -535,4 +540,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+thread_local! {
+    /// Respostas que chegaram com a janela ocupada (menu aberto...): entram depois.
+    static ICONES_ESPERANDO: RefCell<Vec<(isize, super::icones::Resposta)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Entrega ao explorador as imagens que chegaram (e as que esperavam a janela desocupar).
+fn entregar_icones(hwnd: HWND, nova: Option<super::icones::Resposta>) {
+    let h = hwnd.0 as isize;
+    let mut lista: Vec<super::icones::Resposta> = ICONES_ESPERANDO.with(|q| {
+        let mut q = q.borrow_mut();
+        let (minhas, outras): (Vec<_>, Vec<_>) = q.drain(..).partition(|(w, _)| *w == h);
+        *q = outras;
+        minhas.into_iter().map(|(_, r)| r).collect()
+    });
+    lista.extend(nova);
+    if lista.is_empty() {
+        return;
+    }
+    let mut lista = Some(lista);
+    with_win(hwnd, |e| {
+        for r in lista.take().unwrap() {
+            e.icone_chegou(r);
+        }
+    });
+    if let Some(lista) = lista {
+        if busy(hwnd) {
+            ICONES_ESPERANDO.with(|q| q.borrow_mut().extend(lista.into_iter().map(|r| (h, r))));
+        } else {
+            lista.into_iter().for_each(|r| r.descartar()); // a janela já não existe
+        }
+    }
 }
