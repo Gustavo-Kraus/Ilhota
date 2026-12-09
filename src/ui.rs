@@ -2156,6 +2156,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::LayoutSave(_) | Cmd::LayoutLoad(_) | Cmd::LayoutDelete(_) => '\u{E737}',
                     Cmd::Ask(_) => G_STAR,
                     Cmd::Ssh(_) | Cmd::Conexoes => '\u{E968}',
+                    Cmd::Kill(..) => G_POWER,
                 },
             };
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });

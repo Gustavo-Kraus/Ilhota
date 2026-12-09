@@ -51,6 +51,8 @@ pub enum Cmd {
     Ssh(String),
     /// Abre a janela de conexões salvas (Windows).
     Conexoes,
+    /// Encerra o processo (pid, nome) depois de um segundo Enter.
+    Kill(u32, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -799,6 +801,72 @@ fn countdown_items(q: &str, list: &[(String, i64)]) -> Option<Vec<Item>> {
     }).collect())
 }
 
+/// Processos que `matar` e `porta` nunca oferecem (o explorer reiniciaria a barra; fica de fora).
+pub fn protected(pid: u32, name: &str) -> bool {
+    const SISTEMA: &[&str] = &["system", "registry", "csrss", "wininit", "winlogon", "services", "lsass", "smss", "svchost", "dwm", "explorer"];
+    let n = fold(name);
+    pid <= 4 || SISTEMA.contains(&n.trim_end_matches(".exe"))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ProcQ {
+    Porta(u16),
+    Matar(String),
+    /// Comando reconhecido mas com argumento ruim: mensagem para o usuário.
+    Erro(&'static str),
+}
+
+/// "porta 3000", "matar code", "matar 1234".
+pub fn parse_proc(q: &str) -> Option<ProcQ> {
+    let (w, rest) = q.trim().split_once(' ').unwrap_or((q.trim(), ""));
+    let rest = rest.trim();
+    match fold(w).as_str() {
+        "porta" | "port" => Some(match rest.parse::<u16>() {
+            Ok(p) if p > 0 => ProcQ::Porta(p),
+            _ => ProcQ::Erro("Digite a porta: porta 3000"),
+        }),
+        "matar" | "kill" | "encerrar" if rest.is_empty() => Some(ProcQ::Erro("Digite o nome ou PID: matar code")),
+        "matar" | "kill" | "encerrar" => Some(ProcQ::Matar(fold(rest))),
+        _ => None,
+    }
+}
+
+fn kill_item(pid: u32, name: &str, sub: String) -> Item {
+    Item { kind: Kind::Command(Cmd::Kill(pid, name.to_string())), title: format!("{name} ({pid})"), sub, target: String::new() }
+}
+
+/// "porta 3000" lista quem usa a porta; "matar code" lista processos. Enter pede confirmação.
+fn proc_items(q: &str) -> Option<Vec<Item>> {
+    let note = |t: &str, s: &str| vec![Item { kind: Kind::Answer, title: t.into(), sub: s.into(), target: String::new() }];
+    let mut out = match parse_proc(q)? {
+        ProcQ::Erro(m) => return Some(note(m, "")),
+        ProcQ::Porta(port) => {
+            let procs = crate::launcher_sys::processes(); // já sem protegidos e sem a Ilhota
+            let mut users = crate::launcher_sys::port_users(port);
+            users.sort_by_key(|u| !u.listen);
+            let v: Vec<Item> = users
+                .iter()
+                .filter_map(|u| procs.iter().find(|p| p.pid == u.pid).map(|p| kill_item(u.pid, &p.name, format!("{} {} · Enter encerra", if u.listen { "LISTEN" } else { "ESTABLISHED" }, u.addr))))
+                .collect();
+            if v.is_empty() {
+                return Some(note(&format!("Ninguém usa a porta {port}"), "Só aparecem processos que a Ilhota pode encerrar"));
+            }
+            v
+        }
+        ProcQ::Matar(t) => {
+            let pid = t.parse::<u32>().ok();
+            let mut v: Vec<_> = crate::launcher_sys::processes().into_iter().filter(|p| Some(p.pid) == pid || fold(&p.name).contains(&t)).collect();
+            v.sort_by(|a, b| b.ram_mb.cmp(&a.ram_mb));
+            if v.is_empty() {
+                return Some(note(&format!("Nenhum processo \"{t}\""), "Programas do sistema não aparecem"));
+            }
+            v.iter().map(|p| kill_item(p.pid, &p.name, format!("{} MB · Enter encerra", p.ram_mb))).collect()
+        }
+    };
+    out.truncate(MAX_RESULTS);
+    Some(out)
+}
+
 /// Comandos da ilha: (palavras, título, comando).
 fn commands(q: &str) -> Vec<Item> {
     let mut out = Vec::new();
@@ -1075,6 +1143,9 @@ pub fn search_with(query: &str, idx: &Index, clips: &[String], learn: &Learn) ->
     if let Some(v) = countdown_items(&q, &learn.countdowns) {
         return v;
     }
+    if let Some(v) = proc_items(&q) {
+        return v;
+    }
     out.extend(commands(&q));
     let mut scored: Vec<(i32, &Entry, bool)> = Vec::new();
     for e in &idx.apps {
@@ -1191,6 +1262,8 @@ pub struct State {
     pub sel: usize,
     pub results: Vec<Item>,
     pub answer: Option<Answer>,
+    /// PID do processo que espera o segundo Enter para ser encerrado.
+    pub armed: Option<u32>,
 }
 
 /// Arquivos e pastas a indexar: só o útil de cada pasta (sem `.git`,
@@ -1268,6 +1341,29 @@ mod tests {
         assert!(connection_items("zzz", &lista).is_empty());
         let idx = Index::default();
         assert!(search("conexoes", &idx, &[]).iter().any(|i| i.kind == Kind::Command(Cmd::Conexoes)));
+    }
+
+    #[test]
+    fn porta_e_matar() {
+        assert_eq!(parse_proc("porta 3000"), Some(ProcQ::Porta(3000)));
+        assert!(matches!(parse_proc("porta abc"), Some(ProcQ::Erro(_))));
+        assert!(matches!(parse_proc("porta 70000"), Some(ProcQ::Erro(_))));
+        assert!(matches!(parse_proc("porta"), Some(ProcQ::Erro(_))));
+        assert_eq!(parse_proc("matar Code"), Some(ProcQ::Matar("code".into())));
+        assert_eq!(parse_proc("matar 1234"), Some(ProcQ::Matar("1234".into())));
+        assert_eq!(parse_proc("portal"), None);
+        assert_eq!(parse_proc("timer 5"), None);
+        let r = search("porta abc", &Index::default(), &[]);
+        assert_eq!(r[0].kind, Kind::Answer);
+    }
+
+    #[test]
+    fn processos_protegidos() {
+        for (pid, n) in [(0, "x.exe"), (4, "System"), (900, "csrss.exe"), (900, "LSASS.EXE"), (900, "svchost.exe"), (900, "explorer.exe"), (900, "winlogon.exe"), (900, "services.exe"), (900, "smss.exe"), (900, "wininit.exe")] {
+            assert!(protected(pid, n), "{n}");
+        }
+        assert!(!protected(1234, "node.exe"));
+        assert!(!protected(1234, "Code.exe"));
     }
 
     #[test]
