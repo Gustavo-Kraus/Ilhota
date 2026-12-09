@@ -253,12 +253,22 @@ pub(super) fn window_title(h: HWND) -> String {
 pub(super) fn activate(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
+            // restaurar já (o foco vem logo depois); só um app travado fica sem esperar
+            if IsHungAppWindow(h).as_bool() {
+                let _ = ShowWindowAsync(h, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
         }
         // o Windows só deixa trocar o foco logo depois de uma tecla: um Alt solto
         keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
         keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
         let _ = SetForegroundWindow(h);
+        // o Windows recusou (trava de foco): o que o Alt+Tab usa não tem essa trava
+        if GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) != h {
+            crate::log("dock: SetForegroundWindow não pegou; usando SwitchToThisWindow");
+            SwitchToThisWindow(h, true);
+        }
     }
 }
 

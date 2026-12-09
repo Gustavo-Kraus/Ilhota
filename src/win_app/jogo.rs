@@ -165,6 +165,11 @@ fn is_fullscreen(own: HWND, shadow: HWND) -> bool {
         if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
             return false;
         }
+        // maximizada com a barra do Windows escondida cobre a tela toda, mas tem barra de título;
+        // tela cheia de verdade (vídeo, jogo sem borda) não tem
+        if GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
         let mut wr = RECT::default();
         if GetWindowRect(fg, &mut wr).is_err() {
             return false;
