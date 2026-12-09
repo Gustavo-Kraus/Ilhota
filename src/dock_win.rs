@@ -444,6 +444,63 @@ pub fn covers_monitor(win: &RECT, mon: &RECT) -> bool {
     mon.right > mon.left && win.left <= mon.left && win.top <= mon.top && win.right >= mon.right && win.bottom >= mon.bottom
 }
 
+/// A janela de cima (ordem Z) que aparece em `mon`, ignorando as da Ilhota, as escondidas e
+/// as "sempre no topo" pequenas (sobreposições). Serve quando o foco está em outra tela:
+/// o vídeo em tela cheia continua lá, mesmo sem ser a janela da frente.
+pub fn top_window_on(mon: &RECT) -> Option<HWND> {
+    struct Busca {
+        mon: RECT,
+        pid: u32,
+        achou: Option<HWND>,
+    }
+    unsafe extern "system" fn cada(h: HWND, lp: LPARAM) -> BOOL {
+        let b = &mut *(lp.0 as *mut Busca);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+        let mut rc = RECT::default();
+        if pid == b.pid || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || ex & WS_EX_TOOLWINDOW.0 != 0 || cloaked != 0 || GetWindowRect(h, &mut rc).is_err() {
+            return true.into();
+        }
+        let m = &b.mon;
+        let cruza = rc.left < m.right && rc.right > m.left && rc.top < m.bottom && rc.bottom > m.top;
+        if !cruza || (ex & WS_EX_TOPMOST.0 != 0 && !covers_monitor(&rc, m)) {
+            return true.into();
+        }
+        let mut cls = [0u16; 32];
+        let n = GetClassNameW(h, &mut cls);
+        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&String::from_utf16_lossy(&cls[..n.max(0) as usize]).as_str()) {
+            return true.into();
+        }
+        b.achou = Some(h);
+        false.into()
+    }
+    let mut b = Busca { mon: *mon, pid: unsafe { GetCurrentProcessId() }, achou: None };
+    unsafe {
+        let _ = EnumWindows(Some(cada), LPARAM(&mut b as *mut Busca as isize));
+    }
+    b.achou
+}
+
+/// A janela que decide a tela cheia em `mon`: a da frente se estiver nesta tela; senão a de cima dela.
+pub fn deciding_window(mon: &RECT) -> HWND {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut rc = RECT::default();
+        let aqui = !fg.is_invalid() && GetWindowRect(fg, &mut rc).is_ok() && {
+            let (cx, cy) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+            cx >= mon.left && cx < mon.right && cy >= mon.top && cy < mon.bottom
+        };
+        if aqui {
+            fg
+        } else {
+            top_window_on(mon).unwrap_or(fg)
+        }
+    }
+}
+
 thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
 }

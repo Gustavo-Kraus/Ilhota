@@ -45,7 +45,7 @@ impl App {
     fn enter_game(&mut self) {
         let pid = unsafe {
             let mut pid = 0u32;
-            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+            GetWindowThreadProcessId(deciding(), Some(&mut pid));
             pid
         };
         if self.game.as_ref().is_some_and(|g| g.pid == pid) {
@@ -132,7 +132,7 @@ fn foreground_app_hidden(list: &str) -> bool {
         return false;
     }
     unsafe {
-        let fg = GetForegroundWindow();
+        let fg = deciding();
         if fg.0.is_null() {
             return false;
         }
@@ -147,7 +147,7 @@ fn is_fullscreen(own: HWND, shadow: HWND) -> bool {
     unsafe {
         // a tela do recorte (Win+Shift+S) cobre tudo, mas não é jogo; e janela
         // escondida ou "cloaked" que ficou com o foco também não conta
-        let fg = GetForegroundWindow();
+        let fg = deciding();
         if !fg.0.is_null() && fg != own && fg != shadow && !counts_as_fullscreen(fg) {
             return false;
         }
@@ -240,4 +240,15 @@ pub(super) fn session_text(name: &str, secs: u64, fps: Option<f32>, low: Option<
         _ => "Bom jogo!".to_string(),
     };
     Some((title, sub))
+}
+
+/// A janela que manda na tela principal (onde a ilha fica): a da frente se estiver nela; senão a
+/// de cima dela. Clicar na outra tela não tira o vídeo/jogo em tela cheia desta.
+fn deciding() -> HWND {
+    unsafe {
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(primary, &mut mi);
+        crate::dock_win::deciding_window(&mi.rcMonitor)
+    }
 }

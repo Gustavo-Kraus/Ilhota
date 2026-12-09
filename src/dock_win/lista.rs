@@ -316,7 +316,8 @@ impl Dock {
     /// escondida, para ela voltar logo. Some/volta e liga/desliga os timers. `true` se mudou.
     pub(super) fn update_fullscreen(&mut self) -> bool {
         let fs = unsafe {
-            let fgw = GetForegroundWindow();
+            // foco na outra tela não tira a tela cheia desta (vídeo continua rodando aqui)
+            let fgw = deciding_window(&self.mon);
             let mut cls = [0u16; 32];
             let n = GetClassNameW(fgw, &mut cls);
             let cls = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
