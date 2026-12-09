@@ -86,7 +86,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 58] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 59] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -145,6 +145,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         ("55-rosto-calor", &island, 0.0, false, None),
         ("56-rosto-frio", &island, 0.0, false, None),
         ("57-controles-casa", &island, 1.0, true, None),
+        ("73-confete", &island, 0.0, false, None),
     ];
     let compose_edit = {
         let mut c = compose_demo.clone();
@@ -282,6 +283,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             batteries: &bat_demo,
             activities: if name.starts_with("28-") { &act_demo } else { &[] },
             spotify: if name.starts_with("5-") { Some(ui::SpotView { liked: Some(true), next: Some(("Outra música", "Artista")) }) } else { None },
+            confetti: name.starts_with("73-").then_some(0.5),
             face: match &name[..3] {
                 "31-" => Some(face::Mood::Neutral),
                 "32-" => Some(face::Mood::Happy),
@@ -289,7 +291,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
                 "34-" => Some(face::Mood::Sleepy),
                 "44-" => Some(face::Mood::Neutral),
                 "48-" => Some(face::Mood::Asleep),
-                "49-" | "52-" => Some(face::Mood::Party),
+                "49-" | "52-" | "73-" => Some(face::Mood::Party),
                 "54-" | "56-" => Some(face::Mood::Neutral),
                 "55-" => Some(face::Mood::Worried),
                 _ => None,

@@ -563,6 +563,7 @@ impl App {
             activities: &[],
             spotify: None,
             face: face_view,
+            confetti: None,
             size_mix: self.size_mix.value,
             mixer: &[],
             notes: None,

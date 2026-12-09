@@ -65,13 +65,13 @@ impl App {
             }
             if self.focus_break {
                 self.focus_break = false;
-                self.show_notice(ui::G_TIMER, "Pausa acabou".into(), "Clique em Foco para o próximo ciclo".into(), Tab::Controls);
+                self.show_festa(avisos::Festa::Comemora, ui::G_TIMER, "Pausa acabou".into(), "Clique em Foco para o próximo ciclo".into(), Tab::Controls);
                 return;
             }
             self.focus_done += 1;
             let mins = self.cfg.focus_minutes;
             if !self.cfg.pomodoro {
-                self.show_notice(ui::G_TIMER, "Foco concluído".into(), format!("{mins} minutos. Hora de uma pausa."), Tab::Controls);
+                self.show_festa(avisos::Festa::Comemora, ui::G_TIMER, "Foco concluído".into(), format!("{mins} minutos. Hora de uma pausa."), Tab::Controls);
                 return;
             }
             self.focus_break = true;
@@ -79,7 +79,7 @@ impl App {
             let cycles = self.cfg.pomodoro_cycles.max(1);
             let n = (self.focus_done - 1) % cycles + 1;
             let kind = if b >= self.cfg.long_break_min.max(1) && self.cfg.long_break_min != self.cfg.short_break_min { "longa" } else { "curta" };
-            self.show_notice(ui::G_TIMER, "Foco concluído".into(), format!("Ciclo {n} de {cycles} · pausa {kind} de {b} min"), Tab::Controls);
+            self.show_festa(avisos::Festa::Comemora, ui::G_TIMER, "Foco concluído".into(), format!("Ciclo {n} de {cycles} · pausa {kind} de {b} min"), Tab::Controls);
             if self.cfg.break_auto_start {
                 self.toggle_focus();
             }

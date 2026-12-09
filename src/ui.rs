@@ -339,6 +339,8 @@ pub struct Frame<'a> {
     pub discord: Option<&'a crate::discord::State>,
     /// Rostinho da ilha fechada (`None` = desligado).
     pub face: Option<crate::face::View>,
+    /// Confete rolando: segundos desde o estouro (`None` = sem confete).
+    pub confetti: Option<f32>,
     /// 0 = ilha aberta compacta, 1 = grande (aba com lista); animado.
     pub size_mix: f32,
     /// Mixer de volume (aba Controles): sistema primeiro, depois os apps com som.
@@ -1300,6 +1302,15 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             if cx > x {
                 r.text(&format!("{hh:02}:{mm:02}"), Rect::new(cx, fy, w, fh), 12.0 * s, fg, Align::Right, true);
             }
+        }
+    }
+
+    // confete: sai do centro da ilha, dentro da janela
+    if let Some(t0) = f.confetti {
+        for p in crate::confete::todas(t0) {
+            let (cx, cy) = (isl.x + isl.w / 2.0 + p.x * s, isl.y + isl.h / 2.0 + p.y * s);
+            let q = p.tam * s;
+            r.round_rect(Rect::new(cx - q / 2.0, cy - q / 2.0, q, q), q * 0.2, [p.cor[0], p.cor[1], p.cor[2], p.alfa]);
         }
     }
 
