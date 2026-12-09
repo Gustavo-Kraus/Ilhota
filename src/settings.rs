@@ -105,7 +105,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "fullscreen_mode", label: "Em tela cheia", kind: Kind::Choice(FULLSCREEN) },
     Item { cat: 2, key: "strip_position", label: "Posição da faixa de FPS", kind: Kind::Choice(STRIP_POS) },
     Item { cat: 2, key: "video_face", label: "Vídeo em tela cheia: só o rostinho", kind: Kind::Toggle },
-    Item { cat: 2, key: "not_game_apps", label: "Apps que não são jogo (sem faixa de FPS)", kind: Kind::Text { secret: false } },
+    Item { cat: 2, key: "not_game_apps", label: "Apps de trabalho em tela cheia (ilha normal)", kind: Kind::Text { secret: false } },
     Item { cat: 2, key: "video_apps", label: "Apps de vídeo", kind: Kind::Text { secret: false } },
     Item { cat: 2, key: "game_summary", label: "Resumo ao sair do jogo", kind: Kind::Toggle },
     Item { cat: 2, key: "strip_low", label: "Faixa: 1% low", kind: Kind::Toggle },

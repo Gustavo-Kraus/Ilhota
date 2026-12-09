@@ -17,9 +17,10 @@ impl App {
             }
             self.paint();
         }
-        let full = self.cfg.hide_in_fullscreen && fs && !video;
-        let not_game = foreground_app_hidden(&self.cfg.not_game_apps);
-        let strip = full && !rule && !not_game && self.cfg.fullscreen_mode == config::FullscreenMode::Strip;
+        // trabalho (DaVinci, acesso remoto...): tela cheia mas a ilha fica normal, sem faixa nem sumir
+        let not_game = fs && !rule && foreground_app_hidden(&self.cfg.not_game_apps);
+        let full = self.cfg.hide_in_fullscreen && fs && !video && !not_game;
+        let strip = full && !rule && self.cfg.fullscreen_mode == config::FullscreenMode::Strip;
         if strip {
             self.enter_game();
         } else {
