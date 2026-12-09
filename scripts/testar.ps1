@@ -17,6 +17,8 @@ $raiz = Split-Path -Parent $PSScriptRoot
 Set-Location $raiz
 $saida = Join-Path $raiz 'target\testes'
 New-Item -ItemType Directory -Force $saida | Out-Null
+# o exe e os testes gravam config/log aqui, nunca em %APPDATA%\Ilhota
+$env:ILHOTA_DIR = Join-Path $saida 'config'
 $log = Join-Path $saida 'ultimo.log'
 "Testes da Ilhota - $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss')" | Out-File $log -Encoding utf8
 

@@ -104,6 +104,13 @@ pub fn open(target: &str) {
 
 /// Pasta de configuração: %APPDATA%\Ilhota ou ~/.config/ilhota.
 pub fn config_dir() -> std::path::PathBuf {
+    // testes e scripts nunca tocam a configuração/log reais do usuário
+    if cfg!(test) {
+        return std::env::temp_dir().join("ilhota-config-teste");
+    }
+    if let Some(d) = std::env::var_os("ILHOTA_DIR") {
+        return d.into();
+    }
     #[cfg(windows)]
     {
         std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into()).join("Ilhota")
