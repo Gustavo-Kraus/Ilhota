@@ -399,7 +399,7 @@ impl Groove {
         Some(if bpm >= 105.0 && self.energy > 0.2 {
             Mood::Party
         } else if bpm < 60.0 || self.energy < 0.09 {
-            Mood::Worried
+            Mood::Neutral // calma: a batida erra fácil em volume baixo, então nunca triste
         } else {
             Mood::Happy
         })
@@ -540,10 +540,10 @@ mod tests {
         let mut g = Groove::default();
         let t = play(&mut g, 60.0 / 90.0, 0.6, 0.25, 10.0);
         assert_eq!(g.mood(t), Some(Mood::Happy));
-        // lenta e baixinha (50 bpm): tristinho
+        // lenta e baixinha (50 bpm): calma, nunca triste
         let mut g = Groove::default();
         let t = play(&mut g, 60.0 / 50.0, 0.3, 0.06, 10.0);
-        assert_eq!(g.mood(t), Some(Mood::Worried));
+        assert_eq!(g.mood(t), Some(Mood::Neutral));
         // silêncio: nada
         let mut g = Groove::default();
         let t = play(&mut g, 1.0, 0.0, 0.0, 6.0);
