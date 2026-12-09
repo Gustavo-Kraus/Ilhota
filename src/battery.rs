@@ -19,6 +19,9 @@ pub const WM_BATTERY: u32 = WM_APP + 64;
 
 #[cfg(windows)]
 const BATTERY_KEY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5), pid: 2 };
+/// "Conectado agora" do nó Bluetooth (o mesmo que as Configurações usam).
+#[cfg(windows)]
+const CONNECTED_KEY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x83da6326_97a6_4088_9453_a1923f573b29), pid: 15 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -75,9 +78,9 @@ impl Batteries {
 
 #[cfg(windows)]
 fn scan() -> Vec<Dev> {
-    let mut out: Vec<Dev> = Vec::new();
+    let mut nodes: Vec<(String, u8, bool, bool)> = Vec::new();
     unsafe {
-        let Ok(set) = SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES) else { return out };
+        let Ok(set) = SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES) else { return Vec::new() };
         let mut info = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
         let mut i = 0;
         while SetupDiEnumDeviceInfo(set, i, &mut info).is_ok() {
@@ -95,12 +98,39 @@ fn scan() -> Vec<Dev> {
             let pct = b[0].min(100);
             let name = string_prop(set, &info, &DEVPKEY_Device_FriendlyName).unwrap_or_default();
             let name = clean_name(&name);
-            if name.is_empty() || out.iter().any(|d| d.name == name) {
-                continue; // fone aparece em vários nós (áudio, mãos-livres...)
+            if name.is_empty() {
+                continue;
             }
-            out.push(Dev { kind: kind_of(&name), name, pct });
+            let root = id.to_uppercase().contains("\\DEV_");
+            let mut on = [0u8; 1];
+            let mut got = 0u32;
+            let connected = SetupDiGetDevicePropertyW(set, &info, &CONNECTED_KEY, &mut ty, Some(&mut on), Some(&mut got), 0).is_err() || got == 0 || on[0] != 0;
+            nodes.push((name, pct, root, connected));
         }
         let _ = SetupDiDestroyDeviceInfoList(set);
+    }
+    pick_nodes(nodes)
+}
+
+/// Um aparelho aparece em vários nós (áudio, mãos-livres...) e os de serviço guardam
+/// números velhos: vale o nó principal (`DEV_`), que é o que as Configurações mostram.
+/// Nó principal desconectado = aparelho fora (o número é da última vez): some da lista.
+fn pick_nodes(nodes: Vec<(String, u8, bool, bool)>) -> Vec<Dev> {
+    let mut out: Vec<Dev> = Vec::new();
+    let mut names: Vec<&String> = Vec::new();
+    for (n, ..) in &nodes {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    for name in names {
+        let mine = || nodes.iter().filter(|x| &x.0 == name);
+        let chosen = match mine().find(|x| x.2) {
+            Some(r) if !r.3 => continue,
+            Some(r) => r,
+            None => mine().next().unwrap(),
+        };
+        out.push(Dev { kind: kind_of(name), name: name.clone(), pct: chosen.1 });
     }
     out
 }
@@ -184,6 +214,16 @@ mod tests {
         assert_eq!(kind_of("MX Master 3S"), Kind::Mouse);
         assert_eq!(kind_of("Xbox Wireless Controller"), Kind::Gamepad);
         assert_eq!(kind_of("Galaxy Buds2 Pro"), Kind::Headset);
+    }
+
+    #[test]
+    fn principal_vence() {
+        let n = |s: &str, p, r, c| (s.to_string(), p, r, c);
+        // caso real: serviço com 40% velho, principal com 100%
+        let v = pick_nodes(vec![n("Kuba Disco", 40, false, true), n("Kuba Disco", 100, true, true), n("Kuba Mali 2", 100, false, true)]);
+        assert_eq!(v.iter().map(|d| (d.name.as_str(), d.pct)).collect::<Vec<_>>(), [("Kuba Disco", 100), ("Kuba Mali 2", 100)]);
+        // principal desconectado: o número é velho, o aparelho some
+        assert!(pick_nodes(vec![n("Nothing Phone", 58, true, false), n("Nothing Phone", 58, false, true)]).is_empty());
     }
 
     #[test]
