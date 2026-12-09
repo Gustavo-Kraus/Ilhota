@@ -395,6 +395,8 @@ pub struct Config {
     pub video_face: bool,
     /// Apps de vídeo (nome do .exe, sem .exe, separados por vírgula).
     pub video_apps: String,
+    /// Programas que ficam em tela cheia mas não são jogo: sem faixa de FPS.
+    pub not_game_apps: String,
     /// O que fazer em tela cheia (com `hide_in_fullscreen` ligado).
     pub fullscreen_mode: FullscreenMode,
     /// Onde fica a faixa de FPS: "top-left", "top", "top-right",
@@ -596,6 +598,7 @@ impl Default for Config {
             fps: 60,
             hide_in_fullscreen: true,
             video_face: true,
+            not_game_apps: "resolve, mstsc, msrdc, vmconnect, vmware, vmware-vmx, virtualboxvm, anydesk, teamviewer, rustdesk, parsecd, wfica32, cdviewer, remoting_host, blender, photoshop, afterfx, obs64, unrealeditor, unity".into(),
             video_apps: "chrome, msedge, firefox, brave, opera, vivaldi, vlc, mpc-hc64, mpc-be64, potplayermini64, mpv, wmplayer, video.ui, microsoft.media.player, netflix, primevideo, disneyplus, stremio, plex, kodi".into(),
             fullscreen_mode: FullscreenMode::Strip,
             strip_position: "top-left".into(),

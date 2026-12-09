@@ -18,7 +18,8 @@ impl App {
             self.paint();
         }
         let full = self.cfg.hide_in_fullscreen && fs && !video;
-        let strip = full && !rule && self.cfg.fullscreen_mode == config::FullscreenMode::Strip;
+        let not_game = foreground_app_hidden(&self.cfg.not_game_apps);
+        let strip = full && !rule && !not_game && self.cfg.fullscreen_mode == config::FullscreenMode::Strip;
         if strip {
             self.enter_game();
         } else {
