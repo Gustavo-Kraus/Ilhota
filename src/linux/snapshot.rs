@@ -102,6 +102,7 @@ pub fn run(dir: &str) -> Result<(), String> {
             activities: &[],
             spotify: None,
             face: mood.map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: 0.0, bob: 0.0, sky: face::Sky::Clear }),
+            confetti: None,
             size_mix: if ui::is_list_tab(cfg, tab) { 1.0 } else { 0.0 },
             mixer: &[],
             notes: None,

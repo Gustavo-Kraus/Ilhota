@@ -2,7 +2,28 @@
 
 use super::*;
 
+/// Aviso que merece reação do rostinho (e confete, se for alegre).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Festa {
+    /// Gol, download pronto, timer acabou, atividade concluída.
+    Comemora,
+    /// Atividade falhou: rostinho triste, sem confete.
+    Triste,
+}
+
+/// O confete pode rolar agora? Respeita a opção de animações, jogo/tela cheia e reunião.
+pub(super) fn confete_liberado(animacoes: bool, jogo: bool, video: bool, reuniao: bool, oculto: bool) -> bool {
+    animacoes && !jogo && !video && !reuniao && !oculto
+}
+
 impl App {
+    /// Único ponto das comemorações: avisa como `show_notice` e marca a festa.
+    pub(super) fn show_festa(&mut self, festa: Festa, glyph: char, title: String, sub: String, tab: Tab) {
+        self.festa = Some(festa);
+        self.show_notice(glyph, title, sub, tab);
+        self.festa = None;
+    }
+
     pub(super) fn show_osd(&mut self, kind: OsdKind, value: f32, muted: bool) {
         let enabled = match kind {
             OsdKind::Volume | OsdKind::AppVolume => self.cfg.osd_volume,
@@ -57,7 +78,10 @@ impl App {
         self.update_notice = None;
         {
             let low = title.to_lowercase();
-            let mood = if self.cfg.face_routine && (glyph == ui::G_DOWNLOAD || glyph == ui::G_CHECK || glyph == ui::G_BALL) && !low.contains("falhou") {
+            let festa = self.festa.filter(|_| self.call.is_none());
+            let mood = if festa == Some(Festa::Triste) {
+                face::Mood::Worried
+            } else if festa.is_some() || (self.cfg.face_routine && (glyph == ui::G_DOWNLOAD || glyph == ui::G_CHECK || glyph == ui::G_BALL) && !low.contains("falhou")) {
                 face::Mood::Party
             } else if glyph == ui::G_CHECK {
                 face::Mood::Happy
@@ -66,8 +90,13 @@ impl App {
             } else {
                 face::Mood::Surprised
             };
-            // dura o aviso e mais um pouco depois que ele recolhe
-            self.face.react(mood, self.cfg.notice_ms as f32 / 1000.0 + 2.5, Instant::now());
+            // triste é rápido; o resto dura o aviso e mais um pouco depois que ele recolhe
+            let secs = if festa == Some(Festa::Triste) { 2.0 } else { self.cfg.notice_ms as f32 / 1000.0 + 2.5 };
+            self.face.react(mood, secs, Instant::now());
+            if festa == Some(Festa::Comemora) && confete_liberado(self.cfg.animations, self.game.is_some(), self.video, self.call.is_some(), self.hidden) {
+                self.confete = Some(Instant::now());
+                self.start_anim();
+            }
             unsafe {
                 SetTimer(self.hwnd, T_FACE, 50, None);
             }
@@ -319,7 +348,7 @@ impl App {
             match e {
                 football::Event::Kickoff => self.show_notice(ui::G_BALL, format!("Começou: {} × {}", m.home, m.away), m.league.clone(), Tab::Today),
                 football::Event::Goal(true) => {
-                    self.show_notice(ui::G_BALL, format!("GOL do {}!", m.mine()), format!("{} · {}", m.score(), m.clock), Tab::Today);
+                    self.show_festa(avisos::Festa::Comemora, ui::G_BALL, format!("GOL do {}!", m.mine()), format!("{} · {}", m.score(), m.clock), Tab::Today);
                 }
                 football::Event::Goal(false) => {
                     let other = if m.mine_home { &m.away } else { &m.home };
@@ -818,5 +847,20 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(1)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod testes_festa {
+    use super::confete_liberado;
+
+    #[test]
+    fn confete_respeita_modo_jogo_reuniao_e_animacoes() {
+        assert!(confete_liberado(true, false, false, false, false));
+        assert!(!confete_liberado(true, true, false, false, false), "modo jogo");
+        assert!(!confete_liberado(true, false, true, false, false), "tela cheia/vídeo");
+        assert!(!confete_liberado(true, false, false, true, false), "reunião");
+        assert!(!confete_liberado(false, false, false, false, false), "animações desligadas");
+        assert!(!confete_liberado(true, false, false, false, true), "ilha oculta");
     }
 }

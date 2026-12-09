@@ -345,6 +345,10 @@ struct App {
     hovering: bool,
     /// Rostinho da ilha fechada.
     face: face::Face,
+    /// Confete rolando desde quando (some sozinho depois de `confete::DURACAO`).
+    confete: Option<Instant>,
+    /// Festa do aviso que está sendo mostrado agora (só durante `show_festa`).
+    festa: Option<avisos::Festa>,
     groove: face::Groove,
     hovered: Option<Action>,
     hits: Vec<(render::Rect, Action)>,
@@ -696,6 +700,7 @@ impl App {
             activities: &self.act_list,
             spotify: spot_on.then(|| ui::SpotView { liked: self.spot.liked, next: spot_next.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) }),
             face: face_view,
+            confetti: self.confete.map(|t| t.elapsed().as_secs_f32()),
             size_mix: self.size_mix.value,
             mixer: &self.mixer_rows,
             notes: self.cfg.notes.then(|| ui::NotesView { items: &self.notes.items, input: self.note_edit.as_ref().map(|(t, c)| (t.as_str(), *c)), now: notes::now_unix() }),

@@ -483,6 +483,8 @@ pub(super) fn main() -> Result<()> {
             tracking: false,
             hovering: false,
             face: face::Face::new(Instant::now()),
+            confete: None,
+            festa: None,
             groove: face::Groove::default(),
             hovered: None,
             hits: Vec::new(),

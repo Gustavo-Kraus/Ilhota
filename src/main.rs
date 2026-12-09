@@ -13,6 +13,7 @@ mod api;
 mod claude;
 mod battery;
 mod compose;
+mod confete;
 mod config;
 mod conexoes;
 mod countdown;

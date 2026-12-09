@@ -70,12 +70,22 @@ impl App {
             }
             self.live_last = Instant::now();
         }
-        self.frames.run(self.live_on || self.animating());
+        self.frames.run(self.live_on || self.animating() || self.confete.is_some());
     }
 
     /// Um quadro da tela: avança as transições e as animações vivas.
     pub(super) fn frame(&mut self) {
         self.frames.handled();
+        // confete: um quadro por vez até acabar; o último já sai limpo
+        let confete_fim = self.confete.is_some_and(|t| t.elapsed().as_secs_f32() >= confete::DURACAO);
+        if confete_fim {
+            self.confete = None;
+        }
+        if (confete_fim || self.confete.is_some()) && !self.animating() && !self.live_on {
+            self.skip_shadow = true;
+            self.paint();
+            self.skip_shadow = false;
+        }
         if self.animating() {
             self.tick();
         }
@@ -83,7 +93,7 @@ impl App {
             self.face.tick(Instant::now());
             self.live_tick();
         }
-        if !self.animating() && !self.live_on {
+        if !self.animating() && !self.live_on && self.confete.is_none() {
             self.frames.run(false);
         }
     }
@@ -128,7 +138,7 @@ impl App {
             log(&format!("atividade: {} → {:?} ({})", e.title, e.how, activity::took_text(e.took)));
             let glyph = if e.how == activity::End::Done { ui::G_CHECK } else { ui::G_ERROR };
             let detail = if e.detail.is_empty() && !e.took.is_zero() { activity::took_text(e.took) } else { e.detail.clone() };
-            self.show_notice(glyph, e.title, detail, Tab::Media);
+            self.show_festa(if e.how == activity::End::Done { avisos::Festa::Comemora } else { avisos::Festa::Triste }, glyph, e.title, detail, Tab::Media);
         }
         let had = !self.act_list.is_empty();
         if list.len() > self.act_list.len() {
