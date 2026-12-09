@@ -395,7 +395,7 @@ pub struct Config {
     pub video_face: bool,
     /// Apps de vídeo (nome do .exe, sem .exe, separados por vírgula).
     pub video_apps: String,
-    /// Programas que ficam em tela cheia mas não são jogo: sem faixa de FPS.
+    /// Programas de trabalho em tela cheia (DaVinci, acesso remoto...): a ilha fica normal, sem modo jogo e sem esconder.
     pub not_game_apps: String,
     /// O que fazer em tela cheia (com `hide_in_fullscreen` ligado).
     pub fullscreen_mode: FullscreenMode,
