@@ -383,6 +383,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
         }
+        // pendrive/cartão entrou ou saiu: relê as unidades (lateral e "Este Computador")
+        WM_DEVICECHANGE if wp.0 == 0x8000 || wp.0 == 0x8004 => {
+            with_win(hwnd, |e| {
+                e.side_drives = fs::drives();
+                e.rebuild_side();
+                if e.path.is_none() {
+                    e.drives = e.side_drives.clone();
+                    e.resort();
+                }
+                e.invalidate();
+            });
+            return LRESULT(1);
+        }
         WM_TIMER => {
             let _ = KillTimer(hwnd, wp.0);
             match wp.0 {
