@@ -23,6 +23,7 @@ impl App {
         if self.compose.take().is_some() {
             self.end_keyboard();
         }
+        self.tour_encerrar();
         self.launcher = Some(launcher::State::default());
         self.learn.top = if self.cfg.launcher_recent && self.cfg.launcher_learn { 3 } else { 0 };
         self.learn.pins = launcher::pins_from(&self.cfg.launcher_pins);
@@ -325,6 +326,7 @@ impl App {
                 Cmd::Next => self.media.send(Cmd_::Next),
                 Cmd::Prev => self.media.send(Cmd_::Prev),
                 Cmd::Settings => self.open_settings(),
+                Cmd::Tour => self.open_tour(),
                 Cmd::Explorer => explorer::toggle(self.theme.accent),
                 Cmd::Shelf => {
                     self.tab = Tab::Shelf;

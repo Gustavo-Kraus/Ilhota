@@ -155,6 +155,10 @@ pub struct Config {
     pub discord: bool,
     /// Dock: barra de apps embaixo, no centro (estilo da ilha, lupa no hover).
     pub dock: bool,
+    /// Tour da primeira execução já feito. Config antiga sem a chave conta como feito
+    /// (o config.default.toml traz `false`, então só quem começa do zero vê o tour).
+    #[serde(default = "tour_antigo")]
+    pub tour_feito: bool,
     pub dock_icon_size: f32,
     pub dock_magnify: bool,
     /// Quanto o ícone embaixo do mouse cresce (1,6 = 60%).
@@ -470,6 +474,7 @@ impl Default for Config {
             phone: false,
             discord: false,
             dock: true,
+            tour_feito: false,
             dock_icon_size: 42.0,
             dock_magnify: true,
             dock_magnify_size: 1.6,
@@ -616,6 +621,10 @@ impl Default for Config {
     }
 }
 
+fn tour_antigo() -> bool {
+    true
+}
+
 pub const DEFAULT_FILE: &str = include_str!("../config.default.toml");
 
 pub fn dir() -> PathBuf {
@@ -662,6 +671,14 @@ mod tests {
     fn default_file_parses() {
         let c: Config = toml::from_str(DEFAULT_FILE).expect("config padrão válida");
         assert_eq!(c.mode, Mode::Notch);
+    }
+
+    #[test]
+    fn tour_so_para_config_nova() {
+        // arquivo criado agora (padrão): ainda não fez o tour
+        assert!(!toml::from_str::<Config>(DEFAULT_FILE).unwrap().tour_feito);
+        // config antiga, sem a chave: conta como feito
+        assert!(toml::from_str::<Config>("mode = \"notch\"").unwrap().tour_feito);
     }
 
     #[test]

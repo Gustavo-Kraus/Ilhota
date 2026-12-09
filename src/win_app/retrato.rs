@@ -146,6 +146,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         ("56-rosto-frio", &island, 0.0, false, None),
         ("57-controles-casa", &island, 1.0, true, None),
         ("73-confete", &island, 0.0, false, None),
+        ("74-tour", &island, 1.0, true, None),
     ];
     let compose_edit = {
         let mut c = compose_demo.clone();
@@ -206,7 +207,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
-        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-") || name.starts_with("42-") || name.starts_with("46-");
+        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-") || name.starts_with("42-") || name.starts_with("46-") || name.starts_with("74-");
         let (w, h) = window_size(cfg, s, big);
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
@@ -259,6 +260,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             settings: if name.starts_with("17-") { &set_b } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else if name.starts_with("42-") { Some(&compose_edit) } else { None },
             launcher: if name.starts_with("29-") { Some(&launch_demo) } else if name.starts_with("46-") { Some(&ask_demo) } else { None },
+            tour: name.starts_with("74-").then_some(1),
             phone: name.starts_with("30-").then(|| ui::PhoneView { devices: &phone_demo, my_name: "PC-do-Gustavo", reply: None }),
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
             claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") || name.starts_with("25-") || name.starts_with("27-") { 1.0 } else { 0.0 },

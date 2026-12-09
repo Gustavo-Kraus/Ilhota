@@ -331,6 +331,7 @@ impl App {
             return;
         }
         match a {
+            Action::TourNext | Action::TourTry | Action::TourSkip => self.tour_action(a),
             Action::MixerSet(i) => {
                 let inner = rect.inflate(-4.0 * self.r.scale);
                 let v = ((x - inner.x) / inner.w.max(1.0)).clamp(0.0, 1.0);

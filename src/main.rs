@@ -40,6 +40,7 @@ mod platform;
 mod render;
 mod settings;
 mod tema;
+mod tour;
 mod stats;
 mod sys;
 mod ui;
