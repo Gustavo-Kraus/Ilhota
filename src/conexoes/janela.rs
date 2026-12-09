@@ -2,7 +2,7 @@
 //! instância; o desenho está em `desenho.rs` e a gravação em `salvar_form`.
 
 use super::cofre::{apagar_conexao, Cofre, MemCofre, WinCofre};
-use super::conectar::{conectar, ssh_args};
+use super::conectar::{conectar, rdp_args, ssh_args};
 use super::desenho::*;
 use super::modelo::{arquivo, carregar, carregar_de, ordenar, Auth, Conexao};
 use crate::render::{Color, Rect, Renderer};
@@ -145,6 +145,12 @@ impl Estado {
                     f.ir_para(i);
                 }
             }
+            Acao::Tipo(t) => {
+                if let Some(f) = self.v.form.as_mut() {
+                    f.definir_tipo(t);
+                    f.ir_para(CAMPO_TIPO);
+                }
+            }
             Acao::Auth(a) => {
                 if let Some(f) = self.v.form.as_mut() {
                     f.c.auth = a;
@@ -238,6 +244,10 @@ impl Estado {
                 }
                 v if v == VK_RETURN.0 => self.salvar(),
                 v if v == VK_TAB.0 || v == VK_DOWN.0 || v == VK_UP.0 => f.proximo(if v == VK_UP.0 || (v == VK_TAB.0 && shift) { -1 } else { 1 }),
+                v if (v == VK_LEFT.0 || v == VK_RIGHT.0 || v == VK_SPACE.0) && campo == CAMPO_TIPO => {
+                    let outro = if f.c.rdp() { "ssh" } else { "rdp" };
+                    f.definir_tipo(outro);
+                }
                 v if (v == VK_LEFT.0 || v == VK_RIGHT.0) && campo == CAMPO_AUTH => {
                     let ordem = [Auth::Senha, Auth::Chave, Auth::Nenhuma];
                     let p = ordem.iter().position(|a| *a == f.c.auth).unwrap_or(0) as i32;
@@ -425,7 +435,7 @@ fn menu_contexto(hwnd: HWND, x: f32, y: f32) {
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Conectar"));
         let _ = AppendMenuW(menu, MF_STRING, 2, w!("Editar"));
         let _ = AppendMenuW(menu, MF_STRING, 3, w!("Duplicar"));
-        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Copiar comando ssh"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Copiar comando"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, 5, w!("Apagar…"));
         let mut pt = POINT { x: x as i32, y: y as i32 };
@@ -449,8 +459,13 @@ fn menu_contexto(hwnd: HWND, x: f32, y: f32) {
             }
             4 => {
                 // só quando o usuário escolhe: o comando não leva a senha
-                let args: Vec<String> = ssh_args(&c).into_iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a }).collect();
-                crate::set_clipboard(&format!("ssh {}", args.join(" ")));
+                let texto = if c.rdp() {
+                    format!("mstsc {}", rdp_args(&c).join(" "))
+                } else {
+                    let args: Vec<String> = ssh_args(&c).into_iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a }).collect();
+                    format!("ssh {}", args.join(" "))
+                };
+                crate::set_clipboard(&texto);
             }
             5 => {
                 let nome = if c.nome.is_empty() { format!("{}@{}", c.usuario, c.host) } else { c.nome.clone() };

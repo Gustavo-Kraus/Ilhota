@@ -22,15 +22,22 @@ const G_TERMINAL: char = '\u{E756}';
 const SENHA_MAX_UNIDADES: usize = 1280;
 
 /// Rótulos dos campos do formulário, na ordem de `Form::texto`.
-pub const CAMPOS: [&str; 9] = ["Nome", "Grupo", "Endereço", "Porta", "Usuário", "Autenticação", "Senha", "Frase da chave", "Observação"];
-/// Índice do campo de autenticação (Senha/Chave/Nenhuma).
-pub const CAMPO_AUTH: usize = 5;
+pub const CAMPOS: [&str; 10] = ["Tipo", "Nome", "Grupo", "Endereço", "Porta", "Usuário", "Autenticação", "Senha", "Frase da chave", "Observação"];
+/// Índice do tipo (SSH/RDP). Não tem texto, como a autenticação.
+pub const CAMPO_TIPO: usize = 0;
+pub const CAMPO_NOME: usize = 1;
+pub const CAMPO_GRUPO: usize = 2;
+pub const CAMPO_HOST: usize = 3;
+pub const CAMPO_PORTA: usize = 4;
+pub const CAMPO_USUARIO: usize = 5;
+/// Índice do campo de autenticação (Senha/Chave/Nenhuma). Não aparece no RDP.
+pub const CAMPO_AUTH: usize = 6;
 /// Índice do campo "Senha" ou "Arquivo da chave".
-pub const CAMPO_SEGREDO: usize = 6;
+pub const CAMPO_SEGREDO: usize = 7;
 /// Índice da frase da chave (só com autenticação por chave).
-pub const CAMPO_FRASE: usize = 7;
+pub const CAMPO_FRASE: usize = 8;
 /// Índice da observação.
-pub const CAMPO_OBS: usize = 8;
+pub const CAMPO_OBS: usize = 9;
 
 /// Cores da janela (as mesmas do explorador).
 pub struct Pal {
@@ -90,6 +97,7 @@ impl Form {
     fn montar(c: Conexao, tem_segredo: bool, novo: bool) -> Form {
         let (tem_senha, tem_frase) = (tem_segredo && c.auth == Auth::Senha, tem_segredo && c.auth == Auth::Chave);
         let texto = vec![
+            String::new(),
             c.nome.clone(),
             c.grupo.clone(),
             c.host.clone(),
@@ -100,8 +108,25 @@ impl Form {
             String::new(),
             c.obs.clone(),
         ];
-        let caret = texto[0].chars().count();
-        Form { c, campo: 0, texto, caret, tem_senha, senha_nova: None, tem_frase, frase_nova: None, novo }
+        let campo = CAMPO_NOME;
+        let caret = texto[campo].chars().count();
+        Form { c, campo, texto, caret, tem_senha, senha_nova: None, tem_frase, frase_nova: None, novo }
+    }
+
+    /// Troca SSH/RDP. No RDP a autenticação é sempre senha; a porta padrão acompanha
+    /// o tipo, mas só se ainda estiver a padrão (não mexe numa porta digitada).
+    pub fn definir_tipo(&mut self, tipo: &str) {
+        let (de, para) = if tipo == "rdp" { ("22", "3389") } else { ("3389", "22") };
+        if self.c.tipo == tipo {
+            return;
+        }
+        self.c.tipo = tipo.into();
+        if self.texto[CAMPO_PORTA] == de {
+            self.texto[CAMPO_PORTA] = para.into();
+        }
+        if self.c.rdp() {
+            self.c.auth = Auth::Senha;
+        }
     }
 
     pub fn novo() -> Form {
@@ -144,7 +169,7 @@ impl Form {
     /// O texto que o teclado edita agora (`None`: campo sem texto).
     pub fn texto_ativo(&mut self) -> Option<&mut String> {
         match self.campo {
-            CAMPO_AUTH => None,
+            CAMPO_TIPO | CAMPO_AUTH => None,
             CAMPO_SEGREDO => match self.c.auth {
                 Auth::Senha => Some(self.senha_nova.get_or_insert_with(String::new)),
                 Auth::Chave => Some(&mut self.texto[CAMPO_SEGREDO]),
@@ -172,6 +197,7 @@ impl Form {
     /// Campos que aparecem no formulário com a autenticação atual.
     pub fn visivel(&self, i: usize) -> bool {
         match i {
+            CAMPO_AUTH => !self.c.rdp(),
             CAMPO_SEGREDO => self.c.auth != Auth::Nenhuma,
             CAMPO_FRASE => self.c.auth == Auth::Chave,
             _ => true,
@@ -192,6 +218,7 @@ pub enum Acao {
     Nova,
     Buscar,
     Campo(usize),
+    Tipo(&'static str),
     Auth(Auth),
     EscolherChave,
     Salvar,
@@ -227,18 +254,22 @@ pub fn filtrar(lista: &[Conexao], busca: &str) -> Vec<usize> {
 /// Em erro nada é gravado (a lista também fica como estava).
 pub fn salvar_form(f: &Form, lista: &mut Vec<Conexao>, cofre: &dyn Cofre, path: &Path) -> Result<(), String> {
     let t = |i: usize| f.texto.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
-    let (host, porta_end) = separar_host_porta(&t(2));
+    let (host, porta_end) = separar_host_porta(&t(CAMPO_HOST));
+    let padrao = if f.c.rdp() { 3389 } else { 22 };
     let porta = match porta_end {
         Some(p) => p,
-        None if t(3).is_empty() => 22,
-        None => t(3).parse::<u16>().map_err(|_| "Porta inválida: use um valor de 1 a 65535.".to_string())?,
+        None if t(CAMPO_PORTA).is_empty() => padrao,
+        None => t(CAMPO_PORTA).parse::<u16>().map_err(|_| "Porta inválida: use um valor de 1 a 65535.".to_string())?,
     };
     let mut c = f.c.clone();
-    c.nome = t(0);
-    c.grupo = t(1);
+    c.nome = t(CAMPO_NOME);
+    c.grupo = t(CAMPO_GRUPO);
     c.host = host;
     c.porta = porta;
-    c.usuario = t(4);
+    c.usuario = t(CAMPO_USUARIO);
+    if c.rdp() {
+        c.auth = Auth::Senha;
+    }
     c.chave = if c.auth == Auth::Chave { t(CAMPO_SEGREDO) } else { String::new() };
     c.obs = t(CAMPO_OBS);
     validar(&c)?;
@@ -300,12 +331,14 @@ pub fn ha(ultimo_uso: i64, agora: i64) -> String {
     }
 }
 
-/// `usuario@host[:porta]`.
+/// `usuario@host[:porta]` (sem a porta padrão do tipo, e sem `usuario@` se não houver).
 pub fn detalhe(c: &Conexao) -> String {
-    if c.porta == 22 {
-        format!("{}@{}", c.usuario, c.host)
+    let usuario = if c.usuario.is_empty() { String::new() } else { format!("{}@", c.usuario) };
+    let padrao = if c.rdp() { 3389 } else { 22 };
+    if c.porta == padrao {
+        format!("{usuario}{}", c.host)
     } else {
-        format!("{}@{}:{}", c.usuario, c.host, c.porta)
+        format!("{usuario}{}:{}", c.host, c.porta)
     }
 }
 
@@ -452,7 +485,14 @@ pub fn desenhar(r: &mut Renderer, pal: &Pal, v: &Vista, hover: Option<Acao>) -> 
                     } else if ativo(a) {
                         r.round_rect(linha, 8.0 * s, pal.hover);
                     }
-                    r.icon(G_TERMINAL, Rect::new(linha.x + 8.0 * s, y, 28.0 * s, ih), 13.0 * s, pal.accent);
+                    if c.rdp() {
+                        // selo: a área de trabalho remota não é terminal
+                        let selo = Rect::new(linha.x + 8.0 * s, y + ih / 2.0 - 9.0 * s, 32.0 * s, 18.0 * s);
+                        r.round_rect(selo, 5.0 * s, pal.accent);
+                        r.text("RDP", selo, 9.5 * s, pal.side, Align::Center, true);
+                    } else {
+                        r.icon(G_TERMINAL, Rect::new(linha.x + 8.0 * s, y, 28.0 * s, ih), 13.0 * s, pal.accent);
+                    }
                     let x0 = linha.x + 46.0 * s;
                     let util = linha.w - 46.0 * s - 12.0 * s;
                     let nome = if c.nome.is_empty() { detalhe(c) } else { c.nome.clone() };
@@ -507,14 +547,19 @@ fn exibir(f: &Form, i: usize) -> (String, bool) {
 }
 
 fn modelo(f: &Form, i: usize) -> &'static str {
+    let rdp = f.c.rdp();
     match i {
-        0 => "Opcional (se vazio, usa usuário@host)",
-        1 => "Opcional, ex.: Cliente",
-        2 => "host ou host:porta",
-        3 => "22",
-        4 => "usuário no servidor",
-        6 if f.c.auth == Auth::Chave => "caminho do arquivo da chave privada",
-        6 => "senha (fica no cofre do Windows)",
+        CAMPO_NOME if rdp => "Opcional (se vazio, usa o endereço)",
+        CAMPO_NOME => "Opcional (se vazio, usa usuário@host)",
+        CAMPO_GRUPO => "Opcional, ex.: Cliente",
+        CAMPO_HOST => "host ou host:porta",
+        CAMPO_PORTA if rdp => "3389",
+        CAMPO_PORTA => "22",
+        CAMPO_USUARIO if rdp => "opcional: o Windows pergunta se vazio",
+        CAMPO_USUARIO => "usuário no servidor",
+        CAMPO_SEGREDO if f.c.auth == Auth::Chave => "caminho do arquivo da chave privada",
+        CAMPO_SEGREDO if rdp => "opcional (fica no cofre do Windows)",
+        CAMPO_SEGREDO => "senha (fica no cofre do Windows)",
         CAMPO_FRASE => "Opcional: só se a chave tiver frase (fica no cofre)",
         CAMPO_OBS => "Opcional",
         _ => "",
@@ -544,10 +589,28 @@ fn desenhar_form(r: &mut Renderer, pal: &Pal, f: &Form, erro: Option<&str>, hove
     let cw = painel.w - 44.0 * s - rot_w;
     for (pos, &i) in visiveis.iter().enumerate() {
         let y = painel.y + titulo_h + pos as f32 * linha_h;
-        let rot = if i == CAMPO_SEGREDO && f.c.auth == Auth::Chave { "Arquivo da chave" } else { CAMPOS[i] };
+        let rot = if i == CAMPO_SEGREDO && f.c.auth == Auth::Chave && !f.c.rdp() { "Arquivo da chave" } else { CAMPOS[i] };
         r.text(rot, Rect::new(painel.x + 22.0 * s, y, rot_w, linha_h), 12.0 * s, pal.dim, Align::Left, false);
         let caixa = Rect::new(cx, y + 4.0 * s, cw, linha_h - 8.0 * s);
         let foco = f.campo == i;
+        if i == CAMPO_TIPO {
+            let seg = (caixa.w - 4.0 * s) / 2.0;
+            for (k, (t, nome)) in [("ssh", "SSH"), ("rdp", "RDP")].iter().enumerate() {
+                let b = Rect::new(caixa.x + k as f32 * (seg + 4.0 * s), caixa.y, seg, caixa.h);
+                let marcado = f.c.tipo == *t;
+                let cor = if marcado { pal.sel } else if hover == Some(Acao::Tipo(*t)) { pal.hover } else { pal.field };
+                r.round_rect(b, 7.0 * s, cor);
+                if marcado {
+                    r.round_rect(Rect::new(b.x + 10.0 * s, b.y + b.h - 2.0 * s, b.w - 20.0 * s, 2.0 * s), 1.0 * s, pal.accent);
+                }
+                r.text(nome, b, 12.0 * s, if marcado { pal.fg } else { pal.dim }, Align::Center, marcado);
+                hits.push((b, Acao::Tipo(*t)));
+            }
+            if foco {
+                r.round_rect(Rect::new(caixa.x, caixa.y + caixa.h + 1.0 * s, caixa.w, 1.0 * s), 0.0, with_alpha(pal.accent, 0.6));
+            }
+            continue;
+        }
         if i == CAMPO_AUTH {
             let seg = (caixa.w - 8.0 * s) / 3.0;
             for (k, (a, nome)) in [(Auth::Senha, "Senha"), (Auth::Chave, "Chave"), (Auth::Nenhuma, "Nenhuma")].iter().enumerate() {
@@ -676,7 +739,7 @@ mod testes {
 
         let mut f = Form::editar(&c, &cofre);
         assert!(f.tem_senha);
-        f.texto[0] = "A renomeada".into();
+        f.texto[CAMPO_NOME] = "A renomeada".into();
         salvar_form(&f, &mut lista, &cofre, &path).unwrap();
         assert_eq!(cofre.ler(&c.id).as_deref(), Some("antiga"), "sem senha nova mantém");
         assert_eq!(lista[0].nome, "A renomeada");
@@ -702,8 +765,8 @@ mod testes {
         let cofre = MemCofre::default();
         let mut lista = Vec::new();
         let mut f = Form::novo();
-        f.texto[2] = "1.2.3.4:2222".into();
-        f.texto[4] = "root".into();
+        f.texto[CAMPO_HOST] = "1.2.3.4:2222".into();
+        f.texto[CAMPO_USUARIO] = "root".into();
         salvar_form(&f, &mut lista, &cofre, &path).unwrap();
         assert_eq!(lista[0].host, "1.2.3.4");
         assert_eq!(lista[0].porta, 2222);
@@ -712,9 +775,9 @@ mod testes {
 
         // campo Porta vale quando o endereço não traz porta
         let mut g = Form::novo();
-        g.texto[2] = "5.6.7.8".into();
-        g.texto[3] = "2200".into();
-        g.texto[4] = "root".into();
+        g.texto[CAMPO_HOST] = "5.6.7.8".into();
+        g.texto[CAMPO_PORTA] = "2200".into();
+        g.texto[CAMPO_USUARIO] = "root".into();
         salvar_form(&g, &mut lista, &cofre, &path).unwrap();
         assert!(lista.iter().any(|c| c.host == "5.6.7.8" && c.porta == 2200));
     }
@@ -725,8 +788,8 @@ mod testes {
         let cofre = MemCofre::default();
         let mut lista = Vec::new();
         let mut f = Form::novo();
-        f.texto[2] = "srv.exemplo.com".into();
-        f.texto[4] = "a;b".into();
+        f.texto[CAMPO_HOST] = "srv.exemplo.com".into();
+        f.texto[CAMPO_USUARIO] = "a;b".into();
         f.senha_nova = Some("segredo".into());
         let e = salvar_form(&f, &mut lista, &cofre, &path).unwrap_err();
         assert!(e.contains("Usuário"), "{e}");
@@ -734,10 +797,10 @@ mod testes {
         assert!(!path.exists(), "toml intacto");
         assert_eq!(cofre.ler(&f.c.id), None, "cofre intacto");
 
-        f.texto[4] = "ana".into();
-        f.texto[3] = "99999".into();
+        f.texto[CAMPO_USUARIO] = "ana".into();
+        f.texto[CAMPO_PORTA] = "99999".into();
         assert!(salvar_form(&f, &mut lista, &cofre, &path).unwrap_err().contains("Porta"));
-        f.texto[3] = "22".into();
+        f.texto[CAMPO_PORTA] = "22".into();
         f.senha_nova = Some("x".repeat(1281));
         assert!(salvar_form(&f, &mut lista, &cofre, &path).unwrap_err().contains("longa"));
         assert!(!path.exists());
@@ -750,10 +813,10 @@ mod testes {
         let mut lista = lista_demo();
         ordenar(&mut lista);
         let mut f = Form::novo();
-        f.texto[0] = "Nova".into();
-        f.texto[1] = "Aaa".into();
-        f.texto[2] = "h.exemplo.com".into();
-        f.texto[4] = "u".into();
+        f.texto[CAMPO_NOME] = "Nova".into();
+        f.texto[CAMPO_GRUPO] = "Aaa".into();
+        f.texto[CAMPO_HOST] = "h.exemplo.com".into();
+        f.texto[CAMPO_USUARIO] = "u".into();
         f.senha_nova = Some("S3nh@ %&\"ç😀".into());
         salvar_form(&f, &mut lista, &cofre, &path).unwrap();
         assert_eq!(lista[0].nome, "Nova", "grupo Aaa vem primeiro");
@@ -769,7 +832,7 @@ mod testes {
         let f = Form::duplicar(&c, &cofre);
         assert_ne!(f.c.id, c.id);
         assert!(f.novo);
-        assert_eq!(f.texto[0], "Matriz (cópia)");
+        assert_eq!(f.texto[CAMPO_NOME], "Matriz (cópia)");
         assert_eq!(f.senha_nova.as_deref(), Some("abc"));
     }
 
@@ -834,8 +897,8 @@ mod testes {
         let mut lista = Vec::new();
         let mut f = Form::novo();
         f.c.auth = Auth::Chave;
-        f.texto[2] = "srv.exemplo.com".into();
-        f.texto[4] = "ana".into();
+        f.texto[CAMPO_HOST] = "srv.exemplo.com".into();
+        f.texto[CAMPO_USUARIO] = "ana".into();
         f.texto[CAMPO_SEGREDO] = chave_tmp();
         f.frase_nova = Some("frase secreta".into());
         salvar_form(&f, &mut lista, &cofre, &path).unwrap();
@@ -847,7 +910,7 @@ mod testes {
         let c = lista[0].clone();
         let mut g = Form::editar(&c, &cofre);
         assert!(g.tem_frase && !g.tem_senha);
-        g.texto[0] = "Renomeada".into();
+        g.texto[CAMPO_NOME] = "Renomeada".into();
         salvar_form(&g, &mut lista, &cofre, &path).unwrap();
         assert_eq!(cofre.ler(&c.id).as_deref(), Some("frase secreta"));
         // frase vazia digitada também mantém
@@ -879,6 +942,31 @@ mod testes {
         assert!(salvar_form(&g, &mut lista, &cofre, &path).is_err());
         assert_eq!(cofre.ler(&c.id).as_deref(), Some("antiga"));
         let _ = std::fs::remove_file(&arq);
+    }
+
+    #[test]
+    fn rdp_porta_padrao_senha_no_cofre() {
+        let path = tmp();
+        let cofre = MemCofre::default();
+        let mut lista = Vec::new();
+        let mut f = Form::novo();
+        f.definir_tipo("rdp");
+        assert_eq!(f.texto[CAMPO_PORTA], "3389");
+        assert_eq!(f.c.auth, Auth::Senha);
+        f.texto[CAMPO_HOST] = "10.0.0.1".into();
+        f.texto[CAMPO_PORTA] = String::new();
+        f.senha_nova = Some("segredo".into());
+        salvar_form(&f, &mut lista, &cofre, &path).unwrap();
+        assert_eq!(lista.len(), 1);
+        assert!(lista[0].rdp());
+        assert_eq!(lista[0].porta, 3389);
+        assert_eq!(detalhe(&lista[0]), "10.0.0.1");
+        assert_eq!(cofre.ler(&lista[0].id).as_deref(), Some("segredo"));
+        // volta a SSH: a porta padrão acompanha o tipo
+        let mut g = Form::editar(&lista[0], &cofre);
+        g.definir_tipo("ssh");
+        assert_eq!(g.texto[CAMPO_PORTA], "22");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

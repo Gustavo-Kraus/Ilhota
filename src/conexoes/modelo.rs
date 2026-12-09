@@ -17,10 +17,16 @@ fn porta_padrao() -> u16 {
     22
 }
 
+/// Arquivos antigos não têm `tipo`: são SSH.
+fn tipo_padrao() -> String {
+    "ssh".into()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Conexao {
     pub id: String,
-    pub tipo: String, // "ssh"
+    #[serde(default = "tipo_padrao")]
+    pub tipo: String, // "ssh" ou "rdp"
     pub nome: String,
     #[serde(default)]
     pub grupo: String,
@@ -36,6 +42,13 @@ pub struct Conexao {
     pub obs: String,
     #[serde(default)]
     pub ultimo_uso: i64,
+}
+
+impl Conexao {
+    /// Área de Trabalho Remota (mstsc), em vez de SSH.
+    pub fn rdp(&self) -> bool {
+        self.tipo == "rdp"
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -158,6 +171,10 @@ pub fn validar(c: &Conexao) -> Result<(), String> {
     if c.porta == 0 {
         return Err("Porta inválida: use um valor de 1 a 65535.".into());
     }
+    // RDP: o usuário é opcional (o mstsc pergunta) e não há chave
+    if c.rdp() {
+        return Ok(());
+    }
     if c.usuario.is_empty() {
         return Err("Informe o usuário.".into());
     }
@@ -257,6 +274,54 @@ mod tests {
         assert!(!d.join("conexoes.toml.tmp").exists());
         assert_eq!(carregar_de(&p), v);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn toml_sem_tipo_le_como_ssh_sem_backup() {
+        let d = tmp("sem-tipo");
+        let p = d.join("conexoes.toml");
+        let txt = "[[conexao]]\nid = \"abc\"\nnome = \"Fafa\"\nhost = \"14.141.0.10\"\nporta = 22\nusuario = \"fafa\"\nauth = \"senha\"\n";
+        std::fs::write(&p, txt).unwrap();
+        let v = carregar_de(&p);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].tipo, "ssh");
+        assert!(!v[0].rdp());
+        assert!(p.exists(), "o arquivo antigo fica no lugar");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), txt);
+        let baks = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".bak-")).count();
+        assert_eq!(baks, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ida_e_volta_rdp() {
+        let d = tmp("rdp");
+        let p = d.join("conexoes.toml");
+        let mut r = con("Servidor", "", 0);
+        r.tipo = "rdp".into();
+        r.porta = 3389;
+        r.usuario = String::new();
+        salvar_em(&p, &[r.clone()]).unwrap();
+        let v = carregar_de(&p);
+        assert_eq!(v, vec![r]);
+        assert!(v[0].rdp());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn validacao_rdp_sem_usuario_e_sem_chave() {
+        let mut c = con("x", "", 0);
+        c.tipo = "rdp".into();
+        c.porta = 3389;
+        c.usuario = String::new();
+        c.auth = Auth::Chave;
+        c.chave = "C:\\nao\\existe".into();
+        assert!(validar(&c).is_ok());
+        c.host = "x&calc".into();
+        assert!(validar(&c).is_err());
+        c.host = "srv.exemplo.com".into();
+        c.porta = 0;
+        assert!(validar(&c).is_err());
     }
 
     #[test]
