@@ -222,7 +222,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         }
         let ssh_demo: Vec<ui::SshItem> = if name.starts_with("72-") {
             let it = |n: &str, d: &str, q: &str| ui::SshItem { nome: n.into(), detalhe: d.into(), quando: q.into() };
-            vec![it("servidor web", "deploy@10.0.0.12", "há 2 h"), it("banco de dados", "admin@10.0.0.20:2222", "há 3 d"), it("Cliente Fafa · matriz", "fafa@14.141.0.10", "há 1 meses"), it("laboratório", "root@lab.local", "")]
+            vec![it("servidor web", "deploy@10.0.0.12", "há 2 h"), it("banco de dados", "admin@10.0.0.20:2222", "há 3 d"), it("Cliente Fafa · matriz", "fafa@14.141.0.10", "há 45 d"), it("laboratório", "root@lab.local", "")]
         } else {
             Vec::new()
         };

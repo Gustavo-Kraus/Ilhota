@@ -380,6 +380,7 @@ pub(super) fn main() -> Result<()> {
             shelf_items: shelf::load(),
             shelf_hover: false,
             ssh_lista: Vec::new(),
+            ssh_ids: Vec::new(),
             ssh_em: std::time::Instant::now() - std::time::Duration::from_secs(60),
             shelf_press: None,
             shelf_drag: None,

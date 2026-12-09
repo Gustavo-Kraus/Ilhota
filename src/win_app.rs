@@ -190,6 +190,8 @@ struct App {
     /// Aba SSH: conexões (mais usadas primeiro) e quando foram lidas do disco.
     ssh_lista: Vec<crate::conexoes::Conexao>,
     ssh_em: std::time::Instant,
+    /// Ids na ordem em que a aba SSH foi desenhada pela última vez.
+    ssh_ids: Vec<String>,
     /// Apertou num item da prateleira (pode virar arrasto).
     shelf_press: Option<(ui::Action, POINT)>,
     /// Arrasto pronto para começar (fora do empréstimo do App).

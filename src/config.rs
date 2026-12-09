@@ -566,7 +566,7 @@ impl Default for Config {
             app_accent: false,
             app_colors: "spotify=#1DB954, discord=#5865F2, code=#3B9EFF, teams=#7B83EB, ms-teams=#7B83EB, zoom=#2D8CFF, chrome=#FBBC04, firefox=#FF7139, msedge=#2FB5E9, steam=#66C0F4, whatsapp=#25D366, slack=#E01E5A, obsidian=#A88BFA, figma=#F24E1E, telegram=#2AABEE".into(),
             profile: "normal".into(),
-            profile_work_tabs: ["media", "today", "controls", "notifs", "shelf", "notes"].iter().map(|s| s.to_string()).collect(),
+            profile_work_tabs: ["media", "today", "controls", "notifs", "shelf", "notes", "ssh"].iter().map(|s| s.to_string()).collect(),
             profile_game_tabs: ["media", "controls", "phone"].iter().map(|s| s.to_string()).collect(),
             quiet_in_games: true,
             currency: true,

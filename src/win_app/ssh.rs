@@ -35,12 +35,15 @@ impl App {
         if self.ssh_em.elapsed().as_secs() >= 3 {
             self.ssh_recarregar();
         }
+        self.ssh_ids = self.ssh_lista.iter().map(|c| c.id.clone()).collect(); // a ordem que está na tela
         itens(&self.ssh_lista, desenho::agora())
     }
 
     pub(super) fn ssh_abrir(&mut self, i: usize) {
-        let Some(c) = self.ssh_lista.get(i) else { return };
-        let (id, nome) = (c.id.clone(), conexoes::conectar::titulo(c));
+        // o índice vale para a lista que estava na tela, que pode já ter sido reordenada
+        let Some(id) = self.ssh_ids.get(i).cloned() else { return };
+        let Some(c) = self.ssh_lista.iter().find(|c| c.id == id) else { return };
+        let nome = conexoes::conectar::titulo(c);
         log(&format!("ssh: conectando em {nome}"));
         if let Err(e) = conexoes::conectar::conectar(&id) {
             log(&format!("ssh: {e}"));

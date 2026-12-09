@@ -53,7 +53,7 @@ impl Tab {
 
 /// A aba abre no tamanho grande (lista)?
 pub fn is_list_tab(cfg: &Config, tab: Tab) -> bool {
-    cfg.list_tabs.iter().any(|n| n.trim().eq_ignore_ascii_case(tab.key()))
+    tab == Tab::Ssh || cfg.list_tabs.iter().any(|n| n.trim().eq_ignore_ascii_case(tab.key()))
 }
 
 /// Tamanho da ilha aberta: 0 = compacta (música), 1 = grande (abas com lista).
