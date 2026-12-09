@@ -13,6 +13,9 @@ impl Explorer {
 
     /// Delete: vai para a Lixeira e dá para desfazer.
     pub(super) fn delete_selected(&mut self) {
+        if self.path.as_deref().is_some_and(fs::is_shell) {
+            return; // celular: exclusão seria definitiva, sem Desfazer
+        }
         let items = self.selected_paths();
         if items.is_empty() {
             return;
@@ -38,6 +41,9 @@ impl Explorer {
     /// Ctrl+V: cola o que foi copiado/recortado (no Explorer também) e dá para desfazer.
     pub(super) fn paste(&mut self) {
         let Some(dest) = self.path.clone() else { return };
+        if fs::is_shell(&dest) {
+            return; // colar dentro do celular ainda não é suportado
+        }
         let Some((files, mv)) = shell::clipboard_files(self.hwnd) else {
             self.verb("paste", false); // outra coisa (imagem, texto): o Windows decide
             return;
@@ -124,6 +130,9 @@ impl Explorer {
 
     pub(super) fn new_folder(&mut self) {
         let Some(dir) = self.path.clone() else { return };
+        if fs::is_shell(&dir) {
+            return;
+        }
         let mut name = "Nova pasta".to_string();
         let mut n = 2;
         while dir.join(&name).exists() {

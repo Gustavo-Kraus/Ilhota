@@ -52,6 +52,8 @@ const T_UNDO: usize = 5;
 /// Relê a cesta e os celulares de tempos em tempos (a pintura só lê a cópia).
 const T_CACHES: usize = 6;
 const CACHES_MS: u32 = 3000;
+/// Chegou/saiu aparelho: relê as unidades depois de uma pausa (ver janela.rs).
+const T_DEVICES: usize = 8;
 /// A cesta mudou em outra janela: relê.
 const WM_CACHES: u32 = WM_APP + 55;
 /// Quanto tempo a barra "Desfazer" fica à mostra.

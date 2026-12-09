@@ -4,11 +4,13 @@
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{Interface, GUID, HSTRING, PWSTR};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Storage::FileSystem::{FileTimeToLocalFileTime, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::*;
 
 const ATTR_HIDDEN: u32 = 0x2;
@@ -136,6 +138,9 @@ pub fn cloud_state(path: &Path, attrs: u32, roots: &[PathBuf]) -> Cloud {
 }
 
 pub fn list(dir: &Path, onedrive: &[PathBuf]) -> Result<Vec<Entry>, String> {
+    if is_shell(dir) {
+        return list_shell(dir);
+    }
     let rd = std::fs::read_dir(dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => "Sem permissão para abrir esta pasta".to_string(),
         std::io::ErrorKind::NotFound => "Pasta não encontrada".to_string(),
@@ -315,7 +320,110 @@ pub fn drives() -> Vec<Drive> {
         let label = format!("{} ({letter}:)", if vol.is_empty() { default } else { vol.as_str() });
         out.push(Drive { root: PathBuf::from(root), label, free, total });
     }
+    out.extend(portateis());
     out
+}
+
+const MEU_COMPUTADOR: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+const PKEY_NOME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x41cf5ae0_f75a_4806_bd87_59c7d9248eb9), pid: 100 };
+const PKEY_TAMANHO: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 12 };
+const PKEY_MODIFICADO: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 14 };
+
+/// Caminho do shell (`::{CLSID}\...`), não do sistema de arquivos: celular e
+/// câmera em modo MTP/WPD. Só esses passam pelo shell; o resto é `std::fs`.
+pub fn is_shell(p: &Path) -> bool {
+    p.as_os_str().to_string_lossy().starts_with("::{")
+}
+
+/// Aparelho portátil: item de "Este Computador" fora do sistema de arquivos,
+/// com o caminho de interface do Windows (`\\?\usb#...`).
+pub fn portatil(parse: &str) -> bool {
+    parse.starts_with("::{") && parse.contains("\\\\?\\")
+}
+
+fn item_shell(p: &Path) -> Option<IShellItem> {
+    unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p.as_os_str()), None).ok() }
+}
+
+/// Texto de um item do shell (nome, caminho de análise). Libera a memória do shell.
+fn texto_do_item(it: &IShellItem, what: SIGDN) -> Option<String> {
+    unsafe {
+        let p = it.GetDisplayName(what).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.filter(|s| !s.is_empty())
+    }
+}
+
+/// Nome de um caminho do shell como o Windows mostra ("Sony ZV-E10").
+pub fn shell_name(p: &Path) -> String {
+    item_shell(p).and_then(|it| texto_do_item(&it, SIGDN_NORMALDISPLAY)).unwrap_or_else(|| p.to_string_lossy().to_string())
+}
+
+/// Pasta de cima de um caminho do shell. `None` quando a pasta de cima é
+/// "Este Computador" (ou não dá para saber).
+pub fn shell_parent(p: &Path) -> Option<PathBuf> {
+    let pai = unsafe { item_shell(p)?.GetParent().ok()? };
+    let s = texto_do_item(&pai, SIGDN_DESKTOPABSOLUTEPARSING)?;
+    (!s.eq_ignore_ascii_case(MEU_COMPUTADOR)).then(|| PathBuf::from(s))
+}
+
+/// Celulares e câmeras ligados: itens de "Este Computador" que não são do
+/// sistema de arquivos. Sem letra, sem espaço livre (`total` = 0).
+pub fn portateis() -> Vec<Drive> {
+    let mut out = Vec::new();
+    unsafe {
+        let Some(pc) = item_shell(Path::new(MEU_COMPUTADOR)) else { return out };
+        let Ok(en) = pc.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
+        loop {
+            let mut got = [None];
+            let mut n = 0u32;
+            if en.Next(&mut got, Some(&mut n)).is_err() || n == 0 {
+                break;
+            }
+            let Some(it) = got[0].take() else { break };
+            if it.GetAttributes(SFGAO_FILESYSTEM).map(|a| a.0 & SFGAO_FILESYSTEM.0 != 0).unwrap_or(true) {
+                continue;
+            }
+            let (Some(root), Some(label)) = (texto_do_item(&it, SIGDN_DESKTOPABSOLUTEPARSING), texto_do_item(&it, SIGDN_NORMALDISPLAY)) else { continue };
+            if portatil(&root) {
+                out.push(Drive { root: PathBuf::from(root), label, free: 0, total: 0 });
+            }
+        }
+    }
+    out
+}
+
+/// Lista uma pasta do shell (celular/câmera). Nome, tamanho e data vêm das
+/// propriedades do próprio shell; não abre nenhum arquivo.
+pub fn list_shell(dir: &Path) -> Result<Vec<Entry>, String> {
+    let falha = || "Não foi possível abrir este dispositivo".to_string();
+    let pasta = item_shell(dir).ok_or_else(falha)?;
+    let en: IEnumShellItems = unsafe { pasta.BindToHandler(None, &BHID_EnumItems) }.map_err(|_| falha())?;
+    let mut out = Vec::new();
+    loop {
+        let mut got = [None];
+        let mut n = 0u32;
+        if unsafe { en.Next(&mut got, Some(&mut n)) }.is_err() || n == 0 {
+            break;
+        }
+        let Some(it) = got[0].take() else { break };
+        let is_dir = unsafe { it.GetAttributes(SFGAO_FOLDER) }.is_ok_and(|a| a.0 & SFGAO_FOLDER.0 != 0);
+        let Some(path) = texto_do_item(&it, SIGDN_DESKTOPABSOLUTEPARSING) else { continue };
+        let i2 = it.cast::<IShellItem2>().ok();
+        let name = i2.as_ref().and_then(|i| unsafe { i.GetString(&PKEY_NOME) }.ok()).and_then(|p| unsafe {
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        });
+        let name = name.filter(|s| !s.is_empty()).or_else(|| texto_do_item(&it, SIGDN_NORMALDISPLAY)).unwrap_or_default();
+        let ext = if is_dir { String::new() } else { Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() };
+        let size = if is_dir { 0 } else { i2.as_ref().and_then(|i| unsafe { i.GetUInt64(&PKEY_TAMANHO) }.ok()).unwrap_or(0) };
+        let modified = i2.as_ref().and_then(|i| unsafe { i.GetFileTime(&PKEY_MODIFICADO) }.ok()).map(|f| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64).unwrap_or(0);
+        let attrs = if is_dir { ATTR_DIRECTORY } else { 0 };
+        out.push(Entry { name, path: PathBuf::from(path), is_dir, size, modified, attrs, ext, cloud: Cloud::None });
+    }
+    Ok(out)
 }
 
 pub fn size_text(n: u64) -> String {
@@ -413,6 +521,41 @@ pub fn date_text(ft: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caminho_do_shell() {
+        assert!(is_shell(Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\\?\\usb#vid_04e8&pid_6860#abc")));
+        assert!(!is_shell(Path::new("C:\\Users\\Kraus")));
+        assert!(!is_shell(Path::new("D:\\")));
+        // celular: caminho de interface do Windows
+        assert!(portatil("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\\?\\usb#vid_04e8&pid_6860#abc"));
+        // sem a interface (ex.: outra extensão do shell) ou disco com letra: não é aparelho
+        assert!(!portatil("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        assert!(!portatil("C:\\"));
+        assert!(!portatil("\\\\?\\usb#vid_04e8"));
+    }
+
+    /// Lista uma pasta de verdade pelo caminho do shell (sem aparelho): nome com
+    /// extensão, tamanho, pasta e data.
+    #[test]
+    fn lista_pelo_shell() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::temp_dir().join(format!("ilhota-shell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("foto.jpg"), "12345").unwrap();
+        let itens = list_shell(&dir).unwrap();
+        let foto = itens.iter().find(|e| e.name == "foto.jpg").expect("arquivo com extensão");
+        assert!(!foto.is_dir);
+        assert_eq!(foto.size, 5);
+        assert_eq!(foto.ext, "jpg");
+        assert!(foto.modified > 0);
+        let sub = itens.iter().find(|e| e.name == "sub").expect("subpasta");
+        assert!(sub.is_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn natural_order() {

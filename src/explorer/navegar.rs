@@ -73,6 +73,18 @@ impl Explorer {
     /// usuário e OneDrive aparecem pelo nome (como no Explorer).
     pub(super) fn crumbs(&self) -> Vec<(String, Option<PathBuf>)> {
         let Some(p) = &self.path else { return vec![("Este Computador".into(), None)] };
+        if fs::is_shell(p) {
+            // celular: sobe pelo shell até o aparelho (ex.: Este Computador › Sony › DCIM)
+            let mut partes = Vec::new();
+            let mut cur = Some(p.clone());
+            while let Some(c) = cur.filter(|_| partes.len() < 32) {
+                partes.push((fs::shell_name(&c), Some(c.clone())));
+                cur = fs::shell_parent(&c);
+            }
+            let mut out = vec![("Este Computador".into(), None)];
+            out.extend(partes.into_iter().rev());
+            return out;
+        }
         let mut out: Vec<(String, Option<PathBuf>)> = Vec::new();
         let mut rest: Option<(PathBuf, &Path)> = None;
         for (label, root) in &self.side_od {
@@ -224,7 +236,10 @@ impl Explorer {
         LAST_PATH.with(|l| *l.borrow_mut() = self.path.clone());
         self.refresh_caches();
         if let Some(p) = &self.path {
-            batch::remember_folder(p);
+            // dentro de celular não vai para "Recentes" (o caminho some quando o aparelho sai)
+            if !fs::is_shell(p) {
+                batch::remember_folder(p);
+            }
             self.rebuild_side();
         }
         self.tabs[self.active].path = self.path.clone();
@@ -254,18 +269,18 @@ impl Explorer {
     }
 
     pub(super) fn go_up(&mut self) {
-        let parent = self.path.as_ref().map(|p| p.parent().map(|q| q.to_path_buf()));
+        let Some(cur) = self.path.clone() else { return };
+        // dentro de celular o "pai" vem do shell (Path::parent não entende o caminho)
+        let parent = if fs::is_shell(&cur) { fs::shell_parent(&cur) } else { cur.parent().map(|q| q.to_path_buf()) };
         match parent {
-            Some(Some(p)) => {
-                let from = self.path.clone();
+            Some(p) => {
                 self.navigate(Some(p), true);
                 // seleciona a pasta de onde viemos, como o Explorer
-                if let Some(i) = from.and_then(|f| self.view.iter().position(|&k| self.all[k].path == f)) {
+                if let Some(i) = self.view.iter().position(|&k| self.all[k].path == cur) {
                     self.set_single(i);
                 }
             }
-            Some(None) => self.navigate(None, true), // raiz do disco → Este Computador
-            None => {}
+            None => self.navigate(None, true), // raiz do disco ou aparelho → Este Computador
         }
     }
 
@@ -337,7 +352,8 @@ impl Explorer {
         if let Some(c) = self.sizes_job.take() {
             c.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if self.path.is_none() || self.deep.is_some() {
+        // dentro de celular não há tamanho de pasta (cada uma seria lida pelo aparelho)
+        if self.path.as_deref().is_none_or(fs::is_shell) || self.deep.is_some() {
             return;
         }
         let dirs: Vec<PathBuf> = self.view.iter().map(|&k| &self.all[k]).filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
