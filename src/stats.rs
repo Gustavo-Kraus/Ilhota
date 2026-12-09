@@ -33,6 +33,10 @@ pub struct Sampler {
     pub current: Snapshot,
     gpu: Option<Gpu>,
     gpu_failed: bool,
+    /// "% Processor Utility": o número do Gerenciador de Tarefas. Em alguns PCs o
+    /// GetSystemTimes fica em 1-2% com a máquina ocupada; ele vira só reserva.
+    cpu_pdh: Option<Gpu>,
+    cpu_failed: bool,
 }
 
 #[cfg(windows)]
@@ -46,6 +50,10 @@ struct Gpu {
 #[cfg(windows)]
 impl Gpu {
     fn open() -> Option<Gpu> {
+        Gpu::open_path(windows::core::w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"))
+    }
+
+    fn open_path(path: windows::core::PCWSTR) -> Option<Gpu> {
         use windows::Win32::System::Performance::*;
         unsafe {
             let mut q = 0isize;
@@ -53,7 +61,7 @@ impl Gpu {
                 return None;
             }
             let mut c = 0isize;
-            if PdhAddEnglishCounterW(q, windows::core::w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"), 0, &mut c) != 0 {
+            if PdhAddEnglishCounterW(q, path, 0, &mut c) != 0 {
                 let _ = PdhCloseQuery(q);
                 return None;
             }
@@ -117,6 +125,13 @@ impl Sampler {
             }
             self.last = Some((idle, total));
         }
+        if self.cpu_pdh.is_none() && !self.cpu_failed {
+            self.cpu_pdh = Gpu::open_path(windows::core::w!("\\Processor Information(_Total)\\% Processor Utility"));
+            self.cpu_failed = self.cpu_pdh.is_none();
+        }
+        if let Some(v) = self.cpu_pdh.as_ref().and_then(|c| c.read()) {
+            s.cpu = v; // com turbo passa de 100%; read() já corta em 1.0
+        }
 
         let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() {
@@ -140,5 +155,21 @@ impl Sampler {
 
         self.current = s;
         s
+    }
+}
+
+#[cfg(all(test, windows))]
+mod live {
+    /// `cargo test --release cpu_ao_vivo -- --ignored --nocapture`: compare com o Gerenciador de Tarefas.
+    #[test]
+    #[ignore]
+    fn cpu_ao_vivo() {
+        let mut s = super::Sampler::default();
+        s.sample();
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let v = s.sample();
+            println!("cpu {:.1}% (pdh: {})", v.cpu * 100.0, s.cpu_pdh.is_some());
+        }
     }
 }
