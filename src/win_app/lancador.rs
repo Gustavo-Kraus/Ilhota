@@ -362,6 +362,7 @@ impl App {
                     }
                 }
                 Cmd::Conexoes => crate::conexoes::janela::abrir(self.theme.accent),
+                Cmd::Tema(a) => self.tema(&a),
                 Cmd::Ask(_) => {}
             },
         }
