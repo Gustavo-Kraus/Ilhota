@@ -1,7 +1,128 @@
-# Ilhota
+<div align="center">
 
-Notch / ilha dinâmica leve para Windows 10 (2004+) e 11, em Rust. Também roda no
-Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
+# 🏝️ Ilhota
+
+**A ilha dinâmica do iPhone, uma dock de verdade e um explorador de arquivos — para o Windows.**
+Leve (~11 MB de RAM, 0% de CPU parada), feita em Rust, sem anúncios e sem conta.
+
+[![Último release](https://img.shields.io/github/v/release/Gustavo-Kraus/Ilhota?label=vers%C3%A3o&color=2ea043)](https://github.com/Gustavo-Kraus/Ilhota/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Gustavo-Kraus/Ilhota/total?color=0969da)](https://github.com/Gustavo-Kraus/Ilhota/releases)
+![Windows 10 e 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?logo=windows)
+![Linux KDE](https://img.shields.io/badge/Linux-KDE%20Plasma-1d99f3?logo=kde)
+
+### [⬇️ Baixar para Windows](https://github.com/Gustavo-Kraus/Ilhota/releases/latest/download/ilhota.exe)
+
+<img src="docs/imagens/musica.png" width="560" alt="Ilha aberta tocando música">
+
+<img src="docs/imagens/fechada.png" width="460" alt="Ilha fechada com a música e as barrinhas dançando">
+
+<img src="docs/imagens/dock-real.png" width="640" alt="A dock da Ilhota no lugar da barra de tarefas">
+
+</div>
+
+---
+
+## O que ela faz
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 🎵 Música de qualquer app
+Spotify, YouTube, navegador… capa, controles, barra de progresso, **letra sincronizada** e o rostinho dançando no ritmo.
+
+<img src="docs/imagens/letra.png" alt="Aba de letra sincronizada">
+</td>
+<td width="50%" valign="top">
+
+### 📅 Seu dia num olhar
+Clima com aviso de chuva, próximos eventos do **Google Agenda**, placar do seu time e cotações.
+
+<img src="docs/imagens/hoje.png" alt="Aba Hoje com clima e agenda">
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🎛️ Controles rápidos
+Volume por app, saída de som, Bluetooth com **bateria dos fones e controles**, Wi-Fi, timer e foco.
+
+<img src="docs/imagens/controles.png" alt="Aba de controles">
+</td>
+<td valign="top">
+
+### 🔎 Lançador (Alt+Espaço)
+Abre programas e arquivos, faz contas, converte unidades e guarda o histórico do copiar.
+
+<img src="docs/imagens/lancador.png" alt="Lançador">
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🎮 Modo jogo
+Em tela cheia a ilha vira uma faixa fina com **FPS, CPU, GPU e temperatura**. Em vídeo, sobra só o rostinho.
+
+<img src="docs/imagens/jogo.png" alt="Faixa de FPS no modo jogo">
+</td>
+<td valign="top">
+
+### 📥 Downloads e cópias
+Download do navegador, cópia do Explorer, Steam e Epic aparecem na ilha com progresso e aviso no fim.
+
+<img src="docs/imagens/download.png" alt="Download na ilha fechada">
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 📱 Celular na ilha
+Notificações do Android (responda o WhatsApp dali), chamadas e bateria do celular, pelo KDE Connect.
+
+<img src="docs/imagens/celular.png" alt="Notificações do celular">
+</td>
+<td valign="top">
+
+### 🖥️ Conexões SSH
+Suas conexões salvas, as mais usadas primeiro: um clique e o terminal abre conectado.
+
+<img src="docs/imagens/ssh.png" alt="Aba SSH">
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 📎 Prateleira
+Arraste arquivos até a ilha, troque de janela e solte onde quiser.
+
+<img src="docs/imagens/prateleira.png" alt="Prateleira de arquivos">
+</td>
+<td valign="top">
+
+### 🎧 Discord e Claude Code
+Quem está falando na call (mutar/ensurdecer dali) e o que o Claude Code está fazendo agora.
+
+<img src="docs/imagens/discord.png" alt="Aba do Discord">
+</td>
+</tr>
+</table>
+
+**E também:** dock com lupa, miniaturas das janelas, pilhas de Downloads e mini player · explorador de arquivos próprio (Alt+X) com abas, prévia e OneDrive · pop-ups de volume e brilho · notificações do Windows · texto da tela (OCR) e conta-gotas · Home Assistant · atividades ao vivo para scripts · atualização automática e assinada.
+
+## Instalar
+
+1. Baixe o [`ilhota.exe`](https://github.com/Gustavo-Kraus/Ilhota/releases/latest/download/ilhota.exe).
+2. Abra e confirme: instala só para o seu usuário, **sem administrador**.
+3. Pronto. Ela abre com o Windows e se atualiza sozinha.
+
+Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no ícone da bandeja). Para desinstalar: Configurações do Windows › Aplicativos.
+
+> **Spotify não aparece?** Spotify → Configurações → Exibição → ligue "Mostrar sobreposição na área de trabalho ao usar as teclas de mídia".
+
+---
+
+<details>
+<summary><b>📋 Todos os recursos, em detalhe</b></summary>
 
 - Música tocando em qualquer app: capa, título, artista, anterior / play-pause / próxima,
   barra de progresso clicável e título rolando na ilha fechada
@@ -90,7 +211,7 @@ Linux com KDE Plasma (Wayland) — veja [Linux](#linux).
   aba Hoje e no resumo da manhã. Lembretes de água e 20-20-20 (não aparecem em jogo,
   vídeo, reunião nem foco). Rostinho com rotina: dorme com o PC parado e comemora.
   Com música tocando, o rostinho dança no lugar das barrinhas: balança na batida, faz
-  festa nas rápidas e fica tristinho nas lentas (`face_music`).
+  festa nas rápidas e fica calmo nas lentas (`face_music`).
 - **Dock** (Windows): barra de apps flutuante embaixo, no centro, com cantos arredondados,
   fundo translúcido no estilo da ilha e ícones que crescem quando o mouse passa (lupa).
   Mostra os fixados e os apps abertos (pontinho embaixo), com divisória entre eles; o
@@ -169,7 +290,10 @@ Se a música do Spotify não aparecer: Spotify → Configurações → Exibiçã
 `ilhota.exe --weather "Cidade"` testa o clima;
 `ilhota.exe --explorer-snapshot saida.png [pasta] [item]` desenha o explorador num PNG.
 
-## Google Agenda
+</details>
+
+<details>
+<summary><b>📅 Conectar o Google Agenda</b></summary>
 
 1. https://console.cloud.google.com → crie um projeto.
 2. APIs e serviços → Biblioteca → ative a **Google Calendar API**.
@@ -182,7 +306,10 @@ Se a música do Spotify não aparecer: Spotify → Configurações → Exibiçã
 Notificações: se a aba ficar vazia, confira se as notificações estão ligadas em
 Configurações → Sistema → Notificações.
 
-## Instalar / atualizar
+</details>
+
+<details>
+<summary><b>🔄 Instalação e atualização, em detalhe</b></summary>
 
 Baixe o `ilhota.exe` do [último release](https://github.com/Gustavo-Kraus/Ilhota/releases/latest)
 e abra: ele pergunta se instala (sem administrador). Ou, compilando:
@@ -205,15 +332,10 @@ junto do executável) é o que garante que o release saiu de quem tem a chave
 privada; a chave pública está em `src/update.rs` e em `packaging/assinatura-publica.pem`.
 Release sem `.sig` ou com assinatura que não confere é ignorado.
 
-Publicar uma versão: suba o `version` do `Cargo.toml`, faça commit e
-`git tag v0.2.0 && git push origin v0.2.0` — o GitHub Actions
-(`.github/workflows/release.yml`) testa, compila, assina e publica `ilhota.exe` +
-`ilhota.exe.sha256` + `ilhota.exe.sig`, com as notas montadas dos assuntos dos
-commits desde a tag anterior. O repositório precisa do segredo `ILHOTA_SIGN_KEY`
-com a chave privada (PEM); sem ele o job para antes de publicar. Como criar,
-conferir e trocar a chave: `packaging/LEIA-ME-assinatura.md`.
+</details>
 
-## Linux
+<details>
+<summary><b>🐧 Linux (KDE Plasma)</b></summary>
 
 Funciona no KDE Plasma (Wayland) e em compositores com `layer-shell` (Hyprland, Sway…).
 É o mesmo desenho do Windows, com o que já existe por lá:
@@ -254,7 +376,12 @@ Ou baixe o `ilhota-linux-x86_64` do [último release](https://github.com/Gustavo
 Para testar: `ilhota --window` abre numa janela comum (compositor sem layer-shell),
 `ilhota --snapshot <pasta>` salva PNGs, `ILHOTA_DEBUG=1` mostra quadros por segundo.
 
-## Rodar sem instalar
+</details>
+
+<details>
+<summary><b>🛠️ Para quem desenvolve</b></summary>
+
+### Rodar sem instalar
 
 ```
 cargo build --release
@@ -267,3 +394,15 @@ ilha, ou bandeja → *Configurações…*). Tudo vale na hora e é salvo em
 mão também funciona: salvou, recarregou.
 
 `ilhota.exe --snapshot <pasta>` salva alguns estados da ilha em PNG (para testar o visual).
+
+### Publicar uma versão
+
+Publicar uma versão: suba o `version` do `Cargo.toml`, faça commit e
+`git tag v0.2.0 && git push origin v0.2.0` — o GitHub Actions
+(`.github/workflows/release.yml`) testa, compila, assina e publica `ilhota.exe` +
+`ilhota.exe.sha256` + `ilhota.exe.sig`, com as notas montadas dos assuntos dos
+commits desde a tag anterior. O repositório precisa do segredo `ILHOTA_SIGN_KEY`
+com a chave privada (PEM); sem ele o job para antes de publicar. Como criar,
+conferir e trocar a chave: `packaging/LEIA-ME-assinatura.md`.
+
+</details>
