@@ -100,7 +100,7 @@ impl Explorer {
                 }
             } else {
                 if files.len() > 15 {
-                    self.error = Some("Muitos arquivos selecionados: abra no máximo 15 de uma vez (abri só o em foco)".into());
+                    self.error = Some("Muitos arquivos selecionados (o máximo é 15): só o item em foco foi aberto".into());
                     self.invalidate();
                 }
                 shell::open(&e.path);

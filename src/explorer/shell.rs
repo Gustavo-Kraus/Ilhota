@@ -344,10 +344,10 @@ pub fn context_menu(hwnd: HWND, folder: &Path, items: &[PathBuf], pt: POINT, ext
             let mut verb = [0u8; 64];
             let _ = cm.GetCommandString(id, GCS_VERBA, None, PSTR(verb.as_mut_ptr()), verb.len() as u32);
             let verb = String::from_utf8_lossy(&verb[..verb.iter().position(|c| *c == 0).unwrap_or(0)]).to_lowercase();
-            // Excluir sempre passa pela Lixeira do app (com Desfazer), também com Shift
+            let shift = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0;
             if verb == "rename" {
                 result = MenuResult::Rename;
-            } else if verb == "delete" {
+            } else if verb == "delete" && !shift {
                 result = MenuResult::Delete;
             } else if verb == "paste" {
                 result = MenuResult::Paste;
