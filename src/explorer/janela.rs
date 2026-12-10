@@ -145,7 +145,9 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             tab_drag: None,
             groups: Vec::new(),
             sizes_job: None,
+            sizes_dirs: Vec::new(),
             undo: None,
+            arquivo: None,
             cleanup: None,
             crumb_paths: Vec::new(),
             sort_btn: Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -287,7 +289,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             });
             let _ = UpdateWindow(hwnd);
-            if let Some(Some((folder, items))) = target {
+            // itens de pastas diferentes (busca nas subpastas, cesta): o shell não resolve
+            let target = target.flatten().filter(|(_, items)| {
+                let ok = shell::mesma_pasta(items);
+                if !ok {
+                    with_win(hwnd, |e| {
+                        e.error = Some("Os itens estão em pastas diferentes".into());
+                        e.invalidate();
+                    });
+                }
+                ok
+            });
+            if let Some((folder, items)) = target {
                 let mut pt = POINT { x: x as i32, y: y as i32 };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -410,6 +423,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_DEVICES => {
                     with_win(hwnd, |e| reler_dispositivos(e));
                 }
+                T_ARQUIVO => {
+                    if with_win(hwnd, |e| e.arquivo_chegou()).is_none() {
+                        SetTimer(hwnd, T_ARQUIVO, 200, None);
+                    }
+                }
                 T_PREVIEW => {
                     with_win(hwnd, |e| e.update_preview(false));
                 }
@@ -429,10 +447,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     dnd::Watch::Wait => {
                         SetTimer(hwnd, dnd::T_DROP, dnd::WATCH_MS, None);
                     }
-                    dnd::Watch::Done(Some((o, dest))) => {
-                        with_win(hwnd, |e| e.dropped(o, &dest));
+                    dnd::Watch::Done(resultado) => {
+                        if let Some((o, dest)) = resultado {
+                            with_win(hwnd, |e| e.dropped(o, &dest));
+                        }
+                        if dnd::pendente(hwnd) {
+                            SetTimer(hwnd, dnd::T_DROP, dnd::WATCH_MS, None);
+                        }
                     }
-                    dnd::Watch::Done(None) => {}
                 },
                 T_CACHES => {
                     SetTimer(hwnd, T_CACHES, CACHES_MS, None);
@@ -530,6 +552,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CACHES => {
             with_win(hwnd, |e| e.refresh_caches());
+        }
+        WM_ARQUIVO => {
+            if with_win(hwnd, |e| e.arquivo_chegou()).is_none() {
+                SetTimer(hwnd, T_ARQUIVO, 200, None);
+            }
         }
         WM_QUICK => {
             let list = *Box::from_raw(lp.0 as *mut Vec<PathBuf>);

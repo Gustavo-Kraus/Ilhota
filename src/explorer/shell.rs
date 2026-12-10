@@ -31,7 +31,7 @@ pub fn icon_and_type(path: &Path, is_dir: bool, real: bool) -> (Option<HICON>, S
         if r == 0 {
             return (None, String::new());
         }
-        let n = fi.szTypeName.iter().position(|c| *c == 0).unwrap_or(0);
+        let n = fi.szTypeName.iter().position(|c| *c == 0).unwrap_or(fi.szTypeName.len());
         let ty = String::from_utf16_lossy(&fi.szTypeName[..n]);
         ((!fi.hIcon.is_invalid()).then_some(fi.hIcon), ty)
     }
@@ -186,9 +186,32 @@ const CMIC_MASK_PTINVOKE: u32 = 0x2000_0000;
 const ID_FIRST: u32 = 1;
 const ID_LAST: u32 = 0x7FFF;
 
+/// Os itens estão todos numa mesma pasta? (Um menu do shell resolve os filhos
+/// dentro do pai do primeiro; itens de outra pasta agiriam sobre o arquivo errado.)
+/// Compara o PIDL pai, porque `parent()` do caminho é None para aparelho.
+pub fn mesma_pasta(items: &[PathBuf]) -> bool {
+    let pai = |p: &PathBuf| -> Option<Vec<u8>> {
+        let pidl = parse(p)?;
+        let bytes = unsafe {
+            let n = ILFindLastID(pidl) as usize - pidl as usize;
+            std::slice::from_raw_parts(pidl as *const u8, n).to_vec()
+        };
+        unsafe { CoTaskMemFree(Some(pidl as _)) };
+        Some(bytes)
+    };
+    let mut pais = items.iter().filter_map(pai);
+    match pais.next() {
+        None => true,
+        Some(primeiro) => pais.all(|x| x == primeiro),
+    }
+}
+
 /// Menu de contexto do Windows para estes itens (todos na mesma pasta), ou do
 /// fundo da pasta quando `items` está vazio (Novo, Colar, ...).
 fn make_menu(hwnd: HWND, folder: &Path, items: &[PathBuf]) -> Option<IContextMenu> {
+    if !mesma_pasta(items) {
+        return None;
+    }
     unsafe {
         Some(if items.is_empty() {
             let pidl = parse(folder)?;
@@ -251,6 +274,10 @@ pub fn invoke_verb(hwnd: HWND, folder: &Path, items: &[PathBuf], verb: &str) -> 
 pub fn rename(hwnd: HWND, path: &Path, new_name: &str) -> Result<(), String> {
     if new_name.chars().any(|c| r#"\/:*?"<>|"#.contains(c)) {
         return Err(r#"Um nome de arquivo não pode conter \ / : * ? " < > |"#.into());
+    }
+    // o shell recusa "." e ".." e apaga o ponto final em silêncio: avisa antes
+    if new_name.ends_with('.') {
+        return Err("Nome de arquivo inválido".into());
     }
     unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, windows::Win32::System::Com::CLSCTX_ALL).map_err(|e| e.to_string())?;
@@ -503,15 +530,31 @@ fn run(op: &IFileOperation) -> Result<(), String> {
 }
 
 /// Manda para a Lixeira (sem perguntar, como o Explorer; pergunta só se
-/// algum item fosse apagado de vez).
-pub fn recycle(hwnd: HWND, items: &[PathBuf]) -> Result<(), String> {
+/// algum item fosse apagado de vez). Devolve os itens que já não existiam: o resto vai mesmo assim.
+pub fn recycle(hwnd: HWND, items: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let op = file_op(hwnd, FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOFX_WANTNUKEWARNING | FOFX_SHOWELEVATIONPROMPT)?;
+    let mut sumidos = Vec::new();
+    let mut na_fila = 0;
     unsafe {
         for p in items {
-            op.DeleteItem(&shell_item(p)?, None).map_err(|e| e.to_string())?;
+            match shell_item(p) {
+                Ok(it) => {
+                    op.DeleteItem(&it, None).map_err(|e| e.to_string())?;
+                    na_fila += 1;
+                }
+                Err(_) => sumidos.push(p.clone()),
+            }
         }
     }
-    run(&op)
+    // sem nenhum item na fila, não há o que o shell executar
+    if na_fila > 0 {
+        run(&op)?;
+    }
+    if na_fila == 0 {
+        let nomes: Vec<String> = sumidos.iter().map(|p| p.display().to_string()).collect();
+        return Err(format!("Não encontrado: {}", nomes.join(", ")));
+    }
+    Ok(sumidos)
 }
 
 /// Anota o que o shell copiou/moveu de verdade: (origem, onde foi parar).

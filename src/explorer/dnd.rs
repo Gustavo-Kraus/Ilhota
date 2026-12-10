@@ -67,7 +67,8 @@ struct Pending {
 }
 
 thread_local! {
-    static WATCH: RefCell<std::collections::HashMap<isize, Pending>> = RefCell::new(std::collections::HashMap::new());
+    /// Soltares ainda sendo conferidos, por janela, na ordem em que aconteceram.
+    static WATCH: RefCell<std::collections::HashMap<isize, Vec<Pending>>> = RefCell::new(std::collections::HashMap::new());
 }
 
 pub enum Watch {
@@ -88,14 +89,15 @@ pub fn watch_tick(hwnd: HWND) -> Watch {
     let h = hwnd.0 as isize;
     WATCH.with(|w| {
         let mut w = w.borrow_mut();
-        let Some(p) = w.get_mut(&h) else { return Watch::Done(None) };
+        // só o primeiro da fila é conferido agora; os outros esperam o timer seguinte
+        let Some(p) = w.get_mut(&h).and_then(|v| v.first_mut()) else { return Watch::Done(None) };
         let Some(list) = pares::listing(&p.dest) else {
-            w.remove(&h);
+            tira_primeiro(&mut w, h);
             return Watch::Done(None);
         };
         let mut fresh = pares::new_items(&p.before, &list);
         if fresh.len() > MAX_NEW {
-            w.remove(&h);
+            tira_primeiro(&mut w, h);
             return Watch::Done(None);
         }
         fresh.sort();
@@ -119,15 +121,29 @@ pub fn watch_tick(hwnd: HWND) -> Watch {
         let late = p.started.elapsed().as_secs() >= MAX_SECS;
         if finished(p.same >= STABLE_TICKS, complete, wait, idle, late) {
             let out = pares::decide(&p.srcs, &pairs).map(|o| (o, p.dest.clone()));
-            w.remove(&h);
+            tira_primeiro(&mut w, h);
             return Watch::Done(out);
         }
         if late {
-            w.remove(&h);
+            tira_primeiro(&mut w, h);
             return Watch::Done(None);
         }
         Watch::Wait
     })
+}
+
+fn tira_primeiro(w: &mut std::collections::HashMap<isize, Vec<Pending>>, h: isize) {
+    if let Some(v) = w.get_mut(&h) {
+        v.remove(0);
+        if v.is_empty() {
+            w.remove(&h);
+        }
+    }
+}
+
+/// Ainda há soltar sendo conferido nesta janela (o timer tem que continuar).
+pub fn pendente(hwnd: HWND) -> bool {
+    WATCH.with(|w| w.borrow().get(&(hwnd.0 as isize)).is_some_and(|v| !v.is_empty()))
 }
 
 /// Caminhos de arquivo no objeto de dados (CF_HDROP). Itens virtuais (celular,
@@ -198,10 +214,9 @@ fn folder_at(hwnd: HWND, pt: &POINTL) -> Option<PathBuf> {
     DROP_DEFAULT.with(|d| d.borrow().get(&h).filter(|(r, _)| r.contains(x, y)).map(|(_, f)| f.clone()))
 }
 
-fn shell_target(hwnd: HWND, folder: &Path) -> Option<IDropTarget> {
+fn shell_target(folder: &Path) -> Option<IDropTarget> {
     unsafe {
         let item: IShellItem = super::fs::item_shell(folder)?;
-        let _ = hwnd;
         item.BindToHandler(None, &BHID_SFUIOBJECT).ok()
     }
 }
@@ -271,11 +286,13 @@ pub struct Target {
     hwnd: isize,
     data: RefCell<Option<IDataObject>>,
     current: RefCell<Option<(PathBuf, IDropTarget)>>,
+    /// Última pasta sob o ponteiro (inclusive a de origem e a que falhou): só muda quando ela muda.
+    ultima: RefCell<Option<PathBuf>>,
 }
 
 impl Target {
     pub fn new(hwnd: HWND) -> IDropTarget {
-        Target { hwnd: hwnd.0 as isize, data: RefCell::new(None), current: RefCell::new(None) }.into()
+        Target { hwnd: hwnd.0 as isize, data: RefCell::new(None), current: RefCell::new(None), ultima: RefCell::new(None) }.into()
     }
 }
 
@@ -289,7 +306,9 @@ impl Target_Impl {
         let folder = folder_at(self.hwnd(), pt);
         // soltar na própria pasta de onde saiu: nada a fazer
         let same = folder.is_some() && DRAG_FROM.with(|d| d.borrow().as_ref() == folder.as_ref());
-        let changed = self.current.borrow().as_ref().map(|(p, _)| Some(p) != folder.as_ref()).unwrap_or(folder.is_some());
+        // sem alvo (origem ou falha), antes repintava a cada DragOver; agora só quando a pasta muda
+        let changed = *self.ultima.borrow() != folder;
+        *self.ultima.borrow_mut() = folder.clone();
         if changed {
             if let Some((_, t)) = self.current.borrow_mut().take() {
                 unsafe {
@@ -297,7 +316,7 @@ impl Target_Impl {
                 }
             }
             if let (Some(f), false) = (&folder, same) {
-                if let (Some(t), Some(data)) = (shell_target(self.hwnd(), f), self.data.borrow().clone()) {
+                if let (Some(t), Some(data)) = (shell_target(f), self.data.borrow().clone()) {
                     unsafe {
                         if t.DragEnter(&data, keys, *pt, effect).is_ok() {
                             *self.current.borrow_mut() = Some((f.clone(), t));
@@ -324,6 +343,7 @@ impl Target_Impl {
 
     fn clear(&self) {
         *self.data.borrow_mut() = None;
+        *self.ultima.borrow_mut() = None;
         DROP_HOVER.with(|h| *h.borrow_mut() = None);
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd(), None, false);
@@ -335,6 +355,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         *self.data.borrow_mut() = data.cloned();
         *self.current.borrow_mut() = None;
+        *self.ultima.borrow_mut() = None;
         self.retarget(keys, pt, effect)
     }
 
@@ -361,7 +382,8 @@ impl IDropTarget_Impl for Target_Impl {
                 let watch = prepare(&folder, d);
                 let r = unsafe { t.Drop(d, keys, *pt, effect) };
                 if let (Ok(()), Some(w)) = (&r, watch) {
-                    WATCH.with(|x| x.borrow_mut().insert(self.hwnd, w));
+                    // soltar anterior ainda sendo conferido continua na fila (não perde o desfazer dele)
+                    WATCH.with(|x| x.borrow_mut().entry(self.hwnd).or_default().push(w));
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(self.hwnd(), T_DROP, WATCH_MS, None);
                     }

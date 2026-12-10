@@ -124,8 +124,17 @@ pub fn onedrive_roots() -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Caminho dentro desta pasta, sem distinguir maiúsculas (a barra de endereço
+/// mantém a caixa digitada) e com fronteira de pasta ("OneDrive" não casa "OneDriveX").
+fn dentro_de(path: &Path, raiz: &Path) -> bool {
+    let p = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let r = raiz.to_string_lossy().replace('/', "\\").to_lowercase();
+    let r = r.trim_end_matches('\\');
+    p == r || p.starts_with(&format!("{r}\\"))
+}
+
 pub fn cloud_state(path: &Path, attrs: u32, roots: &[PathBuf]) -> Cloud {
-    if !roots.iter().any(|r| path.starts_with(r)) {
+    if !roots.iter().any(|r| dentro_de(path, r)) {
         return Cloud::None;
     }
     if attrs & ATTR_PINNED != 0 {
@@ -181,7 +190,7 @@ pub fn sort(items: &mut [Entry], key: SortKey, desc: bool, type_of: &dyn Fn(&Ent
         let o = match key {
             SortKey::Name => natural_cmp(&a.name, &b.name),
             SortKey::Modified => a.modified.cmp(&b.modified),
-            SortKey::Type => type_of(a).to_lowercase().cmp(&type_of(b).to_lowercase()).then_with(|| natural_cmp(&a.name, &b.name)),
+            SortKey::Type => cmp_sem_caixa(&type_of(a), &type_of(b)).then_with(|| natural_cmp(&a.name, &b.name)),
             SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
         };
         if desc {
@@ -192,8 +201,33 @@ pub fn sort(items: &mut [Entry], key: SortKey, desc: bool, type_of: &dyn Fn(&Ent
     });
 }
 
+/// Compara sem distinguir maiúsculas (sem alocar), com acento: "Árvore" cai entre
+/// "Abacaxi" e "Zebra", como no Explorer.
+fn cmp_sem_caixa(a: &str, b: &str) -> std::cmp::Ordering {
+    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Letra minúscula sem acento: primeiro critério da ordenação natural.
+fn letra_base(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        m => m,
+    }
+}
+
+/// Ordenação natural: primeiro sem acento e sem caixa; só empata assim, o acento.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    natural_por(a, b, letra_base).then_with(|| natural_por(a, b, |c| c.to_lowercase().next().unwrap_or(c)))
+}
+
+fn natural_por(a: &str, b: &str, f: fn(char) -> char) -> std::cmp::Ordering {
     let (mut ia, mut ib) = (a.chars().peekable(), b.chars().peekable());
     loop {
         match (ia.peek().copied(), ib.peek().copied()) {
@@ -218,8 +252,8 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                 }
             }
             (Some(x), Some(y)) => {
-                if x != y {
-                    return x.cmp(&y);
+                if f(x) != f(y) {
+                    return f(x).cmp(&f(y));
                 }
                 ia.next();
                 ib.next();
@@ -304,12 +338,17 @@ pub fn drives() -> Vec<Drive> {
         if !matches!(kind, 2..=6) {
             continue;
         }
-        let mut name = [0u16; 128];
-        let ok = unsafe { GetVolumeInformationW(&h, Some(&mut name), None, None, None, None).is_ok() };
-        let vol = if ok { String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]) } else { String::new() };
-        let (mut free, mut total) = (0u64, 0u64);
-        unsafe {
-            let _ = GetDiskFreeSpaceExW(&h, Some(&mut free), Some(&mut total), None);
+        // rede: consultar rótulo e espaço pode travar a UI se o servidor caiu; fica sem eles
+        let (mut vol, mut free, mut total) = (String::new(), 0u64, 0u64);
+        if kind != 4 {
+            let mut name = [0u16; 128];
+            let ok = unsafe { GetVolumeInformationW(&h, Some(&mut name), None, None, None, None).is_ok() };
+            if ok {
+                vol = String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]);
+            }
+            unsafe {
+                let _ = GetDiskFreeSpaceExW(&h, Some(&mut free), Some(&mut total), None);
+            }
         }
         let default = match kind {
             2 => "Unidade removível",
@@ -350,14 +389,32 @@ fn hex_para_bytes(h: &str) -> Option<Vec<u8>> {
     (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect()
 }
 
+/// Cadeia de itens (cb, dados) que termina em cb == 0 exatamente no fim do buffer.
+fn pidl_valido(b: &[u8]) -> bool {
+    let mut off = 0;
+    loop {
+        if off + 2 > b.len() {
+            return false;
+        }
+        let cb = u16::from_le_bytes([b[off], b[off + 1]]) as usize;
+        if cb == 0 {
+            return off + 2 == b.len();
+        }
+        if cb < 2 || off + cb > b.len() {
+            return false;
+        }
+        off += cb;
+    }
+}
+
 /// PIDL absoluto de um caminho do shell (o chamador libera com CoTaskMemFree).
 pub fn pidl_de(p: &Path) -> Option<*mut Common::ITEMIDLIST> {
     let s = p.as_os_str().to_string_lossy();
     unsafe {
         if let Some(h) = s.strip_prefix(PREFIXO_PIDL) {
             let b = hex_para_bytes(h)?;
-            // um PIDL termina em 2 bytes zero; sem isso o Windows leria além do buffer
-            if b.len() < 2 || b[b.len() - 2..] != [0, 0] {
+            // o shell percorre cada item pelo cb: sem essa cadeia válida leria além do buffer
+            if !pidl_valido(&b) {
                 return None;
             }
             let m = windows::Win32::System::Com::CoTaskMemAlloc(b.len()) as *mut u8;
@@ -487,7 +544,8 @@ pub fn size_text(n: u64) -> String {
     }
     let mut v = n as f64;
     let mut u = 0;
-    while v >= 1024.0 && u < units.len() - 1 {
+    // compara já arredondado: 1023,998 KB sai como "1,0 MB", não "1024 KB"
+    while v.round() >= 1024.0 && u < units.len() - 1 {
         v /= 1024.0;
         u += 1;
     }
@@ -624,6 +682,25 @@ mod tests {
         let mut v = vec!["arquivo10", "Arquivo2", "arquivo1", "b"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, vec!["arquivo1", "Arquivo2", "arquivo10", "b"]);
+        // acento não joga a letra para o fim
+        let mut v = vec!["Zebra.txt", "Árvore.txt", "Abacaxi.txt"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["Abacaxi.txt", "Árvore.txt", "Zebra.txt"]);
+    }
+
+    #[test]
+    fn pidl_com_cadeia_valida() {
+        assert!(pidl_valido(&[2, 0, 0, 0]));
+        assert!(!pidl_valido(&[2, 0])); // sem o terminador
+        assert!(!pidl_valido(&[4, 0, 0, 0])); // cb passa do fim
+        assert!(!pidl_valido(&[0, 0, 9])); // terminador não está no fim
+        assert!(!pidl_valido(&[1, 0, 0, 0])); // cb menor que 2
+    }
+
+    #[test]
+    fn size_text_arredonda_a_unidade() {
+        assert_eq!(size_text(1_048_570), "1,0 MB");
+        assert_eq!(size_text(1536), "1,5 KB");
     }
 
     #[test]
@@ -666,5 +743,8 @@ mod tests {
         assert_eq!(cloud_state(Path::new(r"C:\Users\x\OneDrive\a.pdf"), ATTR_PINNED, &roots), Cloud::Pinned);
         assert_eq!(cloud_state(Path::new(r"C:\Users\x\OneDrive\a.pdf"), 0x20, &roots), Cloud::Local);
         assert_eq!(cloud_state(Path::new(r"D:\a.pdf"), ATTR_RECALL_ACCESS, &roots), Cloud::None);
+        // caixa digitada na barra de endereço não muda o resultado; "OneDriveX" não é o OneDrive
+        assert_eq!(cloud_state(Path::new(r"c:\users\x\onedrive\a.pdf"), ATTR_RECALL_ACCESS, &roots), Cloud::Online);
+        assert_eq!(cloud_state(Path::new(r"C:\Users\x\OneDriveX\a.pdf"), ATTR_RECALL_ACCESS, &roots), Cloud::None);
     }
 }

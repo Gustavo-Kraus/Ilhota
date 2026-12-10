@@ -54,8 +54,12 @@ const T_CACHES: usize = 6;
 const CACHES_MS: u32 = 3000;
 /// Chegou/saiu aparelho: relê as unidades depois de uma pausa (ver janela.rs).
 const T_DEVICES: usize = 8;
+/// Tenta de novo entregar o resultado de compactar/extrair (janela ocupada com menu).
+const T_ARQUIVO: usize = 9;
 /// A cesta mudou em outra janela: relê.
 const WM_CACHES: u32 = WM_APP + 55;
+/// Compactar/extrair terminou (o resultado está em `Explorer::arquivo`).
+const WM_ARQUIVO: u32 = WM_APP + 57;
 /// Quanto tempo a barra "Desfazer" fica à mostra.
 const UNDO_SECS: u64 = 10;
 
@@ -339,10 +343,14 @@ struct Explorer {
     groups: Vec<(usize, String)>,
     /// Conta do tamanho das pastas em andamento (para cancelar).
     sizes_job: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Pastas que a conta em andamento está somando (para não recomeçar à toa).
+    sizes_dirs: Vec<PathBuf>,
+    /// Compactar/extrair em andamento: a thread deixa o resultado aqui (`Some` = ocupado).
+    arquivo: Option<std::sync::Arc<std::sync::Mutex<Option<(u32, Result<PathBuf, String>)>>>>,
     /// Última ação que dá para desfazer: (texto, ação, quando).
     undo: Option<(String, UndoOp, std::time::Instant)>,
     /// Downloads: o que dá para jogar fora (arquivos, bytes).
-    cleanup: Option<(Vec<PathBuf>, u64)>,
+    cleanup: Option<(Vec<(PathBuf, u64)>, u64)>,
     /// Pastas das partes do caminho desenhadas (para o clique).
     crumb_paths: Vec<Option<PathBuf>>,
     /// Onde está o botão "Ordenar" (o menu abre embaixo dele).
@@ -550,15 +558,21 @@ static BASKET: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new()
 /// "Marcador" especial na lateral que abre a cesta.
 const BASKET_TAG: u8 = 99;
 
+/// A cesta sem conferir se os itens ainda existem (a conferência em disco custa na UI).
+fn basket_raw() -> Vec<PathBuf> {
+    BASKET.lock().map(|b| b.clone()).unwrap_or_default()
+}
+
 fn basket() -> Vec<PathBuf> {
-    let mut b = BASKET.lock().map(|b| b.clone()).unwrap_or_default();
+    let mut b = basket_raw();
     b.retain(|p| p.exists());
     b
 }
 
 fn basket_add(items: &[PathBuf]) {
     if let Ok(mut b) = BASKET.lock() {
-        for p in items {
+        // itens de celular não têm caminho no disco: sumiriam na primeira conferência
+        for p in items.iter().filter(|p| !fs::is_shell(p)) {
             if !b.contains(p) {
                 b.push(p.clone());
             }
@@ -764,7 +778,7 @@ impl Explorer {
     fn refresh_caches(&mut self) {
         self.phones_gen = PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed);
         let phones = phones();
-        let basket = basket();
+        let basket = basket_raw();
         if phones == self.phones && basket == self.basket {
             return;
         }
@@ -792,9 +806,7 @@ impl Drop for Explorer {
         self.stop_deep();
         self.preview = None;
         if self.watch_stop != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(self.watch_stop as _));
-            }
+            busca::solta_vigia(self.watch_stop);
         }
     }
 }

@@ -116,7 +116,7 @@ pub fn cleanup_snoozed() -> bool {
 }
 
 pub fn tagged(c: u8) -> Vec<PathBuf> {
-    with_tags(|m| m.iter().filter(|(_, v)| **v == c).map(|(p, _)| PathBuf::from(p)).filter(|p| p.exists()).collect())
+    with_tags(|m| m.iter().filter(|(_, v)| **v == c).map(|(p, _)| PathBuf::from(p)).filter(|p| super::fs::is_shell(p) || p.exists()).collect())
 }
 
 /// Marcadores que têm alguma coisa.
