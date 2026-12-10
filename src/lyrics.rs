@@ -121,11 +121,13 @@ fn fetch(q: &Query) -> Result<Option<Vec<(f64, String)>>, ()> {
             http::encode(&q.album),
             q.duration
         );
-        let r = http::get(&url, &ua).map_err(|_| ())?;
-        if r.ok() {
-            if let Some(l) = r.json().and_then(|j| j.get("syncedLyrics").and_then(|v| v.as_str()).map(parse_lrc)) {
-                if !l.is_empty() {
-                    return Ok(Some(l));
+        // 404 (sem correspondência exata) é Ok com status ruim: cai na busca; erro de rede também cai
+        if let Ok(r) = http::get(&url, &ua) {
+            if r.ok() {
+                if let Some(l) = r.json().and_then(|j| j.get("syncedLyrics").and_then(|v| v.as_str()).map(parse_lrc)) {
+                    if !l.is_empty() {
+                        return Ok(Some(l));
+                    }
                 }
             }
         }

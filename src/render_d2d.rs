@@ -751,9 +751,7 @@ impl Renderer {
         unsafe {
             if let Err(e) = self.target.EndDraw(None, None) {
                 if e.code() == D2DERR_RECREATE_TARGET {
-                    for (_, (_, b)) in self.images.iter_mut() {
-                        *b = None;
-                    }
+                    self.tira_bitmaps();
                 }
                 return Err(e);
             }

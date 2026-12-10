@@ -21,33 +21,16 @@ pub struct InUse {
     pub mic: Vec<String>,
 }
 
-/// Grava o estado e avisa a janela só se mudou.
-fn atualizar(st: &Mutex<InUse>, raw: isize, now: InUse) {
-    let changed = {
-        let mut g = st.lock().unwrap();
-        let c = *g != now;
-        *g = now;
-        c
-    };
-    if changed {
-        unsafe {
-            let _ = PostMessageW(HWND(raw as _), WM_PRIVACY, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
 pub struct Privacy {
     pub state: Arc<Mutex<InUse>>,
 }
 
 impl Privacy {
     pub fn start(hwnd: HWND) -> Privacy {
-        // começa vazio: a primeira leitura (scan) roda na thread, não na UI
-        let state = Arc::new(Mutex::new(InUse::default()));
+        let state = Arc::new(Mutex::new(scan()));
         let st = state.clone();
         let raw = hwnd.0 as isize;
         let _ = std::thread::Builder::new().name("privacidade".into()).spawn(move || unsafe {
-            atualizar(&st, raw, scan());
             let mut key = HKEY::default();
             if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(STORE), 0, KEY_NOTIFY | KEY_READ, &mut key).is_err() {
                 return;
@@ -58,7 +41,16 @@ impl Privacy {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(120)); // junta as escritas em rajada
-                atualizar(&st, raw, scan());
+                let now = scan();
+                let changed = {
+                    let mut g = st.lock().unwrap();
+                    let c = *g != now;
+                    *g = now;
+                    c
+                };
+                if changed {
+                    let _ = PostMessageW(HWND(raw as _), WM_PRIVACY, WPARAM(0), LPARAM(0));
+                }
             }
             let _ = RegCloseKey(key);
         });
