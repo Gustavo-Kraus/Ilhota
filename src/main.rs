@@ -18,6 +18,7 @@ mod config;
 mod conexoes;
 mod countdown;
 mod discord;
+mod extensoes;
 mod dock;
 mod ask;
 mod face;

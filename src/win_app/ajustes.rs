@@ -29,6 +29,9 @@ impl App {
         }
         self.tab = Tab::Settings;
         self.refresh_calendar_label();
+        if self.set_view.cat == settings::EXT_CAT {
+            self.extensoes_atualizar();
+        }
         if self.set_mix.go(1.0) {
             self.start_anim();
         }
@@ -133,6 +136,38 @@ impl App {
         };
     }
 
+    // ---------- extensões por pasta ----------
+
+    /// Desliga as que mudaram desde que foram ligadas (e avisa); devolve a lista atual da pasta.
+    pub(super) fn extensoes_conferir(&mut self) -> Vec<crate::extensoes::Ext> {
+        let exts = crate::extensoes::listar();
+        let (novas, mudou) = crate::extensoes::verificar(&self.cfg.extensoes_ligadas, &exts);
+        if novas != self.cfg.extensoes_ligadas {
+            self.apply_setting("extensoes_ligadas", serde_json::json!(novas));
+        }
+        for n in mudou {
+            self.show_notice(ui::G_INFO, format!("{n} foi desligada"), "O arquivo mudou: confira e ligue de novo em Configurações".into(), self.tab);
+        }
+        exts
+    }
+
+    /// Refaz a lista que o painel e o lançador mostram.
+    pub(super) fn extensoes_atualizar(&mut self) {
+        self.extensoes_conferir();
+        self.set_view.extensoes = crate::extensoes::infos(&self.cfg.extensoes_ligadas);
+        self.learn.extensoes = self.set_view.extensoes.clone();
+    }
+
+    fn extensao_alternar(&mut self, i: usize) {
+        let Some(info) = self.set_view.extensoes.get(i).cloned() else { return };
+        if let Some(e) = crate::extensoes::listar().iter().find(|e| e.id == info.id) {
+            let novas = crate::extensoes::alternar(&self.cfg.extensoes_ligadas, e, !info.ligada);
+            self.apply_setting("extensoes_ligadas", serde_json::json!(novas));
+        }
+        self.extensoes_atualizar();
+        self.paint();
+    }
+
     /// Troca uma chave: aplica já e agenda salvar no arquivo.
     pub(super) fn apply_setting(&mut self, key: &'static str, val: serde_json::Value) {
         let Some(new) = settings::set(&self.cfg, key, val) else { return };
@@ -182,6 +217,9 @@ impl App {
                 self.end_edit(true);
                 self.set_view.cat = c as usize;
                 self.set_view.scroll = 0.0;
+                if c as usize == settings::EXT_CAT {
+                    self.extensoes_atualizar();
+                }
                 self.paint();
             }
             Action::SettingsItem(i) => {
@@ -245,6 +283,7 @@ impl App {
             }
             Action::SettingsSlider(i) => self.slider_to(i, rect, x),
             Action::SettingsText(i) => self.begin_edit(i as usize),
+            Action::SettingsExt(i) => self.extensao_alternar(i as usize),
             _ => {}
         }
     }

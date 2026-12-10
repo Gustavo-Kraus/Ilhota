@@ -359,6 +359,8 @@ pub struct Config {
     pub calendar_reminder_repeat_min: u32,
     /// Endereço local para scripts mostrarem avisos (127.0.0.1).
     pub api_enabled: bool,
+    /// Extensões por pasta ligadas, como "pasta:sha256" (ver extensoes.rs; mexa pelo painel).
+    pub extensoes_ligadas: Vec<String>,
     pub api_port: u16,
     /// Atalho do explorador de arquivos ("Alt+X", "Ctrl+Shift+E", "Win+E"...). Vazio = sem atalho.
     pub explorer_hotkey: String,
@@ -583,6 +585,7 @@ impl Default for Config {
             calendar_reminder_min: 10,
             calendar_reminder_repeat_min: 0,
             api_enabled: true,
+            extensoes_ligadas: Vec::new(),
             api_port: 47821,
             explorer_hotkey: "Alt+X".into(),
             own_explorer: true,

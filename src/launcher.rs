@@ -57,6 +57,10 @@ pub enum Cmd {
     Tema(String),
     /// Rever o tour de boas-vindas.
     Tour,
+    /// Extensão por pasta (id da pasta, argumentos digitados).
+    Ext(String, Vec<String>),
+    /// Abre a pasta das extensões.
+    Extensoes,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -915,6 +919,7 @@ fn commands(q: &str) -> Vec<Item> {
         (&["tour", "boas-vindas", "ajuda"], "Tour da Ilhota", "Rever a apresentação rápida", Cmd::Tour),
         (&["config", "configuracoes", "ajustes", "settings"], "Configurações da Ilhota", "", Cmd::Settings),
         (&["explorador", "arquivos", "explorer"], "Explorador de arquivos", "", Cmd::Explorer),
+        (&["extensoes", "extensao"], "Extensões", "Abre a pasta das extensões", Cmd::Extensoes),
         (&["conexoes", "ssh", "servidores", "remoto"], "Conexões", "Servidores SSH salvos", Cmd::Conexoes),
         (&["prateleira", "shelf"], "Prateleira", "Arquivos guardados na ilha", Cmd::Shelf),
         (&["bloquear", "lock"], "Bloquear o computador", "", Cmd::Lock),
@@ -1065,6 +1070,28 @@ pub struct Learn {
     pub countdowns: Vec<(String, i64)>,
     /// Conexões SSH salvas (recarregadas quando o lançador abre).
     pub conexoes: Vec<crate::conexoes::Conexao>,
+    /// Extensões por pasta (recarregadas quando o lançador abre).
+    pub extensoes: Vec<crate::extensoes::Info>,
+}
+
+/// "deploy prod": extensão cujo `comando` é a 1ª palavra. Desligada não roda: o Enter abre as Configurações.
+pub fn extension_items(q: &str, lista: &[crate::extensoes::Info]) -> Vec<Item> {
+    let mut w = q.split_whitespace();
+    let Some(first) = w.next().map(fold) else { return Vec::new() };
+    let args: Vec<String> = w.map(String::from).collect();
+    lista
+        .iter()
+        .filter(|e| e.comando.as_deref().is_some_and(|c| fold(c) == first))
+        .map(|e| {
+            let title = if e.descricao.is_empty() { e.nome.clone() } else { format!("{} · {}", e.nome, e.descricao) };
+            let (kind, sub) = if e.ligada {
+                (Kind::Command(Cmd::Ext(e.id.clone(), args.clone())), if args.is_empty() { "Extensão · Enter roda".to_string() } else { format!("Extensão · Enter roda com: {}", args.join(" ")) })
+            } else {
+                (Kind::Command(Cmd::Settings), "Desligada · Enter abre Configurações → Extensões para ligar".to_string())
+            };
+            Item { kind, title, sub, target: String::new() }
+        })
+        .collect()
 }
 
 /// Conexões SSH salvas que casam com `q` (só com texto): até 4 itens.
@@ -1394,6 +1421,19 @@ mod tests {
         }
         assert!(!protected(1234, "node.exe"));
         assert!(!protected(1234, "Code.exe"));
+    }
+
+    #[test]
+    fn extensoes_no_lancador() {
+        use crate::extensoes::Info;
+        let info = |ligada| Info { id: "deploy".into(), nome: "Deploy".into(), descricao: "Publica".into(), comando: Some("deploy".into()), ligada };
+        let it = extension_items("Deploy prod --fast", &[info(true)]);
+        assert_eq!(it[0].kind, Kind::Command(Cmd::Ext("deploy".into(), vec!["prod".into(), "--fast".into()])));
+        assert_eq!(it[0].title, "Deploy · Publica");
+        // desligada: só leva às Configurações
+        assert_eq!(extension_items("deploy", &[info(false)])[0].kind, Kind::Command(Cmd::Settings));
+        assert!(extension_items("deplo", &[info(true)]).is_empty() && extension_items("", &[info(true)]).is_empty());
+        assert_eq!(search("extensoes", &Index::default(), &[])[0].kind, Kind::Command(Cmd::Extensoes));
     }
 
     #[test]

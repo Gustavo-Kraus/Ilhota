@@ -265,6 +265,24 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
   depois `{"id":"render","state":"done"}` (ou `failed`, `end`); cliques nos botões
   em `GET /activity/clicks?id=render`. Pela linha de comando:
   `ilhota.exe --activity render --title Render --progress 40` … `--done`.
+- Extensões por pasta: cada uma é uma pasta em `extensoes/` ao lado do `config.toml`
+  (digite `extensoes` no lançador para abrir) com um `extensao.toml` e um script
+  (`ps1`, `bat`/`cmd`, `exe`, `py`; `sh` no Linux). Exemplo, `extensoes/deploy/extensao.toml`:
+
+  ```toml
+  nome = "Deploy"
+  descricao = "Publica o site"
+  comando = "deploy"        # opcional: "deploy prod" no lançador roda com o argumento prod
+  executar = "deploy.ps1"   # arquivo dentro da pasta (sem .. e sem caminho absoluto)
+  a_cada = "5m"             # opcional (mínimo 1m): roda sozinha e mostra a saída na ilha
+  ```
+
+  O comando roda como `--run` (tempo, progresso, Parar, aviso de terminou/falhou). Com
+  `a_cada`, a 1ª linha da saída vira aviso, ou um JSON
+  `{"title":"Build","progress":40,"state":"running"}` alimenta uma atividade (limites:
+  30 s e 64 KB por rodada; precisa da API local ligada). Segurança: extensão nova vem
+  **desligada**; ligue em Configurações › Extensões (mostra nome e comando). Se o
+  `extensao.toml` ou o script mudarem depois (SHA-256), ela desliga sozinha e avisa.
 - Celular (Android, pelo app **KDE Connect**, protocolo aberto): notificações do
   celular aparecem na ilha (responder WhatsApp/Telegram direto dela), chamada
   tocando com botão de silenciar, bateria do celular junto das outras e "tocar o

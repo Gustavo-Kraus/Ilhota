@@ -182,6 +182,8 @@ pub enum Action {
     SettingsChoice(u16, u8),
     SettingsText(u16),
     SettingsPreset(u16, u8),
+    /// Liga/desliga a extensão N da lista.
+    SettingsExt(u8),
     CalNew,
     /// Clique num evento da aba Hoje: abre para editar.
     CalEdit(u8),
@@ -2175,6 +2177,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Tour => G_STAR,
                     Cmd::Ssh(_) | Cmd::Conexoes => '\u{E968}',
                     Cmd::Kill(..) => G_POWER,
+                    Cmd::Ext(..) | Cmd::Extensoes => G_STAR,
                 },
             };
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });
