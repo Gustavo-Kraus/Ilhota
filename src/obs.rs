@@ -3,7 +3,7 @@
 //! conteúdo pessoal (notificações, histórico do copiar, respostas) mostra só o app.
 //!
 //! WebSocket mínimo sobre `TcpStream`: a thread fica bloqueada na leitura (0% de CPU parada)
-//! e, sem OBS, tenta de novo a cada 30 s ou mais.
+//! e, sem OBS, tenta de novo a cada 15 s (conectar em 127.0.0.1 custa quase nada).
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -299,6 +299,7 @@ fn sessao(stream: &TcpStream, senha: &str, hwnd: isize, parar: &AtomicBool) -> i
                 envia(&mut s, json!({ "op": 1, "d": d }))?;
             }
             Some(2) => {
+                IDENTIFICADO.store(true, Relaxed);
                 for tipo in ["GetStreamStatus", "GetRecordStatus"] {
                     envia(&mut s, json!({ "op": 6, "d": { "requestType": tipo, "requestId": tipo } }))?;
                 }
@@ -314,6 +315,11 @@ fn sessao(stream: &TcpStream, senha: &str, hwnd: isize, parar: &AtomicBool) -> i
     Ok(())
 }
 
+/// A última conexão chegou a se identificar (senha certa). Sem isso, o OBS fecha em silêncio.
+static IDENTIFICADO: AtomicBool = AtomicBool::new(false);
+/// Já avisou que o OBS recusou a conexão (não repete a cada tentativa).
+static RECUSADO: AtomicBool = AtomicBool::new(false);
+
 pub struct Handle {
     parar: Arc<AtomicBool>,
     acorda: Sender<()>,
@@ -328,7 +334,8 @@ impl Handle {
         let sock: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
         let (p, so, senha) = (parar.clone(), sock.clone(), senha.to_string());
         std::thread::spawn(move || {
-            let mut espera = 30;
+            // fixo: se o OBS abrir durante a transmissão, o modo seguro liga logo
+            let espera = Duration::from_secs(15);
             loop {
                 match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORTA)), Duration::from_secs(3)) {
                     Ok(s) => {
@@ -342,14 +349,21 @@ impl Handle {
                         if p.load(Relaxed) {
                             return;
                         }
+                        // fechou sem nunca se identificar: senha errada (ou vazia) com a autenticação ligada
+                        if !IDENTIFICADO.swap(false, Relaxed) {
+                            if !RECUSADO.swap(true, Relaxed) {
+                                crate::log("obs: o OBS recusou a conexão (senha?)");
+                            }
+                        } else {
+                            RECUSADO.store(false, Relaxed);
+                        }
                         limpa();
                         avisa(hwnd);
-                        espera = 30;
                     }
-                    Err(_) => espera = (espera * 2).min(120),
+                    Err(_) => {}
                 }
                 // dorme; só acorda antes se o módulo foi desligado
-                if !matches!(rx.recv_timeout(Duration::from_secs(espera)), Err(RecvTimeoutError::Timeout)) {
+                if !matches!(rx.recv_timeout(espera), Err(RecvTimeoutError::Timeout)) {
                     return;
                 }
             }

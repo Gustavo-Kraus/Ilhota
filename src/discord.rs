@@ -254,13 +254,20 @@ mod win {
             if self.avail()? < 8 {
                 return Ok(None);
             }
+            // espia o cabeçalho sem consumir: o quadro só é lido inteiro, senão a thread trava no pipe
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::Pipes::PeekNamedPipe;
             let mut head = [0u8; 8];
-            self.f.read_exact(&mut head)?;
+            unsafe { PeekNamedPipe(HANDLE(self.f.as_raw_handle() as _), Some(head.as_mut_ptr().cast()), 8, None, None, None) }.map_err(|e| std::io::Error::other(e.to_string()))?;
             let op = u32::from_le_bytes(head[..4].try_into().unwrap());
             let len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
             if len > 4 << 20 {
                 return Err(std::io::Error::other("quadro grande demais"));
             }
+            if (self.avail()? as usize) < 8 + len {
+                return Ok(None);
+            }
+            self.f.read_exact(&mut head)?;
             let mut body = vec![0u8; len];
             self.f.read_exact(&mut body)?;
             Ok(Some((op, serde_json::from_slice(&body).unwrap_or(Value::Null))))
@@ -274,6 +281,8 @@ mod win {
         Selected,
         Settings,
         Guild,
+        /// SET_VOICE_SETTINGS (mudo/ensurdecer): se o Discord recusar, relê o estado
+        Toggle,
         Other,
     }
 
@@ -349,7 +358,7 @@ mod win {
                         return;
                     }
                     let (k, v) = if matches!(c, Cmd::ToggleMute) { ("mute", !self.get(|s| s.mute)) } else { ("deaf", !self.get(|s| s.deaf)) };
-                    self.request("SET_VOICE_SETTINGS", json!({ k: v }), Req::Other);
+                    self.request("SET_VOICE_SETTINGS", json!({ k: v }), Req::Toggle);
                     // otimista: o evento do Discord confirma logo depois
                     self.set(|s| if k == "mute" { s.mute = v } else { s.deaf = v });
                 }
@@ -478,9 +487,8 @@ mod win {
                         s.error = None;
                         s.phase = Phase::NeedAuth;
                     });
-                    match load_token() {
-                        Some(t) => self.request("AUTHENTICATE", json!({"access_token": t.access}), Req::Authenticate),
-                        None => {}
+                    if let Some(t) = load_token() {
+                        self.request("AUTHENTICATE", json!({"access_token": t.access}), Req::Authenticate);
                     }
                 }
                 "VOICE_CHANNEL_SELECT" => self.request("GET_SELECTED_VOICE_CHANNEL", json!({}), Req::Selected),
@@ -542,7 +550,7 @@ mod win {
                     let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     self.set(|s| s.guild = name);
                 }
-                Req::Other => {}
+                Req::Other | Req::Toggle => {}
             }
         }
 
@@ -555,19 +563,26 @@ mod win {
                 }),
                 Req::Authenticate => {
                     // token vencido: renova uma vez; senão, pede para conectar de novo
-                    let renewed = (!self.refreshed).then(load_token).flatten().and_then(|t| exchange(&self.id, &self.secret, &[("grant_type", "refresh_token"), ("refresh_token", &t.refresh)]).ok());
+                    let renovado = (!self.refreshed).then(load_token).flatten().map(|t| exchange(&self.id, &self.secret, &[("grant_type", "refresh_token"), ("refresh_token", &t.refresh)]));
                     self.refreshed = true;
-                    match renewed {
-                        Some(t) => {
+                    match renovado {
+                        Some(Ok(t)) => {
                             save_token(&t);
                             self.request("AUTHENTICATE", json!({"access_token": t.access}), Req::Authenticate);
                         }
-                        None => {
+                        // falha de rede não é token inválido: guarda o login e mostra o erro
+                        Some(Err(e)) if e.starts_with("Sem conexão") => self.set(|s| {
+                            s.phase = Phase::NeedAuth;
+                            s.error = Some(e);
+                        }),
+                        _ => {
                             forget_token();
                             self.set(|s| s.phase = Phase::NeedAuth);
                         }
                     }
                 }
+                // o Discord recusou: relê o estado real (a ilha tinha trocado antes)
+                Req::Toggle => self.request("GET_VOICE_SETTINGS", json!({}), Req::Settings),
                 _ => {}
             }
         }

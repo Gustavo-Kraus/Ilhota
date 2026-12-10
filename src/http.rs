@@ -131,13 +131,23 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
     let mut url = url.to_string();
     let mut method = method.to_string();
     let mut body = body.to_vec();
+    let mut hdrs_envio: Vec<(&str, &str)> = headers.to_vec();
     // segue até 5 redirecionamentos (GitHub manda o download para outro host)
     for _ in 0..6 {
-        let (status, hdrs, out) = once(&method, &url, headers, &body)?;
+        let (status, hdrs, out) = once(&method, &url, &hdrs_envio, &body)?;
         let header = |n: &str| hdrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone());
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = header("location") {
-                url = if loc.starts_with("http") { loc } else { format!("{}{}", origin(&url), loc) };
+                let nova = if loc.starts_with("http") { loc } else { format!("{}{}", origin(&url), loc) };
+                // outro host: a chave e o token de quem pediu não podem seguir junto
+                if origin(&nova) != origin(&url) {
+                    tira_credenciais(&mut hdrs_envio);
+                    // só o 303 vira GET; repetir um POST com corpo para outro host vazaria o corpo
+                    if status != 303 && method != "GET" {
+                        return Err("redirecionamento de POST para outro host não seguido".into());
+                    }
+                }
+                url = nova;
                 if status == 303 {
                     method = "GET".into();
                     body.clear();
@@ -150,6 +160,12 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
     Err("redirecionamentos demais".into())
 }
 
+/// Tira autorização e chave de API dos cabeçalhos (ao mudar de host num redirecionamento).
+#[cfg(any(not(windows), test))]
+fn tira_credenciais(h: &mut Vec<(&str, &str)>) {
+    h.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("x-api-key"));
+}
+
 #[cfg(not(windows))]
 fn origin(url: &str) -> String {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
@@ -157,6 +173,7 @@ fn origin(url: &str) -> String {
     format!("{}://{}", url.split("://").next().unwrap_or("https"), host)
 }
 
+// rustls-rustcrypto é versão pré-lançamento, escolhida de propósito (Rust puro, sem C): acompanhar atualizações
 #[cfg(not(windows))]
 fn tls() -> std::sync::Arc<rustls::ClientConfig> {
     use std::sync::{Arc, OnceLock};
@@ -189,8 +206,19 @@ fn once(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Resul
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p.parse().unwrap_or(443)),
         _ => (hostport, if https { 443 } else { 80 }),
     };
-    let addr = (host, port).to_socket_addrs().map_err(|e| format!("DNS: {e}"))?.next().ok_or("DNS: sem endereço")?;
-    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("conexão: {e}"))?;
+    // tenta todos os endereços (IPv6 sem rota não pode impedir o IPv4)
+    let mut sock = None;
+    let mut erro = String::from("DNS: sem endereço");
+    for addr in (host, port).to_socket_addrs().map_err(|e| format!("DNS: {e}"))? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(e) => erro = format!("conexão: {e}"),
+        }
+    }
+    let sock = sock.ok_or(erro)?;
     sock.set_read_timeout(Some(Duration::from_secs(15))).ok();
     sock.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Ilhota/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n", env!("CARGO_PKG_VERSION"));
@@ -311,6 +339,13 @@ pub fn decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credenciais_saem_ao_trocar_de_host() {
+        let mut h = vec![("Authorization", "Bearer x"), ("x-api-key", "k"), ("Accept", "a")];
+        tira_credenciais(&mut h);
+        assert_eq!(h, vec![("Accept", "a")]);
+    }
 
     #[test]
     fn chunked() {

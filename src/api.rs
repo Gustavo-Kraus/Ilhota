@@ -46,19 +46,25 @@ pub fn start(hwnd: isize, port: u16, acts: crate::activity::Shared) -> Queue {
         };
         // accept() bloqueia: thread parada até alguém chamar
         for conn in listener.incoming().flatten() {
-            conn.set_read_timeout(Some(Duration::from_secs(3))).ok();
-            let mut changed = false;
-            if let Some(n) = handle(conn, &acts, &mut changed) {
-                let mut g = queue.lock().unwrap();
-                if g.len() < 20 {
-                    g.push_back(n);
+            let (queue, acts) = (queue.clone(), acts.clone());
+            // uma thread por conexão: um cliente parado (3 s de leitura) não atrasa os outros
+            let _ = std::thread::Builder::new().name("api-conn".into()).spawn(move || {
+                conn.set_read_timeout(Some(Duration::from_secs(3))).ok();
+                let mut changed = false;
+                if let Some(n) = handle(conn, &acts, &mut changed) {
+                    let mut g = queue.lock().unwrap();
+                    if g.len() < 20 {
+                        g.push_back(n);
+                    } else {
+                        crate::log(&format!("api: aviso descartado (fila cheia): {}", n.title));
+                    }
+                    drop(g);
+                    crate::platform::post(raw, WM_API, 0, 0);
                 }
-                drop(g);
-                crate::platform::post(raw, WM_API, 0, 0);
-            }
-            if changed {
-                crate::platform::post(raw, WM_ACTIVITY, 0, 0);
-            }
+                if changed {
+                    crate::platform::post(raw, WM_ACTIVITY, 0, 0);
+                }
+            });
         }
     });
     q
@@ -234,14 +240,23 @@ fn get_request(path: &str) -> String {
 /// POST com JSON para a ilha que está rodando.
 pub fn post(port: u16, path: &str, json: &str) -> Result<(), String> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "a Ilhota não está rodando (ou a API está desligada)".to_string())?;
+    // sem prazo, uma porta ocupada por outro programa travaria o hook do Claude Code para sempre
+    s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(3))).ok();
     s.write_all(post_request(path, json).as_bytes()).map_err(|e| e.to_string())?;
     let mut resp = String::new();
     let _ = s.read_to_string(&mut resp);
     if resp.starts_with("HTTP/1.1 200") {
         Ok(())
     } else {
-        Err(resp.lines().last().unwrap_or("erro").to_string())
+        Err(erro_da_resposta(&resp))
     }
+}
+
+/// Mensagem de erro do corpo `{"ok":false,"error":"..."}`; sem JSON, a última linha.
+fn erro_da_resposta(resp: &str) -> String {
+    let body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|j| j["error"].as_str().map(String::from)).unwrap_or_else(|| body.lines().last().unwrap_or("erro").to_string())
 }
 
 fn post_request(path: &str, json: &str) -> String {
@@ -276,6 +291,13 @@ mod tests {
     fn error_of(resp: &str) -> String {
         let j: serde_json::Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
         j["error"].as_str().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn erro_sem_json_cru() {
+        let r = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n{\"ok\":false,\"error\":\"falta title\"}";
+        assert_eq!(erro_da_resposta(r), "falta title");
+        assert_eq!(erro_da_resposta("HTTP/1.1 500 X\r\n\r\ntexto puro"), "texto puro");
     }
 
     #[test]

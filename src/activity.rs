@@ -76,6 +76,8 @@ pub struct Store {
     pub list: Vec<Activity>,
     pub ended: Vec<Ended>,
     clicks: HashMap<String, Vec<String>>,
+    /// Fechadas pelo X há pouco: o "dismiss" fica até o script ler (prune não o apaga).
+    fechadas: HashMap<String, Instant>,
 }
 
 pub type Shared = Arc<Mutex<Store>>;
@@ -113,6 +115,10 @@ pub fn parse_progress(v: &serde_json::Value) -> Option<Option<f32>> {
                 return Some(None);
             }
             let x: f32 = t.parse().ok()?;
+            // "nan" passa no parse: NaN não pode virar progresso (repintaria sem parar)
+            if !x.is_finite() {
+                return None;
+            }
             if s.contains('%') {
                 return Some(Some((x / 100.0).clamp(0.0, 1.0)));
             }
@@ -208,8 +214,10 @@ impl Store {
             None => {
                 if self.list.len() >= MAX {
                     // a mais velha sem notícia sai
-                    if let Some(old) = self.list.iter().enumerate().min_by_key(|(_, a)| a.updated).map(|(i, _)| i) {
-                        self.list.remove(old);
+                    // prefere sair a que não tem botão (quem tem botão ainda pode estar rodando)
+                    if let Some(old) = self.list.iter().enumerate().min_by_key(|(_, a)| (!a.buttons.is_empty(), a.updated)).map(|(i, _)| i) {
+                        let saiu = self.list.remove(old);
+                        self.clicks.remove(&saiu.id);
                     }
                 }
                 self.list.push(Activity { id: u.id.clone(), title: u.id.clone(), detail: String::new(), progress: None, icon: String::new(), buttons: Vec::new(), started: now, updated: now, ttl: Duration::from_secs(DEFAULT_TTL) });
@@ -244,7 +252,9 @@ impl Store {
         let n = self.list.len();
         self.list.retain(|a| a.updated.elapsed() < a.ttl);
         let ids: Vec<String> = self.list.iter().map(|a| a.id.clone()).collect();
-        self.clicks.retain(|k, _| ids.contains(k));
+        let fechadas = &self.fechadas;
+        self.clicks.retain(|k, _| ids.contains(k) || fechadas.get(k).is_some_and(|t| t.elapsed() < Duration::from_secs(10)));
+        self.fechadas.retain(|_, t| t.elapsed() < Duration::from_secs(10));
         self.list.len() != n
     }
 
@@ -263,6 +273,7 @@ impl Store {
     pub fn dismiss(&mut self, id: &str) {
         self.list.retain(|a| a.id != id);
         self.click(id, "dismiss");
+        self.fechadas.insert(id.to_string(), Instant::now());
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -357,8 +368,18 @@ pub fn cli_json(args: &[String]) -> Result<serde_json::Value, String> {
 /// enquanto roda (tempo, e progresso se a saída tiver "NN%" ou "12/340"), com
 /// botão Parar, e avisa no fim. Devolve o código de saída do comando.
 /// `post(json)` manda para a ilha; `clicks(id)` lê os cliques.
+/// Mata o processo e, no Windows, os netos (cargo->rustc, cmd /c->programa): senão o pipe fica aberto.
+fn mata_arvore(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(0x0800_0000).status();
+    }
+    let _ = child.kill();
+}
+
 pub fn run_cli(args: &[String], post: impl Fn(&serde_json::Value) -> Result<(), String>, clicks: impl Fn(&str) -> Vec<String>) -> i32 {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
     use std::process::{Command, Stdio};
     let mut title = None;
     let mut id = None;
@@ -448,17 +469,20 @@ pub fn run_cli(args: &[String], post: impl Fn(&serde_json::Value) -> Result<(), 
                 }
                 g.1 = line.chars().take(90).collect();
             }
-            let _ = rd.fill_buf();
         }));
     }
     let t0 = Instant::now();
     let mut sent: (Option<f32>, String) = (None, String::new());
     let mut stopped = false;
+    let mut ultimo_post = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {}
-            Err(_) => break None,
+            Err(_) => {
+                mata_arvore(&mut child);
+                break child.wait().ok();
+            }
         }
         std::thread::sleep(Duration::from_millis(500));
         if !online {
@@ -466,17 +490,23 @@ pub fn run_cli(args: &[String], post: impl Fn(&serde_json::Value) -> Result<(), 
         }
         if clicks(&id).iter().any(|c| c == "stop" || c == "dismiss") {
             stopped = true;
-            let _ = child.kill();
+            mata_arvore(&mut child);
             continue;
         }
         let now = last.lock().unwrap().clone();
         // manda só o que mudou (e um "estou vivo" a cada 30 s)
-        if now != sent || t0.elapsed().as_secs() % 30 == 0 {
+        if now != sent || ultimo_post.elapsed() >= Duration::from_secs(30) {
             let _ = post(&serde_json::json!({ "id": id, "progress": now.0, "detail": now.1 }));
             sent = now;
+            ultimo_post = Instant::now();
         }
     };
-    for r in readers {
+    // um neto órfão pode segurar o pipe: espera só um pouco, sem travar o aviso de fim
+    let prazo = Instant::now() + Duration::from_secs(2);
+    while readers.iter().any(|r| !r.is_finished()) && Instant::now() < prazo {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for r in readers.into_iter().filter(|r| r.is_finished()) {
         let _ = r.join();
     }
     let code = status.and_then(|s| s.code()).unwrap_or(1);
@@ -506,6 +536,9 @@ mod tests {
         assert_eq!(parse_progress(&json!("40%")), Some(Some(0.4)));
         assert_eq!(parse_progress(&json!(null)), Some(None));
         assert_eq!(parse_progress(&json!(true)), None);
+        // "nan" e "nan%" não viram progresso
+        assert_eq!(parse_progress(&json!("nan")), None);
+        assert_eq!(parse_progress(&json!("nan%")), None);
     }
 
     #[test]

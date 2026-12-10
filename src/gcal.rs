@@ -52,12 +52,14 @@ pub fn meeting_link(e: &serde_json::Value) -> String {
             return u.to_string();
         }
     }
-    const HOSTS: &[&str] = &["teams.microsoft.com/l/meetup-join", "teams.live.com/meet", "zoom.us/j/", "zoom.us/my/", "webex.com/meet", ".webex.com/", "meet.google.com/", "whereby.com/", "meet.jit.si/"];
+    // domínios: o link de convite é de terceiros, então só o host conta (não o texto da URL)
+    const HOSTS: &[&str] = &["teams.microsoft.com", "teams.live.com", "zoom.us", "webex.com", "meet.google.com", "whereby.com", "meet.jit.si"];
     for k in ["location", "description"] {
         let Some(t) = e.get(k).and_then(|v| v.as_str()) else { continue };
         for (i, _) in t.match_indices("https://") {
             let url: String = t[i..].chars().take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '<' | '>' | ')' | ']')).collect();
-            if HOSTS.iter().any(|h| url.contains(h)) {
+            let host = url["https://".len()..].split(['/', '?', '#', ':']).next().unwrap_or("").to_lowercase();
+            if HOSTS.iter().any(|h| host == *h || host.ends_with(&format!(".{h}"))) {
                 return url;
             }
         }
@@ -134,6 +136,16 @@ impl Calendar {
                 };
                 match cmd {
                     Ok(Cmd::Configure(i, s)) => {
+                        // outro Client ID: o login antigo não vale mais (senão a renovação falha sem explicação)
+                        if i != id {
+                            refresh = None;
+                            access = None;
+                            let _ = std::fs::remove_file(token_path());
+                            let mut g = st.lock().unwrap();
+                            g.connected = false;
+                            g.events.clear();
+                            g.error = None;
+                        }
                         id = i;
                         secret = s;
                         st.lock().unwrap().configured = !id.is_empty();
@@ -149,7 +161,9 @@ impl Calendar {
                     }
                     Ok(Cmd::Connect) => {
                         if id.is_empty() {
-                            st.lock().unwrap().error = Some("Falta google_client_id no config".into());
+                            let mut g = st.lock().unwrap();
+                            g.error = Some("Falta google_client_id no config".into());
+                            g.connecting = false;
                         } else {
                             st.lock().unwrap().connecting = true;
                             post();
@@ -225,26 +239,37 @@ impl Calendar {
     }
 
     pub fn send(&self, c: Cmd) {
+        // login já em andamento: outro clique em Conectar não abre um segundo navegador
+        if matches!(c, Cmd::Connect) {
+            let mut g = self.state.lock().unwrap();
+            if g.connecting {
+                return;
+            }
+            g.connecting = true;
+        }
         let _ = self.tx.send(c);
     }
 }
 
 // ---------- OAuth ----------
 
-pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
+/// Bytes aleatórios para verificador PKCE e state: sem RNG, erro (nunca zeros previsíveis).
+pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
     let mut b = vec![0u8; n];
     #[cfg(windows)]
-    unsafe {
-        let _ = BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    {
+        let st = unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if st.0 != 0 {
+            return Err("falha no gerador de números aleatórios".into());
+        }
     }
     #[cfg(not(windows))]
     {
         use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            let _ = f.read_exact(&mut b);
-        }
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+        f.read_exact(&mut b).map_err(|e| e.to_string())?;
     }
-    b
+    Ok(b)
 }
 
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
@@ -270,9 +295,9 @@ fn login(id: &str, secret: &str) -> Result<(String, String, u64), String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}");
-    let verifier = b64url(&random_bytes(32));
+    let verifier = b64url(&random_bytes(32)?);
     let challenge = b64url(&sha256(verifier.as_bytes()));
-    let state = b64url(&random_bytes(16));
+    let state = b64url(&random_bytes(16)?);
     let url = format!(
         "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&state={}&access_type=offline&prompt=consent",
         http::encode(id),
@@ -364,7 +389,7 @@ fn update(token: &str, id: &str, ev: &NewEvent) -> Result<(), String> {
     });
     if ev.meet {
         body["conferenceData"] = serde_json::json!({
-            "createRequest": { "requestId": b64url(&random_bytes(12)), "conferenceSolutionKey": { "type": "hangoutsMeet" } }
+            "createRequest": { "requestId": b64url(&random_bytes(12)?), "conferenceSolutionKey": { "type": "hangoutsMeet" } }
         });
     }
     let auth = format!("Bearer {token}");
@@ -409,7 +434,7 @@ fn create(token: &str, ev: &NewEvent) -> Result<(String, Option<String>, String)
     });
     if ev.meet {
         body["conferenceData"] = serde_json::json!({
-            "createRequest": { "requestId": b64url(&random_bytes(12)), "conferenceSolutionKey": { "type": "hangoutsMeet" } }
+            "createRequest": { "requestId": b64url(&random_bytes(12)?), "conferenceSolutionKey": { "type": "hangoutsMeet" } }
         });
     }
     let auth = format!("Bearer {token}");
@@ -423,11 +448,8 @@ fn create(token: &str, ev: &NewEvent) -> Result<(String, Option<String>, String)
     if !r.ok() {
         return Err(friendly(j.pointer("/error/message").and_then(|v| v.as_str()).unwrap_or("não deu para criar o evento")));
     }
-    let link = j
-        .get("hangoutLink")
-        .and_then(|v| v.as_str())
-        .or_else(|| j.pointer("/conferenceData/entryPoints/0/uri").and_then(|v| v.as_str()))
-        .map(str::to_string);
+    // mesmo critério de meeting_link (vídeo, não o telefone da conferência)
+    let link = Some(meeting_link(&j)).filter(|s| !s.is_empty());
     let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     Ok((ev.title.clone(), link, id))
 }
@@ -626,7 +648,8 @@ fn events(token: &str) -> Result<Vec<Event>, String> {
             if end < now {
                 continue;
             }
-            let meet = e.get("hangoutLink").is_some() || e.get("conferenceData").is_some();
+            // só o Google Meet: Zoom, Teams e complementos também trazem conferenceData
+            let meet = e.get("hangoutLink").is_some() || e.pointer("/conferenceData/conferenceSolution/key/type").and_then(|v| v.as_str()) == Some("hangoutsMeet");
             let link = meeting_link(e);
             out.push(Event { id, title, time: dt.get(11..16).unwrap_or("").to_string(), day: day_label(dt), start: unix, end, meet, link });
         } else if let Some(d) = start.and_then(|s| s.get("date")).and_then(|v| v.as_str()) {
@@ -643,6 +666,10 @@ mod tests {
         let j = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
         assert_eq!(super::meeting_link(&j(r#"{"hangoutLink":"https://meet.google.com/abc-defg-hij"}"#)), "https://meet.google.com/abc-defg-hij");
         assert_eq!(super::meeting_link(&j(r#"{"conferenceData":{"entryPoints":[{"entryPointType":"phone","uri":"tel:+55"},{"entryPointType":"video","uri":"https://zoom.us/j/123"}]}}"#)), "https://zoom.us/j/123");
+        // o nome do serviço no caminho ou no subdomínio falso não conta
+        assert_eq!(super::meeting_link(&j(r#"{"description":"Entrar: https://phish.example/meet.google.com/x"}"#)), "");
+        assert_eq!(super::meeting_link(&j(r#"{"location":"https://evil-zoom.us/j/1"}"#)), "");
+        assert_eq!(super::meeting_link(&j(r#"{"location":"https://meet.google.com/abc-defg-hij"}"#)), "https://meet.google.com/abc-defg-hij");
         assert_eq!(super::meeting_link(&j(r#"{"description":"Entre: <a href=\"https://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=y\">aqui</a>"}"#)), "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=y");
         assert_eq!(super::meeting_link(&j(r#"{"location":"Sala 3","description":"veja https://example.com/x"}"#)), "");
     }

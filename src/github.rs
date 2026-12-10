@@ -54,7 +54,11 @@ pub fn parse_repos(s: &str) -> Vec<String> {
     s.split([',', ';', ' ', '\n'])
         .map(|r| r.trim().trim_end_matches('/').trim_end_matches(".git"))
         .map(|r| r.strip_prefix("https://github.com/").or_else(|| r.strip_prefix("github.com/")).unwrap_or(r))
-        .filter(|r| r.split('/').count() == 2 && !r.starts_with('/') && !r.ends_with('/'))
+        // dono e repo só com letras, números, - _ . (sem ?, #, % nem ..): vão direto na URL da API
+        .filter(|r| {
+            let p: Vec<&str> = r.split('/').collect();
+            p.len() == 2 && p.iter().all(|s| !s.is_empty() && *s != "." && *s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        })
         .map(String::from)
         .collect()
 }
@@ -76,8 +80,8 @@ impl GitHub {
 
 struct Repo {
     etag: Option<String>,
-    /// id da execução → (nome, status) da última consulta.
-    runs: HashMap<u64, (String, String)>,
+    /// id da execução → (nome, status, branch, início) da última consulta. O início é o do primeiro avistamento.
+    runs: HashMap<u64, (String, String, String, Instant)>,
     first: bool,
 }
 
@@ -131,9 +135,9 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, mut repos: Vec<
             };
             if resp.status == 304 {
                 // nada mudou: os que rodavam continuam rodando
-                for (name, status) in k.runs.values() {
+                for (name, status, branch, started) in k.runs.values() {
                     if status != "completed" {
-                        running.push(Run { repo: short(repo), name: name.clone(), branch: String::new(), started: Instant::now() });
+                        running.push(Run { repo: short(repo), name: name.clone(), branch: branch.clone(), started: *started });
                     }
                 }
                 continue;
@@ -155,19 +159,22 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, mut repos: Vec<
                 let name = r["name"].as_str().unwrap_or("workflow").to_string();
                 let status = r["status"].as_str().unwrap_or("").to_string();
                 let branch = r["head_branch"].as_str().unwrap_or("").to_string();
+                // quem já estava rodando guarda o início do primeiro avistamento (o cronômetro não zera)
+                let started = k.runs.get(&id).filter(|(_, st, _, _)| st != "completed").map(|(_, _, _, t)| *t).unwrap_or_else(|| {
+                    r["run_started_at"].as_str().and_then(secs_since).and_then(|s| Instant::now().checked_sub(Duration::from_secs(s))).unwrap_or_else(Instant::now)
+                });
                 if status != "completed" {
-                    let started = r["run_started_at"].as_str().and_then(secs_since).map(|s| Instant::now() - Duration::from_secs(s)).unwrap_or_else(Instant::now);
-                    running.push(Run { repo: short(repo), name: name.clone(), branch, started });
+                    running.push(Run { repo: short(repo), name: name.clone(), branch: branch.clone(), started });
                 } else if !k.first {
                     // terminou desde a última olhada (estava rodando ou nem tinha aparecido)
-                    let was_open = k.runs.get(&id).map(|(_, st)| st != "completed").unwrap_or(true);
+                    let was_open = k.runs.get(&id).map(|(_, st, _, _)| st != "completed").unwrap_or(true);
                     let recent = r["updated_at"].as_str().and_then(secs_since).is_some_and(|s| s < 15 * 60);
-                    if was_open && recent && !k.runs.get(&id).is_some_and(|(_, st)| st == "completed") {
+                    if was_open && recent {
                         let conclusion = r["conclusion"].as_str().unwrap_or("").to_string();
                         done.push(Done { repo: short(repo), name: name.clone(), ok: conclusion == "success", conclusion });
                     }
                 }
-                now.insert(id, (name, status));
+                now.insert(id, (name, status, branch, started));
             }
             k.runs = now;
             k.first = false;
@@ -214,6 +221,13 @@ mod tests {
     fn repos() {
         assert_eq!(parse_repos("a/b, https://github.com/c/d.git ; lixo"), vec!["a/b", "c/d"]);
         assert!(parse_repos("").is_empty());
+    }
+
+    #[test]
+    fn repos_seguros() {
+        // ?, #, %, .. ou barra sobrando não podem ir para a URL da API
+        assert_eq!(parse_repos("a/b?x, c/d#e, f/%2e, g/.., h/i/j, k/"), Vec::<String>::new());
+        assert_eq!(parse_repos("dono.x/repo_1-2"), vec!["dono.x/repo_1-2"]);
     }
 
     #[test]

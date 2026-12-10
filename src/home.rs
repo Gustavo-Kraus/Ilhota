@@ -49,13 +49,35 @@ impl Settings {
 
 /// "light.sala, switch.tomada" → ids válidos.
 pub fn ids(s: &str) -> Vec<String> {
-    s.split([',', ';', ' ', '\n']).map(str::trim).filter(|x| x.contains('.') && !x.starts_with('.') && !x.ends_with('.')).map(|x| x.to_lowercase()).collect()
+    s.split([',', ';', ' ', '\n']).map(str::trim).map(|x| x.to_lowercase()).filter(|x| id_valido(x)).collect()
+}
+
+/// `dominio.objeto` só com [a-z0-9_]: barra, ? ou # mudariam o caminho da requisição.
+fn id_valido(x: &str) -> bool {
+    let mut p = x.split('.');
+    match (p.next(), p.next(), p.next()) {
+        (Some(d), Some(o), None) => [d, o].iter().all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')),
+        _ => false,
+    }
 }
 
 /// Base da URL sem barra no fim (aceita "homeassistant.local:8123").
 pub fn base(url: &str) -> String {
     let u = url.trim().trim_end_matches('/');
-    if u.starts_with("http://") || u.starts_with("https://") { u.to_string() } else { format!("http://{u}") }
+    if u.starts_with("http://") || u.starts_with("https://") {
+        return u.to_string();
+    }
+    // sem esquema: http só na rede local, para o token de longa duração não ir em texto puro
+    let host = u.split(['/', ':']).next().unwrap_or("");
+    let esquema = if rede_local(host) { "http" } else { "https" };
+    format!("{esquema}://{u}")
+}
+
+/// Host de rede local: localhost, .local, nome sem ponto, 127., 10., 192.168. e 172.16-31.
+fn rede_local(host: &str) -> bool {
+    let h = host.to_lowercase();
+    let faixa_172 = h.strip_prefix("172.").and_then(|r| r.split('.').next()?.parse::<u8>().ok()).is_some_and(|o| (16..=31).contains(&o));
+    h == "localhost" || h.ends_with(".local") || !h.contains('.') || h.starts_with("127.") || h.starts_with("10.") || h.starts_with("192.168.") || faixa_172
 }
 
 /// Entidade a partir do JSON de /api/states/<id>.
@@ -118,29 +140,88 @@ fn toggle(s: &Settings, id: &str) -> Result<(), String> {
     if r.ok() { Ok(()) } else { Err(format!("Home Assistant respondeu {}", r.status)) }
 }
 
+/// Estado do laço da thread que sobrevive entre as voltas.
+struct Laco {
+    cfg: Settings,
+    bell: Option<String>,
+    next_full: Instant,
+    /// Erro do último toggle e quando ocorreu.
+    erro_toggle: Option<(String, Instant)>,
+    /// Último toggle bem-sucedido: id, novo valor e quando.
+    otimista: Option<(String, bool, Instant)>,
+}
+
+/// Trata um comando (toggle ou novas configurações) fora do laço de leitura.
+fn trata(l: &mut Laco, c: Cmd, st: &Mutex<State>, post: &dyn Fn()) {
+    match c {
+        Cmd::Settings(s) => {
+            if s.doorbell != l.cfg.doorbell {
+                l.bell = None;
+            }
+            l.cfg = s;
+            l.next_full = Instant::now();
+        }
+        Cmd::Toggle(id) => {
+            // otimista: inverte já, confirma na próxima leitura
+            let novo = {
+                let mut s = st.lock().unwrap();
+                s.entities.iter_mut().find(|e| e.id == id).and_then(|e| {
+                    e.on = e.on.map(|o| !o);
+                    e.on
+                })
+            };
+            post();
+            match toggle(&l.cfg, &id) {
+                Ok(()) => {
+                    if let Some(v) = novo {
+                        l.otimista = Some((id, v, Instant::now()));
+                    }
+                }
+                Err(e) => {
+                    l.erro_toggle = Some((e.clone(), Instant::now()));
+                    st.lock().unwrap().error = Some(e);
+                    post();
+                }
+            }
+            l.next_full = Instant::now() + Duration::from_millis(800);
+        }
+    }
+}
+
 impl Handle {
     pub fn start(hwnd: isize, settings: Settings) -> Handle {
         let (tx, rx) = channel::<Cmd>();
         let state = Arc::new(Mutex::new(State::default()));
         let st = state.clone();
         let _ = std::thread::Builder::new().name("home".into()).spawn(move || {
-            let mut cfg = settings;
-            let mut bell_state: Option<String> = None;
-            let mut next_full = Instant::now();
+            let mut l = Laco { cfg: settings, bell: None, next_full: Instant::now(), erro_toggle: None, otimista: None };
             let post = || crate::platform::post(hwnd, WM_HOME, 0, 0);
             loop {
-                if cfg.ready() {
+                if l.cfg.ready() {
                     // botões: a cada 15 s (ou logo depois de um clique)
-                    if Instant::now() >= next_full {
-                        next_full = Instant::now() + Duration::from_secs(15);
+                    if Instant::now() >= l.next_full {
+                        l.next_full = Instant::now() + Duration::from_secs(15);
                         let mut list = Vec::new();
                         let mut err = None;
-                        for id in ids(&cfg.entities) {
-                            match get_state(&cfg, &id) {
+                        for id in ids(&l.cfg.entities) {
+                            // comandos chegam no meio da leitura: não esperam o laço inteiro
+                            while let Ok(c) = rx.try_recv() {
+                                trata(&mut l, c, &st, &post);
+                            }
+                            match get_state(&l.cfg, &id) {
                                 Ok(j) => list.push(entity_of(&id, &j)),
                                 Err(e) => {
                                     err = Some(e);
                                     list.push(Entity { id: id.clone(), name: pretty(&id), on: None });
+                                }
+                            }
+                        }
+                        // erro de toggle recente segura a mensagem; toggle recente segura o valor otimista
+                        let err = err.or_else(|| l.erro_toggle.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(5)).map(|(e, _)| e.clone()));
+                        if let Some((oid, v, t)) = &l.otimista {
+                            if t.elapsed() < Duration::from_secs(3) {
+                                for e in list.iter_mut().filter(|e| &e.id == oid) {
+                                    e.on = e.on.map(|_| *v);
                                 }
                             }
                         }
@@ -153,45 +234,24 @@ impl Handle {
                         }
                     }
                     // campainha: a cada 2 s
-                    if let Some(bell) = ids(&cfg.doorbell).into_iter().next() {
-                        if let Ok(j) = get_state(&cfg, &bell) {
+                    if let Some(bell) = ids(&l.cfg.doorbell).into_iter().next() {
+                        if let Ok(j) = get_state(&l.cfg, &bell) {
                             let now = j.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            if rang(bell_state.as_deref(), &now, &bell) {
+                            if rang(l.bell.as_deref(), &now, &bell) {
                                 let name = entity_of(&bell, &j).name;
                                 st.lock().unwrap().rang.push(name);
                                 post();
                             }
-                            bell_state = Some(now);
+                            l.bell = Some(now);
                         }
                     }
                 } else if !st.lock().unwrap().entities.is_empty() {
                     *st.lock().unwrap() = State::default();
                     post();
                 }
-                let wait = if cfg.ready() && !cfg.doorbell.trim().is_empty() { 2 } else { 5 };
+                let wait = if l.cfg.ready() && !l.cfg.doorbell.trim().is_empty() { 2 } else { 5 };
                 match rx.recv_timeout(Duration::from_secs(wait)) {
-                    Ok(Cmd::Settings(s)) => {
-                        if s.doorbell != cfg.doorbell {
-                            bell_state = None;
-                        }
-                        cfg = s;
-                        next_full = Instant::now();
-                    }
-                    Ok(Cmd::Toggle(id)) => {
-                        // otimista: inverte já, confirma na próxima leitura
-                        {
-                            let mut s = st.lock().unwrap();
-                            if let Some(e) = s.entities.iter_mut().find(|e| e.id == id) {
-                                e.on = e.on.map(|o| !o);
-                            }
-                        }
-                        post();
-                        if let Err(e) = toggle(&cfg, &id) {
-                            st.lock().unwrap().error = Some(e);
-                            post();
-                        }
-                        next_full = Instant::now() + Duration::from_millis(800);
-                    }
+                    Ok(c) => trata(&mut l, c, &st, &post),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -218,6 +278,13 @@ mod tests {
         assert_eq!(ids("light.sala, switch.tomada_pc;bogus  .x"), vec!["light.sala", "switch.tomada_pc"]);
         assert_eq!(base("homeassistant.local:8123/"), "http://homeassistant.local:8123");
         assert_eq!(base("https://casa.duckdns.org"), "https://casa.duckdns.org");
+        // sem esquema: host remoto usa https; rede local continua em http
+        assert_eq!(base("casa.duckdns.org"), "https://casa.duckdns.org");
+        assert_eq!(base("192.168.0.10:8123"), "http://192.168.0.10:8123");
+        assert_eq!(base("172.20.1.5:8123"), "http://172.20.1.5:8123");
+        assert_eq!(base("172.40.1.5"), "https://172.40.1.5");
+        // ids com barra, ? ou # são descartados
+        assert_eq!(ids("light.a/../x, light.b?foo, light.ok"), vec!["light.ok"]);
         let e = entity_of("light.luz_da_sala", &serde_json::json!({"state": "on", "attributes": {}}));
         assert_eq!((e.name.as_str(), e.on, e.domain()), ("Luz da sala", Some(true), "light"));
         let e = entity_of("switch.x", &serde_json::json!({"state": "off", "attributes": {"friendly_name": "Tomada PC"}}));

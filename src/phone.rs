@@ -18,7 +18,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -252,7 +252,7 @@ fn make_cert(id: &str, secret: &p256::SecretKey) -> Result<Vec<u8>, String> {
         tlv(0x31, &seq(&[oid(&[0x55, 0x04, 0x03]), tlv(0x0C, id.as_bytes())])),
     ]);
     let ecdsa_sha256 = seq(&[oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
-    let mut serial = crate::gcal::random_bytes(8);
+    let mut serial = crate::gcal::random_bytes(8)?;
     serial[0] &= 0x7f;
     serial[0] |= 0x01;
     let spki = secret.public_key().to_public_key_der().map_err(|e| e.to_string())?;
@@ -278,7 +278,7 @@ fn load_me(st: &Storage, name: String) -> Result<Me, String> {
     let id = match (st.load)("phone-id").filter(|v| v.len() >= 32) {
         Some(v) => v.trim().to_string(),
         None => {
-            let id = hex(&crate::gcal::random_bytes(16));
+            let id = hex(&crate::gcal::random_bytes(16)?);
             (st.save)("phone-id", &id);
             id
         }
@@ -287,7 +287,7 @@ fn load_me(st: &Storage, name: String) -> Result<Me, String> {
     let (secret, fresh) = match secret {
         Some(s) => (s, false),
         None => loop {
-            if let Ok(s) = p256::SecretKey::from_slice(&crate::gcal::random_bytes(32)) {
+            if let Ok(s) = p256::SecretKey::from_slice(&crate::gcal::random_bytes(32)?) {
                 break (s, true);
             }
         },
@@ -397,6 +397,7 @@ struct Tls {
 }
 
 fn tls_configs(me: &Me) -> Result<Tls, String> {
+    // rustls-rustcrypto é pré-lançamento, de propósito (Rust puro): acompanhar atualizações (ver http.rs)
     let prov = Arc::new(rustls_rustcrypto::provider());
     let v = Arc::new(AnyCert(prov.clone()));
     let mut client = rustls::ClientConfig::builder_with_provider(prov.clone())
@@ -499,6 +500,29 @@ struct Shared {
     stop: Arc<AtomicBool>,
     /// Quanto esperar o celular vir buscar um arquivo antes de desistir dele.
     share_wait: Duration,
+    /// Trava a leitura+gravação de "phone-paired" (duas sessões podem parear ao mesmo tempo).
+    paired_lock: Mutex<()>,
+}
+
+/// Conexões de entrada ainda na fase de identidade/TLS (limite contra um vizinho que abre milhares).
+static ENTRANDO: AtomicUsize = AtomicUsize::new(0);
+const MAX_ENTRANDO: usize = 32;
+
+/// Vaga numa conexão de entrada; devolvida ao sair (inclusive se a thread nem chegar a rodar).
+struct Vaga;
+
+fn pega_vaga() -> Option<Vaga> {
+    if ENTRANDO.fetch_add(1, Ordering::SeqCst) >= MAX_ENTRANDO {
+        ENTRANDO.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(Vaga)
+}
+
+impl Drop for Vaga {
+    fn drop(&mut self) {
+        ENTRANDO.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -510,6 +534,7 @@ impl Shared {
             .unwrap_or_default()
     }
     fn save_paired(&self, id: &str, entry: Option<(&str, &[u8])>) {
+        let _trava = self.paired_lock.lock().unwrap();
         let mut all = self.paired();
         match entry {
             Some((n, c)) => {
@@ -552,7 +577,7 @@ fn start_on(ip: [u8; 4], lan: bool, name: &str, store: Storage, notify: Box<dyn 
     let tls = tls_configs(&me)?;
     let state = Arc::new(Mutex::new(State { my_name: me.name.clone(), ..Default::default() }));
     let stop = Arc::new(AtomicBool::new(false));
-    let sh = Arc::new(Shared { ip, me, tls, state: state.clone(), store, notify, conns: Mutex::new(HashMap::new()), stop: stop.clone(), share_wait });
+    let sh = Arc::new(Shared { ip, me, tls, state: state.clone(), store, notify, conns: Mutex::new(HashMap::new()), stop: stop.clone(), share_wait, paired_lock: Mutex::new(()) });
     // aparelhos já pareados aparecem mesmo fora de alcance
     {
         let mut st = state.lock().unwrap();
@@ -582,7 +607,8 @@ fn start_on(ip: [u8; 4], lan: bool, name: &str, store: Storage, notify: Box<dyn 
 }
 
 fn cmd_loop(sh: Arc<Shared>, rx: Receiver<Cmd>, share_tx: Sender<ShareJob>, lan: bool) {
-    let mut last_announce = Instant::now() - Duration::from_secs(3600);
+    // None: ainda não anunciou (Instant - Duration pode estourar logo após o boot)
+    let mut last_announce: Option<Instant> = None;
     loop {
         if sh.stop.load(Ordering::Relaxed) {
             return;
@@ -590,9 +616,9 @@ fn cmd_loop(sh: Arc<Shared>, rx: Receiver<Cmd>, share_tx: Sender<ShareJob>, lan:
         // anuncia logo, e de tempos em tempos (mais seguido se nada conectado)
         let none = sh.conns.lock().unwrap().is_empty();
         let every = if none { 30 } else { 300 };
-        if lan && last_announce.elapsed().as_secs() >= every {
+        if lan && last_announce.map_or(true, |t| t.elapsed().as_secs() >= every) {
             announce(&sh);
-            last_announce = Instant::now();
+            last_announce = Some(Instant::now());
         }
         let c = match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(c) => c,
@@ -607,7 +633,7 @@ fn cmd_loop(sh: Arc<Shared>, rx: Receiver<Cmd>, share_tx: Sender<ShareJob>, lan:
         match c {
             Cmd::Announce => {
                 announce(&sh);
-                last_announce = Instant::now();
+                last_announce = Some(Instant::now());
             }
             Cmd::Pair(id) => send(&id, Conn::Pair),
             Cmd::Accept(id) => send(&id, Conn::Accept),
@@ -760,28 +786,32 @@ fn share_send(sh: &Shared, offer: ShareOffer) -> Result<(), String> {
     // espera o celular conectar; se não vier, desiste e a fila anda
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let start = Instant::now();
-    let sock = loop {
-        match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if start.elapsed() > sh.share_wait || sh.stop.load(Ordering::Relaxed) {
-                    return Err("o celular não buscou o arquivo".into());
+    // aceita até o celular pareado aparecer: quem bater antes (scanner, outro programa) não tira a vez
+    let mut st = loop {
+        let sock = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if start.elapsed() > sh.share_wait || sh.stop.load(Ordering::Relaxed) {
+                        return Err("o celular não buscou o arquivo".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                Err(e) => return Err(e.to_string()),
             }
-            Err(e) => return Err(e.to_string()),
+        };
+        sock.set_nonblocking(false).ok();
+        sock.set_read_timeout(Some(Duration::from_secs(20))).ok();
+        sock.set_write_timeout(Some(Duration::from_secs(20))).ok();
+        let conn = rustls::ServerConnection::new(sh.tls.server.clone()).map_err(|e| e.to_string())?;
+        let mut st = Stream::S(rustls::StreamOwned::new(conn, sock));
+        if st.handshake().is_ok() && st.peer_cert().as_deref() == Some(cert.as_slice()) {
+            break st;
         }
+        // não é o celular pareado: fecha esta e volta a esperar
     };
     drop(listener); // a porta volta para a faixa
-    sock.set_nonblocking(false).ok();
-    sock.set_read_timeout(Some(Duration::from_secs(20))).ok();
-    sock.set_write_timeout(Some(Duration::from_secs(20))).ok();
-    let conn = rustls::ServerConnection::new(sh.tls.server.clone()).map_err(|e| e.to_string())?;
-    let mut st = Stream::S(rustls::StreamOwned::new(conn, sock));
-    st.handshake().map_err(|e| format!("TLS: {e}"))?;
-    if st.peer_cert().as_deref() != Some(cert.as_slice()) {
-        return Err("quem conectou não é o celular pareado".into());
-    }
+    let mut enviados = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         if sh.stop.load(Ordering::Relaxed) {
@@ -792,6 +822,11 @@ fn share_send(sh: &Shared, offer: ShareOffer) -> Result<(), String> {
             break;
         }
         st.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        enviados += n as u64;
+    }
+    // menos bytes que o anunciado (arquivo encolheu): erro, sem close_notify, para o celular não aceitar o truncado
+    if enviados != size {
+        return Err("o arquivo mudou durante o envio".into());
     }
     st.flush().map_err(|e| e.to_string())?;
     if let Stream::S(s) = &mut st {
@@ -834,9 +869,10 @@ fn udp_loop(sh: Arc<Shared>) {
         }
         let port = b["tcpPort"].as_u64().unwrap_or(1716) as u16;
         let ident = b.clone();
+        let Some(vaga) = pega_vaga() else { continue };
         let sh2 = sh.clone();
         let _ = std::thread::Builder::new().name("celular-con".into()).spawn(move || {
-            if let Err(e) = connect_out(sh2, from.ip(), port, ident) {
+            if let Err(e) = connect_out(sh2, from.ip(), port, ident, vaga) {
                 crate::log(&format!("celular: conexão de saída: {e}"));
             }
         });
@@ -848,11 +884,13 @@ fn accept_loop(sh: Arc<Shared>, l: TcpListener) {
     while !sh.stop.load(Ordering::Relaxed) {
         match l.accept() {
             Ok((s, _)) => {
+                // muitas conexões esperando identidade: fecha a nova (a porta não vira fila de threads)
+                let Some(vaga) = pega_vaga() else { continue };
                 // no Windows o socket aceito herda o modo não bloqueante
                 let _ = s.set_nonblocking(false);
                 let sh2 = sh.clone();
                 let _ = std::thread::Builder::new().name("celular-con".into()).spawn(move || {
-                    if let Err(e) = connect_in(sh2, s) {
+                    if let Err(e) = connect_in(sh2, s, vaga) {
                         crate::log(&format!("celular: conexão de entrada: {e}"));
                     }
                 });
@@ -879,18 +917,18 @@ fn read_plain_line(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 }
 
 /// Recebemos o UDP do celular: abrimos TCP, mandamos a identidade, somos o servidor TLS.
-fn connect_out(sh: Arc<Shared>, ip: IpAddr, port: u16, ident: Value) -> Result<(), String> {
+fn connect_out(sh: Arc<Shared>, ip: IpAddr, port: u16, ident: Value, vaga: Vaga) -> Result<(), String> {
     let mut sock = TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_secs(5)).map_err(|e| e.to_string())?;
     let peer_id = ident["deviceId"].as_str().unwrap_or("").to_string();
     let ver = ident["protocolVersion"].as_u64().unwrap_or(7);
     sock.write_all(identity(&sh.me, Some((&peer_id, ver))).as_bytes()).map_err(|e| e.to_string())?;
     let conn = rustls::ServerConnection::new(sh.tls.server.clone()).map_err(|e| e.to_string())?;
-    session(sh, Stream::S(rustls::StreamOwned::new(conn, sock)), ident)
+    session(sh, Stream::S(rustls::StreamOwned::new(conn, sock)), ident, vaga)
 }
 
 /// O celular abriu TCP para nós (respondendo ao nosso anúncio): ele manda a
 /// identidade e nós somos o cliente TLS.
-fn connect_in(sh: Arc<Shared>, mut sock: TcpStream) -> Result<(), String> {
+fn connect_in(sh: Arc<Shared>, mut sock: TcpStream, vaga: Vaga) -> Result<(), String> {
     sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let line = read_plain_line(&mut sock).map_err(|e| e.to_string())?;
     let j: Value = serde_json::from_slice(line.trim_ascii()).map_err(|_| "identidade inválida".to_string())?;
@@ -902,12 +940,14 @@ fn connect_in(sh: Arc<Shared>, mut sock: TcpStream) -> Result<(), String> {
         return Ok(());
     }
     let conn = rustls::ClientConnection::new(sh.tls.client.clone(), ServerName::try_from("kdeconnect").map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    session(sh, Stream::C(rustls::StreamOwned::new(conn, sock)), ident)
+    session(sh, Stream::C(rustls::StreamOwned::new(conn, sock)), ident, vaga)
 }
 
-fn session(sh: Arc<Shared>, mut st: Stream, mut ident: Value) -> Result<(), String> {
+fn session(sh: Arc<Shared>, mut st: Stream, mut ident: Value, vaga: Vaga) -> Result<(), String> {
     st.sock().set_read_timeout(Some(Duration::from_secs(10))).ok();
     st.handshake().map_err(|e| format!("TLS: {e}"))?;
+    // handshake feito: a sessão (que pode durar horas) não ocupa mais a vaga
+    drop(vaga);
     let peer_cert = st.peer_cert().ok_or("celular sem certificado")?;
     let ver = ident["protocolVersion"].as_u64().unwrap_or(7);
     let mut buf: Vec<u8> = Vec::new();
@@ -1049,7 +1089,11 @@ fn session(sh: Arc<Shared>, mut st: Stream, mut ident: Value) -> Result<(), Stri
                 sh.event(Event::Paired { device: name.clone() });
                 hello(&mut st);
             } else if want && !paired {
-                let ts = b["timestamp"].as_i64().unwrap_or(0);
+                // pedido real do celular sempre traz timestamp; sem ele é resposta tardia ao nosso pedido (já expirou)
+                let Some(ts) = b["timestamp"].as_i64() else {
+                    crate::log("celular: resposta de pareamento tardia ignorada");
+                    continue;
+                };
                 if ver >= 8 && (crate::gcal::now_unix() - ts).abs() > 30 * 60 {
                     continue; // relógio muito diferente: o protocolo manda ignorar
                 }

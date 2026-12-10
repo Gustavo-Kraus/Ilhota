@@ -44,14 +44,13 @@ pub struct Activity {
 pub fn activity_for(input: &str) -> Option<Activity> {
     let j: Value = serde_json::from_str(input).ok()?;
     let s = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let mk = |state: &str, text: String| Activity { session: s("session_id"), state: state.into(), project: project_name(&s("cwd")), text };
+    let mk = |state: &str, text: String| Activity { session: s("session_id"), state: state.into(), project: ultimo_componente(&s("cwd")), text };
     match s("hook_event_name").as_str() {
         "UserPromptSubmit" => Some(mk("working", "Pensando…".into())),
         "PreToolUse" => Some(mk("working", tool_text(&s("tool_name"), j.get("tool_input").unwrap_or(&Value::Null)))),
         "Notification" => {
             let kind = s("notification_type");
-            let low = s("message").to_lowercase();
-            if kind == "permission_prompt" || low.contains("permission") {
+            if e_permissao(&s("message"), &kind) {
                 let (_, detail) = translate(&s("message"), &kind);
                 Some(mk("waiting", detail))
             } else {
@@ -62,10 +61,6 @@ pub fn activity_for(input: &str) -> Option<Activity> {
         "SessionEnd" => Some(mk("done", String::new())),
         _ => None,
     }
-}
-
-fn base(p: &str) -> String {
-    p.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(p).to_string()
 }
 
 fn cut(t: &str, n: usize) -> String {
@@ -85,9 +80,9 @@ pub fn tool_text(tool: &str, input: &Value) -> String {
             let d = f("description");
             if !d.is_empty() { cut(d, 60) } else { format!("Rodando {}", cut(f("command"), 50)) }
         }
-        "Edit" | "MultiEdit" | "Write" => format!("Editando {}", base(f("file_path"))),
-        "NotebookEdit" => format!("Editando {}", base(f("notebook_path"))),
-        "Read" => format!("Lendo {}", base(f("file_path"))),
+        "Edit" | "MultiEdit" | "Write" => format!("Editando {}", ultimo_componente(f("file_path"))),
+        "NotebookEdit" => format!("Editando {}", ultimo_componente(f("notebook_path"))),
+        "Read" => format!("Lendo {}", ultimo_componente(f("file_path"))),
         "Grep" => format!("Procurando “{}”", cut(f("pattern"), 30)),
         "Glob" => "Procurando arquivos".into(),
         "WebFetch" => "Lendo uma página".into(),
@@ -112,7 +107,7 @@ pub fn tool_text(tool: &str, input: &Value) -> String {
 pub fn notice_for(input: &str) -> Option<(String, String, &'static str)> {
     let j: Value = serde_json::from_str(input).ok()?;
     let s = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let project = project_name(&s("cwd"));
+    let project = ultimo_componente(&s("cwd"));
     let event = s("hook_event_name");
     match event.as_str() {
         "Stop" => {
@@ -139,14 +134,20 @@ fn title(head: &str, project: &str) -> String {
     }
 }
 
-fn project_name(cwd: &str) -> String {
-    cwd.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("").to_string()
+/// Último componente de um caminho (pasta do projeto ou nome do arquivo).
+fn ultimo_componente(caminho: &str) -> String {
+    caminho.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("").to_string()
+}
+
+/// Pedido de permissão do Claude Code (o aviso vem em inglês).
+fn e_permissao(msg: &str, kind: &str) -> bool {
+    kind == "permission_prompt" || msg.to_lowercase().contains("permission")
 }
 
 /// Mensagens do Claude Code (em inglês) → português.
 fn translate(msg: &str, kind: &str) -> (&'static str, String) {
     let low = msg.to_lowercase();
-    if kind == "permission_prompt" || low.contains("permission") {
+    if e_permissao(msg, kind) {
         // "Claude needs your permission to use Bash"
         let tool = msg.split(" to use ").nth(1).map(|t| t.trim().trim_end_matches('.').to_string());
         return ("Claude pede permissão", tool.map(|t| format!("Para usar {t}")).unwrap_or_else(|| "Aprove ou recuse no Claude".into()));
