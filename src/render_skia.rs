@@ -2,7 +2,7 @@
 //! sistema) e os ícones SVG do tema (Breeze no KDE), pintados na cor pedida.
 //! Mesma interface do `render_d2d.rs`: `ui.rs` desenha nos dois igual.
 
-use super::{vivid, Align, Color, Fill, Rect, Shape, SPARK};
+use super::{Align, Color, Fill, Rect, Shape, SPARK, SPARK_RAYS};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
 use std::collections::HashMap;
 use tiny_skia::{FillRule, GradientStop, Mask, Paint, Path, PathBuilder, Pattern, Pixmap, Point, RadialGradient, Shader, SpreadMode, Transform};
@@ -28,9 +28,13 @@ pub struct Renderer {
     /// Texto já diagramado: (texto, tamanho*10, negrito, largura de quebra) → buffer.
     layouts: HashMap<(String, u32, bool, u32), Buffer>,
     art: Option<Art>,
+    /// Capa que já falhou ao decodificar: não tenta de novo a cada quadro.
+    falhou: Option<u64>,
     images: HashMap<String, Pixmap>,
     markers: std::collections::HashSet<String>,
     icons: Icons,
+    /// Ícones já tingidos: (glifo, tamanho, cor em bits) → pixmap.
+    tintados: HashMap<(char, u32, [u32; 4]), Pixmap>,
 }
 
 fn col(c: Color) -> tiny_skia::Color {
@@ -133,9 +137,11 @@ impl Renderer {
             family: None,
             layouts: HashMap::new(),
             art: None,
+            falhou: None,
             images: HashMap::new(),
             markers: Default::default(),
             icons: Icons::default(),
+            tintados: HashMap::new(),
         };
         r.set_font(font);
         Ok(r)
@@ -194,14 +200,6 @@ impl Renderer {
 
     pub fn save_png(&mut self, path: &str) -> Result<(), String> {
         self.pix.save_png(path).map_err(|e| e.to_string())
-    }
-
-    /// Alfa de um pixel (para saber onde a ilha recebe clique).
-    pub fn alpha_at(&self, x: i32, y: i32) -> u8 {
-        if x < 0 || y < 0 || x >= self.width || y >= self.height {
-            return 0;
-        }
-        self.pix.data()[((y * self.width + x) * 4 + 3) as usize]
     }
 
     // ---------- recorte ----------
@@ -284,18 +282,7 @@ impl Renderer {
 
     /// Sombra suave: camadas sobrepostas, cada uma um pouco maior e mais fraca.
     pub fn shadow(&mut self, sh: &Shape, size: f32, opacity: f32) {
-        const N: usize = 12;
-        for i in 0..N {
-            let k = (i + 1) as f32 / N as f32;
-            let d = size * k;
-            let mut s = *sh;
-            s.rect = sh.rect.inflate(d * 0.6);
-            s.rect.y += size * 0.25;
-            s.rect.h += d * 0.4;
-            s.top_r += d * 0.6;
-            s.bottom_r += d * 0.6;
-            s.ear_r = 0.0;
-            let a = opacity * (1.0 - k).powf(1.6) / N as f32 * 2.2;
+        for (s, a) in super::sombra_camadas(sh, size, opacity) {
             self.fill_shape(&s, &Fill::Solid([0.0, 0.0, 0.0, a]));
         }
     }
@@ -320,14 +307,10 @@ impl Renderer {
 
     /// Faísca do Claude: raios afinando do centro, com comprimentos irregulares.
     pub fn spark(&mut self, cx: f32, cy: f32, rad: f32, rot: f32, c: Color) {
-        const RAYS: [(f32, f32); 12] = [
-            (0.0, 1.0), (31.0, 0.8), (59.0, 0.97), (91.0, 0.85), (121.0, 1.0), (151.0, 0.79),
-            (181.0, 0.95), (211.0, 0.87), (240.0, 1.0), (271.0, 0.82), (301.0, 0.96), (331.0, 0.86),
-        ];
         let wb = rad * 0.13;
         let wt = rad * 0.075;
         let mut tips = Vec::new();
-        for (deg, len) in RAYS {
+        for (deg, len) in SPARK_RAYS {
             let a = deg.to_radians() + rot;
             let (dx, dy) = (a.cos(), a.sin());
             let (nx, ny) = (-dy, dx);
@@ -509,15 +492,24 @@ impl Renderer {
             self.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, size * 0.18, c);
             return;
         };
-        let Some(mut tinted) = Pixmap::new(px, px) else { return };
-        let (cr, cg, cb, ca) = (c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0), c[3].clamp(0.0, 1.0));
-        for (o, a) in tinted.data_mut().chunks_exact_mut(4).zip(alpha.iter()) {
-            let a = *a as f32 / 255.0 * ca;
-            o[0] = (cr * a * 255.0) as u8;
-            o[1] = (cg * a * 255.0) as u8;
-            o[2] = (cb * a * 255.0) as u8;
-            o[3] = (a * 255.0) as u8;
+        // a tinta só muda com o glifo, o tamanho ou a cor: não refaz a cada quadro
+        let chave = (glyph, px, c.map(f32::to_bits));
+        if !self.tintados.contains_key(&chave) {
+            let Some(mut tinted) = Pixmap::new(px, px) else { return };
+            let (cr, cg, cb, ca) = (c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0), c[3].clamp(0.0, 1.0));
+            for (o, a) in tinted.data_mut().chunks_exact_mut(4).zip(alpha.iter()) {
+                let a = *a as f32 / 255.0 * ca;
+                o[0] = (cr * a * 255.0) as u8;
+                o[1] = (cg * a * 255.0) as u8;
+                o[2] = (cb * a * 255.0) as u8;
+                o[3] = (a * 255.0) as u8;
+            }
+            if self.tintados.len() > 300 {
+                self.tintados.clear();
+            }
+            self.tintados.insert(chave, tinted);
         }
+        let Some(tinted) = self.tintados.get(&chave) else { return };
         let x = (r.x + (r.w - px as f32) / 2.0).round() as i32;
         let y = (r.y + (r.h - px as f32) / 2.0).round() as i32;
         self.pix.draw_pixmap(x, y, tinted.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), self.mask.as_ref());
@@ -529,10 +521,17 @@ impl Renderer {
         if self.art.as_ref().map(|a| a.id) == Some(id) {
             return;
         }
+        if self.falhou == Some(id) {
+            self.art = None;
+            return;
+        }
         self.art = decode(bytes).map(|px| {
             let color = dominant(&px);
             Art { id, px, color }
         });
+        if self.art.is_none() {
+            self.falhou = Some(id);
+        }
     }
 
     pub fn art_color(&mut self, id: u64, bytes: &[u8]) -> Option<Color> {
@@ -585,18 +584,6 @@ impl Renderer {
         self.markers.retain(|k| !k.starts_with(prefix));
     }
 
-    /// Guarda uma imagem (PNG/JPEG/SVG em bytes) com uma chave, para `draw_image`.
-    pub fn add_image_bytes(&mut self, key: &str, bytes: &[u8], size: u32) -> bool {
-        let px = decode(bytes).or_else(|| svg_pixmap(bytes, size));
-        match px {
-            Some(p) => {
-                self.images.insert(key.to_string(), p);
-                true
-            }
-            None => false,
-        }
-    }
-
     pub fn draw_image(&mut self, key: &str, r: Rect, alpha: f32) {
         let Some(img) = self.images.get(key) else { return };
         let (w, h) = (img.width() as f32, img.height() as f32);
@@ -621,7 +608,8 @@ impl Renderer {
 }
 
 fn decode(bytes: &[u8]) -> Option<Pixmap> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    // reduz antes de copiar: capa grande ficava com dezenas de MB e um laço enorme na UI thread
+    let img = image::load_from_memory(bytes).ok()?.thumbnail(256, 256).to_rgba8();
     let (w, h) = img.dimensions();
     let mut px = Pixmap::new(w, h)?;
     for (o, p) in px.data_mut().chunks_exact_mut(4).zip(img.as_raw().chunks_exact(4)) {
@@ -643,30 +631,10 @@ fn svg_pixmap(bytes: &[u8], size: u32) -> Option<Pixmap> {
     Some(px)
 }
 
-/// Cor mais marcante da capa (pesando saturação), já "viva" para o fundo preto.
+/// Cor predominante da capa (RGBA, pré-multiplicado: os canais RGB já vêm nessa ordem).
 fn dominant(px: &Pixmap) -> Option<Color> {
-    let (mut r, mut g, mut b, mut wt) = (0f32, 0f32, 0f32, 0f32);
-    let (mut ar, mut ag, mut ab, mut n) = (0f32, 0f32, 0f32, 0f32);
-    for p in px.data().chunks_exact(4 * 3) {
-        let (pr, pg, pb) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
-        let mx = pr.max(pg).max(pb);
-        let mn = pr.min(pg).min(pb);
-        let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
-        ar += pr;
-        ag += pg;
-        ab += pb;
-        n += 1.0;
-        if mx < 0.15 || sat < 0.2 {
-            continue;
-        }
-        let k = sat * sat * mx;
-        r += pr * k;
-        g += pg * k;
-        b += pb * k;
-        wt += k;
-    }
-    let base = if wt > 0.5 { [r / wt, g / wt, b / wt] } else if n > 0.0 { [ar / n, ag / n, ab / n] } else { return None };
-    Some(vivid(base))
+    // todos os pixels (antes era 1 de cada 3)
+    super::dominante(px.data().chunks_exact(4).map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]))
 }
 
 // ---------- ícones do tema ----------

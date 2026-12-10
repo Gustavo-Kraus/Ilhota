@@ -63,6 +63,56 @@ pub enum Align {
     Right,
 }
 
+/// Raios da faísca do Claude: (ângulo em graus, comprimento relativo).
+pub(crate) const SPARK_RAYS: [(f32, f32); 12] = [
+    (0.0, 1.0), (31.0, 0.8), (59.0, 0.97), (91.0, 0.85), (121.0, 1.0), (151.0, 0.79),
+    (181.0, 0.95), (211.0, 0.87), (240.0, 1.0), (271.0, 0.82), (301.0, 0.96), (331.0, 0.86),
+];
+
+/// Camadas da sombra da ilha: (forma, alfa de cada camada), da mais forte à mais leve.
+pub(crate) fn sombra_camadas(sh: &Shape, size: f32, opacity: f32) -> impl Iterator<Item = (Shape, f32)> {
+    const N: usize = 12;
+    let sh = *sh;
+    (0..N).map(move |i| {
+        let k = (i + 1) as f32 / N as f32;
+        let d = size * k;
+        let mut s = sh;
+        s.rect = sh.rect.inflate(d * 0.6);
+        s.rect.y += size * 0.25;
+        s.rect.h += d * 0.4;
+        s.top_r += d * 0.6;
+        s.bottom_r += d * 0.6;
+        s.ear_r = 0.0;
+        (s, opacity * (1.0 - k).powf(1.6) / N as f32 * 2.2)
+    })
+}
+
+/// Cor predominante de uma capa (pixels RGB 0..1): média ponderada pela saturação, ignorando
+/// pretos, brancos e cinzas; sem nada saturado, a média simples. Depois clareia para o fundo escuro.
+pub(crate) fn dominante(pixels: impl Iterator<Item = [f32; 3]>) -> Option<Color> {
+    let (mut r, mut g, mut b, mut wt) = (0f32, 0f32, 0f32, 0f32);
+    let (mut ar, mut ag, mut ab, mut n) = (0f32, 0f32, 0f32, 0f32);
+    for [pr, pg, pb] in pixels {
+        let mx = pr.max(pg).max(pb);
+        let mn = pr.min(pg).min(pb);
+        let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+        ar += pr;
+        ag += pg;
+        ab += pb;
+        n += 1.0;
+        if mx < 0.15 || sat < 0.2 {
+            continue;
+        }
+        let k = sat * sat * mx;
+        r += pr * k;
+        g += pg * k;
+        b += pb * k;
+        wt += k;
+    }
+    let base = if wt > 0.5 { [r / wt, g / wt, b / wt] } else if n > 0.0 { [ar / n, ag / n, ab / n] } else { return None };
+    Some(vivid(base))
+}
+
 pub(crate) fn vivid([r, g, b]: [f32; 3]) -> Color {
     // HSV: garante saturação e brilho mínimos para ler bem sobre preto
     let mx = r.max(g).max(b);

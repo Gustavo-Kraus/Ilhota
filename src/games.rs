@@ -14,15 +14,51 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::activity::{End, Shared, Update};
 
+/// Strings entre aspas de uma linha do VDF, com `\\` e `\"` desescapados.
+/// Aspa escapada dentro do valor não fecha a string.
+fn vdf_strings(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = line.chars();
+    while let Some(c) = it.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut s = String::new();
+        let mut fechada = false;
+        while let Some(c) = it.next() {
+            match c {
+                '\\' => match it.next() {
+                    Some('"') => s.push('"'),
+                    Some('\\') => s.push('\\'),
+                    Some(o) => {
+                        s.push('\\');
+                        s.push(o);
+                    }
+                    None => s.push('\\'),
+                },
+                '"' => {
+                    fechada = true;
+                    break;
+                }
+                _ => s.push(c),
+            }
+        }
+        if fechada {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Pares chave/valor de um arquivo VDF/ACF da Steam (só o nível que interessa;
 /// as chaves de blocos internos também entram, mas o primeiro valor ganha).
 pub fn vdf_pairs(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for line in text.lines() {
-        let parts: Vec<&str> = line.split('"').collect();
-        // "chave"  "valor"  → ["", chave, ws, valor, ""]
-        if parts.len() >= 5 {
-            out.entry(parts[1].to_string()).or_insert_with(|| parts[3].replace("\\\\", "\\"));
+        let p = vdf_strings(line);
+        // "chave"  "valor"
+        if p.len() >= 2 {
+            out.entry(p[0].clone()).or_insert_with(|| p[1].clone());
         }
     }
     out
@@ -32,8 +68,8 @@ pub fn vdf_pairs(text: &str) -> HashMap<String, String> {
 pub fn library_paths(text: &str) -> Vec<PathBuf> {
     text.lines()
         .filter_map(|l| {
-            let p: Vec<&str> = l.split('"').collect();
-            (p.len() >= 5 && p[1] == "path").then(|| PathBuf::from(p[3].replace("\\\\", "\\")))
+            let p = vdf_strings(l);
+            (p.len() >= 2 && p[0] == "path").then(|| PathBuf::from(&p[1]))
         })
         .collect()
 }
@@ -106,13 +142,15 @@ pub fn start(hwnd: isize, acts: Shared) {
     std::thread::spawn(move || {
         let mut seen: HashMap<String, Track> = HashMap::new();
         let mut cache: HashMap<PathBuf, (SystemTime, Option<SteamJob>)> = HashMap::new();
-        let mut libs: (Instant, Vec<PathBuf>) = (Instant::now() - Duration::from_secs(3600), Vec::new());
+        // Option: Instant::now() - 3600 s estoura se o PC ligou há menos de 1 h
+        let mut libs: (Option<Instant>, Vec<PathBuf>) = (None, Vec::new());
+        let mut epic_bytes: HashMap<String, (Instant, u64)> = HashMap::new();
         loop {
-            if libs.0.elapsed() > Duration::from_secs(300) {
-                libs = (Instant::now(), steam_libraries());
+            let on = ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+            if on && libs.0.map_or(true, |t| t.elapsed() > Duration::from_secs(300)) {
+                libs = (Some(Instant::now()), steam_libraries());
             }
             let mut now_jobs: Vec<(String, String, u64, u64, bool)> = Vec::new();
-            let on = ENABLED.load(std::sync::atomic::Ordering::Relaxed);
             for lib in libs.1.iter().filter(|_| on) {
                 let Ok(rd) = std::fs::read_dir(lib.join("steamapps")) else { continue };
                 for e in rd.flatten() {
@@ -136,7 +174,7 @@ pub fn start(hwnd: isize, acts: Shared) {
                     }
                 }
             }
-            for (id, name, done, total) in if on { epic_jobs() } else { Vec::new() } {
+            for (id, name, done, total) in if on { epic_jobs(&mut epic_bytes) } else { Vec::new() } {
                 now_jobs.push((id, name, done, total, false));
             }
 
@@ -169,14 +207,22 @@ pub fn start(hwnd: isize, acts: Shared) {
                 let gone: Vec<String> = seen.keys().filter(|k| !now_jobs.iter().any(|j| &j.0 == *k)).cloned().collect();
                 for id in gone {
                     let tr = seen.remove(&id).unwrap();
-                    let finished = finished(&id, &cache);
+                    // com a Epic desligada não dá para saber se terminou: sai sem aviso
+                    let finished = finished(&id, &cache) && (on || !id.starts_with("epic-"));
                     changed |= st.apply(Update { id, title: Some(format!("{} pronto para jogar", tr.title)), state: Some(if finished { End::Done } else { End::Quiet }), ..Default::default() });
                 }
             }
             if changed {
                 crate::platform::post(hwnd, crate::api::WM_ACTIVITY, 0, 0);
             }
-            std::thread::sleep(Duration::from_secs(if now_jobs.is_empty() { 8 } else { 3 }));
+            // desligada, acorda pouco: só lê de novo quando o toggle voltar
+            std::thread::sleep(Duration::from_secs(if !on {
+                60
+            } else if now_jobs.is_empty() {
+                8
+            } else {
+                3
+            }));
         }
     });
 }
@@ -190,7 +236,27 @@ fn finished(id: &str, cache: &HashMap<PathBuf, (SystemTime, Option<SteamJob>)>) 
             std::fs::read_to_string(p).ok().map(|t| vdf_pairs(&t)).is_some_and(|m| m.get("StateFlags").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) & (FULLY_INSTALLED | UPDATE_PAUSED) == FULLY_INSTALLED)
         });
     }
-    true
+    if let Some(guid) = id.strip_prefix("epic-") {
+        return epic_installed(guid);
+    }
+    false
+}
+
+/// Pasta dos manifestos da Epic (`.item`).
+fn epic_manifests() -> PathBuf {
+    std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join(r"Epic\EpicGamesLauncher\Data\Manifests")
+}
+
+/// Instalação Epic concluída: o `.item` fica em Manifests sem `bIsIncompleteInstall`.
+/// Cancelada ou pausada não tem esse arquivo, então não vira "pronto para jogar".
+fn epic_installed(guid: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(epic_manifests()) else { return false };
+    rd.flatten().any(|e| {
+        e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("item"))
+            && std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).is_some_and(|j| {
+                j.get("InstallationGuid").and_then(|v| v.as_str()) == Some(guid) && j.get("bIsIncompleteInstall").and_then(|v| v.as_bool()) != Some(true)
+            })
+    })
 }
 
 fn steam_root() -> Option<PathBuf> {
@@ -215,8 +281,9 @@ fn steam_libraries() -> Vec<PathBuf> {
 }
 
 /// Epic: (id, nome, bytes na pasta, tamanho final).
-fn epic_jobs() -> Vec<(String, String, u64, u64)> {
-    let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join(r"Epic\EpicGamesLauncher\Data\Manifests");
+/// `bytes` guarda (instante, bytes) por job: a pasta só é varrida a cada 20 s.
+fn epic_jobs(bytes: &mut HashMap<String, (Instant, u64)>) -> Vec<(String, String, u64, u64)> {
+    let base = epic_manifests();
     let mut items: Vec<serde_json::Value> = Vec::new();
     for dir in [base.join("Pending"), base.clone()] {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
@@ -239,9 +306,19 @@ fn epic_jobs() -> Vec<(String, String, u64, u64)> {
             continue;
         }
         let total = j.get("InstallSize").and_then(|v| v.as_u64()).unwrap_or(0);
-        let done = dir_size(Path::new(&s("InstallLocation")), 200_000);
+        let key = format!("epic-{guid}");
+        // o máximo evita a barra andar para trás quando a varredura estoura o limite
+        let prev = bytes.get(&key).map_or(0, |(_, b)| *b);
+        let done = match bytes.get(&key) {
+            Some((t, b)) if t.elapsed() < Duration::from_secs(20) => *b,
+            _ => {
+                let b = dir_size(Path::new(&s("InstallLocation")), 200_000).max(prev);
+                bytes.insert(key.clone(), (Instant::now(), b));
+                b
+            }
+        };
         let name = if s("DisplayName").is_empty() { "Jogo da Epic".to_string() } else { s("DisplayName") };
-        out.push((format!("epic-{guid}"), name, done.min(total.max(done)), total));
+        out.push((key, name, done.min(total.max(done)), total));
     }
     out
 }
@@ -283,7 +360,7 @@ pub fn debug() {
             }
         }
     }
-    let epic = epic_jobs();
+    let epic = epic_jobs(&mut HashMap::new());
     println!("Epic: {}", if epic.is_empty() { "nada instalando".to_string() } else { epic.iter().map(|(_, n, d, t)| format!("{n} {}", detail(*d, *t, 0.0))).collect::<Vec<_>>().join(", ") });
 }
 
@@ -320,6 +397,9 @@ mod tests {
         // atualização pausada
         let paused = acf.replace("1026", "518").replace("\"SizeOnDisk\"\t\t\"0\"", "\"SizeOnDisk\"\t\t\"5\"");
         assert!(steam_job(&vdf_pairs(&paused)).unwrap().paused);
+        // aspa escapada no valor e barra dupla no fim do caminho
+        assert_eq!(vdf_pairs("\t\"name\"\t\t\"Jogo \\\"Top\\\"\"")["name"], "Jogo \"Top\"");
+        assert_eq!(library_paths("\t\t\"path\"\t\t\"D:\\\\\\\\\"")[0], PathBuf::from(r"D:\\"));
         let libs = library_paths("\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\Steam\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"E:\\\\SteamLibrary\"\n\t}\n}");
         assert_eq!(libs, vec![PathBuf::from(r"D:\Steam"), PathBuf::from(r"E:\SteamLibrary")]);
         assert_eq!(detail(1_200_000_000, 40_000_000_000, 25_300_000.0), "1,2 GB de 40,0 GB · 25,3 MB/s");

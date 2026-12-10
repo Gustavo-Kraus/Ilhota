@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
-use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SIZE};
+use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SIZE};
 use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible, PostMessageW, WM_APP};
 
@@ -60,15 +60,24 @@ impl Watch {
         if let Some(dir) = downloads.clone() {
             let raw = hwnd.0 as isize;
             let _ = std::thread::Builder::new().name("downloads".into()).spawn(move || unsafe {
-                let Ok(h) = FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE) else { return };
+                // se a vigia quebrar, fecha o handle e reabre depois de uma pausa; sem reabrir, para com log
                 loop {
-                    WaitForSingleObject(h, INFINITE);
-                    let _ = PostMessageW(HWND(raw as _), WM_TRANSFER, WPARAM(0), LPARAM(0));
-                    // um download avisa a cada pedacinho: no máximo 2 por segundo
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    if FindNextChangeNotification(h).is_err() {
-                        break;
+                    let Ok(h) = FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE) else {
+                        crate::log("downloads: não consegui vigiar a pasta de Downloads");
+                        return;
+                    };
+                    loop {
+                        WaitForSingleObject(h, INFINITE);
+                        let _ = PostMessageW(HWND(raw as _), WM_TRANSFER, WPARAM(0), LPARAM(0));
+                        // um download avisa a cada pedacinho: no máximo 2 por segundo
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        if FindNextChangeNotification(h).is_err() {
+                            break;
+                        }
                     }
+                    let _ = FindCloseChangeNotification(h);
+                    crate::log("downloads: a vigia da pasta parou; tentando de novo");
+                    std::thread::sleep(std::time::Duration::from_secs(2));
                 }
             });
         }
@@ -147,11 +156,12 @@ unsafe extern "system" fn enum_copy(h: HWND, lp: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// "45% concluído" → 0.45.
+/// "45% concluído" → 0.45; "12,5% concluído" (vírgula decimal) → 0.125.
 pub fn percent(title: &str) -> Option<f32> {
     let i = title.find('%')?;
-    let digits: String = title[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
-    digits.parse::<f32>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0))
+    let num: String = title[..i].chars().rev().take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
+    let num = num.trim_start_matches([',', '.']).replace(',', ".");
+    num.parse::<f32>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0))
 }
 
 /// Nome que o usuário reconhece: "relatorio.pdf.crdownload" → "relatorio.pdf".
@@ -170,9 +180,18 @@ fn finished_name(temp: &Path, name: &str) -> Option<String> {
     if name != "arquivo" {
         return dir.join(name).exists().then(|| name.to_string());
     }
-    // temporário sem nome ainda: o arquivo mais novo da pasta, se for de agora
-    let newest = std::fs::read_dir(dir).ok()?.flatten().filter_map(|d| Some((d.metadata().ok()?.modified().ok()?, d.file_name()))).max_by_key(|(t, _)| *t)?;
-    (newest.0.elapsed().map(|e| e.as_secs() < 10).unwrap_or(false)).then(|| newest.1.to_string_lossy().to_string())
+    // temporário sem nome ainda: o único arquivo novo (não temporário) da pasta; se houver mais de um, não chuta
+    let is_temp = |p: &Path| p.extension().is_some_and(|e| TEMP_EXT.contains(&e.to_string_lossy().to_lowercase().as_str()));
+    let novos: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|d| d.file_type().is_ok_and(|t| t.is_file()) && !is_temp(&d.path()))
+        .filter(|d| d.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 10))
+        .collect();
+    match novos.as_slice() {
+        [unico] => Some(unico.file_name().to_string_lossy().to_string()),
+        _ => None,
+    }
 }
 
 pub fn speed_text(bps: f64) -> String {
@@ -191,6 +210,8 @@ mod tests {
         assert_eq!(percent("45% concluído"), Some(0.45));
         assert_eq!(percent("Copiando 100% concluído"), Some(1.0));
         assert_eq!(percent("Calculando..."), None);
+        assert_eq!(percent("12,5% concluído"), Some(0.125));
+        assert_eq!(percent(",45%"), Some(0.45));
     }
 
     #[test]

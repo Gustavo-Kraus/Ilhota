@@ -6,6 +6,7 @@
 //! Windows.Gaming.Input; headsets Corsair (HS80...) pelo receptor USB, em
 //! `corsair.rs`. A leitura roda numa thread e avisa com `WM_BATTERY`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use windows::core::GUID;
@@ -43,18 +44,22 @@ pub struct Dev {
 pub struct Batteries {
     pub list: Arc<Mutex<Vec<Dev>>>,
     hwnd: isize,
+    /// Número da última leitura pedida, e da última aplicada: leitura antiga não sobrescreve a nova.
+    pedidos: Arc<AtomicU64>,
+    aplicado: Arc<AtomicU64>,
 }
 
 #[cfg(windows)]
 impl Batteries {
     pub fn new(hwnd: isize) -> Batteries {
-        Batteries { list: Arc::new(Mutex::new(Vec::new())), hwnd: hwnd }
+        Batteries { list: Arc::new(Mutex::new(Vec::new())), hwnd: hwnd, pedidos: Arc::new(AtomicU64::new(0)), aplicado: Arc::new(AtomicU64::new(0)) }
     }
 
     /// Lê de novo numa thread (depois de `delay_ms`: o aparelho demora a informar
     /// a bateria logo que conecta).
     pub fn refresh(&self, delay_ms: u64) {
         let me = self.clone();
+        let seq = me.pedidos.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = std::thread::Builder::new().name("bateria".into()).spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             unsafe {
@@ -65,6 +70,11 @@ impl Batteries {
             now.extend(crate::corsair::headsets());
             let changed = {
                 let mut g = me.list.lock().unwrap();
+                // outra leitura, pedida depois, já foi aplicada: esta está velha
+                if seq < me.aplicado.load(Ordering::SeqCst) {
+                    return;
+                }
+                me.aplicado.store(seq, Ordering::SeqCst);
                 let c = *g != now;
                 *g = now;
                 c

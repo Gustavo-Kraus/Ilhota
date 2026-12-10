@@ -25,6 +25,8 @@ fn presents() -> &'static Mutex<HashMap<u32, VecDeque<i64>>> {
 
 /// Diagnóstico (`--fps-debug`): quantos Present por (processo, swapchain, flags, sync).
 type DebugKey = (u32, u64, u32, u32);
+/// Liga a contagem de diagnóstico só durante `debug()`, para não pegar o lock a cada quadro.
+static DEBUG_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn debug_counts() -> &'static Mutex<Option<HashMap<DebugKey, u32>>> {
     static D: OnceLock<Mutex<Option<HashMap<DebugKey, u32>>>> = OnceLock::new();
     D.get_or_init(|| Mutex::new(None))
@@ -68,14 +70,16 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     // DXGI Present_Start: (swapchain *, Flags u32, SyncInterval u32)
     let (chain, flags, sync) = if h.ProviderId == DXGI && r.UserDataLength >= 16 && !r.UserData.is_null() {
         let d = std::slice::from_raw_parts(r.UserData as *const u8, r.UserDataLength as usize);
-        let ptr = if r.UserDataLength >= 16 { u64::from_le_bytes(d[0..8].try_into().unwrap_or([0; 8])) } else { 0 };
+        let ptr = u64::from_le_bytes(d[0..8].try_into().unwrap_or([0; 8]));
         (ptr, u32::from_le_bytes(d[8..12].try_into().unwrap_or([0; 4])), u32::from_le_bytes(d[12..16].try_into().unwrap_or([0; 4])))
     } else {
         (0, 0, 0)
     };
-    if let Ok(mut g) = debug_counts().lock() {
-        if let Some(m) = g.as_mut() {
-            *m.entry((h.ProcessId, chain, flags, sync)).or_default() += 1;
+    if DEBUG_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(mut g) = debug_counts().lock() {
+            if let Some(m) = g.as_mut() {
+                *m.entry((h.ProcessId, chain, flags, sync)).or_default() += 1;
+            }
         }
     }
     if flags & DXGI_PRESENT_TEST != 0 {
@@ -131,9 +135,7 @@ fn stop_session() {
     }
 }
 
-pub struct Fps {
-    session: CONTROLTRACE_HANDLE,
-}
+pub struct Fps;
 
 impl Fps {
     /// Abre a sessão de eventos e começa a contar (thread própria).
@@ -155,7 +157,11 @@ impl Fps {
                 return Err(Error::Other(r.0));
             }
             for g in [DXGI, D3D9] {
-                let _ = EnableTraceEx2(handle, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, TRACE_LEVEL_INFORMATION as u8, 0, 0, 0, None);
+                // um provedor pode falhar e o outro funcionar: só registra
+                let r = EnableTraceEx2(handle, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, TRACE_LEVEL_INFORMATION as u8, 0, 0, 0, None);
+                if r != ERROR_SUCCESS {
+                    crate::log(&format!("FPS: provedor {g:?} não ativou: {r:?}"));
+                }
             }
             presents().lock().unwrap().clear();
             let _ = std::thread::Builder::new().name("fps-etw".into()).spawn(|| {
@@ -173,7 +179,7 @@ impl Fps {
                     let _ = CloseTrace(h);
                 }
             });
-            Ok(Fps { session: handle })
+            Ok(Fps)
         }
     }
 
@@ -182,15 +188,7 @@ impl Fps {
     /// O Windows entrega os eventos em lotes (até ~1 s atrasados): conta o
     /// segundo que termina no quadro mais novo recebido, não o que termina agora.
     pub fn fps(&self, pid: u32) -> Option<f32> {
-        let freq = ts_freq();
-        if last_seen().lock().ok()?.get(&pid).map_or(true, |t| t.elapsed().as_secs() >= 3) {
-            return None; // parou de desenhar
-        }
-        let map = presents().lock().ok()?;
-        let q = map.get(&pid)?;
-        let newest = *q.back()?;
-        let n = q.iter().filter(|t| newest - **t < freq).count();
-        (n > 0).then_some(n as f32)
+        self.stats(pid, 0).map(|s| s.fps)
     }
 }
 
@@ -213,8 +211,9 @@ pub fn stats_from(q: &[i64], freq: i64, n_frames: usize) -> Option<Stats> {
     let ms: Vec<f32> = q.windows(2).map(|w| (w[1] - w[0]) as f32 * 1000.0 / freq as f32).filter(|v| *v > 0.0).collect();
     let low1 = (ms.len() >= 30).then(|| {
         let mut sorted = ms.clone();
-        sorted.sort_by(|a, b| b.total_cmp(a));
         let k = (sorted.len() / 100).max(1);
+        // só os k piores (maiores intervalos) importam: não precisa ordenar tudo
+        sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
         let avg = sorted[..k].iter().sum::<f32>() / k as f32;
         (1000.0 / avg).min(fps)
     });
@@ -259,7 +258,6 @@ mod tests {
 
 impl Drop for Fps {
     fn drop(&mut self) {
-        let _ = self.session;
         stop_session();
         if let Ok(mut m) = presents().lock() {
             m.clear();
@@ -272,6 +270,7 @@ impl Drop for Fps {
 /// `ilhota --fps-debug [segundos]`: mostra quem está chamando Present e com o quê.
 pub fn debug(secs: u64) {
     *debug_counts().lock().unwrap() = Some(HashMap::new());
+    DEBUG_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     let f = match Fps::start() {
         Ok(f) => f,
         Err(e) => {
@@ -307,7 +306,8 @@ pub fn debug(secs: u64) {
 }
 
 pub fn request_permission() {
-    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    // aspa no nome de usuário fecharia o texto entre aspas do comando PowerShell
+    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default()).replace('\'', "''");
     let cmd = format!("-NoProfile -WindowStyle Hidden -Command \"Add-LocalGroupMember -SID 'S-1-5-32-559' -Member '{user}' -ErrorAction SilentlyContinue\"");
     unsafe {
         windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("runas"), windows::core::w!("powershell.exe"), &HSTRING::from(cmd), PCWSTR::null(), windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
