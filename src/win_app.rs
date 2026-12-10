@@ -529,6 +529,7 @@ impl App {
                 vram: g.vram,
                 low1: fst.as_ref().and_then(|v| v.low1),
                 frames: fst.map(|v| v.frames).unwrap_or_default(),
+                ping: g.ping.as_ref().and_then(|p| p.medida()),
             };
             self.r.begin();
             ui::draw_strip(&mut self.r, &self.cfg, &self.theme, label.as_deref(), &st, &ex);
@@ -825,6 +826,8 @@ struct Game {
     gpu_temp: Option<u32>,
     gpu_util: Option<f32>,
     vram: Option<(u64, u64)>,
+    /// Mede o ping do servidor enquanto o modo jogo existe.
+    ping: Option<ping::Ping>,
     /// Em chamada no Discord: `Some(alguém falando agora)`.
     voice: Option<bool>,
     /// Aviso que chegou durante o jogo, até quando fica.
