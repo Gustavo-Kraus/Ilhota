@@ -20,10 +20,10 @@ collapsed_max_width = 420
 collapsed_height = 34
 expanded_width = 440
 expanded_height = 184
-# Abas com lista (Bluetooth, notificações, foco...) abrem maiores para o texto caber.
+# Abas com lista (Hoje, Controles, Notificações...) abrem maiores para o texto caber.
 list_width = 500
 list_height = 290
-list_tabs = ["today", "controls", "notifs", "shelf", "activity", "phone", "notes", "discord"]
+list_tabs = ["today", "controls", "notifs", "shelf", "activity", "phone", "notes", "discord", "ssh"]
 tab_button_size = 30          # botões das abas no rodapé
 corner_radius = 17
 expanded_corner_radius = 30
@@ -72,6 +72,8 @@ privacy_dots = true
 notice_privacy = true
 # Prateleira: solte arquivos na ilha para guardar e arraste depois para onde quiser.
 shelf = true
+# aba SSH: conexões salvas; um clique abre o terminal já conectado (só Windows)
+ssh = true
 # Celular (app KDE Connect no Android, mesma rede Wi-Fi): notificações, ligações,
 # bateria e responder mensagens. Escuta a rede local na porta 1716.
 phone = false
@@ -198,7 +200,7 @@ app_colors = "spotify=#1DB954, discord=#5865F2, code=#3B9EFF, teams=#7B83EB, ms-
 # Perfis: "normal" (tudo), "trabalho" ou "jogo" (avisos quietos). Troque pela
 # bandeja, pelo lançador ("perfil jogo") ou nas configurações.
 profile = "normal"
-profile_work_tabs = ["media", "today", "controls", "notifs", "shelf", "notes"]
+profile_work_tabs = ["media", "today", "controls", "notifs", "shelf", "notes", "ssh"]
 profile_game_tabs = ["media", "controls", "phone"]
 quiet_in_games = true        # sem avisos com jogo em tela cheia (chamadas ainda aparecem)
 
@@ -226,6 +228,8 @@ extensoes_ligadas = []
 
 # Explorador de arquivos: atalho para abrir/fechar ("Alt+X", "Ctrl+Shift+E"...).
 explorer_hotkey = "Alt+X"
+# pastas (dock, lançador, Win+E) abrem no explorador da Ilhota em vez do Windows
+own_explorer = true
 # Lançador: programas, arquivos, contas, conversões, área de transferência, comandos.
 launcher_hotkey = "Alt+Space"
 # texto da tela (recorte -> OCR do Windows -> área de transferência) e conta-gotas de cor
@@ -287,6 +291,8 @@ hide_in_fullscreen = true
 # vídeo em tela cheia (navegador, player): só o rostinho; cresce só para avisos
 video_face = true
 video_apps = "chrome, msedge, firefox, brave, opera, vivaldi, vlc, mpc-hc64, mpc-be64, potplayermini64, mpv, wmplayer, video.ui, microsoft.media.player, netflix, primevideo, disneyplus, stremio, plex, kodi"
+# programas de trabalho em tela cheia (DaVinci, acesso remoto...): a ilha fica normal, sem modo jogo
+not_game_apps = "resolve, mstsc, msrdc, vmconnect, vmware, vmware-vmx, virtualboxvm, anydesk, teamviewer, rustdesk, parsecd, wfica32, cdviewer, remoting_host, blender, photoshop, afterfx, obs64, unrealeditor, unity"
 # Em tela cheia: "strip" = faixa fina com FPS/CPU/GPU/RAM; "hide" = some.
 fullscreen_mode = "strip"
 # Canto da faixa de FPS: "top-left", "top", "top-right", "bottom-left", "bottom", "bottom-right".
@@ -302,6 +308,41 @@ strip_ram = true
 auto_hide = false
 
 font_family = "Segoe UI Variable Text"
+
+# Dock: barra de apps embaixo, no centro (estilo da ilha, lupa no hover).
+dock = true
+dock_icon_size = 42
+dock_magnify = true
+dock_magnify_size = 1.6       # quanto o ícone embaixo do mouse cresce (1,6 = 60%)
+dock_radius = 20
+dock_margin = 8               # distância da borda de baixo
+dock_opacity = 0.72
+dock_align = "center"         # "center", "left" ou "right"
+dock_autohide = false
+dock_reserve = true           # reserva o espaço embaixo (janelas maximizadas param em cima da dock)
+dock_running = true           # mostra também os apps abertos que não estão fixados
+dock_labels = true
+dock_launcher = true          # botão da Ilhota (lançador) no começo da dock
+dock_files = true             # botão do explorador da Ilhota ao lado do botão da busca
+dock_apps = ""                # apps fixados (caminhos separados por |)
+dock_theme = "vidro"          # "ilha", "escuro", "claro", "vidro" ou "musica" (cor da capa)
+dock_blur = true
+dock_cover = true             # o ícone do app de música vira a capa, girando enquanto toca
+dock_badges = true            # bolinha com o número de notificações
+dock_progress = true          # barrinha de progresso (downloads, cópias, jogos)
+dock_peek = true              # miniaturas das janelas ao parar o mouse em cima
+dock_hotkeys = true           # Win+1…9 abre o app na posição N da dock
+dock_hide_taskbar = true      # esconde a barra de tarefas do Windows enquanto a dock está ligada
+dock_trash = true             # lixeira na ponta da dock
+dock_tray = true              # botão da bandeja (configurações rápidas, notificações)
+dock_clock = true             # relógio (e bateria) na ponta; clique abre o calendário
+dock_groups = ""              # grupos de apps: "Trabalho = C:.exe, C:.exe; Jogos = ..."
+dock_reflection = true
+dock_genie = true             # animação de abrir/minimizar saindo do ícone
+dock_desktop = true           # botão de mostrar a área de trabalho no fim da dock
+dock_focus_hide = true        # durante o foco do relógio a dock se esconde sozinha
+dock_load = true              # anel nos apps pesando (CPU/memória)
+music_color = true            # com música tocando, a ilha e a dock pegam a cor da capa
 
 [colors]
 background = "#000000F2"

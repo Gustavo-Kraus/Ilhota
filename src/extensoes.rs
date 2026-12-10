@@ -134,15 +134,26 @@ pub fn carregar(pasta: &Path) -> Result<Ext, String> {
     Ok(e)
 }
 
+/// Último erro de cada pasta: a passada relê a pasta a cada 15 s, então o log só recebe o que muda.
+static ULTIMO_ERRO: std::sync::Mutex<Option<HashMap<PathBuf, String>>> = std::sync::Mutex::new(None);
+
 pub fn listar_em(dir: &Path) -> Vec<Ext> {
     let mut pastas: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     pastas.sort();
+    let mut erros = ULTIMO_ERRO.lock().unwrap_or_else(|e| e.into_inner());
+    let erros = erros.get_or_insert_with(HashMap::new);
     pastas
         .iter()
         .filter_map(|p| match carregar(p) {
-            Ok(e) => Some(e),
+            Ok(e) => {
+                erros.remove(p);
+                Some(e)
+            }
             Err(m) => {
-                eprintln!("extensão {}: {m}", p.display());
+                if erros.get(p) != Some(&m) {
+                    eprintln!("extensão {}: {m}", p.display());
+                    erros.insert(p.clone(), m);
+                }
                 None
             }
         })
@@ -161,8 +172,8 @@ pub fn ligada(ligadas: &[String], e: &Ext) -> bool {
     ligadas.contains(&chave(e))
 }
 
-pub fn infos(ligadas: &[String]) -> Vec<Info> {
-    listar().iter().map(|e| Info { id: e.id.clone(), nome: e.nome.clone(), descricao: e.descricao.clone(), comando: e.comando.clone(), ligada: ligada(ligadas, e) }).collect()
+pub fn infos(exts: &[Ext], ligadas: &[String]) -> Vec<Info> {
+    exts.iter().map(|e| Info { id: e.id.clone(), nome: e.nome.clone(), descricao: e.descricao.clone(), comando: e.comando.clone(), ligada: ligada(ligadas, e) }).collect()
 }
 
 /// Nova lista de `extensoes_ligadas` com `e` ligada (hash de agora) ou desligada.
@@ -174,15 +185,20 @@ pub fn alternar(ligadas: &[String], e: &Ext, ligar: bool) -> Vec<String> {
     v
 }
 
-/// Tira da lista as que mudaram (hash diferente) ou sumiram. Devolve (lista nova, nomes das que mudaram).
-pub fn verificar(ligadas: &[String], exts: &[Ext]) -> (Vec<String>, Vec<String>) {
+/// Tira da lista as que mudaram (hash diferente) ou sumiram da pasta `dir`. Devolve (lista nova, nomes das que mudaram).
+/// Falha de leitura (pasta ilegível, toml em edição) não apaga ninguém: só some quem teve a pasta removida.
+pub fn verificar(dir: &Path, ligadas: &[String], exts: &[Ext]) -> (Vec<String>, Vec<String>) {
+    if std::fs::read_dir(dir).is_err() {
+        return (ligadas.to_vec(), Vec::new());
+    }
     let (mut novas, mut mudou) = (Vec::new(), Vec::new());
     for l in ligadas {
         let id = l.rsplit_once(':').map(|(id, _)| id).unwrap_or(l);
         match exts.iter().find(|e| e.id == id) {
             Some(e) if chave(e) == *l => novas.push(l.clone()),
             Some(e) => mudou.push(e.nome.clone()),
-            None => {}
+            None if dir.join(id).is_dir() => novas.push(l.clone()),
+            None => mudou.push(id.to_string()),
         }
     }
     (novas, mudou)
@@ -232,6 +248,15 @@ pub fn rodar(cmd: &[String], timeout: Duration, max: usize) -> Result<String, St
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if t0.elapsed() >= timeout => {
+                // no Windows mata a árvore: um neto que herdou o pipe manteria a leitura presa
+                // shortcut: no Linux só o filho direto morre, neto que herdou o pipe segura a leitura; upgrade com process group (setsid/killpg)
+                #[cfg(windows)]
+                {
+                    let mut tk = Command::new("taskkill");
+                    tk.args(["/T", "/F", "/PID", &child.id().to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                    std::os::windows::process::CommandExt::creation_flags(&mut tk, 0x0800_0000);
+                    let _ = tk.status();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("passou de {} s", timeout.as_secs()));
@@ -279,8 +304,9 @@ fn passada(port: u16, ultimo: &mut HashMap<String, Instant>, linhas: &mut HashMa
     if cfg.extensoes_ligadas.is_empty() {
         return;
     }
-    let exts = listar();
-    let (novas, mudou) = verificar(&cfg.extensoes_ligadas, &exts);
+    let dir = pasta();
+    let exts = listar_em(&dir);
+    let (novas, mudou) = verificar(&dir, &cfg.extensoes_ligadas, &exts);
     if novas != cfg.extensoes_ligadas {
         cfg.extensoes_ligadas = novas;
         // o app vê o config.toml mudar e recarrega
@@ -320,6 +346,10 @@ pub fn iniciar(port: u16) {
         let (mut ultimo, mut linhas) = (HashMap::new(), HashMap::new());
         loop {
             std::thread::sleep(Duration::from_secs(15));
+            // API desligada em tempo de execução: a thread para (só sobe de novo no próximo boot)
+            if !crate::config::load().0.api_enabled {
+                break;
+            }
             passada(port, &mut ultimo, &mut linhas);
         }
     });
@@ -388,20 +418,35 @@ mod tests {
         let e = carregar(&d).unwrap();
         let ligadas = alternar(&[], &e, true);
         assert!(ligada(&ligadas, &e));
-        assert_eq!(verificar(&ligadas, std::slice::from_ref(&e)), (ligadas.clone(), vec![]));
+        assert_eq!(verificar(d.parent().unwrap(), &ligadas, std::slice::from_ref(&e)), (ligadas.clone(), vec![]));
         // o arquivo mudou
         std::fs::write(&e.executar, script("echo outra coisa", "echo outra coisa")).unwrap();
         let e2 = carregar(&d).unwrap();
         assert!(!ligada(&ligadas, &e2));
-        assert_eq!(verificar(&ligadas, &[e2.clone()]), (vec![], vec!["T".to_string()]));
+        assert_eq!(verificar(d.parent().unwrap(), &ligadas, &[e2.clone()]), (vec![], vec!["T".to_string()]));
         // o toml mudou
         let e = e2;
         let ligadas = alternar(&ligadas, &e, true);
         std::fs::write(d.join("extensao.toml"), std::fs::read_to_string(d.join("extensao.toml")).unwrap() + "\ndescricao = \"nova\"").unwrap();
-        assert_eq!(verificar(&ligadas, &[carregar(&d).unwrap()]).1, vec!["T".to_string()]);
+        assert_eq!(verificar(d.parent().unwrap(), &ligadas, &[carregar(&d).unwrap()]).1, vec!["T".to_string()]);
         // desligar tira só a dela
         assert!(alternar(&["a:1".into(), chave(&e)], &e, false) == vec!["a:1".to_string()]);
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    #[test]
+    fn falha_de_carregar_nao_tira_da_lista() {
+        let d = pasta_teste("quebrada", &script("echo oi", "echo oi"));
+        let e = carregar(&d).unwrap();
+        let ligadas = alternar(&[], &e, true);
+        let base = d.parent().unwrap().to_path_buf();
+        // toml em edição: a pasta existe, mas a extensão não carrega agora
+        std::fs::write(d.join("extensao.toml"), "nome = ").unwrap();
+        assert_eq!(verificar(&base, &ligadas, &[]), (ligadas.clone(), vec![]));
+        // pasta removida: sai da lista e avisa
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(verificar(&base, &ligadas, &[]), (vec![], vec![e.id.clone()]));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

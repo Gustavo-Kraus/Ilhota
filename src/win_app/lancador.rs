@@ -31,7 +31,7 @@ impl App {
         self.learn.layouts = layouts::names();
         self.learn.countdowns = self.countdowns();
         self.learn.conexoes = crate::conexoes::carregar();
-        self.extensoes_atualizar();
+        self.extensoes_atualizar(crate::extensoes::listar());
         self.launcher_search();
         if !self.set_big {
             self.set_big = true;
@@ -283,6 +283,10 @@ impl App {
         if let Kind::Command(Cmd::Ask(q)) = &item.kind {
             return self.ask_start(q.clone()); // a resposta aparece no próprio lançador
         }
+        // aviso sem conteúdo (ex.: "Nenhum layout ainda"): não copia nem apaga a área de transferência
+        if matches!(item.kind, Kind::Answer | Kind::Clip) && item.target.is_empty() {
+            return;
+        }
         if let Kind::Command(Cmd::Kill(pid, name)) = &item.kind {
             // 1º Enter: pede confirmação no próprio item; 2º Enter (abaixo) encerra
             let Some(l) = self.launcher.as_mut() else { return };
@@ -296,7 +300,8 @@ impl App {
             }
         }
         self.close_launcher();
-        log(&format!("lançador: {:?} {}", std::mem::discriminant(&item.kind), item.title));
+        // sem o título: pode ser texto copiado ou pergunta digitada
+        log(&format!("lançador: {:?}", std::mem::discriminant(&item.kind)));
         // recentes do Windows (.lnk) não contam: o atalho muda de nome a cada uso
         if self.cfg.launcher_learn && item.sub != "Recente" {
             self.learn.usage.record(&item, notes::now_unix());
@@ -356,10 +361,11 @@ impl App {
                     }
                 }
                 Cmd::Join => match self.join_index().and_then(|i| self.cal_state.events.get(i)).cloned() {
-                    Some(e) => {
+                    Some(e) if super::agenda::link_seguro(&e.link) => {
                         log(&format!("reunião: entrando em {}", e.title));
                         launcher_sys::open(&e.link);
                     }
+                    Some(_) => self.show_notice(ui::G_WARN, "Link de reunião não abre".into(), "Só https ou apps de reunião conhecidos".into(), Tab::Today),
                     None => self.show_notice(ui::G_CAM, "Nenhuma reunião agora".into(), "Só as da agenda, com link, perto da hora".into(), Tab::Today),
                 },
                 Cmd::Spotify(q) => {
@@ -367,7 +373,7 @@ impl App {
                         self.spotify.send(spotify::Cmd::Play(q.clone()));
                     } else {
                         // sem login: abre a busca no app do Spotify
-                        launcher_sys::open(&format!("spotify:search:{}", q.replace(' ', "%20")));
+                        launcher_sys::open(&format!("spotify:search:{}", http::encode(&q)));
                     }
                 }
                 Cmd::Lock => {
@@ -414,15 +420,17 @@ impl App {
         }
     }
 
-    /// Algo foi copiado: guarda o texto (respeita quem pede para não guardar,
-    /// como gerenciadores de senha).
     /// Enter numa extensão: confere o hash e roda pelo `--run` (atividade com tempo, Parar e aviso no fim).
     fn extensao_rodar(&mut self, id: &str, args: &[String]) {
-        let exts = self.extensoes_conferir();
+        let exts = self.extensoes_conferir(crate::extensoes::listar());
         let Some(e) = exts.iter().find(|e| e.id == id).filter(|e| crate::extensoes::ligada(&self.cfg.extensoes_ligadas, e)) else {
             return self.show_notice(ui::G_INFO, "Extensão desligada".into(), "Ligue em Configurações → Extensões".into(), self.tab);
         };
-        let mut c = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "ilhota.exe".into()));
+        // sem o próprio caminho não roda: um "ilhota.exe" relativo acharia outro binário no PATH
+        let Ok(exe) = std::env::current_exe() else {
+            return self.show_notice(ui::G_ERROR, format!("{} não rodou", e.nome), "Não achei o próprio programa".into(), self.tab);
+        };
+        let mut c = std::process::Command::new(exe);
         let run = crate::extensoes::comando(e, args).map(|cmd| c.args(["--run", "--oculto", "--title", &e.nome, "--id", &format!("ext-{}", e.id), "--"]).args(cmd));
         let r = run.and_then(|c| c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(drop).map_err(|e| e.to_string()));
         if let Err(m) = r {
@@ -430,6 +438,8 @@ impl App {
         }
     }
 
+    /// Algo foi copiado: guarda o texto (respeita quem pede para não guardar,
+    /// como gerenciadores de senha).
     pub(super) fn clipboard_changed(&mut self) {
         if let Some(t) = self.capture_pending {
             if t.elapsed() > std::time::Duration::from_secs(180) {
@@ -468,7 +478,18 @@ impl App {
         let (key, model, out, hwnd) = (self.cfg.claude_api_key.clone(), self.cfg.claude_model.clone(), self.ask_result.clone(), self.hwnd.0 as isize);
         let _ = std::thread::Builder::new().name("ask".into()).spawn(move || {
             let r = ask::ask(&key, &model, &q);
-            *out.lock().unwrap() = Some((q, r));
+            let mut pendente = Some((q, r));
+            // espera a resposta anterior ser lida: duas perguntas não se sobrescrevem
+            loop {
+                {
+                    let mut slot = out.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = pendente.take();
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             crate::platform::post(hwnd, ask::WM_ASK, 0, 0);
         });
         self.paint();
@@ -485,12 +506,11 @@ impl App {
                 a.text = Some(r.unwrap_or_else(|e| e));
                 self.paint();
             }
-            // fechou o lançador antes: mostra num aviso
-            None => {
-                if let Ok(t) = r {
-                    self.show_notice(ui::G_STAR, "Claude respondeu".into(), t.chars().take(70).collect(), self.tab);
-                }
-            }
+            // fechou o lançador antes (ou é de outra pergunta): mostra num aviso, certo ou errado
+            None => match r {
+                Ok(t) => self.show_notice(ui::G_STAR, "Claude respondeu".into(), t.chars().take(70).collect(), self.tab),
+                Err(e) => self.show_notice(ui::G_ERROR, "Claude não respondeu".into(), e, self.tab),
+            },
         }
     }
 
@@ -597,7 +617,6 @@ enum LaunchExtra {
     Pin,
 }
 
-/// Texto da área de transferência (Ctrl+V nos campos de texto).
 /// O que foi copiado pediu para ficar fora de históricos (senhas etc.).
 fn clipboard_private() -> bool {
     use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};

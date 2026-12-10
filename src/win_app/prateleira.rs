@@ -23,6 +23,9 @@ impl App {
                 if let Some(h) = icon {
                     self.r.add_hicon(&key, h);
                     explorer::shell::destroy_icon(h);
+                } else {
+                    // sem ícone (arquivo sumiu): marca para não consultar o shell a cada quadro
+                    self.r.add_marker(&key);
                 }
             }
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
@@ -75,7 +78,8 @@ impl App {
 
     /// Voltou do arrasto: tira o que foi movido para outro lugar.
     pub(super) fn after_shelf_drag(&mut self) {
-        self.shelf_items.retain(|p| p.exists());
+        // pasta offline (rede, USB) não derruba o item: só sai se a pasta existe e o arquivo não
+        self.shelf_items.retain(|p| p.exists() || !p.parent().is_some_and(|d| d.exists()));
         shelf::save(&self.shelf_items);
         self.hovered = None;
         self.mouse_leave();
@@ -128,6 +132,7 @@ impl App {
             }
             if !self.transfers.is_empty() {
                 self.transfers.clear();
+                self.push_dock();
                 self.update_claude();
             }
             return;
@@ -148,18 +153,23 @@ impl App {
                 }
                 transfer::Finished::Copy => log("transferência: cópia concluída"),
             }
+            // a Prateleira não depende do aviso: o download entra mesmo com as notificações desligadas
+            if let transfer::Finished::Download(p) = &d {
+                if self.cfg.downloads_to_shelf && p.exists() {
+                    shelf::merge(&mut self.shelf_items, vec![p.clone()]);
+                    shelf::save(&self.shelf_items);
+                }
+            }
             if !self.cfg.notice_transfers {
                 continue;
             }
             match d {
                 transfer::Finished::Download(path) => {
-                    if self.cfg.downloads_to_shelf && path.exists() {
-                        shelf::merge(&mut self.shelf_items, vec![path.clone()]);
-                        shelf::save(&self.shelf_items);
-                    }
                     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     self.show_notice(ui::G_DOWNLOAD, "Download concluído".into(), format!("{name} · clique para abrir"), Tab::Media);
-                    self.notice_open = Some(path.display().to_string());
+                    // executável baixado não roda com um clique no aviso: abre a pasta do download
+                    let exec = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["exe", "msi", "bat", "cmd", "ps1", "lnk", "scr", "com"].contains(&e.to_ascii_lowercase().as_str()));
+                    self.notice_open = Some(if exec { path.parent().unwrap_or(path.as_path()).display().to_string() } else { path.display().to_string() });
                 }
                 transfer::Finished::Copy => self.show_notice(ui::G_COPY, "Cópia concluída".into(), String::new(), Tab::Media),
             }

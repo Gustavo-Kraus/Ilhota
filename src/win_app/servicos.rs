@@ -15,7 +15,13 @@ impl App {
             }
             self.update_claude();
         }
-        if let Some(n) = notices.into_iter().last() {
+        // um aviso por vez na tela: os outros do lote ficam no log
+        let mut notices = notices;
+        let ultimo = notices.pop();
+        for n in &notices {
+            log(&format!("api: aviso substituído na tela: {}", n.title));
+        }
+        if let Some(n) = ultimo {
             let from_claude = claude::is_claude(&n.icon);
             if from_claude {
                 log(&format!("claude: {} | {}", n.title, n.body));
@@ -47,7 +53,8 @@ impl App {
         self.bat_connect.retain(|(_, t)| t.elapsed().as_secs() < 40);
         for d in &list {
             let prev = self.bat_list.iter().find(|p| p.name == d.name);
-            if let Some(pos) = self.bat_connect.iter().position(|(n, _)| n.eq_ignore_ascii_case(&d.name) || n.contains(&d.name) || d.name.contains(n.as_str())) {
+            // pendência sem nome (vazia) não casa com qualquer aparelho
+            if let Some(pos) = self.bat_connect.iter().position(|(n, _)| !n.trim().is_empty() && (n.eq_ignore_ascii_case(&d.name) || n.contains(&d.name) || d.name.contains(n.as_str()))) {
                 self.bat_connect.remove(pos);
                 if self.cfg.notice_bluetooth {
                     self.show_notice(ui::G_BT, d.name.clone(), format!("Conectado · {}% de bateria", d.pct), Tab::Controls);
@@ -177,8 +184,12 @@ impl App {
             self.show_notice(glyph, title.into(), sub, Tab::Discord);
             return;
         }
+        // fala só aparece na aba Discord: sem ela aberta, repinta só quando muda o que a barra mostra
         if self.cfg.discord {
-            self.paint();
+            let aba = self.open.value > 0.5 && self.tab == Tab::Discord;
+            if aba || now.in_call() != was.in_call() || now.mute != was.mute || now.deaf != was.deaf || now.channel != was.channel {
+                self.paint();
+            }
         }
     }
 
@@ -209,7 +220,14 @@ impl App {
                 }
                 E::Ringing { who } => (ui::G_CALL, if obs::seguro() { "Ligação no celular".into() } else { format!("{who} ligando") }, "Celular · aba Celular silencia".into(), true),
                 E::Missed { who } => (ui::G_CALL, "Ligação perdida".into(), if obs::seguro() { String::new() } else { who }, false),
-                E::PairRequest { device, code } => (ui::G_PHONE, format!("{device} quer parear"), format!("Código {code} · confirme na aba Celular"), true),
+                E::PairRequest { device, code } => {
+                    // com modo seguro (transmissão) nem o aparelho nem o código aparecem
+                    if obs::seguro() {
+                        (ui::G_PHONE, "Pedido de pareamento".into(), "Confirme na aba Celular".into(), true)
+                    } else {
+                        (ui::G_PHONE, format!("{device} quer parear"), format!("Código {code} · confirme na aba Celular"), true)
+                    }
+                }
                 E::Paired { device } => (ui::G_CHECK, "Celular pareado".into(), device, false),
                 E::Unpaired { device } => (ui::G_INFO, "Pareamento desfeito".into(), device, false),
                 E::Ping { device } => (ui::G_PHONE, "Ping".into(), device, false),
@@ -250,6 +268,7 @@ impl App {
             let (glyph, title) = match d.conclusion.as_str() {
                 "success" => (ui::G_CHECK, format!("{} passou", d.name)),
                 "cancelled" => (ui::G_INFO, format!("{} cancelado", d.name)),
+                "neutral" | "skipped" => (ui::G_INFO, format!("{} pulado", d.name)),
                 _ => (ui::G_ERROR, format!("{} falhou", d.name)),
             };
             let _ = d.ok;
@@ -293,7 +312,9 @@ impl App {
         if self.cfg.notice_privacy {
             let new_cam: Vec<String> = now.cam.iter().filter(|a| !self.in_use.cam.contains(a)).cloned().collect();
             let new_mic: Vec<String> = now.mic.iter().filter(|a| !self.in_use.mic.contains(a)).cloned().collect();
-            if !new_cam.is_empty() {
+            if !new_cam.is_empty() && !new_mic.is_empty() {
+                self.show_notice(ui::G_CAM, "Câmera e microfone em uso".into(), format!("{} · {}", new_cam.join(", "), new_mic.join(", ")), Tab::Media);
+            } else if !new_cam.is_empty() {
                 self.show_notice(ui::G_CAM, "Câmera em uso".into(), new_cam.join(", "), Tab::Media);
             } else if !new_mic.is_empty() {
                 self.show_notice(ui::G_MIC, "Microfone em uso".into(), new_mic.join(", "), Tab::Media);

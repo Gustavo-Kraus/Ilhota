@@ -98,8 +98,8 @@ pub struct Config {
     /// Abas com lista (Controles, Notificações, Hoje...): a ilha abre maior nelas.
     pub list_width: f32,
     pub list_height: f32,
-    /// Quais abas usam o tamanho grande (media, lyrics, today, controls, notifs,
-    /// shelf, activity, phone, notes).
+    /// Quais abas usam o tamanho grande (today, controls, notifs, shelf, activity,
+    /// phone, notes, discord, ssh).
     pub list_tabs: Vec<String>,
     /// Botões das abas no rodapé (px).
     pub tab_button_size: f32,
@@ -361,7 +361,7 @@ pub struct Config {
     /// Repetir o aviso a cada N minutos até o evento começar (0 = não repete).
     /// Vale para eventos sem lembrete próprio escolhido na Ilhota.
     pub calendar_reminder_repeat_min: u32,
-    /// Endereço local para scripts mostrarem avisos (127.0.0.1).
+    /// Liga a API local em 127.0.0.1:api_port para scripts e extensões.
     pub api_enabled: bool,
     /// Extensões por pasta ligadas, como "pasta:sha256" (ver extensoes.rs; mexa pelo painel).
     pub extensoes_ligadas: Vec<String>,
@@ -654,11 +654,52 @@ pub fn load() -> (Config, Option<String>) {
     }
     match std::fs::read_to_string(&p) {
         Ok(text) => match toml::from_str::<Config>(&text) {
-            Ok(c) => (c, None),
+            Ok(mut c) => {
+                corrige(&mut c, &text);
+                (c, None)
+            }
             Err(e) => (Config::default(), Some(e.to_string())),
         },
         Err(e) => (Config::default(), Some(e.to_string())),
     }
+}
+
+/// Avisa no log de chave desconhecida (erro de digitação) e volta a valor padrão
+/// nas opções de texto que o código não reconhece. Só log: erro aqui não pode
+/// impedir o recarregamento, senão nenhuma correção de digitação chegaria.
+fn corrige(c: &mut Config, text: &str) {
+    if let (Ok(t), Ok(v)) = (text.parse::<toml::Table>(), serde_json::to_value(&*c)) {
+        for k in t.keys() {
+            if v.get(k).is_none() {
+                eprintln!("config: chave desconhecida '{k}' (ignorada)");
+            }
+        }
+    }
+    let d = Config::default();
+    let checa = |campo: &mut String, opcoes: &[&str], nome: &str, padrao: &String| {
+        if !opcoes.contains(&campo.as_str()) {
+            eprintln!("config: {nome} = {campo:?} não existe, usando {padrao:?}");
+            *campo = padrao.clone();
+        }
+    };
+    checa(&mut c.dock_theme, &["ilha", "escuro", "claro", "vidro", "musica"], "dock_theme", &d.dock_theme);
+    checa(&mut c.dock_align, &["left", "center", "right"], "dock_align", &d.dock_align);
+    checa(&mut c.profile, &["normal", "trabalho", "jogo"], "profile", &d.profile);
+    checa(&mut c.strip_position, &["top-left", "top", "top-right", "bottom-left", "bottom", "bottom-right"], "strip_position", &d.strip_position);
+    // cor fora de #RRGGBB/#RRGGBBAA cairia em magenta sem aviso
+    let dc = Colors::default();
+    let cor = |campo: &mut String, padrao: &String, nome: &str| {
+        let h = campo.trim().trim_start_matches('#');
+        if !((h.len() == 6 || h.len() == 8) && h.chars().all(|x| x.is_ascii_hexdigit())) {
+            eprintln!("config: colors.{nome} = {campo:?} não é cor, usando {padrao:?}");
+            *campo = padrao.clone();
+        }
+    };
+    cor(&mut c.colors.background, &dc.background, "background");
+    cor(&mut c.colors.foreground, &dc.foreground, "foreground");
+    cor(&mut c.colors.secondary, &dc.secondary, "secondary");
+    cor(&mut c.colors.accent, &dc.accent, "accent");
+    cor(&mut c.colors.track, &dc.track, "track");
 }
 
 /// `#RRGGBB` ou `#RRGGBBAA` → (r, g, b, a) em 0..1.
@@ -680,6 +721,14 @@ mod tests {
     fn default_file_parses() {
         let c: Config = toml::from_str(DEFAULT_FILE).expect("config padrão válida");
         assert_eq!(c.mode, Mode::Notch);
+    }
+
+    #[test]
+    fn default_file_igual_ao_padrao_do_codigo() {
+        // o arquivo que o usuário recebe tem que ser o mesmo que o código usa sem a chave
+        let do_arquivo = serde_json::to_value(toml::from_str::<Config>(DEFAULT_FILE).unwrap()).unwrap();
+        let do_codigo = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(do_arquivo, do_codigo);
     }
 
     #[test]

@@ -144,7 +144,8 @@ pub fn score(q: &str, key: &str) -> Option<i32> {
     if words.iter().any(|w| w.starts_with(q)) {
         return Some(800 - key.len().min(200) as i32);
     }
-    let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
+    // iniciais só para consulta de 2+ letras: evita a alocação em quase todas as entradas
+    let initials: String = if q.len() >= 2 { words.iter().filter_map(|w| w.chars().next()).collect() } else { String::new() };
     if q.len() >= 2 && initials.starts_with(q) {
         return Some(700 - key.len().min(200) as i32);
     }
@@ -208,6 +209,10 @@ fn words_score(words: &[&str], e: &Entry) -> Option<i32> {
 
 /// "2+3*4", "(1,5+2)^2", "sqrt 16", "20% de 150", "2pi".
 pub fn calc(src: &str) -> Option<f64> {
+    // shortcut: limite de tamanho contra recursão do parser estourar a pilha da UI; sem medir a profundidade exata
+    if src.chars().count() > 200 {
+        return None;
+    }
     let s = src.trim().trim_start_matches('=').trim().to_lowercase().replace(',', ".").replace('×', "*").replace('÷', "/").replace(" de ", " of ");
     // "20% of 150" / "20% de 150"
     if let Some((a, b)) = s.split_once("% of ") {
@@ -389,8 +394,13 @@ pub fn number_text(v: f64) -> String {
     let r = (v * 1e10).round() / 1e10;
     let neg = r < 0.0;
     let r = r.abs();
-    let int = r.trunc() as u64;
-    let frac = r - r.trunc();
+    let mut int = r.trunc() as u64;
+    // fração quase 1 (2,9999999996) arredonda para o inteiro seguinte
+    let mut f = format!("{:.8}", r.fract());
+    if f.starts_with('1') {
+        int += 1;
+        f = "0.00000000".into();
+    }
     let mut ints = int.to_string();
     let mut grouped = String::new();
     while ints.len() > 3 {
@@ -399,13 +409,10 @@ pub fn number_text(v: f64) -> String {
     }
     grouped = format!("{ints}{grouped}");
     let mut out = if neg { format!("-{grouped}") } else { grouped };
-    if frac > 0.0 {
-        let f = format!("{frac:.8}");
-        let f = f.trim_start_matches('0').trim_start_matches('.').trim_end_matches('0');
-        if !f.is_empty() {
-            out.push(',');
-            out.push_str(f);
-        }
+    let f = f.trim_start_matches('0').trim_start_matches('.').trim_end_matches('0');
+    if !f.is_empty() {
+        out.push(',');
+        out.push_str(f);
     }
     out
 }
@@ -725,7 +732,12 @@ pub fn reminder(q: &str, now: i64, local_min: u32) -> Option<(i64, String, Strin
             when = format!("amanhã às {}", hhmm(m));
         }
     } else {
-        skip(&mut i, &words, &["em", "daqui", "daqui a"]);
+        // "daqui a 15 minutos": o "a" faz parte da expressão
+        if words.get(i..i + 2) == Some(&["daqui", "a"][..]) {
+            i += 2;
+        } else {
+            skip(&mut i, &words, &["em", "daqui"]);
+        }
         let (mins, used) = relative(words.get(i)?, words.get(i + 1))?;
         i += used;
         at = now + mins * 60;
@@ -867,14 +879,39 @@ fn kill_item(pid: u32, name: &str, sub: String) -> Item {
     Item { kind: Kind::Command(Cmd::Kill(pid, name.to_string())), title: format!("{name} ({pid})"), sub, target: String::new() }
 }
 
+type Snap<T> = std::sync::Mutex<Option<(std::time::Instant, T)>>;
+/// A busca roda a cada tecla e enumerar processos é caro: reaproveita a leitura por 2 s.
+/// (Enter em matar confere de novo na hora de encerrar.)
+static PROCS_SNAP: Snap<Vec<(u32, String, u64)>> = std::sync::Mutex::new(None);
+static PORTAS_SNAP: Snap<(u16, Vec<(u32, bool, String)>)> = std::sync::Mutex::new(None);
+const SNAP_VALIDO: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn processos() -> Vec<crate::launcher_sys::Proc> {
+    let mut c = PROCS_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.as_ref().is_some_and(|(t, _)| t.elapsed() < SNAP_VALIDO) {
+        let v = crate::launcher_sys::processes().into_iter().map(|p| (p.pid, p.name, p.ram_mb)).collect();
+        *c = Some((std::time::Instant::now(), v));
+    }
+    c.as_ref().map(|(_, v)| v.iter().map(|(pid, name, ram_mb)| crate::launcher_sys::Proc { pid: *pid, name: name.clone(), ram_mb: *ram_mb }).collect()).unwrap_or_default()
+}
+
+fn portas(port: u16) -> Vec<crate::launcher_sys::PortUse> {
+    let mut c = PORTAS_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.as_ref().is_some_and(|(t, (p, _))| *p == port && t.elapsed() < SNAP_VALIDO) {
+        let v = crate::launcher_sys::port_users(port).into_iter().map(|u| (u.pid, u.listen, u.addr)).collect();
+        *c = Some((std::time::Instant::now(), (port, v)));
+    }
+    c.as_ref().map(|(_, (_, v))| v.iter().map(|(pid, listen, addr)| crate::launcher_sys::PortUse { pid: *pid, listen: *listen, addr: addr.clone() }).collect()).unwrap_or_default()
+}
+
 /// "porta 3000" lista quem usa a porta; "matar code" lista processos. Enter pede confirmação.
 fn proc_items(q: &str) -> Option<Vec<Item>> {
     let note = |t: &str, s: &str| vec![Item { kind: Kind::Answer, title: t.into(), sub: s.into(), target: String::new() }];
     let mut out = match parse_proc(q)? {
         ProcQ::Erro(m) => return Some(note(m, "")),
         ProcQ::Porta(port) => {
-            let procs = crate::launcher_sys::processes(); // já sem protegidos e sem a Ilhota
-            let mut users = crate::launcher_sys::port_users(port);
+            let procs = processos(); // já sem protegidos e sem a Ilhota
+            let mut users = portas(port);
             users.sort_by_key(|u| !u.listen);
             let v: Vec<Item> = users
                 .iter()
@@ -887,7 +924,7 @@ fn proc_items(q: &str) -> Option<Vec<Item>> {
         }
         ProcQ::Matar(t) => {
             let pid = t.parse::<u32>().ok();
-            let mut v: Vec<_> = crate::launcher_sys::processes().into_iter().filter(|p| Some(p.pid) == pid || fold(&p.name).contains(&t)).collect();
+            let mut v: Vec<_> = processos().into_iter().filter(|p| Some(p.pid) == pid || fold(&p.name).contains(&t)).collect();
             v.sort_by(|a, b| b.ram_mb.cmp(&a.ram_mb));
             if v.is_empty() {
                 return Some(note(&format!("Nenhum processo \"{t}\""), "Programas do sistema não aparecem"));
@@ -1084,7 +1121,8 @@ pub fn extension_items(q: &str, lista: &[crate::extensoes::Info]) -> Vec<Item> {
     let args: Vec<String> = w.map(String::from).collect();
     lista
         .iter()
-        .filter(|e| e.comando.as_deref().is_some_and(|c| fold(c) == first))
+        // comando igual a um interno (config, tema...) não esconde o interno
+        .filter(|e| e.comando.as_deref().is_some_and(|c| fold(c) == first) && commands(&first).is_empty())
         .map(|e| {
             let title = if e.descricao.is_empty() { e.nome.clone() } else { format!("{} · {}", e.nome, e.descricao) };
             let (kind, sub) = if e.ligada {
@@ -1192,7 +1230,11 @@ pub fn search_with(query: &str, idx: &Index, clips: &[String], learn: &Learn) ->
         return out;
     }
     if let Some(it) = ask_item(raw) {
-        return vec![it];
+        // "claude desktop" é o programa: só vira pergunta se nenhum programa casar com o texto inteiro
+        let programa = !raw.starts_with('?') && idx.apps.iter().any(|e| score(&q, &e.key).is_some_and(|s| s >= 800));
+        if !programa {
+            return vec![it];
+        }
     }
     if let Some(v) = tema_items(raw) {
         return v;
@@ -1281,11 +1323,18 @@ fn parent_text(p: &str) -> String {
     let pb = PathBuf::from(p);
     let parent = pb.parent().map(|d| d.display().to_string()).unwrap_or_default();
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    if !home.is_empty() && parent.starts_with(&home) {
-        let rest = parent[home.len()..].trim_start_matches(['\\', '/']);
-        return if rest.is_empty() { "Pasta pessoal".into() } else { rest.to_string() };
+    texto_pasta(&parent, &home)
+}
+
+/// Pasta dentro da pessoal vira caminho relativo; "C:\Users\Anabela" não é "Ana" + "bela".
+fn texto_pasta(parent: &str, home: &str) -> String {
+    if !home.is_empty() {
+        if let Some(rest) = parent.strip_prefix(home).filter(|r| r.is_empty() || r.starts_with(['\\', '/'])) {
+            let rest = rest.trim_start_matches(['\\', '/']);
+            return if rest.is_empty() { "Pasta pessoal".into() } else { rest.to_string() };
+        }
     }
-    parent
+    parent.to_string()
 }
 
 /// Endereço de busca: `{q}` vira o texto (codificado).
@@ -1560,6 +1609,21 @@ mod tests {
         assert_eq!(number_text(1234567.5), "1.234.567,5");
         assert_eq!(number_text(-0.25), "-0,25");
         assert_eq!(number_text(3.0), "3");
+    }
+
+    #[test]
+    fn casos_de_borda() {
+        // fração que arredonda para o inteiro seguinte não sai com vírgula sobrando
+        assert_eq!(number_text(2.9999999996), "3");
+        assert_eq!(number_text(1.5), "1,5");
+        // conta enorme é recusada antes do parser recursivo
+        assert!(calc(&"(".repeat(5000)).is_none());
+        // "daqui a" é expressão de tempo
+        assert_eq!(reminder("lembrar daqui a 15 minutos pagar conta", 1_000_000, 0).map(|r| r.1), Some("pagar conta".to_string()));
+        // pasta pessoal: só corta no separador
+        assert_eq!(texto_pasta("C:\\Users\\Anabela\\Docs", "C:\\Users\\Ana"), "C:\\Users\\Anabela\\Docs");
+        assert_eq!(texto_pasta("C:\\Users\\Ana\\Docs", "C:\\Users\\Ana"), "Docs");
+        assert_eq!(texto_pasta("C:\\Users\\Ana", "C:\\Users\\Ana"), "Pasta pessoal");
     }
 
     #[test]

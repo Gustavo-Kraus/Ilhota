@@ -30,7 +30,7 @@ impl App {
         self.tab = Tab::Settings;
         self.refresh_calendar_label();
         if self.set_view.cat == settings::EXT_CAT {
-            self.extensoes_atualizar();
+            self.extensoes_atualizar(crate::extensoes::listar());
         }
         if self.set_mix.go(1.0) {
             self.start_anim();
@@ -140,9 +140,9 @@ impl App {
     // ---------- extensões por pasta ----------
 
     /// Desliga as que mudaram desde que foram ligadas (e avisa); devolve a lista atual da pasta.
-    pub(super) fn extensoes_conferir(&mut self) -> Vec<crate::extensoes::Ext> {
-        let exts = crate::extensoes::listar();
-        let (novas, mudou) = crate::extensoes::verificar(&self.cfg.extensoes_ligadas, &exts);
+    /// Recebe a lista já lida da pasta (uma leitura por clique, não duas).
+    pub(super) fn extensoes_conferir(&mut self, exts: Vec<crate::extensoes::Ext>) -> Vec<crate::extensoes::Ext> {
+        let (novas, mudou) = crate::extensoes::verificar(&crate::extensoes::pasta(), &self.cfg.extensoes_ligadas, &exts);
         if novas != self.cfg.extensoes_ligadas {
             self.apply_setting("extensoes_ligadas", serde_json::json!(novas));
         }
@@ -153,19 +153,20 @@ impl App {
     }
 
     /// Refaz a lista que o painel e o lançador mostram.
-    pub(super) fn extensoes_atualizar(&mut self) {
-        self.extensoes_conferir();
-        self.set_view.extensoes = crate::extensoes::infos(&self.cfg.extensoes_ligadas);
+    pub(super) fn extensoes_atualizar(&mut self, exts: Vec<crate::extensoes::Ext>) {
+        let exts = self.extensoes_conferir(exts);
+        self.set_view.extensoes = crate::extensoes::infos(&exts, &self.cfg.extensoes_ligadas);
         self.learn.extensoes = self.set_view.extensoes.clone();
     }
 
     fn extensao_alternar(&mut self, i: usize) {
         let Some(info) = self.set_view.extensoes.get(i).cloned() else { return };
-        if let Some(e) = crate::extensoes::listar().iter().find(|e| e.id == info.id) {
+        let exts = crate::extensoes::listar();
+        if let Some(e) = exts.iter().find(|e| e.id == info.id) {
             let novas = crate::extensoes::alternar(&self.cfg.extensoes_ligadas, e, !info.ligada);
             self.apply_setting("extensoes_ligadas", serde_json::json!(novas));
         }
-        self.extensoes_atualizar();
+        self.extensoes_atualizar(exts);
         self.paint();
     }
 
@@ -186,10 +187,10 @@ impl App {
             return self.show_notice(ui::G_COPY, "Tema copiado".into(), "Cole em outra Ilhota: tema <código>".into(), self.tab);
         }
         let pares = tema::resolver(arg);
+        let erro = pares.as_ref().err().cloned().unwrap_or_else(|| "Valor não aceito".into());
         let novo = pares.as_ref().ok().and_then(|p| p.iter().try_fold(self.cfg.clone(), |c, (k, v)| settings::set(&c, k, v.clone())));
         let (Ok(pares), Some(novo)) = (pares, novo) else {
-            let e = tema::resolver(arg).err().unwrap_or_else(|| "Valor não aceito".into());
-            return self.show_notice(ui::G_INFO, "Tema recusado".into(), e, self.tab);
+            return self.show_notice(ui::G_INFO, "Tema recusado".into(), erro, self.tab);
         };
         for (k, _) in pares {
             if !self.pending_save.contains(&k) {
@@ -221,7 +222,7 @@ impl App {
                 self.set_view.cat = c as usize;
                 self.set_view.scroll = 0.0;
                 if c as usize == settings::EXT_CAT {
-                    self.extensoes_atualizar();
+                    self.extensoes_atualizar(crate::extensoes::listar());
                 }
                 self.paint();
             }
@@ -416,7 +417,9 @@ impl App {
             0x16 => {
                 // Ctrl+V
                 if let Some(p) = clipboard_text() {
-                    let p: String = p.chars().filter(|c| !c.is_control()).collect();
+                    // mesmo limite da digitação (300 caracteres)
+                    let room = 300usize.saturating_sub(text.chars().count());
+                    let p: String = p.chars().filter(|c| !c.is_control()).take(room).collect();
                     let mut v: Vec<char> = text.chars().collect();
                     let n = p.chars().count();
                     for (k, c) in p.chars().enumerate() {
@@ -521,7 +524,10 @@ impl App {
         self.save_settings();
         let (cfg, err) = config::load();
         if let Some(e) = err {
+            // erro de sintaxe: mantém a config em memória, senão o padrão trocaria autostart, dock e tokens
             eprintln!("config: {e}");
+            self.show_notice(ui::G_WARN, "config.toml com erro".into(), e, self.tab);
+            return;
         }
         // a pasta também tem outros arquivos (log, token): nada mudou, nada faz
         if serde_json::to_value(&cfg).ok() == serde_json::to_value(&self.cfg).ok() {
@@ -628,9 +634,17 @@ impl App {
         }
         // OCR, conta-gotas e saída de som (vazio = sem atalho)
         for (id, key, what) in [(HOTKEY_OCR, self.cfg.ocr_hotkey.clone(), "texto da tela"), (HOTKEY_COLOR, self.cfg.color_hotkey.clone(), "conta-gotas"), (HOTKEY_AUDIO, self.cfg.audio_out_hotkey.clone(), "saída de som")] {
-            let Some((mods, vk)) = parse_hotkey(key.trim()) else { continue };
+            if key.trim().is_empty() {
+                continue;
+            }
+            let Some((mods, vk)) = parse_hotkey(key.trim()) else {
+                log(&format!("atalho {key} ({what}) não entendido"));
+                self.show_notice(ui::G_WARN, format!("Atalho {key} não entendido"), format!("Use algo como Alt+X · {what}"), self.tab);
+                continue;
+            };
             if unsafe { RegisterHotKey(self.hwnd, id, mods | MOD_NOREPEAT, vk as u32).is_err() } {
                 log(&format!("atalho {key} ({what}) já está em uso"));
+                self.show_notice(ui::G_WARN, format!("Atalho {key} já está em uso"), format!("Escolha outro em Configurações → Avançado · {what}"), self.tab);
             }
         }
         // Alt+Espaço é o padrão, mas o PowerToys Run também usa: tenta os vizinhos
@@ -655,13 +669,23 @@ impl App {
                 self.show_notice(ui::G_INFO, format!("Lançador: {}", key_label(&k)), format!("{} já é de outro programa", key_label(&wanted)), self.tab);
             }
             Some(k) => log(&format!("lançador: atalho {k}")),
+            None if !wanted.is_empty() && parse_hotkey(&wanted).is_none() => {
+                log(&format!("lançador: atalho {wanted} não entendido"));
+                self.show_notice(ui::G_WARN, format!("Atalho {wanted} não entendido"), "Use algo como Alt+Space".into(), self.tab);
+            }
             None if !wanted.is_empty() => {
                 log(&format!("lançador: atalho {wanted} já está em uso"));
                 self.show_notice(ui::G_WARN, format!("Atalho {} já está em uso", key_label(&wanted)), "Escolha outro em Configurações → Avançado".into(), self.tab);
             }
             None => {}
         }
-        let Some((mods, vk)) = parse_hotkey(&self.cfg.explorer_hotkey) else { return };
+        let Some((mods, vk)) = parse_hotkey(&self.cfg.explorer_hotkey) else {
+            if !self.cfg.explorer_hotkey.trim().is_empty() {
+                let k = self.cfg.explorer_hotkey.clone();
+                self.show_notice(ui::G_WARN, format!("Atalho {k} não entendido"), "Use algo como Alt+X".into(), self.tab);
+            }
+            return;
+        };
         let ok = unsafe { RegisterHotKey(self.hwnd, HOTKEY_EXPLORER, mods | MOD_NOREPEAT, vk as u32).is_ok() };
         if !ok {
             let k = self.cfg.explorer_hotkey.clone();

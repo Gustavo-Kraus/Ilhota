@@ -16,6 +16,8 @@ impl App {
     pub(super) fn focus_view(&self) -> ui::Focus {
         match self.focus_left() {
             Some(left) => ui::Focus { left, running: self.focus_end.is_some(), active: true, brk: self.focus_break, done: self.focus_done },
+            // pomodoro terminou o foco: a próxima ação inicia a pausa, então mostra a pausa
+            None if self.focus_break => ui::Focus { left: self.break_len(), running: false, active: false, brk: true, done: self.focus_done },
             None => ui::Focus { left: self.cfg.focus_minutes * 60, running: false, active: false, brk: false, done: self.focus_done },
         }
     }
