@@ -63,7 +63,7 @@ pub fn proximo(cfg: &Config) -> &'static str {
 /// Código de compartilhar com o visual atual.
 pub fn codigo(cfg: &Config) -> String {
     let obj: Map<String, Value> = CHAVES.iter().map(|k| (k.to_string(), settings::get(cfg, k))).collect();
-    format!("{PREFIXO}{}", base64(Value::Object(obj).to_string().as_bytes()))
+    format!("{PREFIXO}{}", crate::gcal::b64url(Value::Object(obj).to_string().as_bytes()))
 }
 
 /// Nome de fábrica ou código colado → pares (chave, valor) já validados.
@@ -118,18 +118,6 @@ fn validar(obj: Map<String, Value>) -> Result<Vec<(&'static str, Value)>, String
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// Base64 seguro para URL, sem preenchimento (cabe em qualquer campo de texto).
-fn base64(data: &[u8]) -> String {
-    let mut s = String::new();
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..=c.len() {
-            s.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
-        }
-    }
-    s
-}
-
 fn desbase64(s: &str) -> Option<Vec<u8>> {
     let v: Vec<u32> = s.bytes().map(|b| B64.iter().position(|x| *x == b).map(|p| p as u32)).collect::<Option<_>>()?;
     if v.len() % 4 == 1 {
@@ -153,7 +141,7 @@ mod tests {
     fn base64_ida_e_volta() {
         for n in 0..20 {
             let d: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
-            assert_eq!(desbase64(&base64(&d)).unwrap(), d);
+            assert_eq!(desbase64(&crate::gcal::b64url(&d)).unwrap(), d);
         }
         assert!(desbase64("a b").is_none() && desbase64("abcde").is_none());
     }
@@ -181,7 +169,7 @@ mod tests {
     #[test]
     fn nao_visuais_intocados_e_desconhecidos_ignorados() {
         let json = r##"{"colors.accent":"#112233","ha_token":"roubado","api_port":1,"claude_api_key":"x","colors":{"accent":"#000000"}}"##;
-        let t = resolver(&format!("{PREFIXO}{}", base64(json.as_bytes()))).unwrap();
+        let t = resolver(&format!("{PREFIXO}{}", crate::gcal::b64url(json.as_bytes()))).unwrap();
         assert_eq!(t.len(), 1);
         let mut base = Config::default();
         base.ha_token = "meu-token".into();
@@ -193,7 +181,7 @@ mod tests {
 
     #[test]
     fn codigos_ruins_recusados() {
-        let cod = |j: &str| format!("{PREFIXO}{}", base64(j.as_bytes()));
+        let cod = |j: &str| format!("{PREFIXO}{}", crate::gcal::b64url(j.as_bytes()));
         for j in [
             r#"{"corner_radius":9999}"#, r#"{"corner_radius":-1}"#, r#"{"corner_radius":"17"}"#,
             r##"{"colors.accent":"vermelho"}"##, r#"{"mode":"banana"}"#, r#"{"dock_theme":"x"}"#,

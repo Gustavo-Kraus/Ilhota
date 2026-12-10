@@ -186,10 +186,10 @@ impl App {
             return self.show_notice(ui::G_COPY, "Tema copiado".into(), "Cole em outra Ilhota: tema <código>".into(), self.tab);
         }
         let pares = tema::resolver(arg);
+        let erro = pares.as_ref().err().cloned().unwrap_or_else(|| "Valor não aceito".into());
         let novo = pares.as_ref().ok().and_then(|p| p.iter().try_fold(self.cfg.clone(), |c, (k, v)| settings::set(&c, k, v.clone())));
         let (Ok(pares), Some(novo)) = (pares, novo) else {
-            let e = tema::resolver(arg).err().unwrap_or_else(|| "Valor não aceito".into());
-            return self.show_notice(ui::G_INFO, "Tema recusado".into(), e, self.tab);
+            return self.show_notice(ui::G_INFO, "Tema recusado".into(), erro, self.tab);
         };
         for (k, _) in pares {
             if !self.pending_save.contains(&k) {
@@ -398,7 +398,9 @@ impl App {
             0x16 => {
                 // Ctrl+V
                 if let Some(p) = clipboard_text() {
-                    let p: String = p.chars().filter(|c| !c.is_control()).collect();
+                    // mesmo limite da digitação (300 caracteres)
+                    let room = 300usize.saturating_sub(text.chars().count());
+                    let p: String = p.chars().filter(|c| !c.is_control()).take(room).collect();
                     let mut v: Vec<char> = text.chars().collect();
                     let n = p.chars().count();
                     for (k, c) in p.chars().enumerate() {
@@ -610,9 +612,17 @@ impl App {
         }
         // OCR, conta-gotas e saída de som (vazio = sem atalho)
         for (id, key, what) in [(HOTKEY_OCR, self.cfg.ocr_hotkey.clone(), "texto da tela"), (HOTKEY_COLOR, self.cfg.color_hotkey.clone(), "conta-gotas"), (HOTKEY_AUDIO, self.cfg.audio_out_hotkey.clone(), "saída de som")] {
-            let Some((mods, vk)) = parse_hotkey(key.trim()) else { continue };
+            if key.trim().is_empty() {
+                continue;
+            }
+            let Some((mods, vk)) = parse_hotkey(key.trim()) else {
+                log(&format!("atalho {key} ({what}) não entendido"));
+                self.show_notice(ui::G_WARN, format!("Atalho {key} não entendido"), format!("Use algo como Alt+X · {what}"), self.tab);
+                continue;
+            };
             if unsafe { RegisterHotKey(self.hwnd, id, mods | MOD_NOREPEAT, vk as u32).is_err() } {
                 log(&format!("atalho {key} ({what}) já está em uso"));
+                self.show_notice(ui::G_WARN, format!("Atalho {key} já está em uso"), format!("Escolha outro em Configurações → Avançado · {what}"), self.tab);
             }
         }
         // Alt+Espaço é o padrão, mas o PowerToys Run também usa: tenta os vizinhos
@@ -637,13 +647,23 @@ impl App {
                 self.show_notice(ui::G_INFO, format!("Lançador: {}", key_label(&k)), format!("{} já é de outro programa", key_label(&wanted)), self.tab);
             }
             Some(k) => log(&format!("lançador: atalho {k}")),
+            None if !wanted.is_empty() && parse_hotkey(&wanted).is_none() => {
+                log(&format!("lançador: atalho {wanted} não entendido"));
+                self.show_notice(ui::G_WARN, format!("Atalho {wanted} não entendido"), "Use algo como Alt+Space".into(), self.tab);
+            }
             None if !wanted.is_empty() => {
                 log(&format!("lançador: atalho {wanted} já está em uso"));
                 self.show_notice(ui::G_WARN, format!("Atalho {} já está em uso", key_label(&wanted)), "Escolha outro em Configurações → Avançado".into(), self.tab);
             }
             None => {}
         }
-        let Some((mods, vk)) = parse_hotkey(&self.cfg.explorer_hotkey) else { return };
+        let Some((mods, vk)) = parse_hotkey(&self.cfg.explorer_hotkey) else {
+            if !self.cfg.explorer_hotkey.trim().is_empty() {
+                let k = self.cfg.explorer_hotkey.clone();
+                self.show_notice(ui::G_WARN, format!("Atalho {k} não entendido"), "Use algo como Alt+X".into(), self.tab);
+            }
+            return;
+        };
         let ok = unsafe { RegisterHotKey(self.hwnd, HOTKEY_EXPLORER, mods | MOD_NOREPEAT, vk as u32).is_ok() };
         if !ok {
             let k = self.cfg.explorer_hotkey.clone();

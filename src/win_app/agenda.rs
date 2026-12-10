@@ -108,6 +108,8 @@ impl App {
             let _ = KillTimer(self.hwnd, T_REMIND);
         }
         let now = gcal::now_unix();
+        // aviso já vencido há mais de 90 s não volta a disparar: a lista não cresce para sempre
+        self.reminded.retain(|k| k.rsplit_once('@').and_then(|(_, t)| t.parse::<i64>().ok()).is_some_and(|t| now < t + 90));
         let mut next: Option<i64> = None;
         let events = self.cal_state.events.clone();
         let default = (self.cfg.calendar_reminder_min, self.cfg.calendar_reminder_repeat_min);
@@ -172,9 +174,13 @@ impl App {
             }
             Action::CalJoin(i) => {
                 if let Some(e) = self.cal_state.events.get(i as usize).filter(|e| !e.link.is_empty()) {
-                    log(&format!("reunião: entrando em {}", e.title));
-                    launcher_sys::open(&e.link);
-                    self.animate_to(0.0);
+                    if link_seguro(&e.link) {
+                        log(&format!("reunião: entrando em {}", e.title));
+                        launcher_sys::open(&e.link);
+                        self.animate_to(0.0);
+                    } else {
+                        self.show_notice(ui::G_WARN, "Link de reunião não abre".into(), "Só https ou apps de reunião conhecidos".into(), Tab::Today);
+                    }
                 }
             }
             Action::CalEdit(i) => {
@@ -303,7 +309,7 @@ impl App {
         let start = gcal::local_date_to_unix(c.year, c.month, c.day, c.start_min);
         if c.edit_id.is_none() && start < gcal::now_unix() - 60 {
             c.busy = false;
-            return;
+            return self.show_notice(ui::G_WARN, "Esse horário já passou".into(), String::new(), Tab::Today);
         }
         // editando: só pede Meet novo se o evento ainda não tinha
         let meet = c.meet && !(c.edit_id.is_some() && c.had_meet);
@@ -347,6 +353,30 @@ pub(super) fn load_event_reminders() -> std::collections::HashMap<String, (u32, 
 
 fn save_event_reminders(map: &std::collections::HashMap<String, (u32, u32)>) {
     if let Ok(text) = serde_json::to_string(map) {
-        let _ = std::fs::write(reminders_path(), text);
+        // escreve ao lado e troca: queda de energia no meio não trunca os lembretes
+        let tmp = reminders_path().with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, reminders_path());
+        }
+    }
+}
+
+/// Link de reunião só abre se for web ou um app de reunião conhecido (não executa protocolo qualquer).
+pub(super) fn link_seguro(link: &str) -> bool {
+    let l = link.trim().to_ascii_lowercase();
+    l.starts_with("https://") || l.starts_with("zoommtg://") || l.starts_with("msteams:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_seguro;
+
+    #[test]
+    fn link_de_reuniao_so_web_ou_app_conhecido() {
+        assert!(link_seguro("https://meet.google.com/abc-defg-hij"));
+        assert!(link_seguro(" zoommtg://zoom.us/join?confno=1 "));
+        assert!(!link_seguro("file:///C:/Windows/System32/calc.exe"));
+        assert!(!link_seguro("http://exemplo.com"));
+        assert!(!link_seguro("ms-msdt:id"));
     }
 }

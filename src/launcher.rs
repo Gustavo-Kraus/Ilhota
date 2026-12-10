@@ -144,7 +144,8 @@ pub fn score(q: &str, key: &str) -> Option<i32> {
     if words.iter().any(|w| w.starts_with(q)) {
         return Some(800 - key.len().min(200) as i32);
     }
-    let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
+    // iniciais só para consulta de 2+ letras: evita a alocação em quase todas as entradas
+    let initials: String = if q.len() >= 2 { words.iter().filter_map(|w| w.chars().next()).collect() } else { String::new() };
     if q.len() >= 2 && initials.starts_with(q) {
         return Some(700 - key.len().min(200) as i32);
     }
@@ -878,14 +879,39 @@ fn kill_item(pid: u32, name: &str, sub: String) -> Item {
     Item { kind: Kind::Command(Cmd::Kill(pid, name.to_string())), title: format!("{name} ({pid})"), sub, target: String::new() }
 }
 
+type Snap<T> = std::sync::Mutex<Option<(std::time::Instant, T)>>;
+/// A busca roda a cada tecla e enumerar processos é caro: reaproveita a leitura por 2 s.
+/// (Enter em matar confere de novo na hora de encerrar.)
+static PROCS_SNAP: Snap<Vec<(u32, String, u64)>> = std::sync::Mutex::new(None);
+static PORTAS_SNAP: Snap<(u16, Vec<(u32, bool, String)>)> = std::sync::Mutex::new(None);
+const SNAP_VALIDO: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn processos() -> Vec<crate::launcher_sys::Proc> {
+    let mut c = PROCS_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.as_ref().is_some_and(|(t, _)| t.elapsed() < SNAP_VALIDO) {
+        let v = crate::launcher_sys::processes().into_iter().map(|p| (p.pid, p.name, p.ram_mb)).collect();
+        *c = Some((std::time::Instant::now(), v));
+    }
+    c.as_ref().map(|(_, v)| v.iter().map(|(pid, name, ram_mb)| crate::launcher_sys::Proc { pid: *pid, name: name.clone(), ram_mb: *ram_mb }).collect()).unwrap_or_default()
+}
+
+fn portas(port: u16) -> Vec<crate::launcher_sys::PortUse> {
+    let mut c = PORTAS_SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.as_ref().is_some_and(|(t, (p, _))| *p == port && t.elapsed() < SNAP_VALIDO) {
+        let v = crate::launcher_sys::port_users(port).into_iter().map(|u| (u.pid, u.listen, u.addr)).collect();
+        *c = Some((std::time::Instant::now(), (port, v)));
+    }
+    c.as_ref().map(|(_, (_, v))| v.iter().map(|(pid, listen, addr)| crate::launcher_sys::PortUse { pid: *pid, listen: *listen, addr: addr.clone() }).collect()).unwrap_or_default()
+}
+
 /// "porta 3000" lista quem usa a porta; "matar code" lista processos. Enter pede confirmação.
 fn proc_items(q: &str) -> Option<Vec<Item>> {
     let note = |t: &str, s: &str| vec![Item { kind: Kind::Answer, title: t.into(), sub: s.into(), target: String::new() }];
     let mut out = match parse_proc(q)? {
         ProcQ::Erro(m) => return Some(note(m, "")),
         ProcQ::Porta(port) => {
-            let procs = crate::launcher_sys::processes(); // já sem protegidos e sem a Ilhota
-            let mut users = crate::launcher_sys::port_users(port);
+            let procs = processos(); // já sem protegidos e sem a Ilhota
+            let mut users = portas(port);
             users.sort_by_key(|u| !u.listen);
             let v: Vec<Item> = users
                 .iter()
@@ -898,7 +924,7 @@ fn proc_items(q: &str) -> Option<Vec<Item>> {
         }
         ProcQ::Matar(t) => {
             let pid = t.parse::<u32>().ok();
-            let mut v: Vec<_> = crate::launcher_sys::processes().into_iter().filter(|p| Some(p.pid) == pid || fold(&p.name).contains(&t)).collect();
+            let mut v: Vec<_> = processos().into_iter().filter(|p| Some(p.pid) == pid || fold(&p.name).contains(&t)).collect();
             v.sort_by(|a, b| b.ram_mb.cmp(&a.ram_mb));
             if v.is_empty() {
                 return Some(note(&format!("Nenhum processo \"{t}\""), "Programas do sistema não aparecem"));

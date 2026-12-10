@@ -361,10 +361,11 @@ impl App {
                     }
                 }
                 Cmd::Join => match self.join_index().and_then(|i| self.cal_state.events.get(i)).cloned() {
-                    Some(e) => {
+                    Some(e) if super::agenda::link_seguro(&e.link) => {
                         log(&format!("reunião: entrando em {}", e.title));
                         launcher_sys::open(&e.link);
                     }
+                    Some(_) => self.show_notice(ui::G_WARN, "Link de reunião não abre".into(), "Só https ou apps de reunião conhecidos".into(), Tab::Today),
                     None => self.show_notice(ui::G_CAM, "Nenhuma reunião agora".into(), "Só as da agenda, com link, perto da hora".into(), Tab::Today),
                 },
                 Cmd::Spotify(q) => {

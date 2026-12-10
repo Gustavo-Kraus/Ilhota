@@ -19,13 +19,22 @@ pub(super) fn itens(lista: &[conexoes::Conexao], agora: i64) -> Vec<ui::SshItem>
         .collect()
 }
 
+/// Data do arquivo de conexões na última leitura: a aba confere a cada 3 s e só relê se mudou.
+static SSH_MTIME: std::sync::Mutex<Option<std::time::SystemTime>> = std::sync::Mutex::new(None);
+
 impl App {
     /// Recarrega a lista do disco (a janela Conexões ou outro programa pode ter mexido).
     pub(super) fn ssh_recarregar(&mut self) {
+        self.ssh_em = std::time::Instant::now();
+        let m = std::fs::metadata(conexoes::arquivo()).and_then(|m| m.modified()).ok();
+        let mut ult = SSH_MTIME.lock().unwrap_or_else(|e| e.into_inner());
+        if m.is_some() && *ult == m {
+            return;
+        }
+        *ult = m;
         let mut v = conexoes::carregar();
         ordenar_por_uso(&mut v);
         self.ssh_lista = v;
-        self.ssh_em = std::time::Instant::now();
     }
 
     pub(super) fn ssh_view(&mut self) -> Vec<ui::SshItem> {
