@@ -142,10 +142,10 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
                 // outro host: a chave e o token de quem pediu não podem seguir junto
                 if origin(&nova) != origin(&url) {
                     tira_credenciais(&mut hdrs_envio);
-                }
-                // só o 303 vira GET; repetir um POST com corpo para outro lugar vazaria o corpo
-                if status != 303 && method != "GET" {
-                    return Err("redirecionamento de POST não seguido".into());
+                    // só o 303 vira GET; repetir um POST com corpo para outro host vazaria o corpo
+                    if status != 303 && method != "GET" {
+                        return Err("redirecionamento de POST para outro host não seguido".into());
+                    }
                 }
                 url = nova;
                 if status == 303 {
