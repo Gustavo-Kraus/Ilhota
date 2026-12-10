@@ -16,12 +16,78 @@ pub(super) fn confete_liberado(animacoes: bool, jogo: bool, video: bool, reuniao
     animacoes && !jogo && !video && !reuniao && !oculto
 }
 
+/// Queda mais curta que isso (troca de rede, acordar do sono) não avisa.
+const NET_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Estado do aviso de internet: `ok` None = ainda não vimos nada (início não avisa).
+#[derive(Default)]
+pub(super) struct NetEst {
+    ok: Option<bool>,
+    caiu_em: Option<Instant>,
+    avisou: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum NetPasso {
+    Nada,
+    /// Acabou de cair: confirmar depois do debounce.
+    Agendar,
+    /// Voltou depois de uma queda já avisada; duração da queda.
+    Voltou(std::time::Duration),
+}
+
+fn net_passo(e: &mut NetEst, ok: bool, agora: Instant) -> NetPasso {
+    let antes = e.ok.replace(ok);
+    match (antes, ok) {
+        (Some(true), false) => {
+            e.caiu_em = Some(agora);
+            e.avisou = false;
+            NetPasso::Agendar
+        }
+        (Some(false), true) => match e.caiu_em.take() {
+            Some(t) if e.avisou => NetPasso::Voltou(agora.saturating_duration_since(t)),
+            _ => NetPasso::Nada,
+        },
+        _ => NetPasso::Nada,
+    }
+}
+
+/// Fim do debounce: true se a queda segue de pé e ainda não foi avisada.
+fn net_confirma(e: &mut NetEst, agora: Instant) -> bool {
+    let vale = e.ok == Some(false) && !e.avisou && e.caiu_em.is_some_and(|t| agora.saturating_duration_since(t) >= NET_DEBOUNCE);
+    e.avisou |= vale;
+    vale
+}
+
+fn duracao_queda(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s} s"),
+        60..=3599 => format!("{} min", s / 60),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
 impl App {
     /// Único ponto das comemorações: avisa como `show_notice` e marca a festa.
     pub(super) fn show_festa(&mut self, festa: Festa, glyph: char, title: String, sub: String, tab: Tab) {
         self.festa = Some(festa);
         self.show_notice(glyph, title, sub, tab);
         self.festa = None;
+    }
+
+    /// Passou o debounce: se a internet continua fora, avisa a queda.
+    pub(super) fn net_tick(&mut self) {
+        unsafe { let _ = KillTimer(self.hwnd, T_NET); }
+        if net_confirma(&mut self.net_est, Instant::now()) {
+            let n = &self.sys_state.net;
+            let sub = match (n.connected, n.wlan) {
+                (true, true) => "Wi-Fi conectado, sem acesso",
+                (true, false) => "Rede conectada, sem acesso",
+                _ => "Rede desconectada",
+            };
+            self.show_notice(ui::G_WIFI, "Sem internet".into(), sub.into(), Tab::Controls);
+        }
     }
 
     pub(super) fn show_osd(&mut self, kind: OsdKind, value: f32, muted: bool) {
@@ -118,6 +184,11 @@ impl App {
             (st.clone(), ev)
         };
         self.sys_state = snapshot;
+        match net_passo(&mut self.net_est, self.sys_state.net.internet, Instant::now()) {
+            NetPasso::Agendar => unsafe { SetTimer(self.hwnd, T_NET, NET_DEBOUNCE.as_millis() as u32, None); },
+            NetPasso::Voltou(d) => self.show_notice(ui::G_WIFI, "Internet voltou".into(), format!("após {}", duracao_queda(d)), Tab::Controls),
+            NetPasso::Nada => (),
+        }
         self.push_dock();
         let max_scroll = self.sys_state.notifs.len().saturating_sub(ui::notif_rows(&self.cfg));
         self.notif_scroll = self.notif_scroll.min(max_scroll);
@@ -862,5 +933,42 @@ mod testes_festa {
         assert!(!confete_liberado(true, false, false, true, false), "reunião");
         assert!(!confete_liberado(false, false, false, false, false), "animações desligadas");
         assert!(!confete_liberado(true, false, false, false, true), "ilha oculta");
+    }
+}
+
+#[cfg(test)]
+mod testes_net {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn inicio_sem_internet_nao_avisa_nem_na_volta() {
+        let (mut e, t) = (NetEst::default(), Instant::now());
+        assert_eq!(net_passo(&mut e, false, t), NetPasso::Nada);
+        assert!(!net_confirma(&mut e, t + Duration::from_secs(60)));
+        assert_eq!(net_passo(&mut e, true, t + Duration::from_secs(70)), NetPasso::Nada);
+    }
+
+    #[test]
+    fn queda_curta_e_ignorada() {
+        let (mut e, t) = (NetEst::default(), Instant::now());
+        net_passo(&mut e, true, t);
+        assert_eq!(net_passo(&mut e, false, t), NetPasso::Agendar);
+        assert_eq!(net_passo(&mut e, true, t + Duration::from_secs(3)), NetPasso::Nada);
+        assert!(!net_confirma(&mut e, t + Duration::from_secs(6)), "já voltou");
+    }
+
+    #[test]
+    fn queda_longa_avisa_uma_vez_e_volta_com_duracao() {
+        let (mut e, t) = (NetEst::default(), Instant::now());
+        net_passo(&mut e, true, t);
+        net_passo(&mut e, false, t);
+        assert!(!net_confirma(&mut e, t + Duration::from_secs(4)), "antes do debounce");
+        assert!(net_confirma(&mut e, t + Duration::from_secs(5)));
+        assert!(!net_confirma(&mut e, t + Duration::from_secs(9)), "só uma vez");
+        assert_eq!(net_passo(&mut e, true, t + Duration::from_secs(180)), NetPasso::Voltou(Duration::from_secs(180)));
+        assert_eq!(duracao_queda(Duration::from_secs(180)), "3 min");
+        assert_eq!(duracao_queda(Duration::from_secs(12)), "12 s");
+        assert_eq!(duracao_queda(Duration::from_secs(3900)), "1 h 5 min");
     }
 }

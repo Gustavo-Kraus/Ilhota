@@ -94,6 +94,7 @@ const T_FACE: usize = 20;
 const T_CAPTURE: usize = 22; // tenta ler a captura de novo (o recorte demora a soltar a imagem)
 const T_CALL: usize = 21; // 1 s durante uma chamada (tempo na ilha fechada)
 const T_LAYOUT: usize = 23; // layout de janelas: arruma de novo o que acabou de abrir
+const T_NET: usize = 25; // queda de internet: confirma depois de 5 s se continua fora
 const T_PICKER: usize = 24; // conta-gotas esquecido aberto: fecha sozinho
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
@@ -164,6 +165,8 @@ struct App {
     // Bluetooth, rede, notificações
     sys: sys::Sys,
     sys_state: sys::State,
+    /// Queda/volta da internet (aviso com debounce).
+    net_est: avisos::NetEst,
     tab: Tab,
     /// Aba sugerida pelo último aviso (abrir a ilha logo depois vai direto para ela).
     tab_hint: Option<(Tab, Instant)>,

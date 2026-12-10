@@ -257,6 +257,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 T_CLAUDE => a.claude_rotate(),
                 T_LAYOUT => a.layout_tick(),
                 T_PICKER => a.picker_done(false),
+                T_NET => a.net_tick(),
                 T_TRANSFER => a.poll_transfers(),
                 T_QUICK => a.quick_tick(),
                 T_ACTIVITY => a.activity_tick(),

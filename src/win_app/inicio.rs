@@ -362,6 +362,7 @@ pub(super) fn main() -> Result<()> {
             kb_hook: HHOOK::default(),
             sys: sys_handle,
             sys_state: sys::State::default(),
+            net_est: Default::default(),
             tab: Tab::Media,
             tab_hint: None,
             notif_scroll: 0,
