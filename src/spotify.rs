@@ -129,30 +129,37 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, id: String) {
                 Cmd::Refresh => refresh = true,
                 Cmd::Play(q) => {
                     let res = match token(&mut ctx, &state) {
-                        Some(tok) => play(&tok, &q),
-                        None => Played::Failed("Spotify não conectado".into()),
+                        Ok(tok) => play(&tok, &q),
+                        Err(e) => Played::Failed(e),
                     };
                     state.lock().unwrap().played = Some(res);
                     refresh = true;
                 }
                 Cmd::ToggleLike => {
                     let liked = state.lock().unwrap().liked;
-                    if let (Some(tok), Some(track), Some(l)) = (token(&mut ctx, &state), ctx.track.clone(), liked) {
-                        let url = format!("https://api.spotify.com/v1/me/tracks?ids={track}");
-                        let auth = format!("Bearer {tok}");
-                        let r = http::request(if l { "DELETE" } else { "PUT" }, &url, &[("Authorization", &auth), ("Content-Length", "0")], &[]);
-                        match r {
-                            Ok(r) if r.ok() => state.lock().unwrap().liked = Some(!l),
-                            Ok(r) => state.lock().unwrap().error = Some(api_error(&r)),
+                    if let (Some(track), Some(l)) = (ctx.track.clone(), liked) {
+                        match token(&mut ctx, &state) {
+                            Ok(tok) => {
+                                let url = format!("https://api.spotify.com/v1/me/tracks?ids={track}");
+                                let auth = format!("Bearer {tok}");
+                                let r = http::request(if l { "DELETE" } else { "PUT" }, &url, &[("Authorization", &auth), ("Content-Length", "0")], &[]);
+                                match r {
+                                    Ok(r) if r.ok() => state.lock().unwrap().liked = Some(!l),
+                                    Ok(r) => state.lock().unwrap().error = Some(api_error(&r)),
+                                    Err(e) => state.lock().unwrap().error = Some(e),
+                                }
+                            }
                             Err(e) => state.lock().unwrap().error = Some(e),
                         }
                     }
                 }
             }
         }
-        if refresh {
-            if let Some(tok) = token(&mut ctx, &state) {
-                update(&mut ctx, &state, &tok);
+        // sem login salvo não há o que atualizar (e não é erro)
+        if refresh && ctx.refresh.is_some() {
+            match token(&mut ctx, &state) {
+                Ok(tok) => update(&mut ctx, &state, &tok),
+                Err(e) => state.lock().unwrap().error = Some(e),
             }
         }
         post();
@@ -160,15 +167,16 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, id: String) {
 }
 
 /// Token de acesso válido (renova quando venceu).
-fn token(ctx: &mut Ctx, state: &Arc<Mutex<State>>) -> Option<String> {
+/// Erro vira mensagem para a tela: rede caída não é "não conectado".
+fn token(ctx: &mut Ctx, state: &Arc<Mutex<State>>) -> Result<String, String> {
     if let Some((t, until)) = &ctx.access {
         if Instant::now() < *until {
-            return Some(t.clone());
+            return Ok(t.clone());
         }
     }
-    let rt = ctx.refresh.clone()?;
-    let r = http::post_form("https://accounts.spotify.com/api/token", &[("grant_type", "refresh_token"), ("refresh_token", &rt), ("client_id", &ctx.id)]).ok()?;
-    let j = r.json()?;
+    let Some(rt) = ctx.refresh.clone() else { return Err("Spotify não conectado".into()) };
+    let r = http::post_form("https://accounts.spotify.com/api/token", &[("grant_type", "refresh_token"), ("refresh_token", &rt), ("client_id", &ctx.id)])?;
+    let j = r.json().ok_or("resposta inválida do Spotify")?;
     if !r.ok() {
         if j.get("error").and_then(|v| v.as_str()) == Some("invalid_grant") {
             let _ = std::fs::remove_file(crate::config::dir().join(TOKEN_FILE));
@@ -176,10 +184,11 @@ fn token(ctx: &mut Ctx, state: &Arc<Mutex<State>>) -> Option<String> {
             let mut s = state.lock().unwrap();
             s.connected = false;
             s.error = Some("Login do Spotify expirou: conecte de novo".into());
+            return Err("Login do Spotify expirou: conecte de novo".into());
         }
-        return None;
+        return Err(api_error(&r));
     }
-    let at = j.get("access_token")?.as_str()?.to_string();
+    let at = j.get("access_token").and_then(|v| v.as_str()).ok_or("resposta do Spotify sem token")?.to_string();
     let exp = j.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(3600);
     // o Spotify pode girar o refresh token
     if let Some(new) = j.get("refresh_token").and_then(|v| v.as_str()) {
@@ -187,7 +196,7 @@ fn token(ctx: &mut Ctx, state: &Arc<Mutex<State>>) -> Option<String> {
         ctx.refresh = Some(new.to_string());
     }
     ctx.access = Some((at.clone(), Instant::now() + Duration::from_secs(exp.saturating_sub(60))));
-    Some(at)
+    Ok(at)
 }
 
 fn api_error(r: &http::Response) -> String {
@@ -272,9 +281,9 @@ fn update(ctx: &mut Ctx, state: &Arc<Mutex<State>>, tok: &str) {
 /// Abre o navegador no login do Spotify e espera a volta em 127.0.0.1:47823.
 fn login(id: &str) -> Result<(String, String, u64), String> {
     let listener = TcpListener::bind(("127.0.0.1", PORT)).map_err(|e| format!("porta {PORT} ocupada: {e}"))?;
-    let verifier = crate::gcal::b64url(&crate::gcal::random_bytes(48));
+    let verifier = crate::gcal::b64url(&crate::gcal::random_bytes(48)?);
     let challenge = crate::gcal::b64url(&crate::gcal::sha256(verifier.as_bytes()));
-    let st = crate::gcal::b64url(&crate::gcal::random_bytes(16));
+    let st = crate::gcal::b64url(&crate::gcal::random_bytes(16)?);
     let url = format!(
         "https://accounts.spotify.com/authorize?client_id={}&response_type=code&redirect_uri={}&scope={}&code_challenge_method=S256&code_challenge={}&state={}",
         http::encode(id),
@@ -283,8 +292,10 @@ fn login(id: &str) -> Result<(String, String, u64), String> {
         challenge,
         st
     );
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+    // valor <= 32 é erro (sem navegador padrão): não espera 5 min por um login que não abriu
+    let abriu = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+    if (abriu.0 as usize) <= 32 {
+        return Err("Não consegui abrir o navegador para o login do Spotify".into());
     }
     listener.set_nonblocking(true).ok();
     let deadline = Instant::now() + Duration::from_secs(300);
