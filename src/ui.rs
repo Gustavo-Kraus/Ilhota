@@ -2819,6 +2819,8 @@ pub struct StripExtra {
     pub low1: Option<f32>,
     /// Tempo dos últimos quadros (ms), para o gráfico.
     pub frames: Vec<f32>,
+    /// Ping do servidor do jogo (some se ele não responde ICMP).
+    pub ping: Option<crate::ping::Medida>,
 }
 
 pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, st: &Snapshot, ex: &StripExtra) -> Rect {
@@ -2863,6 +2865,9 @@ pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, 
     }
     if cfg.strip_ram {
         parts.push((format!("RAM {}", pct(st.ram)), warn(st.ram)));
+    }
+    if let Some(p) = ex.ping {
+        parts.push((p.texto(), if p.ms > 100 { red } else { t.fg }));
     }
     if let Some(talk) = ex.voice {
         parts.push(("Discord".into(), if talk { t.accent } else { t.dim }));

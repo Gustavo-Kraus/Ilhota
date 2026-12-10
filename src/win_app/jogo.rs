@@ -60,7 +60,7 @@ impl App {
         let nvml = gputemp::Gpu::open();
         let gpu_temp = nvml.as_ref().and_then(|n| n.temp());
         let name = foreground_exe(pid).map(|n| game_name(&n)).unwrap_or_default();
-        self.game = Some(Game { pid, fps, err, nvml, gpu_temp, gpu_util: None, vram: None, voice: None, msg: None, ticks: 0, name, started: Instant::now(), fps_sum: 0.0, fps_n: 0, low_sum: 0.0, low_n: 0 });
+        self.game = Some(Game { pid, fps, err, nvml, gpu_temp, gpu_util: None, vram: None, ping: Some(ping::Ping::start(pid)), voice: None, msg: None, ticks: 0, name, started: Instant::now(), fps_sum: 0.0, fps_n: 0, low_sum: 0.0, low_n: 0 });
         unsafe {
             // o clique passa direto para o jogo
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);

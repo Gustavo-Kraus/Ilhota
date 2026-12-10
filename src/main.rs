@@ -36,6 +36,7 @@ mod media;
 mod netspeed;
 mod notes;
 mod phone;
+mod ping;
 #[allow(dead_code)]
 mod platform;
 mod render;
