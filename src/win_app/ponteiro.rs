@@ -304,7 +304,7 @@ impl App {
         };
         if matches!(
             a,
-            Action::SettingsClose | Action::SettingsCat(_) | Action::SettingsItem(_) | Action::SettingsSlider(_) | Action::SettingsChoice(..) | Action::SettingsText(_) | Action::SettingsPreset(..)
+            Action::SettingsClose | Action::SettingsCat(_) | Action::SettingsItem(_) | Action::SettingsSlider(_) | Action::SettingsChoice(..) | Action::SettingsText(_) | Action::SettingsPreset(..) | Action::SettingsExt(_)
         ) {
             self.settings_click(a, rect, x);
             return;

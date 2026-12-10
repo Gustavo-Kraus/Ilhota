@@ -46,7 +46,11 @@ pub struct Item {
     pub kind: Kind,
 }
 
-pub const CATS: [&str; 9] = ["Aparência", "Tamanho", "Comportamento", "Música", "Pop-ups", "Módulos", "Clima e agenda", "Dock", "Avançado"];
+pub const CATS: [&str; 10] = ["Aparência", "Tamanho", "Comportamento", "Música", "Pop-ups", "Módulos", "Clima e agenda", "Dock", "Avançado", "Extensões"];
+/// Categoria sem itens fixos: as linhas vêm de `View::extensoes`.
+pub const EXT_CAT: usize = 9;
+/// Quantas extensões cabem na lista (sem rolagem).
+pub const EXT_MAX: usize = 8;
 
 const fn sl(min: f32, max: f32, step: f32) -> Kind {
     Kind::Slider { min, max, step }
@@ -343,6 +347,7 @@ fn save_to(path: &std::path::Path, cfg: &Config, keys: &[&str]) -> Result<(), St
                 }
             }
             Value::String(s) => toml_edit::value(s.clone()),
+            Value::Array(a) => toml_edit::value(a.iter().filter_map(|x| x.as_str()).collect::<toml_edit::Array>()),
             _ => continue,
         };
         let parts: Vec<&str> = key.split('.').collect();
@@ -388,6 +393,8 @@ pub struct View {
     /// Texto do botão do Google Agenda (depende do estado da conexão).
     pub calendar_label: String,
     pub spotify_label: String,
+    /// Extensões por pasta (aba Extensões).
+    pub extensoes: Vec<crate::extensoes::Info>,
 }
 
 pub fn items_in(cat: usize) -> impl Iterator<Item = (usize, &'static Item)> {
@@ -400,7 +407,7 @@ fn has_preview(cat: usize) -> bool {
 
 /// Altura total do conteúdo da categoria (para limitar a rolagem).
 pub fn content_height(cat: usize) -> f32 {
-    let n = items_in(cat).count() as f32;
+    let n = if cat == EXT_CAT { EXT_MAX + 1 } else { items_in(cat).count() } as f32;
     n * ROW_H + if has_preview(cat) { PREVIEW_H } else { 0.0 } + 8.0
 }
 
@@ -562,6 +569,29 @@ pub fn draw(r: &mut Renderer, cfg: &Config, t: &Theme, isl: Rect, alpha: f32, v:
                 if visible {
                     hits.push((ctl, act));
                 }
+            }
+        }
+    }
+    if v.cat == EXT_CAT {
+        if v.extensoes.is_empty() {
+            r.text("Nenhuma extensão. Digite \"extensoes\" no lançador para abrir a pasta.", Rect::new(content.x, y, content.w, ROW_H * s), 12.0 * s, dim, Align::Left, false);
+        }
+        for (i, e) in v.extensoes.iter().take(EXT_MAX).enumerate() {
+            let row = Rect::new(content.x, y, content.w, ROW_H * s);
+            y += ROW_H * s;
+            r.text(&e.nome, Rect::new(row.x, row.y, row.w - 60.0 * s, 20.0 * s), 12.5 * s, fg, Align::Left, false);
+            let sub = match &e.comando {
+                Some(c) => format!("comando: {c}"),
+                None => "sem comando no lançador".to_string(),
+            };
+            r.text(&sub, Rect::new(row.x, row.y + 18.0 * s, row.w - 60.0 * s, 16.0 * s), 10.5 * s, dim, Align::Left, false);
+            let (tw, th) = (40.0 * s, 22.0 * s);
+            let tr = Rect::new(row.x + row.w - tw, row.y + (row.h - th) / 2.0, tw, th);
+            r.round_rect(tr, th / 2.0, if e.ligada { accent } else { with_alpha(t.track, a * 2.0) });
+            let kx = if e.ligada { tr.x + tr.w - th / 2.0 } else { tr.x + th / 2.0 };
+            r.circle(kx, tr.y + th / 2.0, th / 2.0 - 3.0 * s, if e.ligada { [0.0, 0.0, 0.0, a] } else { fg });
+            if live && row.y >= content.y - 1.0 && row.y + row.h <= content.y + content.h + 1.0 {
+                hits.push((row, Action::SettingsExt(i as u8)));
             }
         }
     }

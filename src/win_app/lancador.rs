@@ -31,6 +31,7 @@ impl App {
         self.learn.layouts = layouts::names();
         self.learn.countdowns = self.countdowns();
         self.learn.conexoes = crate::conexoes::carregar();
+        self.extensoes_atualizar();
         self.launcher_search();
         if !self.set_big {
             self.set_big = true;
@@ -91,6 +92,10 @@ impl App {
             }
             l.results.truncate(launcher::MAX_RESULTS);
         }
+        for it in launcher::extension_items(&l.query, &self.learn.extensoes).into_iter().rev() {
+            l.results.insert(0, it);
+        }
+        l.results.truncate(launcher::MAX_RESULTS);
         if let Some(it) = extra {
             l.results.insert(0, it);
             l.results.truncate(launcher::MAX_RESULTS);
@@ -384,6 +389,12 @@ impl App {
                     }
                 }
                 Cmd::Conexoes => crate::conexoes::janela::abrir(self.theme.accent),
+                Cmd::Extensoes => {
+                    let d = crate::extensoes::pasta();
+                    let _ = std::fs::create_dir_all(&d);
+                    open(&d);
+                }
+                Cmd::Ext(id, args) => self.extensao_rodar(&id, &args),
                 Cmd::Tema(a) => self.tema(&a),
                 Cmd::Ask(_) => {}
                 Cmd::Kill(pid, name) => match launcher_sys::kill(pid, &name) {
@@ -399,6 +410,20 @@ impl App {
 
     /// Algo foi copiado: guarda o texto (respeita quem pede para não guardar,
     /// como gerenciadores de senha).
+    /// Enter numa extensão: confere o hash e roda pelo `--run` (atividade com tempo, Parar e aviso no fim).
+    fn extensao_rodar(&mut self, id: &str, args: &[String]) {
+        let exts = self.extensoes_conferir();
+        let Some(e) = exts.iter().find(|e| e.id == id).filter(|e| crate::extensoes::ligada(&self.cfg.extensoes_ligadas, e)) else {
+            return self.show_notice(ui::G_INFO, "Extensão desligada".into(), "Ligue em Configurações → Extensões".into(), self.tab);
+        };
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "ilhota.exe".into()));
+        let run = crate::extensoes::comando(e, args).map(|cmd| c.args(["--run", "--oculto", "--title", &e.nome, "--id", &format!("ext-{}", e.id), "--"]).args(cmd));
+        let r = run.and_then(|c| c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(drop).map_err(|e| e.to_string()));
+        if let Err(m) = r {
+            self.show_notice(ui::G_ERROR, format!("{} não rodou", e.nome), m, self.tab);
+        }
+    }
+
     pub(super) fn clipboard_changed(&mut self) {
         if let Some(t) = self.capture_pending {
             if t.elapsed() > std::time::Duration::from_secs(180) {

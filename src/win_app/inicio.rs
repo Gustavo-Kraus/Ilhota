@@ -327,6 +327,9 @@ pub(super) fn main() -> Result<()> {
         let cal_handle = gcal::Calendar::start(hwnd.0 as isize, cfg.google_client_id.clone(), cfg.google_client_secret.clone());
         let acts0 = activity::shared();
         let api_queue = cfg.api_enabled.then(|| api::start(hwnd.0 as isize, cfg.api_port, acts0.clone()));
+        if cfg.api_enabled {
+            extensoes::iniciar(cfg.api_port); // entrega pela API local
+        }
         games::ENABLED.store(cfg.game_downloads, std::sync::atomic::Ordering::Relaxed);
         games::start(hwnd.0 as isize, acts0.clone());
         let fps = cfg.fps;

@@ -11,7 +11,7 @@
 //!   GET  .../activities                               → lista
 //!
 //!   ilhota.exe --activity build --title "cargo build" --progress 40
-//!   ilhota.exe --run -- cargo build --release         (mostra enquanto roda)
+//!   ilhota.exe --run -- cargo build --release         (mostra enquanto roda; --oculto: sem janela)
 //!
 //! Este arquivo não usa nada do Windows: o modelo, o JSON e o `--run` servem
 //! igual no Linux. Só quem avisa a janela (api.rs) é do sistema.
@@ -362,6 +362,7 @@ pub fn run_cli(args: &[String], post: impl Fn(&serde_json::Value) -> Result<(), 
     use std::process::{Command, Stdio};
     let mut title = None;
     let mut id = None;
+    let mut oculto = false;
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
         match args[i].as_str() {
@@ -373,6 +374,8 @@ pub fn run_cli(args: &[String], post: impl Fn(&serde_json::Value) -> Result<(), 
                 id = args.get(i + 1).cloned();
                 i += 1;
             }
+            // sem janela de console para o comando (quem chama é um app sem console)
+            "--oculto" => oculto = true,
             _ => break,
         }
         i += 1;
@@ -387,7 +390,14 @@ pub fn run_cli(args: &[String], post: impl Fn(&serde_json::Value) -> Result<(), 
     };
     let title = title.unwrap_or_else(|| cmd.iter().take(3).cloned().collect::<Vec<_>>().join(" "));
     let id = id.unwrap_or_else(|| format!("run-{}", std::process::id()));
-    let mut child = match Command::new(prog).args(&cmd[1..]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    let mut c = Command::new(prog);
+    c.args(&cmd[1..]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if oculto {
+        c.stdin(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    }
+    let mut child = match c.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("não consegui rodar {prog}: {e}");
