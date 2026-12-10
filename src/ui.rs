@@ -893,7 +893,6 @@ pub fn notif_rows(cfg: &Config) -> usize {
     (((body_h - 22.0) / NOTIF_ROW_H).floor() as usize).max(1)
 }
 
-/// Desenha um quadro e devolve as áreas clicáveis.
 /// Linha de detalhe do aviso na ilha (onde fica "clique para atualizar"). Só o clique ali age.
 pub fn aviso_sub_rect(isl: Rect, s: f32) -> Rect {
     let pad = 10.0 * s;
@@ -903,6 +902,7 @@ pub fn aviso_sub_rect(isl: Rect, s: f32) -> Rect {
     Rect::new(tx, isl.y + isl.h / 2.0, tw, 16.0 * s)
 }
 
+/// Desenha um quadro e devolve as áreas clicáveis.
 pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
     let s = r.scale;
     let cfg = f.cfg;

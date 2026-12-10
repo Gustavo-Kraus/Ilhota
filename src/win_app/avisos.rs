@@ -952,7 +952,7 @@ mod testes_chamada {
 
     #[test]
     fn chaves_curtas_so_pelo_nome_exato() {
-        // "search" e "meeting" não são apps de chamada; "Teams" e "Arc.exe" são
+        // "search" e "meeting" não são apps de chamada; "Teams" e "Arc" são
         assert!(!is_call_app("search"));
         assert!(!is_call_app("meeting"));
         assert!(is_call_app("Teams"));
