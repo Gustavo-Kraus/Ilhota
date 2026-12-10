@@ -111,7 +111,7 @@ pub(super) fn main() -> Result<()> {
             windows::Win32::System::Ole::OleInitialize(None)?;
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
-        explorer::toggle([0.35, 0.78, 0.98, 1.0]);
+        explorer::toggle(ui::COR_DESTAQUE_PADRAO);
         let start = Instant::now();
         let mut msg = MSG::default();
         unsafe {
@@ -377,6 +377,7 @@ pub(super) fn main() -> Result<()> {
             claude_mix: Tween::new(0.0, false),
             claude_sess: Vec::new(),
             claude_turn: false,
+            claude_timer: false,
             fit_w: Tween::new(0.0, false),
             music_w: 0.0,
             privacy: privacy_w,
@@ -426,6 +427,10 @@ pub(super) fn main() -> Result<()> {
             size_mix: Tween::new(0.0, true),
             set_big: false,
             dragging: None,
+            cfg_mtime: None,
+            mixer_ticks: 0,
+            drag_at: None,
+            drag_x: None,
             mv: None,
             claude_notice: false,
             football: football_handle,
@@ -554,7 +559,12 @@ pub(super) fn main() -> Result<()> {
         let _ = PostMessageW(hwnd, transfer::WM_TRANSFER, WPARAM(0), LPARAM(0));
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            // 0 = WM_QUIT; -1 = erro (não é mensagem: não despachar)
+            let r = GetMessageW(&mut msg, None, 0, 0).0;
+            if r <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

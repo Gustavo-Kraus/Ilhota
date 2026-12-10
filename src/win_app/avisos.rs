@@ -118,24 +118,25 @@ impl App {
         }
     }
 
+    /// Foco do Pomodoro e perfil Jogo (ou jogo em tela cheia) deixam o aviso quieto.
+    fn silenciado(&self, glyph: char) -> bool {
+        let urgent = glyph == ui::G_CALL; // ligação no celular sempre aparece
+        // foco do Pomodoro: só o que importa (chamada, lembrete, agenda, timer, o que você pediu)
+        let focusing = self.cfg.focus_silence && self.focus_end.is_some() && !self.focus_break;
+        (focusing && ![ui::G_CALL, ui::G_TIMER, ui::G_BELL, ui::G_TODAY_PUB, ui::G_COPY, ui::G_CAPTURE, ui::G_CAM].contains(&glyph))
+            || (!urgent && (self.cfg.profile == "jogo" || (self.cfg.quiet_in_games && self.game.is_some())))
+    }
+
     pub(super) fn show_notice(&mut self, glyph: char, title: String, mut sub: String, tab: Tab) {
         if glyph == ui::G_COPY && obs::seguro() {
             sub.clear(); // "Copiado" sem mostrar o que foi copiado
         }
-        let urgent = glyph == ui::G_CALL; // ligação no celular sempre aparece
-        // foco do Pomodoro: só o que importa (chamada, lembrete, agenda, timer, o que você pediu)
-        let focusing = self.cfg.focus_silence && self.focus_end.is_some() && !self.focus_break;
-        if focusing && ![ui::G_CALL, ui::G_TIMER, ui::G_BELL, ui::G_TODAY_PUB, ui::G_COPY, ui::G_CAPTURE, ui::G_CAM].contains(&glyph) {
-            log(&format!("aviso silenciado (foco): {title}"));
-            return;
-        }
-        if !urgent && (self.cfg.profile == "jogo" || (self.cfg.quiet_in_games && self.game.is_some())) {
+        if self.silenciado(glyph) {
             log(&format!("aviso silenciado: {title}"));
             return;
         }
         // no jogo a ilha é só a faixa: o aviso aparece nela por uns segundos
         if let Some(g) = self.game.as_mut() {
-            let _ = glyph;
             g.msg = Some((if sub.is_empty() { title } else { format!("{title} · {sub}") }, Instant::now() + std::time::Duration::from_secs(6)));
             self.paint();
             return;
@@ -210,8 +211,12 @@ impl App {
                 sys::Event::Notification(n) if self.cfg.notice_notifications => {
                     let (ntitle, nbody) = obs::aviso(&n.app, n.title.clone(), n.body.clone());
                     let title = if n.app.is_empty() || ntitle == obs::so_app(&n.app) { ntitle } else { format!("{} · {}", n.app, ntitle) };
+                    // só aponta o app se o aviso de fato sai na ilha (senão o clique levaria ao app de um aviso quieto)
+                    let aparece = !self.silenciado(ui::G_BELL) && self.game.is_none();
                     self.show_notice(ui::G_BELL, title, nbody, Tab::Notifs);
-                    self.notice_app = Some(n.app.clone()).filter(|a| !a.is_empty());
+                    if aparece {
+                        self.notice_app = Some(n.app.clone()).filter(|a| !a.is_empty());
+                    }
                     dock_win::nudge(&n.app);
                 }
                 _ => {}
@@ -363,7 +368,8 @@ impl App {
             false
         };
         let water = due(&mut self.water_at, self.cfg.water_min);
-        let eyes = due(&mut self.eyes_at, self.cfg.eyes_min);
+        // sem o `!water` antes, o 20-20-20 zeraria seu tempo sem mostrar; fica para o próximo tick
+        let eyes = !water && due(&mut self.eyes_at, self.cfg.eyes_min);
         if water {
             self.show_notice(ui::G_RAIN, "Hora de beber água".into(), format!("Um copo agora · a cada {} min", self.cfg.water_min), self.tab);
         } else if eyes {
@@ -412,7 +418,6 @@ impl App {
             let lim = quotes::money(&quotes::Quote { value: r.limit, ..q.clone() });
             self.show_notice(ui::G_CHART, format!("{} {what}: {}", q.code, quotes::money(&q)), format!("Passou de {lim} · {} hoje", quotes::change(&q)), Tab::Today);
         }
-        self.layout();
     }
 
     pub(super) fn football_changed(&mut self) {
@@ -440,7 +445,6 @@ impl App {
                 }
             }
         }
-        self.layout();
         if !self.animating() {
             self.paint();
         }
@@ -451,7 +455,10 @@ impl App {
         let Some(r) = self.ocr_result.lock().unwrap().take() else { return };
         match r {
             Ok(t) if !t.trim().is_empty() => {
-                set_clipboard(&t);
+                if !set_clipboard(&t) {
+                    self.show_notice(ui::G_WARN, "Não consegui copiar".into(), "Outro programa está usando a área de transferência".into(), self.tab);
+                    return;
+                }
                 let lines = t.lines().count();
                 let first: String = t.lines().next().unwrap_or("").chars().take(50).collect();
                 log(&format!("ocr: {lines} linha(s)"));
@@ -595,7 +602,7 @@ impl App {
         }
         if let Some((_, since)) = &self.call {
             let g = if self.mic_muted { ui::G_MIC_OFF } else { ui::G_MIC };
-            return Some((g, mmss_u32(since.elapsed().as_secs() as u32), true));
+            return Some((g, ui::mmss(since.elapsed().as_secs() as f64), true));
         }
         if let Some(m) = self.football_now.as_ref().filter(|m| m.phase == football::Phase::Live) {
             return Some((ui::G_BALL, format!("{} {}×{} {}", m.home_abbr, m.hs, m.aws, m.away_abbr), false));
@@ -655,16 +662,18 @@ impl App {
             return;
         }
         // espera a agenda chegar (até uns minutos depois de abrir) e alguém estar usando o PC
-        let idle = unsafe {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-            let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-            if GetLastInputInfo(&mut li).as_bool() { windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime) / 1000 } else { 0 }
-        };
+        let idle = idle_secs();
         let waiting_cal = self.cal_state.connected && self.cal_state.events.is_empty() && self.born.elapsed().as_secs() < 180;
         if idle > 120 || waiting_cal {
             return;
         }
-        let _ = std::fs::write(&file, &today);
+        // a marca em memória impede repetir a cada minuto se o arquivo não puder ser gravado
+        if !self.reminded.insert(format!("resumo:{today}")) {
+            return;
+        }
+        if let Err(e) = std::fs::write(&file, &today) {
+            log(&format!("resumo do dia: não gravou o marcador: {e}"));
+        }
         let (title, mut sub) = morning_text(t.wHour as u32, &self.cal_state.events, self.weather_now.as_ref(), self.notes.items.iter().filter(|n| !n.done).count(), gcal::now_unix());
         if let Some(c) = self.countdown_now() {
             sub = format!("{sub} · {c}");
@@ -693,7 +702,10 @@ impl App {
         let left = ((e.start - now) as f32 / 60.0).round() as i64;
         let when = if left <= 0 { "Começando agora".to_string() } else { format!("Em {left} min") };
         self.show_notice(ui::G_CAM, format!("Entrar: {}", e.title), format!("{when} · clique para entrar"), Tab::Today);
-        self.notice_open = Some(e.link.clone());
+        // o link vem de fora (convite): só web abre no clique, nunca caminho de programa
+        if e.link.starts_with("https://") {
+            self.notice_open = Some(e.link.clone());
+        }
     }
 
     /// Microfone em uso por um app de chamada = reunião.
@@ -708,7 +720,7 @@ impl App {
             }
             (None, true) => {
                 if let Some((a, since)) = self.call.take() {
-                    log(&format!("chamada: terminou ({a}, {})", mmss_u32(since.elapsed().as_secs() as u32)));
+                    log(&format!("chamada: terminou ({a}, {})", ui::mmss(since.elapsed().as_secs() as f64)));
                 }
                 unsafe {
                     let _ = KillTimer(self.hwnd, T_CALL);
@@ -821,9 +833,14 @@ impl App {
             "jogo" => ("Perfil Jogo", "Poucas abas e avisos quietos"),
             _ => ("Perfil Normal", "Todas as abas e avisos"),
         };
-        // aviso antes de trocar (no perfil Jogo ele já sairia quieto)
-        self.show_notice(ui::G_CHECK, title.into(), sub.into(), Tab::Media);
+        // aviso antes de entrar no Jogo (ele já sairia quieto); ao sair, depois, senão o perfil Jogo ainda silencia
+        if p == "jogo" {
+            self.show_notice(ui::G_CHECK, title.into(), sub.into(), Tab::Media);
+        }
         self.cfg.profile = p.to_string();
+        if p != "jogo" {
+            self.show_notice(ui::G_CHECK, title.into(), sub.into(), Tab::Media);
+        }
         if let Err(e) = settings::save(&self.cfg, &["profile"]) {
             eprintln!("salvar perfil: {e}");
         }
@@ -854,7 +871,8 @@ impl App {
 /// Apps que usam o microfone para chamada (navegadores: Meet, Teams web...).
 fn is_call_app(name: &str) -> bool {
     let n = name.to_lowercase();
-    ["teams", "zoom", "slack", "skype", "webex", "whatsapp", "telegram", "signal", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "meet", "facetime", "lync"].iter().any(|k| n.contains(k))
+    // chaves curtas (arc, meet, lync) só pelo nome exato: senão "search" ou "meeting" casariam
+    ["teams", "zoom", "slack", "skype", "webex", "whatsapp", "telegram", "signal", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "meet", "facetime", "lync"].iter().any(|k| if k.len() <= 4 { n == *k } else { n.contains(k) })
 }
 
 /// Nome bonito do app da chamada.
@@ -925,6 +943,21 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(1)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod testes_chamada {
+    use super::is_call_app;
+
+    #[test]
+    fn chaves_curtas_so_pelo_nome_exato() {
+        // "search" e "meeting" não são apps de chamada; "Teams" e "Arc.exe" são
+        assert!(!is_call_app("search"));
+        assert!(!is_call_app("meeting"));
+        assert!(is_call_app("Teams"));
+        assert!(is_call_app("Arc"));
+        assert!(is_call_app("WhatsAppDesktop"));
     }
 }
 
