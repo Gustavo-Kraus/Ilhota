@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn nao_pega_processo_auxiliar() {
+    fn so_casa_nome_exato_ou_com_separador() {
         assert!(!path_matches(r"C:\Program Files (x86)\Microsoft\EdgeWebView\msedgewebview2.exe", "msedge"));
         assert!(!path_matches(r"C:\x\DiscordPTB.exe", "discord"));
         assert!(path_matches(r"C:\x\msedge.exe", "msedge"));
