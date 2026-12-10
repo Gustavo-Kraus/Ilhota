@@ -153,7 +153,8 @@ fn gravar_termsrv(host: &str, usuario: &str, senha: &str) -> Result<(), String> 
     // já existe credencial do mstsc para este host (que não é desta sessão ou de outro usuário): não troca
     let mut antiga: *mut CREDENTIALW = std::ptr::null_mut();
     if unsafe { CredReadW(PCWSTR(alvo.as_ptr()), CRED_TYPE_GENERIC, 0, &mut antiga) }.is_ok() {
-        let proprio = unsafe { (*antiga).Persist == CRED_PERSIST_SESSION && (*antiga).UserName.to_string().ok().as_deref() == Some(usuario) };
+        // UserName nulo faria o to_string ler memória inválida (wcslen de nulo)
+        let proprio = unsafe { (*antiga).Persist == CRED_PERSIST_SESSION && !(*antiga).UserName.is_null() && (*antiga).UserName.to_string().ok().as_deref() == Some(usuario) };
         unsafe { CredFree(antiga as *const _) };
         if !proprio {
             return Err("Já existe senha salva do mstsc para este host; remova em Gerenciador de Credenciais ou abra sem senha salva.".into());
