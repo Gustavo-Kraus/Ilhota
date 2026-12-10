@@ -156,11 +156,7 @@ pub fn forward_menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 }
 
 fn parse(path: &Path) -> Option<*mut ITEMIDLIST> {
-    unsafe {
-        let mut pidl = std::ptr::null_mut();
-        SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut pidl, 0, None).ok()?;
-        Some(pidl)
-    }
+    super::fs::pidl_de(path)
 }
 
 pub enum MenuResult {
@@ -490,6 +486,9 @@ fn file_op(hwnd: HWND, flags: FILEOPERATION_FLAGS) -> Result<IFileOperation, Str
 }
 
 fn shell_item(p: &Path) -> Result<IShellItem, String> {
+    if super::fs::is_shell(p) {
+        return super::fs::item_shell(p).ok_or_else(|| "Item do aparelho não encontrado".to_string());
+    }
     unsafe { SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None).map_err(|e| e.to_string()) }
 }
 

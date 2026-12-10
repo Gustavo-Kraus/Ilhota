@@ -341,8 +341,58 @@ pub fn portatil(parse: &str) -> bool {
     parse.starts_with("::{") && parse.contains("\\\\?\\")
 }
 
-fn item_shell(p: &Path) -> Option<IShellItem> {
-    unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p.as_os_str()), None).ok() }
+/// Itens dentro do aparelho guardam o PIDL em hex: o caminho de análise do WPD
+/// ("...\\SID-{10001,...}") nem sempre volta a ser aberto pelo Windows.
+const PREFIXO_PIDL: &str = "::{PIDL}";
+
+fn hex_para_bytes(h: &str) -> Option<Vec<u8>> {
+    (h.len() % 2 == 0).then_some(())?;
+    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// PIDL absoluto de um caminho do shell (o chamador libera com CoTaskMemFree).
+pub fn pidl_de(p: &Path) -> Option<*mut Common::ITEMIDLIST> {
+    let s = p.as_os_str().to_string_lossy();
+    unsafe {
+        if let Some(h) = s.strip_prefix(PREFIXO_PIDL) {
+            let b = hex_para_bytes(h)?;
+            // um PIDL termina em 2 bytes zero; sem isso o Windows leria além do buffer
+            if b.len() < 2 || b[b.len() - 2..] != [0, 0] {
+                return None;
+            }
+            let m = windows::Win32::System::Com::CoTaskMemAlloc(b.len()) as *mut u8;
+            if m.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(b.as_ptr(), m, b.len());
+            return Some(m as *mut _);
+        }
+        let mut pidl = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut pidl, 0, None).ok()?;
+        Some(pidl)
+    }
+}
+
+/// Item do shell de um caminho (de análise ou `::{PIDL}hex`).
+pub fn item_shell(p: &Path) -> Option<IShellItem> {
+    let pidl = pidl_de(p)?;
+    unsafe {
+        let it = SHCreateItemFromIDList::<IShellItem>(pidl).ok();
+        CoTaskMemFree(Some(pidl as _));
+        it
+    }
+}
+
+/// Caminho que guarda o PIDL do item (sempre reabre o mesmo item).
+fn caminho_pidl(it: &IShellItem) -> Option<String> {
+    unsafe {
+        let pidl = SHGetIDListFromObject(it).ok()?;
+        let n = ILGetSize(Some(pidl)) as usize;
+        let b = std::slice::from_raw_parts(pidl as *const u8, n);
+        let s = PREFIXO_PIDL.to_string() + &b.iter().map(|x| format!("{x:02X}")).collect::<String>();
+        CoTaskMemFree(Some(pidl as _));
+        Some(s)
+    }
 }
 
 /// Texto de um item do shell (nome, caminho de análise). Libera a memória do shell.
@@ -365,7 +415,11 @@ pub fn shell_name(p: &Path) -> String {
 pub fn shell_parent(p: &Path) -> Option<PathBuf> {
     let pai = unsafe { item_shell(p)?.GetParent().ok()? };
     let s = texto_do_item(&pai, SIGDN_DESKTOPABSOLUTEPARSING)?;
-    (!s.eq_ignore_ascii_case(MEU_COMPUTADOR)).then(|| PathBuf::from(s))
+    if s.eq_ignore_ascii_case(MEU_COMPUTADOR) {
+        return None;
+    }
+    // a raiz do aparelho fica pelo caminho de análise (é assim que está na lateral)
+    Some(PathBuf::from(if portatil(&s) { s } else { caminho_pidl(&pai)? }))
 }
 
 /// Celulares e câmeras ligados: itens de "Este Computador" que não são do
@@ -409,7 +463,7 @@ pub fn list_shell(dir: &Path) -> Result<Vec<Entry>, String> {
         }
         let Some(it) = got[0].take() else { break };
         let is_dir = unsafe { it.GetAttributes(SFGAO_FOLDER) }.is_ok_and(|a| a.0 & SFGAO_FOLDER.0 != 0);
-        let Some(path) = texto_do_item(&it, SIGDN_DESKTOPABSOLUTEPARSING) else { continue };
+        let Some(path) = caminho_pidl(&it) else { continue };
         let i2 = it.cast::<IShellItem2>().ok();
         let name = i2.as_ref().and_then(|i| unsafe { i.GetString(&PKEY_NOME) }.ok()).and_then(|p| unsafe {
             let s = p.to_string().ok();
@@ -554,6 +608,14 @@ mod tests {
         assert!(foto.modified > 0);
         let sub = itens.iter().find(|e| e.name == "sub").expect("subpasta");
         assert!(sub.is_dir);
+        // o caminho guardado (PIDL) reabre a subpasta, lista o que tem dentro e volta para cima
+        assert!(is_shell(&sub.path) && sub.path.to_string_lossy().starts_with(PREFIXO_PIDL));
+        std::fs::write(dir.join("sub").join("dentro.txt"), "x").unwrap();
+        assert!(list_shell(&sub.path).unwrap().iter().any(|e| e.name == "dentro.txt"));
+        assert_eq!(shell_name(&sub.path), "sub");
+        assert!(shell_parent(&sub.path).is_some());
+        assert!(pidl_de(Path::new("::{PIDL}0A00")).is_none(), "sem o fim 0000 é recusado");
+        assert!(pidl_de(Path::new("::{PIDL}zz")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use windows::core::{implement, Result, GUID, HRESULT, HSTRING};
+use windows::core::{implement, Result, GUID, HRESULT};
 use windows::Win32::Foundation::{BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, POINT, POINTL, S_OK};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::*;
@@ -200,7 +200,7 @@ fn folder_at(hwnd: HWND, pt: &POINTL) -> Option<PathBuf> {
 
 fn shell_target(hwnd: HWND, folder: &Path) -> Option<IDropTarget> {
     unsafe {
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(folder.as_os_str()), None).ok()?;
+        let item: IShellItem = super::fs::item_shell(folder)?;
         let _ = hwnd;
         item.BindToHandler(None, &BHID_SFUIOBJECT).ok()
     }
@@ -231,8 +231,7 @@ fn data_object(hwnd: HWND, items: &[PathBuf]) -> Option<IDataObject> {
     unsafe {
         let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
         for p in items {
-            let mut pidl = std::ptr::null_mut();
-            if SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut pidl, 0, None).is_ok() {
+            if let Some(pidl) = super::fs::pidl_de(p) {
                 pidls.push(pidl);
             }
         }
