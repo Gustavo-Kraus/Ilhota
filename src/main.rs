@@ -123,6 +123,19 @@ pub(crate) fn log_arquivo(msg: &str) {
 
 /// Digitação num campo simples: backspace, Ctrl+V e caracteres.
 fn edit_char(text: &mut String, caret: &mut usize, ch: u32) {
+    // emoji chega no WM_CHAR em duas metades (UTF-16): guarda a alta até a baixa chegar
+    thread_local!(static ALTA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) });
+    let ch = match ch {
+        0xD800..=0xDBFF => return ALTA.set(Some(ch)),
+        0xDC00..=0xDFFF => match ALTA.take() {
+            Some(h) => 0x10000 + ((h - 0xD800) << 10) + (ch - 0xDC00),
+            None => return,
+        },
+        c => {
+            ALTA.set(None);
+            c
+        }
+    };
     let mut v: Vec<char> = text.chars().collect();
     match ch {
         0x08 => {
@@ -160,4 +173,17 @@ fn edit_char(text: &mut String, caret: &mut usize, ch: u32) {
 fn clipboard_text() -> Option<String> {
     let o = std::process::Command::new("wl-paste").arg("-n").output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod testes_digitacao {
+    #[test]
+    fn emoji_em_duas_metades() {
+        let (mut t, mut c) = (String::from("oi"), 2);
+        super::edit_char(&mut t, &mut c, 0xD83D);
+        super::edit_char(&mut t, &mut c, 0xDE00);
+        assert_eq!((t.as_str(), c), ("oi😀", 3));
+        super::edit_char(&mut t, &mut c, 0xDE00); // metade baixa solta: ignora
+        assert_eq!(t, "oi😀");
+    }
 }

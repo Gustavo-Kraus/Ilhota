@@ -35,8 +35,6 @@ struct Estado {
     hover: Option<Acao>,
     cofre: Box<dyn Cofre>,
     path: PathBuf,
-    /// Primeira metade de um emoji (WM_CHAR chega em duas partes).
-    alta: Option<u16>,
 }
 
 /// O que fazer fora do empréstimo do estado (janelas do Windows rodam laço próprio).
@@ -202,21 +200,7 @@ impl Estado {
     }
 
     fn caractere(&mut self, ch: u32) {
-        // emoji: duas metades (alta, baixa)
-        let ch = match ch {
-            0xD800..=0xDBFF => {
-                self.alta = Some(ch as u16);
-                return;
-            }
-            0xDC00..=0xDFFF => match self.alta.take() {
-                Some(a) => 0x10000 + (((a as u32) - 0xD800) << 10) + (ch - 0xDC00),
-                None => return,
-            },
-            c => {
-                self.alta = None;
-                c
-            }
-        };
+        // emoji (duas metades UTF-16): edit_char junta
         if let Some(f) = self.v.form.as_mut() {
             let caret = f.caret;
             let mut novo = caret;
@@ -375,7 +359,7 @@ fn criar(accent: Color) -> windows::core::Result<()> {
         let mut lista = carregar();
         ordenar(&mut lista);
         let v = Vista { lista, busca: String::new(), sel: None, form: None, erro: None, rolagem: 0.0 };
-        let e = Estado { hwnd, r, pal, s, v, hits: Vec::new(), hover: None, cofre: Box::new(WinCofre), path: arquivo(), alta: None };
+        let e = Estado { hwnd, r, pal, s, v, hits: Vec::new(), hover: None, cofre: Box::new(WinCofre), path: arquivo() };
         JANELA.with(|j| *j.borrow_mut() = Some((hwnd.0 as isize, Rc::new(RefCell::new(e)))));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
