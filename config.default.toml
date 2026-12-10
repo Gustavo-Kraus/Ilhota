@@ -259,7 +259,7 @@ start_with_windows = true
 auto_update = true
 
 # Esconde a ilha quando um destes apps está na frente (nomes separados por vírgula).
-hide_for_apps = ""
+hide_for_apps = "resolve"
 
 # Tempos em milissegundos.
 hover_delay_ms = 120

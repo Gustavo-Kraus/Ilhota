@@ -603,7 +603,7 @@ impl Default for Config {
             launcher_search_url: "https://www.google.com/search?q={q}".into(),
             start_with_windows: true,
             auto_update: true,
-            hide_for_apps: String::new(),
+            hide_for_apps: "resolve".into(),
             hover_delay_ms: 120,
             leave_delay_ms: 250,
             animation_ms: 260,

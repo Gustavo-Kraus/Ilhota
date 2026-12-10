@@ -122,7 +122,7 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 2, key: "strip_ram", label: "Faixa: RAM", kind: Kind::Toggle },
     Item { cat: 2, key: "", label: "Leitura de FPS (uma vez)", kind: Kind::Button(Btn::FpsPermission) },
     Item { cat: 2, key: "auto_hide", label: "Esconder até o mouse encostar no topo", kind: Kind::Toggle },
-    Item { cat: 2, key: "hide_for_apps", label: "Esconder com estes apps na frente", kind: Kind::Text { secret: false } },
+    Item { cat: 2, key: "hide_for_apps", label: "Esconder a ilha com estes apps na frente (ex.: resolve)", kind: Kind::Text { secret: false } },
     Item { cat: 2, key: "marquee", label: "Título rolando", kind: Kind::Toggle },
     Item { cat: 2, key: "marquee_speed", label: "Velocidade do título", kind: sl(10.0, 90.0, 1.0) },
     Item { cat: 2, key: "marquee_loops", label: "Voltas do título", kind: sl(1.0, 6.0, 1.0) },
