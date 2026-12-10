@@ -21,12 +21,14 @@ pub fn rdp_args(c: &Conexao) -> Vec<String> {
     vec![format!("/v:{}:{}", c.host, c.porta)]
 }
 
+/// Argumentos do ssh com aspas nos que têm espaço (para a linha de comando).
+pub fn args_citados(c: &Conexao) -> Vec<String> {
+    ssh_args(c).into_iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a }).collect()
+}
+
 /// Texto que vem depois de `cmd.exe /d /c`.
 pub fn linha_cmd(c: &Conexao, exe: &Path, token: &str) -> String {
-    let args: Vec<String> = ssh_args(c)
-        .into_iter()
-        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a })
-        .collect();
+    let args = args_citados(c);
     format!(
         "set SSH_ASKPASS={}&& set SSH_ASKPASS_REQUIRE=force&& set DISPLAY=ilhota&& set ILHOTA_SSH_ID={}&& set ILHOTA_SSH_TOKEN={}&& ssh.exe {}",
         exe.display(),
@@ -145,9 +147,18 @@ fn novo_token() -> String {
 /// na sessão do Windows. A senha vai pela API, nunca na linha de comando.
 #[cfg(windows)]
 fn gravar_termsrv(host: &str, usuario: &str, senha: &str) -> Result<(), String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Security::Credentials::{CredWriteW, CREDENTIALW, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC};
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Security::Credentials::{CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC};
     let mut alvo: Vec<u16> = format!("TERMSRV/{host}").encode_utf16().chain(Some(0)).collect();
+    // já existe credencial do mstsc para este host (que não é desta sessão ou de outro usuário): não troca
+    let mut antiga: *mut CREDENTIALW = std::ptr::null_mut();
+    if unsafe { CredReadW(PCWSTR(alvo.as_ptr()), CRED_TYPE_GENERIC, 0, &mut antiga) }.is_ok() {
+        let proprio = unsafe { (*antiga).Persist == CRED_PERSIST_SESSION && (*antiga).UserName.to_string().ok().as_deref() == Some(usuario) };
+        unsafe { CredFree(antiga as *const _) };
+        if !proprio {
+            return Err("Já existe senha salva do mstsc para este host; remova em Gerenciador de Credenciais ou abra sem senha salva.".into());
+        }
+    }
     let mut user: Vec<u16> = usuario.encode_utf16().chain(Some(0)).collect();
     let mut blob: Vec<u16> = senha.encode_utf16().collect();
     let cred = CREDENTIALW {

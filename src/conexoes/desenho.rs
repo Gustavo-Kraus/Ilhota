@@ -4,6 +4,8 @@
 
 use super::cofre::Cofre;
 use super::modelo::{novo_id, ordenar, salvar_em, separar_host_porta, validar, Auth, Conexao};
+/// Segundos desde a época Unix (usado pela janela de conexões e pela ilha).
+pub use super::modelo::agora;
 use crate::render::{with_alpha, Align, Color, Rect, Renderer};
 use std::path::Path;
 
@@ -286,6 +288,11 @@ pub fn salvar_form(f: &Form, lista: &mut Vec<Conexao>, cofre: &dyn Cofre, path: 
         }
     }
 
+    // RDP com senha salva precisa de usuário (o conectar recusa sem ele): avisa antes de gravar
+    if c.rdp() && c.usuario.is_empty() && (novo_segredo.is_some() || tinha) {
+        return Err("Informe o usuário para usar a senha salva.".into());
+    }
+
     let mut nova = lista.clone();
     match nova.iter_mut().find(|x| x.id == c.id) {
         Some(x) => *x = c.clone(),
@@ -401,10 +408,6 @@ pub fn rolar_para(v: &Vista, i: usize, s: f32, h: f32) -> f32 {
     v.rolagem
 }
 
-pub fn agora() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
 fn draw_edit(r: &mut Renderer, text: &str, caret: usize, rect: Rect, size: f32, fg: Color, accent: Color) {
     let s = r.scale;
     let antes: String = text.chars().take(caret).collect();
@@ -459,7 +462,7 @@ pub fn desenhar(r: &mut Renderer, pal: &Pal, v: &Vista, hover: Option<Acao>) -> 
     let its = itens(v);
     if its.is_empty() {
         let (t1, t2) = if v.lista.is_empty() {
-            ("Nenhuma conexão ainda".to_string(), "Clique em Nova (Ctrl+N) para adicionar um servidor SSH.".to_string())
+            ("Nenhuma conexão ainda".to_string(), "Clique em Nova (Ctrl+N) para adicionar um servidor SSH ou RDP.".to_string())
         } else {
             (format!("Nada encontrado para \"{}\"", v.busca), "Apague a busca para ver todas as conexões.".to_string())
         };
@@ -630,7 +633,7 @@ fn desenhar_form(r: &mut Renderer, pal: &Pal, f: &Form, erro: Option<&str>, hove
             continue;
         }
         if i == CAMPO_SEGREDO && f.c.auth == Auth::Nenhuma {
-            r.text("Sem senha nem chave: o ssh pergunta no terminal", caixa, 11.5 * s, pal.dim, Align::Left, false);
+            r.text("Sem senha salva: o Ilhota pergunta ao conectar", caixa, 11.5 * s, pal.dim, Align::Left, false);
             continue;
         }
         let mut caixa_texto = caixa;
@@ -956,11 +959,14 @@ mod testes {
         f.texto[CAMPO_HOST] = "10.0.0.1".into();
         f.texto[CAMPO_PORTA] = String::new();
         f.senha_nova = Some("segredo".into());
+        // senha salva em RDP exige usuário: sem ele não grava
+        assert!(salvar_form(&f, &mut lista, &cofre, &path).is_err());
+        f.texto[CAMPO_USUARIO] = "admin".into();
         salvar_form(&f, &mut lista, &cofre, &path).unwrap();
         assert_eq!(lista.len(), 1);
         assert!(lista[0].rdp());
         assert_eq!(lista[0].porta, 3389);
-        assert_eq!(detalhe(&lista[0]), "10.0.0.1");
+        assert_eq!(detalhe(&lista[0]), "admin@10.0.0.1");
         assert_eq!(cofre.ler(&lista[0].id).as_deref(), Some("segredo"));
         // volta a SSH: a porta padrão acompanha o tipo
         let mut g = Form::editar(&lista[0], &cofre);

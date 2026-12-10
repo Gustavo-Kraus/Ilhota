@@ -103,7 +103,8 @@ pub(super) unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 d.pressed = dock::hit(&d.rects, &kinds, x, y, &d.bar);
                 let _ = KillTimer(hwnd, T_PEEK);
                 if let Some(ai) = d.pressed.and_then(|i| d.app_at(i)).filter(|ai| !d.apps[*ai].leaving && d.apps[*ai].group.is_empty()) {
-                    d.drag = Some(Drag { ai, start: (x, y), active: false, out: false, changed: false, merge: None });
+                    let key = d.apps[ai].key.clone();
+                    d.drag = Some(Drag { ai, key, start: (x, y), active: false, out: false, changed: false, merge: None });
                     SetCapture(hwnd);
                 }
                 d.paint();
@@ -169,7 +170,8 @@ pub(super) unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                     return Some("::explorer".to_string());
                 }
                 let a = &mut d.apps[ai];
-                (!a.path.is_empty() && !a.spacer() && !a.leaving).then(|| {
+                // pasta de apps ("@...") não é programa: não tenta abrir
+                (!a.path.is_empty() && !a.spacer() && !a.leaving && !a.appfolder()).then(|| {
                     a.launched = Some(Instant::now());
                     a.path.clone()
                 })
@@ -384,8 +386,11 @@ pub(super) unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp:
                 if let Some(p) = d.panel.as_mut() {
                     p.r.set_scale(d.scale);
                 }
-                d.close_panel();
-                d.tried.clear();
+                // WM_SETTINGCHANGE chega à toa: só tela/DPI refazem os ícones que falharam antes
+                if msg != WM_SETTINGCHANGE {
+                    d.close_panel();
+                    d.tried.clear();
+                }
                 d.blur_rect = (-1, 0, 0, 0);
                 d.place();
                 d.paint();
@@ -501,8 +506,10 @@ pub(super) unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM
                 match popup(dock, &[(1, &format!("Abrir {name}"), true), (2, "Forçar encerrar", true)]) {
                     1 => launch(&pin_form(&exe)),
                     2 => {
-                        kill_exe(&exe);
-                        with(|d| d.close_panel());
+                        if confirma_forcar(dock, &name) {
+                            kill_exe(&exe);
+                            with(|d| d.close_panel());
+                        }
                     }
                     _ => {}
                 }

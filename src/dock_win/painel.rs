@@ -82,19 +82,25 @@ impl Dock {
         self.open_animated(cx);
     }
 
+    /// Fixados na ordem da dock, na forma que vai para a config.
+    fn pins_now(&self) -> Vec<String> {
+        self.apps.iter().filter(|a| a.pinned && !a.leaving && !a.path.is_empty()).map(|a| pin_form(&a.path)).collect()
+    }
+
     /// Salva a ordem dos fixados e avisa a ilha.
     pub(super) fn save_pins(&mut self) {
-        let list = self.apps.iter().filter(|a| a.pinned && !a.leaving && !a.path.is_empty()).map(|a| pin_form(&a.path)).collect::<Vec<_>>().join("|");
+        let list = self.pins_now().join("|");
         if list == self.cfg.dock_apps {
             return;
         }
         self.cfg.dock_apps = list.clone();
         let (mut cfg, _) = crate::config::load();
         cfg.dock_apps = list;
-        if crate::settings::save(&cfg, &["dock_apps"]).is_ok() {
-            unsafe {
+        match crate::settings::save(&cfg, &["dock_apps"]) {
+            Ok(()) => unsafe {
                 let _ = PostMessageW(self.main, WM_DOCK, WPARAM(3), LPARAM(0));
-            }
+            },
+            Err(e) => crate::log(&format!("dock: não consegui salvar os fixados: {e}")),
         }
     }
 
@@ -338,14 +344,15 @@ impl Dock {
         let Some(i) = self.apps.iter().position(|a| a.key == key) else { return };
         let Some((name, mut items)) = folder_parse(&self.apps[i].path) else { return };
         items.retain(|x| x != member);
-        let mut pins_now: Vec<String> = self.apps.iter().filter(|a| a.pinned && !a.leaving && !a.path.is_empty()).map(|a| pin_form(&a.path)).collect();
-        let at = pins_now.iter().position(|x| *x == self.apps[i].path).unwrap_or(pins_now.len());
+        let mut pins_now = self.pins_now();
+        // pasta fora da lista de fixados: não mexe em nada (senão apagaria o fixado de outro app)
+        let Some(at) = pins_now.iter().position(|x| *x == self.apps[i].path) else { return };
         let mut put = vec![member.to_string()];
         if items.len() <= 1 {
             put.extend(items.drain(..));
-            pins_now.remove(at.min(pins_now.len().saturating_sub(1)));
+            pins_now.remove(at);
             for (k, x) in put.into_iter().enumerate() {
-                pins_now.insert((at + k).min(pins_now.len()), x);
+                pins_now.insert(at + k, x);
             }
         } else {
             pins_now[at] = folder_pin(&name, &items);
@@ -358,7 +365,7 @@ impl Dock {
     pub(super) fn folder_dissolve(&mut self, key: &str) {
         let Some(i) = self.apps.iter().position(|a| a.key == key) else { return };
         let Some((_, items)) = folder_parse(&self.apps[i].path) else { return };
-        let mut pins_now: Vec<String> = self.apps.iter().filter(|a| a.pinned && !a.leaving && !a.path.is_empty()).map(|a| pin_form(&a.path)).collect();
+        let mut pins_now = self.pins_now();
         let Some(at) = pins_now.iter().position(|x| *x == self.apps[i].path) else { return };
         pins_now.remove(at);
         for (k, x) in items.into_iter().enumerate() {
@@ -371,10 +378,11 @@ impl Dock {
         let (mut cfg, _) = crate::config::load();
         cfg.dock_apps = list.clone();
         self.cfg.dock_apps = list;
-        if crate::settings::save(&cfg, &["dock_apps"]).is_ok() {
-            unsafe {
+        match crate::settings::save(&cfg, &["dock_apps"]) {
+            Ok(()) => unsafe {
                 let _ = PostMessageW(self.main, WM_DOCK, WPARAM(3), LPARAM(0));
-            }
+            },
+            Err(e) => crate::log(&format!("dock: não consegui salvar os fixados: {e}")),
         }
         self.close_panel();
         self.refresh();
@@ -981,12 +989,32 @@ impl Dock {
             }
             Mode::Calendar { events, .. } => {
                 let link = events.get(i)?.link.clone();
-                if link.is_empty() {
+                // só https: o link vem de texto de convite, não é confiável para ShellExecute
+                if !link_https(&link) {
                     return None;
                 }
                 self.close_panel();
                 Some(Do::Open(link))
             }
         }
+    }
+}
+
+/// Link de reunião aceito para abrir: só `https://` sem espaços (o texto do convite não é confiável).
+pub(super) fn link_https(s: &str) -> bool {
+    s.starts_with("https://") && !s.chars().any(char::is_whitespace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_https;
+
+    #[test]
+    fn so_aceita_https_sem_espacos() {
+        assert!(link_https("https://meet.google.com/abc-defg-hij"));
+        assert!(!link_https(""));
+        assert!(!link_https("http://zoom.us/j/1"));
+        assert!(!link_https("file:///C:/x.exe"));
+        assert!(!link_https("https://evil.example/zoom.us/j/1 x"));
     }
 }

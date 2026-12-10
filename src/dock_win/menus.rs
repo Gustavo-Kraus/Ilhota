@@ -3,7 +3,6 @@
 
 use super::*;
 
-/// Menu do botão direito em cima da posição `i`.
 /// Menu simples: mostra e devolve o id escolhido (0 = nada).
 pub(super) fn popup(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
     unsafe {
@@ -24,7 +23,6 @@ pub(super) fn popup(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
     }
 }
 
-/// Botão da bandeja: atalhos do Windows (a barra de tarefas está escondida).
 /// Corta o texto com "…" para caber em `max` pixels.
 pub(super) fn fit_text(r: &mut Renderer, t: &str, max: f32, size: f32, bold: bool) -> String {
     if r.text_width(t, size, bold) <= max {
@@ -41,6 +39,7 @@ pub(super) fn fit_text(r: &mut Renderer, t: &str, max: f32, size: f32, bold: boo
     "…".into()
 }
 
+/// Botão da bandeja: atalhos do Windows (a barra de tarefas está escondida).
 pub(super) fn tray_menu(hwnd: HWND) {
     with(|d| d.close_panel());
     let cmd = unsafe {
@@ -177,6 +176,12 @@ pub(super) fn is_own_exe(exe: &str) -> bool {
     own_exe().is_some_and(|me| app_key(&me) == app_key(exe))
 }
 
+/// Confirma antes de forçar o encerramento: o trabalho não salvo se perde.
+pub(super) fn confirma_forcar(owner: HWND, nome: &str) -> bool {
+    let texto = format!("Forçar o encerramento de {nome} fecha todas as janelas dele e o trabalho não salvo se perde. Continuar?");
+    unsafe { MessageBoxW(owner, &HSTRING::from(texto), w!("Forçar encerrar"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
+}
+
 /// Fecha à força um app de segundo plano (todos os processos com esse exe).
 pub(super) fn kill_exe(exe: &str) {
     use windows::core::PWSTR;
@@ -296,7 +301,6 @@ pub(super) fn live_preview(on: bool, target: HWND, keep: HWND) {
     }
 }
 
-/// Ações rápidas do app: (rótulo, programa, argumentos).
 /// Programa que o Windows usa para abrir arquivos `.ext` (minúsculas).
 fn assoc_exe(ext: &str) -> Option<String> {
     use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
@@ -308,7 +312,21 @@ fn assoc_exe(ext: &str) -> Option<String> {
 }
 
 /// Arquivos abertos há pouco (pasta Recentes do Windows) que abrem com `exe`.
+/// Último resultado de `recent_for`: clique direito repetido não refaz a varredura da pasta Recent.
+static RECENT_CACHE: Mutex<Option<(Instant, String, usize, Vec<PathBuf>)>> = Mutex::new(None);
+
 fn recent_for(exe: &str, max: usize) -> Vec<PathBuf> {
+    if let Some((t, e, m, v)) = RECENT_CACHE.lock().unwrap().as_ref() {
+        if e == exe && *m == max && t.elapsed() < std::time::Duration::from_secs(5) {
+            return v.clone();
+        }
+    }
+    let v = recent_disco(exe, max);
+    *RECENT_CACHE.lock().unwrap() = Some((Instant::now(), exe.to_string(), max, v.clone()));
+    v
+}
+
+fn recent_disco(exe: &str, max: usize) -> Vec<PathBuf> {
     let Some(dir) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Recent")) else { return Vec::new() };
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     let mut lnks: Vec<(std::time::SystemTime, PathBuf)> = rd
@@ -340,6 +358,7 @@ fn recent_for(exe: &str, max: usize) -> Vec<PathBuf> {
     out
 }
 
+/// Ações rápidas do app: (rótulo, programa, argumentos).
 pub(super) fn quick_actions(stem: &str, path: &str) -> Vec<(String, String, String)> {
     let mut v = Vec::new();
     let private = match stem {
@@ -363,6 +382,7 @@ pub(super) fn quick_actions(stem: &str, path: &str) -> Vec<(String, String, Stri
     v
 }
 
+/// Menu do botão direito em cima da posição `i`.
 pub(super) fn context_menu(hwnd: HWND, i: usize) {
     match with(|d| d.kinds().get(i).copied()).flatten() {
         Some(Kind::Trash) => return trash_menu(hwnd),
@@ -588,7 +608,9 @@ pub(super) fn context_menu(hwnd: HWND, i: usize) {
                 let mut gs = groups(&cfg.dock_groups);
                 if cmd == GROUP_NEW {
                     let n = (1..).find(|n| !gs.iter().any(|g| g.0 == format!("Grupo {n}"))).unwrap_or(1);
-                    gs.push((format!("Grupo {n}"), open_apps.clone()));
+                    // caminho com separador do grupo (, ; | ou quebra de linha) não cabe no formato: fica de fora
+                    let membros = open_apps.iter().filter(|p| !p.contains([',', ';', '|', '\n'])).cloned().collect();
+                    gs.push((format!("Grupo {n}"), membros));
                 } else if let Some((.., name)) = &extra {
                     gs.retain(|g| g.0 != *name);
                 }
@@ -604,7 +626,11 @@ pub(super) fn context_menu(hwnd: HWND, i: usize) {
                 }
             }
             (MIN_OTHERS, Some((_, _, _, wins, _))) => minimize_others(&wins),
-            (KILL, Some((_, _, _, wins, _))) => force_close(&wins),
+            (KILL, Some((nome, _, _, wins, _))) => {
+                if confirma_forcar(hwnd, &nome) {
+                    force_close(&wins);
+                }
+            }
             (SPACE, _) => {
                 with(|d| {
                     if let Some(ai) = d.app_at(i) {

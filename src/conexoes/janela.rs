@@ -2,7 +2,7 @@
 //! instância; o desenho está em `desenho.rs` e a gravação em `salvar_form`.
 
 use super::cofre::{apagar_conexao, Cofre, MemCofre, WinCofre};
-use super::conectar::{conectar, rdp_args, ssh_args};
+use super::conectar::{args_citados, conectar, rdp_args};
 use super::desenho::*;
 use super::modelo::{arquivo, carregar, carregar_de, ordenar, Auth, Conexao};
 use crate::render::{Color, Rect, Renderer};
@@ -109,6 +109,11 @@ impl Estado {
     }
 
     fn salvar(&mut self) {
+        if self.v.form.is_none() {
+            return;
+        }
+        // a lista é relida do disco: o lançador pode ter gravado o `ultimo_uso` desde a última leitura
+        self.recarregar();
         let Some(f) = self.v.form.as_ref() else { return };
         let id = f.c.id.clone();
         match salvar_form(f, &mut self.v.lista, self.cofre.as_ref(), &self.path) {
@@ -154,7 +159,8 @@ impl Estado {
             Acao::Auth(a) => {
                 if let Some(f) = self.v.form.as_mut() {
                     f.c.auth = a;
-                    f.ir_para(f.campo);
+                    // o campo de frase/segredo pode ter sumido com a troca: foco volta para a autenticação
+                    f.ir_para(CAMPO_AUTH);
                 }
             }
             Acao::EscolherChave => return Efeito::EscolherChave,
@@ -332,7 +338,10 @@ fn criar(accent: Color) -> windows::core::Result<()> {
             ..Default::default()
         };
         RegisterClassW(&wc);
-        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        // no monitor do cursor (o ponto (0,0) caía sempre no primário); sem cursor, fica o primário
+        let mut cur = POINT::default();
+        let _ = GetCursorPos(&mut cur);
+        let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let work = mi.rcWork;
@@ -462,13 +471,12 @@ fn menu_contexto(hwnd: HWND, x: f32, y: f32) {
                 let texto = if c.rdp() {
                     format!("mstsc {}", rdp_args(&c).join(" "))
                 } else {
-                    let args: Vec<String> = ssh_args(&c).into_iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a }).collect();
-                    format!("ssh {}", args.join(" "))
+                    format!("ssh {}", args_citados(&c).join(" "))
                 };
                 crate::set_clipboard(&texto);
             }
             5 => {
-                let nome = if c.nome.is_empty() { format!("{}@{}", c.usuario, c.host) } else { c.nome.clone() };
+                let nome = if c.nome.is_empty() { detalhe(&c) } else { c.nome.clone() };
                 let texto = format!("Apagar a conexão \"{nome}\"?\n\nA senha salva dela no cofre do Windows também será removida.");
                 let r = MessageBoxW(hwnd, &HSTRING::from(texto), w!("Apagar conexão"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
                 if r == IDYES {
@@ -600,7 +608,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// Dados falsos das imagens de teste: nada vem do arquivo nem do cofre do usuário.
 fn dados_falsos() -> (Vec<Conexao>, MemCofre) {
-    let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let agora = super::modelo::agora();
     let mk = |id: &str, nome: &str, grupo: &str, host: &str, porta: u16, usuario: &str, uso: i64| Conexao {
         id: id.into(),
         tipo: "ssh".into(),

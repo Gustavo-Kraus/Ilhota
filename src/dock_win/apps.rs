@@ -72,7 +72,6 @@ pub(super) fn appx_shell_path(exe: &str) -> Option<String> {
     Some(format!("shell:AppsFolder\\{fam}!{id}"))
 }
 
-/// Como guardar um fixado: apps da loja pelo id do pacote, o resto como está.
 /// Pasta de apps na lista de fixados: "@Nome>app1>app2".
 pub(super) fn folder_parse(p: &str) -> Option<(String, Vec<String>)> {
     let rest = p.strip_prefix('@')?;
@@ -91,6 +90,7 @@ pub(super) fn folder_pin(name: &str, items: &[String]) -> String {
     s
 }
 
+/// Como guardar um fixado: apps da loja pelo id do pacote, o resto como está.
 pub(super) fn pin_form(p: &str) -> String {
     if p.starts_with('@') {
         return p.to_string();
