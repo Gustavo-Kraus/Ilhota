@@ -181,7 +181,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             with_app(|a| a.clipboard_changed());
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_EXPLORER => {
-            let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
+            let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
             explorer::toggle(accent);
         }
         frames::WM_FRAME => {
@@ -240,7 +240,11 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                         a.sampler.sample();
                     }
                     if a.tab == Tab::Controls && a.open.value > 0.5 {
-                        a.refresh_mixer();
+                        // enumerar as sessões de áudio custa: a cada 3 s basta (o mixer também atualiza em eventos)
+                        a.mixer_ticks = a.mixer_ticks.wrapping_add(1);
+                        if a.mixer_ticks % 3 == 0 {
+                            a.refresh_mixer();
+                        }
                         if a.cfg.temps {
                             a.sample_temps();
                         }
@@ -255,7 +259,12 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 }
                 T_CONFIG => {
                     let _ = KillTimer(hwnd, T_CONFIG);
-                    a.reload_config();
+                    // a pasta tem log, token e notas: só recarrega quando o próprio config.toml mudou
+                    let mtime = std::fs::metadata(config::path()).and_then(|m| m.modified()).ok();
+                    if mtime != a.cfg_mtime {
+                        a.cfg_mtime = mtime;
+                        a.reload_config();
+                    }
                 }
                 T_CLAUDE => a.claude_rotate(),
                 T_LAYOUT => a.layout_tick(),
@@ -426,11 +435,11 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                         with_app(|a| a.cal.send(gcal::Cmd::Disconnect));
                     }
                     tray::CMD_EXPLORER => {
-                        let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
+                        let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
                         explorer::toggle(accent);
                     }
                     tray::CMD_CONNECTIONS => {
-                        let accent = with_app(|a| a.theme.accent).unwrap_or([0.35, 0.78, 0.98, 1.0]);
+                        let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
                         crate::conexoes::janela::abrir(accent);
                     }
                     tray::CMD_SETTINGS => {
@@ -452,10 +461,14 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         WM_ENDSESSION => {
             // fim da sessão do Windows (sair/desligar): não reabre
             if wp.0 != 0 {
+                // o processo pode morrer antes do WM_DESTROY: salva o que está pendente (save adiado de 600 ms)
+                with_app(|a| a.save_settings());
                 queda::saindo();
             }
         }
         WM_DESTROY => {
+            // mudanças dos últimos 600 ms ainda não gravadas (o timer de salvar morre com a janela)
+            with_app(|a| a.save_settings());
             queda::saindo();
             dock_win::shutdown();
             HOOK_ON.store(false, Ordering::Relaxed);

@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFIN
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
-use windows::Win32::UI::Shell::{ShellExecuteW, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use config::Config;
@@ -184,6 +184,8 @@ struct App {
     claude_sess: Vec<ClaudeSess>,
     /// Vez do Claude no rodízio com a música.
     claude_turn: bool,
+    /// T_CLAUDE armado: o rodízio não é rearmado a cada atualização (senão nunca dispara).
+    claude_timer: bool,
     /// Largura da ilha fechada (segue o texto, animada) e a que cabe a música.
     fit_w: Tween,
     music_w: f32,
@@ -251,6 +253,13 @@ struct App {
     /// Janela no tamanho grande (painel aberto ou animando).
     set_big: bool,
     dragging: Option<u16>,
+    /// Data de gravação do config.toml vista pelo vigia (o resto da pasta não recarrega a config).
+    cfg_mtime: Option<std::time::SystemTime>,
+    /// Ticks com a aba Controles aberta (o mixer é enumerado a cada 3 s, não a cada segundo).
+    mixer_ticks: u8,
+    /// Arraste do slider: quando foi a última aplicação e o valor que ficou para o solte.
+    drag_at: Option<Instant>,
+    drag_x: Option<f32>,
     /// Arrastando a ilha para outro lugar.
     mv: Option<MoveDrag>,
     /// O aviso na tela é do Claude (clique abre a janela dele).
@@ -553,7 +562,11 @@ impl App {
             ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
         };
         let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active && self.osd.value <= 0.001 && !self.osd.active;
-        let claude_view = self.claude_top().map(|(c, others)| (c.project.clone(), c.text.clone(), c.waiting, others));
+        // modo seguro: o projeto e o trecho do comando/resposta do Claude não vão para a ilha ("Trabalhando")
+        let seguro = obs::seguro();
+        let claude_view = self.claude_top().map(|(c, others)| {
+            if seguro { (String::new(), String::new(), c.waiting, others) } else { (c.project.clone(), c.text.clone(), c.waiting, others) }
+        });
         let n_act = self.transfers.len() + self.gh_running.len() + self.act_list.len();
         let live_act = self.act_list.first().filter(|_| self.transfers.is_empty());
         let transfer_view = match (self.transfers.first(), self.gh_running.first()) {
@@ -561,10 +574,10 @@ impl App {
                 let a = live_act.unwrap();
                 let detail = match a.progress {
                     Some(p) => format!("{:.0}%", p * 100.0),
-                    None => mmss_u32(a.started.elapsed().as_secs() as u32),
+                    None => ui::mmss(a.started.elapsed().as_secs() as f64),
                 };
                 let glyph = if a.icon.is_empty() { ui::G_ACTIVITY } else { ui::glyph_for(&a.icon) };
-                Some((glyph, a.title.clone(), a.progress, detail, true, n_act - 1))
+                Some((glyph, a.title.clone(), a.progress, detail, n_act - 1))
             }
             (Some(t), _) => {
                 let detail = match t.pct {
@@ -576,11 +589,11 @@ impl App {
                     }
                 };
                 let name = if t.copy { t.name.clone() } else { format!("Baixando {}", t.name) };
-                Some((if t.copy { ui::G_COPY } else { ui::G_DOWNLOAD }, name, t.pct, detail, t.copy, n_act - 1))
+                Some((if t.copy { ui::G_COPY } else { ui::G_DOWNLOAD }, name, t.pct, detail, n_act - 1))
             }
             (None, Some(g)) => {
                 let secs = g.started.elapsed().as_secs() as u32;
-                Some((ui::G_CODE, format!("{} · {}", g.repo, g.name), None, mmss_u32(secs), false, n_act - 1))
+                Some((ui::G_CODE, format!("{} · {}", g.repo, g.name), None, ui::mmss(secs as f64), n_act - 1))
             }
             (None, None) => None,
         };
@@ -594,15 +607,9 @@ impl App {
         let spot_on = self.spot.connected && now.as_ref().is_some_and(|m| m.app.to_lowercase().contains("spotify"));
         let shelf_view = self.shelf_view();
         let ssh_view = self.ssh_view();
-        let mut bats = self.bat_list.clone();
-        for d in self.phone_devs.iter().filter(|d| d.connected && d.paired) {
-            if let Some((p, _)) = d.battery {
-                bats.push(battery::Dev { name: d.name.clone(), pct: p.clamp(0, 100) as u8, kind: battery::Kind::Other });
-            }
-        }
         {
             let cv = claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o });
-            let tv = transfer_view.as_ref().map(|(gl, n, p, d, c, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, copy: *c, others: *o });
+            let tv = transfer_view.as_ref().map(|(gl, n, p, d, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, others: *o });
             let timer = pill_timer.active || badge.is_some();
             let (mw, sw) = ui::fit_widths(&mut self.r, &self.cfg, now.as_ref(), timer, cv, tv);
             let had_music = now.as_ref().is_some_and(|m| ui::has_media(&self.cfg, Some(m)));
@@ -650,6 +657,14 @@ impl App {
             }
             v
         });
+        // baterias da ilha: a lista do PC só é copiada quando há celular com bateria para somar
+        let mut phone_bats = Vec::new();
+        for d in self.phone_devs.iter().filter(|d| d.connected && d.paired) {
+            if let Some((p, _)) = d.battery {
+                phone_bats.push(battery::Dev { name: d.name.clone(), pct: p.clamp(0, 100) as u8, kind: battery::Kind::Other });
+            }
+        }
+        let bats: std::borrow::Cow<[battery::Dev]> = if phone_bats.is_empty() { std::borrow::Cow::Borrowed(&self.bat_list) } else { std::borrow::Cow::Owned(self.bat_list.iter().cloned().chain(phone_bats).collect()) };
         // vídeo em tela cheia com a ilha fechada: só o rostinho, pílula pequena
         let face_only = self.video && self.open.to < 0.5 && self.set_mix.value <= 0.0;
         let face_cfg;
@@ -699,7 +714,7 @@ impl App {
             claude: claude_view.as_ref().map(|(p, t, w, o)| ui::ClaudeView { project: p, text: t, waiting: *w, others: *o }),
             claude_mix: if face_only { 0.0 } else { self.claude_mix.value },
             live: self.live_on.then(|| ui::Live { t: self.live_start.elapsed().as_secs_f32(), eq: self.eq }),
-            transfer: transfer_view.as_ref().map(|(gl, n, p, d, c, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, copy: *c, others: *o }),
+            transfer: transfer_view.as_ref().map(|(gl, n, p, d, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, others: *o }),
             privacy: (self.cfg.privacy_dots && !self.in_use.cam.is_empty(), self.cfg.privacy_dots && !self.in_use.mic.is_empty()),
             shelf: &shelf_view,
             ssh: &ssh_view,
@@ -809,14 +824,6 @@ fn foreground_exe(pid: u32) -> Option<String> {
     }
 }
 
-fn mmss_u32(v: u32) -> String {
-    if v >= 3600 {
-        format!("{}:{:02}:{:02}", v / 3600, v / 60 % 60, v % 60)
-    } else {
-        format!("{}:{:02}", v / 60, v % 60)
-    }
-}
-
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| match a.try_borrow_mut() {
         Ok(mut g) => g.as_mut().map(f),
@@ -868,9 +875,16 @@ fn football_line(m: &football::Match) -> String {
         football::Phase::Live => format!("{} · {}", m.score(), m.clock),
         football::Phase::Done => format!("Fim · {}", m.score()),
         football::Phase::Pre => {
-            let (_, _, d, min) = gcal::unix_to_local(m.start);
-            let (_, _, today, _) = gcal::unix_to_local(gcal::now_unix());
-            let day = if d == today { "Hoje" } else { "Amanhã" };
+            let (y, mo, d, min) = gcal::unix_to_local(m.start);
+            let (ya, moa, hoje, _) = gcal::unix_to_local(gcal::now_unix());
+            // o jogo pode ter começado na última hora (ontem, depois da meia-noite): não é "Amanhã"
+            let day = if (y, mo, d) == (ya, moa, hoje) {
+                "Hoje"
+            } else if m.start > gcal::now_unix() {
+                "Amanhã"
+            } else {
+                "Ontem"
+            };
             format!("{day} {:02}:{:02} · {} × {}", min / 60, min % 60, m.home_abbr, m.away_abbr)
         }
     }
@@ -895,31 +909,39 @@ fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u16)> {
     (mods.0 != 0).then_some((mods, key))
 }
 
-/// Coloca texto na área de transferência (link do Meet).
-fn set_clipboard(text: &str) {
+/// Coloca texto na área de transferência (link do Meet). Falso se não deu (outro app a está segurando).
+fn set_clipboard(text: &str) -> bool {
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         if OpenClipboard(None).is_err() {
-            return;
+            return false;
         }
         let _ = EmptyClipboard();
+        let mut ok = false;
         if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
             let p = GlobalLock(h) as *mut u16;
-            if !p.is_null() {
+            if p.is_null() {
+                let _ = GlobalFree(h);
+            } else {
                 std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
                 let _ = GlobalUnlock(h);
-                let _ = SetClipboardData(13 /* CF_UNICODETEXT */, HANDLE(h.0));
+                // depois de aceito o sistema é dono do bloco; se recusar, ainda é nosso para liberar
+                ok = SetClipboardData(13 /* CF_UNICODETEXT */, HANDLE(h.0)).is_ok();
+                if !ok {
+                    let _ = GlobalFree(h);
+                }
             }
         }
         let _ = CloseClipboard();
+        ok
     }
 }
 
 fn clipboard_text() -> Option<String> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     unsafe {
         OpenClipboard(None).ok()?;
         let out = (|| {
@@ -929,8 +951,10 @@ fn clipboard_text() -> Option<String> {
             if p.is_null() {
                 return None;
             }
+            // limita pelo tamanho real do bloco, não por um corte fixo
+            let max = GlobalSize(g) / 2;
             let mut n = 0;
-            while *p.add(n) != 0 && n < 4096 {
+            while n < max && *p.add(n) != 0 {
                 n += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
@@ -955,16 +979,13 @@ fn discord_keys(cfg: &Config) -> (String, String) {
     }
 }
 
+/// Abre um link ou caminho pelo lançador: ShellExecute numa thread própria, sem travar a ilha.
 fn open_uri(uri: &str) {
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL);
-    }
+    crate::launcher_sys::open(uri);
 }
 
 fn open(path: &std::path::Path) {
-    unsafe {
-        ShellExecuteW(None, w!("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
-    }
+    crate::launcher_sys::open(&path.display().to_string());
 }
 
 #[cfg(test)]

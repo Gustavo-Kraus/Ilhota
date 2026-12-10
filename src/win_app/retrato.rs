@@ -271,13 +271,13 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             claude_mix: if name.starts_with("19-") || name.starts_with("20-") || name.starts_with("21-") || name.starts_with("22-") || name.starts_with("25-") || name.starts_with("27-") { 1.0 } else { 0.0 },
             live: Some(ui::Live { t: 0.45, eq: [0.55, 0.9, 0.35] }),
             transfer: if name.starts_with("21-") {
-                Some(ui::TransferView { glyph: ui::G_DOWNLOAD, name: "Baixando relatorio-final.pdf", pct: None, detail: "18 MB · 4,2 MB/s", copy: false, others: 0 })
+                Some(ui::TransferView { glyph: ui::G_DOWNLOAD, name: "Baixando relatorio-final.pdf", pct: None, detail: "18 MB · 4,2 MB/s", others: 0 })
             } else if name.starts_with("22-") {
-                Some(ui::TransferView { glyph: ui::G_COPY, name: "Copiando arquivos", pct: Some(0.62), detail: "62%", copy: true, others: 0 })
+                Some(ui::TransferView { glyph: ui::G_COPY, name: "Copiando arquivos", pct: Some(0.62), detail: "62%", others: 0 })
             } else if name.starts_with("25-") {
-                Some(ui::TransferView { glyph: ui::G_CODE, name: "Ilhota · CI", pct: None, detail: "1:42", copy: false, others: 0 })
+                Some(ui::TransferView { glyph: ui::G_CODE, name: "Ilhota · CI", pct: None, detail: "1:42", others: 0 })
             } else if name.starts_with("27-") {
-                Some(ui::TransferView { glyph: ui::G_RENDER, name: "Render · video-final.mp4", pct: Some(0.62), detail: "62%", copy: true, others: 2 })
+                Some(ui::TransferView { glyph: ui::G_RENDER, name: "Render · video-final.mp4", pct: Some(0.62), detail: "62%", others: 2 })
             } else {
                 None
             },

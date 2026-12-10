@@ -215,18 +215,21 @@ impl App {
             unsafe {
                 let _ = KillTimer(self.hwnd, T_CLAUDE);
             }
+            self.claude_timer = false;
             self.claude_turn = false;
             0.0
         } else if !has_music || waiting {
             unsafe {
                 let _ = KillTimer(self.hwnd, T_CLAUDE);
             }
+            self.claude_timer = false;
             self.claude_turn = false;
             1.0
         } else {
-            if self.claude_mix.to < 0.5 && !self.claude_turn {
-                // começa o rodízio pela música
+            // começa o rodízio pela música; armado uma vez só (update_claude roda a cada progresso de download)
+            if self.claude_mix.to < 0.5 && !self.claude_turn && !self.claude_timer {
                 unsafe { SetTimer(self.hwnd, T_CLAUDE, CLAUDE_MUSIC_MS, None) };
+                self.claude_timer = true;
             }
             if self.claude_turn { 1.0 } else { 0.0 }
         };

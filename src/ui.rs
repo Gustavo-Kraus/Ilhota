@@ -393,6 +393,15 @@ pub struct CallView<'a> {
 }
 
 const RED: Color = [1.0, 0.36, 0.33, 1.0];
+/// Vermelho dos avisos de temperatura e carga (um tom mais claro que RED).
+const VERMELHO_ALERTA: Color = [1.0, 0.42, 0.38, 1.0];
+/// Limiares de alerta: GPU quente (°C), GPU crítica, carga alta e carga crítica.
+const GPU_QUENTE_C: u32 = 80;
+const GPU_CRITICA_C: u32 = 83;
+const CARGA_ALTA: f32 = 0.85;
+const CARGA_CRITICA: f32 = 0.9;
+/// Cor de destaque quando o tema ainda não tem uma.
+pub const COR_DESTAQUE_PADRAO: Color = [0.35, 0.78, 0.98, 1.0];
 const GREEN: Color = [0.19, 0.82, 0.35, 1.0];
 pub const G_MIC_OFF: char = '\u{EC54}';
 pub const G_CAPTURE: char = '\u{E7A8}';
@@ -466,8 +475,6 @@ pub struct TransferView<'a> {
     pub pct: Option<f32>,
     /// "45%" ou "120 MB · 3 MB/s".
     pub detail: &'a str,
-    #[allow(dead_code)]
-    pub copy: bool,
     pub others: usize,
 }
 
@@ -724,8 +731,9 @@ pub const G_CHECK: char = '\u{E73E}';
 pub const G_INFO: char = '\u{E946}';
 pub const G_WARN: char = '\u{E7BA}';
 pub const G_ERROR: char = '\u{E783}';
+/// Fechar (X) de pop-ups e listas.
+pub const G_CLOSE: char = '\u{E711}';
 
-/// Ícone para o `icon` que um script mandou.
 /// Largura do rostinho (px lógicos).
 pub const FACE_W: f32 = 20.0;
 
@@ -830,6 +838,7 @@ pub fn draw_face(r: &mut Renderer, t: &Theme, cx: f32, cy: f32, s: f32, a: f32, 
     }
 }
 
+/// Ícone para o `icon` que um script mandou.
 pub fn glyph_for(name: &str) -> char {
     match name.to_lowercase().as_str() {
         "check" | "ok" | "success" => G_CHECK,
@@ -855,7 +864,7 @@ fn mmss_u(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-fn mmss(secs: f64) -> String {
+pub(crate) fn mmss(secs: f64) -> String {
     let t = secs.max(0.0) as u64;
     if t >= 3600 {
         format!("{}:{:02}:{:02}", t / 3600, (t / 60) % 60, t % 60)
@@ -882,6 +891,15 @@ pub fn notif_rows(cfg: &Config) -> usize {
     let h = if is_list_tab(cfg, Tab::Notifs) { cfg.list_height } else { cfg.expanded_height };
     let body_h = h - 36.0 - footer_h(cfg);
     (((body_h - 22.0) / NOTIF_ROW_H).floor() as usize).max(1)
+}
+
+/// Linha de detalhe do aviso na ilha (onde fica "clique para atualizar"). Só o clique ali age.
+pub fn aviso_sub_rect(isl: Rect, s: f32) -> Rect {
+    let pad = 10.0 * s;
+    let ic = isl.h - pad * 2.0;
+    let tx = isl.x + pad + ic + 10.0 * s;
+    let tw = isl.x + isl.w - 16.0 * s - tx;
+    Rect::new(tx, isl.y + isl.h / 2.0, tw, 16.0 * s)
 }
 
 /// Desenha um quadro e devolve as áreas clicáveis.
@@ -1137,7 +1155,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             let tw = isl.x + isl.w - 16.0 * s - tx;
             let mid = isl.y + isl.h / 2.0;
             r.text(f.osd_title, Rect::new(tx, mid - 17.0 * s, tw, 17.0 * s), 12.5 * s, fg, Align::Left, true);
-            r.text(f.osd_sub, Rect::new(tx, mid, tw, 16.0 * s), 11.5 * s, with_alpha(t.dim, a_osd), Align::Left, false);
+            r.text(f.osd_sub, aviso_sub_rect(isl, s), 11.5 * s, with_alpha(t.dim, a_osd), Align::Left, false);
         } else {
             let h = isl.h;
             let pad = 12.0 * s;
@@ -1153,7 +1171,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             let pct_w = 36.0 * s;
             // carga: a barra enche junto com a abertura do pop-up
             let val = if f.osd_muted { 0.0 } else if charge { f.osd_value.clamp(0.0, 1.0) * osd * osd } else { f.osd_value.clamp(0.0, 1.0) };
-            let shown = if charge { format!("{:.0}%", f.osd_value.clamp(0.0, 1.0) * 100.0) } else { format!("{:.0}", val * 100.0) };
+            let shown = if charge { format!("{:.0}%", f.osd_value.clamp(0.0, 1.0) * 100.0) } else { format!("{:.0}%", val * 100.0) };
             r.text(&shown, Rect::new(isl.x + isl.w - pad - pct_w, isl.y, pct_w, h), 12.5 * s, fg, Align::Right, true);
             let bx = isl.x + pad + 20.0 * s + 10.0 * s;
             let bw = (isl.x + isl.w - pad - pct_w - 8.0 * s) - bx;
@@ -1261,7 +1279,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 if x + mw > limit {
                     break;
                 }
-                x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, accent, a_big, x, fy, fh, label, val) };
+                x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, a_big, x, fy, fh, label, val) };
                 x += 10.0 * s;
             }
         }
@@ -1288,6 +1306,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         }
 
         if tabs.len() > 1 {
+            let phone_alert = f.phone.is_some_and(|p| p.devices.iter().any(|d| d.ringing.is_some() || d.pairing.is_some()));
             for (i, (tb, g)) in tabs.iter().enumerate() {
                 let bx = tx0 + i as f32 * (tsz + gap);
                 let br = Rect::new(bx, fy + (fh - tsz) / 2.0, tsz, tsz);
@@ -1299,18 +1318,17 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 }
                 let col = if f.tab == *tb { fg } else { dim };
                 r.icon(*g, br, tsz * 0.5, col);
-                let phone_alert = f.phone.is_some_and(|p| p.devices.iter().any(|d| d.ringing.is_some() || d.pairing.is_some()));
                 if *tb == Tab::Phone && phone_alert && f.tab != Tab::Phone {
-                    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
+                    bolinha_alerta(r, br, with_alpha(accent, a_big), s);
                 }
                 if *tb == Tab::Activity && f.tab != Tab::Activity {
-                    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
+                    bolinha_alerta(r, br, with_alpha(accent, a_big), s);
                 }
                 if *tb == Tab::Shelf && !f.shelf.is_empty() && f.tab != Tab::Shelf {
-                    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
+                    bolinha_alerta(r, br, with_alpha(accent, a_big), s);
                 }
                 if *tb == Tab::Notifs && !f.sys.notifs.is_empty() {
-                    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, with_alpha(accent, a_big));
+                    bolinha_alerta(r, br, with_alpha(accent, a_big), s);
                 }
                 if ctx.live {
                     hits.push((br, act));
@@ -1556,7 +1574,7 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
                 let y = top + i as f32 * line;
                 let low = *pct <= 15;
                 let pw = r.text_width(&format!("{pct}%"), 10.5 * s, true) + 4.0 * s;
-                r.text(&format!("{pct}%"), Rect::new(tx, y, pw, line), 10.5 * s, if low { with_alpha([1.0, 0.42, 0.38, 1.0], c.a) } else { with_alpha(c.t.fg, c.a) }, Align::Left, true);
+                r.text(&format!("{pct}%"), Rect::new(tx, y, pw, line), 10.5 * s, if low { with_alpha(VERMELHO_ALERTA, c.a) } else { with_alpha(c.t.fg, c.a) }, Align::Left, true);
                 r.text(name, Rect::new(tx + pw, y, (tw - pw).max(0.0), line), 10.5 * s, with_alpha(c.t.dim, c.a), Align::Left, false);
             }
         }));
@@ -1613,7 +1631,7 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
                     gv.push(format!("{:.0}%", u * 100.0));
                 }
                 let gv = if gv.is_empty() { "—".to_string() } else { gv.join(" ") };
-                let hot = tp.gpu_c.is_some_and(|c| c >= 80);
+                let hot = tp.gpu_c.is_some_and(|c| c >= GPU_QUENTE_C);
                 tiles.push(Box::new(move |r, rect, hits| {
                     let gap = 6.0 * r.scale;
                     let h = (rect.h - gap) / 2.0;
@@ -1637,7 +1655,7 @@ fn draw_controls(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
             bits.push(format!("{} GB", format!("{:.1}", used as f64 / 1_073_741_824.0).replace('.', ",")));
         }
         let sub = if bits.is_empty() { "Placa de vídeo".to_string() } else { bits.join(" · ") };
-        let hot = tp.gpu_c.is_some_and(|c| c >= 80);
+        let hot = tp.gpu_c.is_some_and(|c| c >= GPU_QUENTE_C);
         tiles.push(Box::new(move |r, rect, hits| tile(r, c, rect, G_GPU, hot, &title, &sub, Action::OpenTaskMgr, hits)));
     }
     {
@@ -1784,7 +1802,7 @@ fn draw_notes(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         push(Rect::new(row.x, row.y, 28.0 * s, row.h), tog, hits);
         // apagar e lembrete à direita
         let xr = Rect::new(row.x + row.w - 22.0 * s, row.y + (row.h - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s);
-        r.icon('\u{E711}', xr, 8.0 * s, if c.hovered == Some(del) { fg } else { dim });
+        r.icon(G_CLOSE, xr, 8.0 * s, if c.hovered == Some(del) { fg } else { dim });
         push(xr, del, hits);
         let mut right = xr.x - 4.0 * s;
         if !note.done {
@@ -1942,7 +1960,7 @@ fn draw_shelf(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         let xr = Rect::new(cell.x + cw - 20.0 * s, cell.y + 2.0 * s, 18.0 * s, 18.0 * s);
         if hot {
             r.circle(xr.x + xr.w / 2.0, xr.y + xr.h / 2.0, 8.0 * s, with_alpha(if c.hovered == Some(remove) { t.fg } else { t.dim }, a));
-            r.icon('\u{E711}', xr, 7.0 * s, with_alpha(t.bg, a));
+            r.icon(G_CLOSE, xr, 7.0 * s, with_alpha(t.bg, a));
         }
         if c.live {
             hits.push((xr, remove)); // antes do item: o X ganha
@@ -2041,7 +2059,7 @@ fn draw_activity(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Ve
         if xhot {
             r.circle(xr.x + xr.w / 2.0, xr.y + xr.h / 2.0, 9.0 * s, with_alpha(t.fg, a * 0.2));
         }
-        r.icon('\u{E711}', xr, 8.0 * s, if xhot { fg } else { dim });
+        r.icon(G_CLOSE, xr, 8.0 * s, if xhot { fg } else { dim });
         if c.live {
             hits.push((xr, dismiss));
         }
@@ -2421,9 +2439,8 @@ fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         }
     };
     let mut right = body.x + body.w;
-    if let Some(who) = &d.ringing {
+    if d.ringing.is_some() {
         right = button(r, right, icy, "Silenciar", Action::PhoneMute, true, hits);
-        let _ = who;
     } else if let Some(p) = &d.pairing {
         if p.incoming {
             right = button(r, right, icy, "Recusar", Action::PhoneReject, false, hits);
@@ -2472,8 +2489,7 @@ fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     let seguro = crate::obs::seguro();
     for (i, n) in d.notifs.iter().take(rows).enumerate() {
         let row = Rect::new(body.x, top + i as f32 * rh, body.w, rh - 4.0 * s);
-        if let Some((ri, text, caret)) = pv.reply.filter(|(ri, _, _)| *ri == i) {
-            let _ = ri;
+        if let Some((_, text, caret)) = pv.reply.filter(|(ri, _, _)| *ri == i) {
             r.round_rect(row, 10.0 * s, with_alpha(t.track, a * 2.0));
             let right = button(r, row.x + row.w - 6.0 * s, row.y + row.h / 2.0, "Enviar", Action::PhoneSend, true, hits);
             let label = if seguro { format!("{}: ", crate::obs::so_app(&n.app)) } else { format!("{}: ", if n.title.is_empty() { &n.app } else { &n.title }) };
@@ -2510,7 +2526,7 @@ fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         let mut right = row.x + row.w - 6.0 * s;
         if n.clearable {
             let xr = Rect::new(right - 20.0 * s, row.y + (row.h - 20.0 * s) / 2.0, 20.0 * s, 20.0 * s);
-            r.icon('\u{E711}', xr, 8.0 * s, if c.hovered == Some(dismiss) { fg } else { dim });
+            r.icon(G_CLOSE, xr, 8.0 * s, if c.hovered == Some(dismiss) { fg } else { dim });
             push(xr, dismiss, hits);
             right = xr.x - 6.0 * s;
         }
@@ -2524,14 +2540,12 @@ fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
             r.text(&crate::obs::so_app(&n.app), Rect::new(tx, row.y, (right - tx - 4.0 * s).max(0.0), row.h), 12.0 * s, fg, Align::Left, true);
             continue;
         }
-        let line = if n.text.is_empty() { n.title.clone() } else if n.title.is_empty() { n.text.clone() } else { format!("{}  {}", n.title, n.text) };
         let tw = (right - tx - 4.0 * s).max(0.0);
         let title_w = r.text_width(&n.title, 12.0 * s, true).min(tw);
         r.text(&n.title, Rect::new(tx, row.y, title_w, row.h), 12.0 * s, fg, Align::Left, true);
         if !n.text.is_empty() && tw > title_w + 20.0 * s {
             r.text(&n.text, Rect::new(tx + title_w + 8.0 * s, row.y, tw - title_w - 8.0 * s, row.h), 11.5 * s, dim, Align::Left, false);
         }
-        let _ = line;
     }
 }
 
@@ -2632,6 +2646,11 @@ pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
     .collect()
 }
 
+/// Bolinha de aviso no canto da aba (celular tocando, atividade, arquivo novo, notificação).
+fn bolinha_alerta(r: &mut Renderer, br: Rect, cor: Color, s: f32) {
+    r.circle(br.x + br.w - 5.0 * s, br.y + 5.0 * s, 4.0 * s, cor);
+}
+
 /// Perfil Trabalho/Jogo: só as abas da lista (música, atividades e configurações sempre).
 pub fn profile_allows(cfg: &Config, tb: Tab) -> bool {
     let list = match cfg.profile.as_str() {
@@ -2639,7 +2658,7 @@ pub fn profile_allows(cfg: &Config, tb: Tab) -> bool {
         "jogo" => &cfg.profile_game_tabs,
         _ => return true,
     };
-    list.is_empty() || matches!(tb, Tab::Media | Tab::Settings | Tab::Activity) || list.iter().any(|k| k == tb.key())
+    list.is_empty() || matches!(tb, Tab::Media | Tab::Settings | Tab::Activity) || list.iter().any(|k| k.trim().eq_ignore_ascii_case(tb.key()))
 }
 
 fn draw_lyrics(r: &mut Renderer, f: &Frame, c: &Ctx, media: Option<&NowPlaying>, body: Rect, hits: &mut Vec<(Rect, Action)>) {
@@ -2648,7 +2667,7 @@ fn draw_lyrics(r: &mut Renderer, f: &Frame, c: &Ctx, media: Option<&NowPlaying>,
     let dim = with_alpha(t.dim, a);
     let msg = |r: &mut Renderer, text: &str| r.text(text, body, 12.5 * s, dim, Align::Center, false);
     if !f.cfg.lyrics {
-        return msg(r, "Letras desligadas (lyrics = false no config)");
+        return msg(r, "Letras desligadas nas configurações");
     }
     let Some(m) = media else { return msg(r, "Nada tocando") };
     let Some(l) = f.lyrics else { return msg(r, "Sem letra sincronizada para esta música") };
@@ -2708,11 +2727,18 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     {
         // rodapé da esquerda: placar do time e contagem regressiva
         let mut y = left.y + left.h - 18.0 * s;
-        // de baixo para cima: contagem, placar, cotações (uma por linha)
+        // de baixo para cima: contagem, placar, cotações (uma por linha); as cotações não sobem sobre o clima
+        let bottom = left.y + left.h - 18.0 * s;
+        let topo = if f.weather.is_some() { left.y + 110.0 * s } else { left.y };
+        let cap = (((bottom - topo) / (20.0 * s)).floor() + 1.0).max(0.0) as usize;
         let mut rows: Vec<(char, &str)> = Vec::new();
         rows.extend(f.countdown.map(|t| (G_HOURGLASS, t)));
         rows.extend(f.football.map(|t| (G_BALL, t)));
-        rows.extend(f.quotes.into_iter().flat_map(|q| q.lines().rev()).map(|t| (G_CHART, t)));
+        // as primeiras cotações (do topo) ficam; o que não cabe sai
+        let livres = cap.saturating_sub(rows.len());
+        if let Some(q) = f.quotes {
+            rows.extend(q.lines().take(livres).collect::<Vec<_>>().into_iter().rev().map(|t| (G_CHART, t)));
+        }
         for (g, txt) in rows {
             r.icon(g, Rect::new(left.x, y, 16.0 * s, 18.0 * s), 11.0 * s, with_alpha(c.accent, a));
             r.text(txt, Rect::new(left.x + 20.0 * s, y, left.w - 20.0 * s, 18.0 * s), 11.5 * s, fg, Align::Left, false);
@@ -2833,8 +2859,6 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     }
 }
 
-/// Faixa fina por cima de jogos: "144 FPS · CPU 23% · GPU 87% · RAM 61%".
-/// Devolve a área desenhada.
 /// O que mais aparece na faixa do modo jogo.
 #[derive(Clone, Debug, Default)]
 pub struct StripExtra {
@@ -2858,9 +2882,11 @@ pub struct StripExtra {
     pub ping: Option<crate::ping::Medida>,
 }
 
+/// Faixa fina por cima de jogos: "144 FPS · CPU 23% · GPU 87% · RAM 61%".
+/// Devolve a área desenhada.
 pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, st: &Snapshot, ex: &StripExtra) -> Rect {
     let s = r.scale;
-    let red = [1.0, 0.42, 0.38, 1.0];
+    let red = VERMELHO_ALERTA;
     let mut parts: Vec<(String, Color)> = Vec::new();
     if let Some(m) = &ex.msg {
         parts.push((m.chars().take(60).collect(), t.accent));
@@ -2879,15 +2905,15 @@ pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, 
         }
     }
     let pct = |v: f32| format!("{:.0}%", v * 100.0);
-    let warn = |v: f32| if v > 0.9 { [1.0, 0.42, 0.38, 1.0] } else { t.fg };
+    let warn = |v: f32| if v > CARGA_CRITICA { VERMELHO_ALERTA } else { t.fg };
     if cfg.strip_cpu {
         parts.push((format!("CPU {}", pct(st.cpu)), warn(st.cpu)));
     }
     if cfg.strip_gpu {
         match (st.gpu.or(ex.gpu_util), ex.gpu_temp) {
-            (Some(g), Some(tc)) => parts.push((format!("GPU {} {tc}°", pct(g)), if tc >= 83 { red } else { warn(g) })),
+            (Some(g), Some(tc)) => parts.push((format!("GPU {} {tc}°", pct(g)), if tc >= GPU_CRITICA_C { red } else { warn(g) })),
             (Some(g), None) => parts.push((format!("GPU {}", pct(g)), warn(g))),
-            (None, Some(tc)) => parts.push((format!("GPU {tc}°"), if tc >= 83 { red } else { t.fg })),
+            (None, Some(tc)) => parts.push((format!("GPU {tc}°"), if tc >= GPU_CRITICA_C { red } else { t.fg })),
             (None, None) => {}
         }
     }
@@ -2949,17 +2975,16 @@ fn draw_frame_graph(r: &mut Renderer, t: &Theme, area: Rect, frames: &[f32]) {
     for (i, ms) in frames.iter().enumerate() {
         let hh = (area.h * (ms / top)).clamp(1.0 * s, area.h);
         let spike = *ms > median * 1.8;
-        let col = if spike { [1.0, 0.42, 0.38, 1.0] } else { with_alpha(t.accent, 0.85) };
+        let col = if spike { VERMELHO_ALERTA } else { with_alpha(t.accent, 0.85) };
         r.round_rect(Rect::new(area.x + i as f32 * bw, area.y + area.h - hh, (bw - 0.6 * s).max(0.8 * s), hh), 0.0, col);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn meter_compact(r: &mut Renderer, t: &Theme, accent: Color, a: f32, x: f32, y: f32, h: f32, label: &str, val: f32) -> f32 {
+fn meter_compact(r: &mut Renderer, t: &Theme, a: f32, x: f32, y: f32, h: f32, label: &str, val: f32) -> f32 {
     let s = r.scale;
     r.text(label, Rect::new(x, y, 30.0 * s, h), 11.0 * s, with_alpha(t.dim, a), Align::Left, true);
-    let col = if val > 0.85 { [1.0, 0.36, 0.33, 1.0] } else { t.fg };
-    let _ = accent;
+    let col = if val > CARGA_ALTA { RED } else { t.fg };
     r.text(&format!("{:.0}%", val * 100.0), Rect::new(x + 30.0 * s, y, 38.0 * s, h), 11.5 * s, with_alpha(col, a), Align::Left, false);
     x + 66.0 * s
 }
@@ -2974,7 +2999,7 @@ fn meter(r: &mut Renderer, t: &Theme, accent: Color, a: f32, x: f32, y: f32, h: 
     let by = y + (h - bh) / 2.0;
     r.round_rect(Rect::new(bx, by, bw, bh), bh / 2.0, with_alpha(t.track, a));
     let fill = (bw * val.clamp(0.0, 1.0)).max(bh);
-    let col = if val > 0.85 { [1.0, 0.36, 0.33, 1.0] } else { accent };
+    let col = if val > CARGA_ALTA { RED } else { accent };
     r.round_rect(Rect::new(bx, by, fill, bh), bh / 2.0, with_alpha(col, a));
     let tx = bx + bw + 6.0 * s;
     r.text(&format!("{:.0}%", val * 100.0), Rect::new(tx, y, 36.0 * s, h), 11.5 * s, with_alpha(t.fg, a), Align::Left, false);

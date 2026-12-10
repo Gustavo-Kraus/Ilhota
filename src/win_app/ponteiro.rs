@@ -150,6 +150,7 @@ impl App {
         }
     }
 
+    /// Sempre o monitor principal: a ilha não migra para outro monitor (isso seria recurso novo).
     pub(super) fn primary_rect() -> RECT {
         unsafe {
             let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -217,6 +218,13 @@ impl App {
 
     fn drag(&mut self, x: f32) -> bool {
         let Some(i) = self.dragging else { return false };
+        // cada aplicação refaz a janela: no arraste, no máximo uma a cada 50 ms; o resto vai no solte
+        if self.drag_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50)) {
+            self.drag_x = Some(x);
+            return true;
+        }
+        self.drag_x = None;
+        self.drag_at = Some(Instant::now());
         if let Some((rect, _)) = self.hits.iter().find(|(_, a)| *a == Action::SettingsSlider(i)).copied() {
             self.slider_to(i, rect, x);
         }
@@ -234,10 +242,15 @@ impl App {
                 return;
             }
         }
-        if self.dragging.take().is_some() {
+        if let Some(i) = self.dragging.take() {
             unsafe {
                 let _ = ReleaseCapture();
             }
+            // aplica o último valor que o limite de frequência segurou
+            if let (Some(x), Some((rect, _))) = (self.drag_x.take(), self.hits.iter().find(|(_, a)| *a == Action::SettingsSlider(i)).copied()) {
+                self.slider_to(i, rect, x);
+            }
+            self.drag_at = None;
             self.save_settings();
             return;
         }
@@ -256,10 +269,14 @@ impl App {
             self.end_keyboard();
         }
         let Some((rect, a)) = hit else {
-            // clique no aviso de atualização: instala
+            // aviso de atualização: instala só pelo texto "clique para atualizar", não pelo fundo da ilha
             if self.update_notice.is_some() && self.osd.value > 0.3 && self.osd_kind == OsdKind::Notice {
-                if let Some(p) = self.update_notice.take() {
-                    update::apply(&p);
+                let s = self.r.scale;
+                let isl = ui::island_shape(&self.cfg, s, self.r.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, true, self.lyrics_mix.value, self.set_mix.value, self.size_mix.value).rect;
+                if ui::aviso_sub_rect(isl, s).contains(x, y) {
+                    if let Some(p) = self.update_notice.take() {
+                        update::apply(&p);
+                    }
                 }
                 return;
             }
