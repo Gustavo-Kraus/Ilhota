@@ -136,6 +136,9 @@ fn trabalhar(filas: Arc<(Mutex<Filas>, Condvar)>, ger: Arc<AtomicU64>, hwnd: isi
             let mut f = m.lock().unwrap();
             loop {
                 if f.fim {
+                    unsafe {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
                     return;
                 }
                 if let Some(x) = f.proximo() {

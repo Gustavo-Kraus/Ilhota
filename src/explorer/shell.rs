@@ -95,7 +95,10 @@ fn open_shell(path: &Path) {
 /// A área de transferência tem itens do shell (Copiar num celular não põe CF_HDROP).
 pub fn clipboard_shell() -> bool {
     use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
-    unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("Shell IDList Array"))).is_ok() }
+    // o id do formato não muda na sessão: registra só na primeira vez (a pintura chama isto)
+    static FORMATO: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let id = *FORMATO.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("Shell IDList Array")) });
+    unsafe { IsClipboardFormatAvailable(id).is_ok() }
 }
 
 /// Dentro de celular/câmera não há Lixeira: Excluir, Recortar, Renomear e Colar
@@ -341,10 +344,10 @@ pub fn context_menu(hwnd: HWND, folder: &Path, items: &[PathBuf], pt: POINT, ext
             let mut verb = [0u8; 64];
             let _ = cm.GetCommandString(id, GCS_VERBA, None, PSTR(verb.as_mut_ptr()), verb.len() as u32);
             let verb = String::from_utf8_lossy(&verb[..verb.iter().position(|c| *c == 0).unwrap_or(0)]).to_lowercase();
-            let shift = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0;
+            // Excluir sempre passa pela Lixeira do app (com Desfazer), também com Shift
             if verb == "rename" {
                 result = MenuResult::Rename;
-            } else if verb == "delete" && !shift {
+            } else if verb == "delete" {
                 result = MenuResult::Delete;
             } else if verb == "paste" {
                 result = MenuResult::Paste;

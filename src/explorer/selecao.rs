@@ -99,6 +99,10 @@ impl Explorer {
                     shell::open(&f);
                 }
             } else {
+                if files.len() > 15 {
+                    self.error = Some("Muitos arquivos selecionados: abra no máximo 15 de uma vez (abri só o em foco)".into());
+                    self.invalidate();
+                }
                 shell::open(&e.path);
             }
         }
@@ -188,7 +192,11 @@ impl Explorer {
             }
             return;
         }
-        let top = self.row_top(i, rh, per);
+        let mut top = self.row_top(i, rh, per);
+        // na primeira linha de um grupo, mostra o título junto (como na grade)
+        if self.grouped() && self.groups.iter().any(|g| g.0 == i) {
+            top -= self.group_h();
+        }
         if top < self.scroll {
             self.scroll = top;
         } else if top + rh > self.scroll + l.list.h {

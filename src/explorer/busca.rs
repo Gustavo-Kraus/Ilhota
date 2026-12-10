@@ -150,6 +150,7 @@ impl Explorer {
         }
         let n = self.view.len();
         self.multi.retain(|&i| i < n);
+        self.anchor = self.anchor.filter(|&a| a < n); // senão o shift+clique usa índice fora da lista
         if self.sel.is_some_and(|s| s >= n) {
             self.sel = None;
         }

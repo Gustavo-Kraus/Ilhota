@@ -322,7 +322,8 @@ struct Explorer {
     preview_kind: PreviewKind,
     error: Option<String>,
     onedrive_roots: Vec<PathBuf>,
-    side: Vec<Side>,
+    /// Rc: a pintura pega uma cópia barata da lateral a cada quadro.
+    side: std::rc::Rc<Vec<Side>>,
     watch_stop: isize,
     watch_gen: u64,
     /// Ícones e miniaturas carregados em segundo plano.
@@ -345,6 +346,8 @@ struct Explorer {
     sizes_job: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Pastas que a conta em andamento está somando (para não recomeçar à toa).
     sizes_dirs: Vec<PathBuf>,
+    /// Acesso rápido lido pela thread (ela deixa aqui e avisa com WM_QUICK).
+    quick_recebe: std::sync::Arc<std::sync::Mutex<Option<Vec<PathBuf>>>>,
     /// Compactar/extrair em andamento: a thread deixa o resultado aqui (`Some` = ocupado).
     arquivo: Option<std::sync::Arc<std::sync::Mutex<Option<(u32, Result<PathBuf, String>)>>>>,
     /// Última ação que dá para desfazer: (texto, ação, quando).
@@ -677,13 +680,15 @@ impl Explorer {
         }
         self.quick_loading = true;
         let hwnd = self.hwnd.0 as isize;
+        let recebe = self.quick_recebe.clone();
         let _ = std::thread::Builder::new().name("explorer-quick".into()).spawn(move || unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             let list = fs::windows_quick_access();
-            let ptr = Box::into_raw(Box::new(list));
-            if PostMessageW(HWND(hwnd as _), WM_QUICK, WPARAM(0), LPARAM(ptr as isize)).is_err() {
-                drop(Box::from_raw(ptr)); // janela já fechou
+            if let Ok(mut g) = recebe.lock() {
+                *g = Some(list);
             }
+            // se a janela já fechou, a mensagem se perde e o Arc cai junto com o explorador
+            let _ = PostMessageW(HWND(hwnd as _), WM_QUICK, WPARAM(0), LPARAM(0));
         });
     }
 
@@ -763,7 +768,7 @@ impl Explorer {
                 v.push(Side::Item { label: batch::TAGS[c as usize].0.to_string(), path: None, glyph: ' ', usage: None, tag: Some(c) });
             }
         }
-        self.side = v;
+        self.side = std::rc::Rc::new(v);
     }
 
     /// Lateral de novo com o que já foi lido (sem consultar discos).
