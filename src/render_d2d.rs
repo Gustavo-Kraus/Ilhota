@@ -65,23 +65,31 @@ pub struct Renderer {
     larguras: std::collections::HashMap<(String, u32, bool), f32>,
 }
 
+/// Alvo de desenho em memória (software) e o pincel que vive nele.
+fn novo_alvo(factory: &ID2D1Factory) -> Result<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
+    unsafe {
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let target = factory.CreateDCRenderTarget(&props)?;
+        target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let brush = target.CreateSolidColorBrush(&c([1.0; 4]), None)?;
+        Ok((target, brush))
+    }
+}
+
 impl Renderer {
     pub fn new(width: i32, height: i32, scale: f32, font: &str) -> Result<Self> {
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let target = factory.CreateDCRenderTarget(&props)?;
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let brush = target.CreateSolidColorBrush(&c([1.0; 4]), None)?;
+            let (target, brush) = novo_alvo(&factory)?;
             let icon_font = if font_exists(&dwrite, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
             let font = if font_exists(&dwrite, font) { font.to_string() } else { "Segoe UI".to_string() };
             let mut r = Renderer {
@@ -174,13 +182,22 @@ impl Renderer {
         self.height = 0;
     }
 
-    /// Descarta os bitmaps do D2D (a capa e as imagens), que valem só para o alvo atual.
+    /// D2D pediu um alvo novo: descarta os bitmaps (valiam só para o antigo) e
+    /// recria alvo e pincel no mesmo DC, para o próximo quadro já sair.
     fn tira_bitmaps(&mut self) {
         if let Some(a) = self.art.as_mut() {
             a.bmp = None;
         }
         for (_, b) in self.images.values_mut() {
             *b = None;
+        }
+        if let Ok((target, brush)) = novo_alvo(&self.factory) {
+            self.target = target;
+            self.brush = brush;
+            let rc = RECT { left: 0, top: 0, right: self.width, bottom: self.height };
+            unsafe {
+                let _ = self.target.BindDC(self.mem_dc, &rc);
+            }
         }
     }
 

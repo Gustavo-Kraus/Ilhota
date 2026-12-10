@@ -937,18 +937,8 @@ fn proc_items(q: &str) -> Option<Vec<Item>> {
 }
 
 /// Comandos da ilha: (palavras, título, comando).
-fn commands(q: &str) -> Vec<Item> {
-    let mut out = Vec::new();
-
-    // "timer 5", "timer 10m", "t 25"
-    let mut parts = q.split_whitespace();
-    let first = parts.next().unwrap_or("");
-    if ["timer", "t", "temporizador", "alarme"].contains(&first) {
-        if let Some(n) = parts.next().and_then(|v| v.trim_end_matches("min").trim_end_matches('m').parse::<u32>().ok()).filter(|n| (1..=600).contains(n)) {
-            out.push(Item { kind: Kind::Command(Cmd::Timer(n)), title: format!("Timer de {n} min"), sub: "Começa agora na ilha".into(), target: String::new() });
-        }
-    }
-    let list: &[(&[&str], &str, &str, Cmd)] = &[
+fn builtin() -> Vec<(&'static [&'static str], &'static str, &'static str, Cmd)> {
+    vec![
         (&["timer", "temporizador"], "Timer", "Começa o timer rápido (timer 10 = 10 min)", Cmd::Timer(0)),
         (&["foco", "focus", "pomodoro"], "Foco", "Liga ou pausa o timer de foco", Cmd::Focus),
         (&["cronometro", "stopwatch"], "Cronômetro", "Começa ou pausa", Cmd::Stopwatch),
@@ -967,7 +957,28 @@ fn commands(q: &str) -> Vec<Item> {
         (&["entrar", "reuniao", "join", "chamada"], "Entrar na reunião", "A que está começando (Meet, Teams, Zoom)", Cmd::Join),
         (&["ocr", "texto", "extrair"], "Copiar texto da tela", "Selecione uma área: o texto vai para a área de transferência", Cmd::Ocr),
         (&["cor", "conta-gotas", "contagotas", "picker", "eyedropper"], "Conta-gotas de cor", "Clique num ponto da tela: copia o #HEX", Cmd::ColorPick),
-    ];
+    ]
+}
+
+/// Palavras que já são comando interno (exatas): extensão com o mesmo nome não esconde o interno.
+const PALAVRAS_ESPECIAIS: &[&str] = &["timer", "t", "temporizador", "alarme", "saida", "som", "audio", "output", "fone", "caixa", "headset", "speaker", "alto-falante", "tocar", "toca", "toque", "play", "ouvir", "spotify", "perfil", "profile", "modo"];
+
+fn is_builtin(w: &str) -> bool {
+    PALAVRAS_ESPECIAIS.contains(&w) || builtin().iter().any(|(ws, ..)| ws.contains(&w))
+}
+
+fn commands(q: &str) -> Vec<Item> {
+    let mut out = Vec::new();
+
+    // "timer 5", "timer 10m", "t 25"
+    let mut parts = q.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    if ["timer", "t", "temporizador", "alarme"].contains(&first) {
+        if let Some(n) = parts.next().and_then(|v| v.trim_end_matches("min").trim_end_matches('m').parse::<u32>().ok()).filter(|n| (1..=600).contains(n)) {
+            out.push(Item { kind: Kind::Command(Cmd::Timer(n)), title: format!("Timer de {n} min"), sub: "Começa agora na ilha".into(), target: String::new() });
+        }
+    }
+    let list = builtin();
     // "som", "saida fone", "audio caixa"
     if ["saida", "som", "audio", "output"].contains(&first) {
         let rest = q[first.len()..].trim();
@@ -995,7 +1006,7 @@ fn commands(q: &str) -> Vec<Item> {
         }
         return out;
     }
-    for (words, title, sub, cmd) in list {
+    for (words, title, sub, cmd) in &list {
         if *cmd == Cmd::Timer(0) && !out.is_empty() {
             continue;
         }
@@ -1122,7 +1133,7 @@ pub fn extension_items(q: &str, lista: &[crate::extensoes::Info]) -> Vec<Item> {
     lista
         .iter()
         // comando igual a um interno (config, tema...) não esconde o interno
-        .filter(|e| e.comando.as_deref().is_some_and(|c| fold(c) == first) && commands(&first).is_empty())
+        .filter(|e| e.comando.as_deref().is_some_and(|c| fold(c) == first) && !is_builtin(&first))
         .map(|e| {
             let title = if e.descricao.is_empty() { e.nome.clone() } else { format!("{} · {}", e.nome, e.descricao) };
             let (kind, sub) = if e.ligada {
@@ -1486,6 +1497,11 @@ mod tests {
         assert_eq!(extension_items("deploy", &[info(false)])[0].kind, Kind::Command(Cmd::Settings));
         assert!(extension_items("deplo", &[info(true)]).is_empty() && extension_items("", &[info(true)]).is_empty());
         assert_eq!(search("extensoes", &Index::default(), &[])[0].kind, Kind::Command(Cmd::Extensoes));
+        // comando que só começa como um interno ("re" → reuniao) continua aparecendo; igual a um interno, não
+        let com = |c: &str| Info { comando: Some(c.into()), ..info(true) };
+        assert_eq!(extension_items("re", &[com("re")]).len(), 1);
+        assert!(extension_items("config", &[com("config")]).is_empty());
+        assert!(extension_items("som", &[com("som")]).is_empty());
     }
 
     #[test]

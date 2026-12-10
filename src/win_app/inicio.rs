@@ -32,6 +32,7 @@ fn watch_config(hwnd: HWND) {
             WaitForSingleObject(h, INFINITE);
             let _ = PostMessageW(HWND(raw as _), WM_CONFIG_CHANGED, WPARAM(0), LPARAM(0));
             if FindNextChangeNotification(h).is_err() {
+                let _ = FindCloseChangeNotification(h);
                 return;
             }
         }
@@ -386,7 +387,8 @@ pub(super) fn main() -> Result<()> {
             shelf_hover: false,
             ssh_lista: Vec::new(),
             ssh_ids: Vec::new(),
-            ssh_em: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            // checked_sub: com o PC ligado há menos de 1 min, "agora - 60 s" estouraria
+            ssh_em: std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap_or_else(std::time::Instant::now),
             shelf_press: None,
             shelf_drag: None,
             transfer_w: transfer::Watch::start(hwnd),
@@ -417,7 +419,6 @@ pub(super) fn main() -> Result<()> {
             reminded: Default::default(),
             event_reminders: load_event_reminders(),
             api_q: api_queue,
-            focus_total: 0,
             focus_end: None,
             focus_paused: None,
             focus_break: false,

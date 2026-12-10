@@ -969,7 +969,7 @@ impl Dock {
                     let k = i - apps.len();
                     let no = outs.len().min(8);
                     let (o, input) = if k < no { (outs.get(k)?.clone(), false) } else { (ins.get(k - no)?.clone(), true) };
-                    let ok = if input { crate::audio::set_input(&o.id) } else { crate::audio::set_output(&o.id) };
+                    let ok = crate::audio::set_output(&o.id);
                     if ok {
                         crate::log(&format!("dock: {} → {}", if input { "microfone" } else { "saída de som" }, o.name));
                     }

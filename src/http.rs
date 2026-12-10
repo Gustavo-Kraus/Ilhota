@@ -48,6 +48,11 @@ pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<Response, String>
 
 #[cfg(windows)]
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
+    request_win(method, url, headers, body, 0)
+}
+
+#[cfg(windows)]
+fn request_win(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8], saltos: u8) -> Result<Response, String> {
     unsafe {
         let session = Handle(WinHttpOpen(&HSTRING::from(concat!("Ilhota/", env!("CARGO_PKG_VERSION"))), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
         if session.0.is_null() {
@@ -85,6 +90,13 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
         if req.0.is_null() {
             return Err("pedido inválido".into());
         }
+        // com chave/token, o WinHTTP seguiria um redirecionamento para outro host levando os
+        // cabeçalhos junto: nesse caso o redirecionamento é seguido à mão, como no Linux
+        let cred = headers.iter().any(|(k, _)| e_credencial(k));
+        if cred {
+            let v = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+            let _ = WinHttpSetOption(Some(req.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&v));
+        }
         let hdr: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
         let whdr: Vec<u16> = hdr.encode_utf16().collect();
         let body_ptr = if body.is_empty() { None } else { Some(body.as_ptr() as *const core::ffi::c_void) };
@@ -95,6 +107,27 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
         let mut size = 4u32;
         let mut index = 0u32;
         let _ = WinHttpQueryHeaders(req.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut size, &mut index);
+        if cred && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let mut buf = [0u16; 2048];
+            let mut size = (buf.len() * 2) as u32;
+            let mut index = 0u32;
+            if WinHttpQueryHeaders(req.0, WINHTTP_QUERY_LOCATION, PCWSTR::null(), Some(buf.as_mut_ptr() as *mut _), &mut size, &mut index).is_ok() {
+                if saltos >= 5 {
+                    return Err("redirecionamentos demais".into());
+                }
+                let loc = String::from_utf16_lossy(&buf[..(size / 2) as usize]);
+                let nova = if loc.starts_with("http") { loc } else { format!("{}{}", origin(url), loc) };
+                let mut h = headers.to_vec();
+                if origin(&nova) != origin(url) {
+                    tira_credenciais(&mut h);
+                    if status != 303 && method != "GET" {
+                        return Err("redirecionamento de POST para outro host não seguido".into());
+                    }
+                }
+                let (m, b) = if status == 303 { ("GET", &[][..]) } else { (method, body) };
+                return request_win(m, &nova, &h, b, saltos + 1);
+            }
+        }
 
         let mut etag = None;
         {
@@ -160,13 +193,15 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -
     Err("redirecionamentos demais".into())
 }
 
-/// Tira autorização e chave de API dos cabeçalhos (ao mudar de host num redirecionamento).
-#[cfg(any(not(windows), test))]
-fn tira_credenciais(h: &mut Vec<(&str, &str)>) {
-    h.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("x-api-key"));
+fn e_credencial(k: &str) -> bool {
+    k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-api-key")
 }
 
-#[cfg(not(windows))]
+/// Tira autorização e chave de API dos cabeçalhos (ao mudar de host num redirecionamento).
+fn tira_credenciais(h: &mut Vec<(&str, &str)>) {
+    h.retain(|(k, _)| !e_credencial(k));
+}
+
 fn origin(url: &str) -> String {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let host = rest.split('/').next().unwrap_or("");

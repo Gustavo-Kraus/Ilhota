@@ -28,7 +28,6 @@ pub struct Run {
 pub struct Done {
     pub repo: String,
     pub name: String,
-    pub ok: bool,
     /// "success", "failure", "cancelled"...
     pub conclusion: String,
 }
@@ -171,7 +170,7 @@ fn run(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, mut repos: Vec<
                     let recent = r["updated_at"].as_str().and_then(secs_since).is_some_and(|s| s < 15 * 60);
                     if was_open && recent {
                         let conclusion = r["conclusion"].as_str().unwrap_or("").to_string();
-                        done.push(Done { repo: short(repo), name: name.clone(), ok: conclusion == "success", conclusion });
+                        done.push(Done { repo: short(repo), name: name.clone(), conclusion });
                     }
                 }
                 now.insert(id, (name, status, branch, started));

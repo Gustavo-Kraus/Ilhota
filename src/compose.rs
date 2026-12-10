@@ -72,7 +72,7 @@ pub fn draw(r: &mut Renderer, t: &Theme, accent: [f32; 4], isl: Rect, a: f32, c:
     if hovered == Some(Action::ComposeCancel) {
         r.circle(close.x + 15.0 * s, close.y + 15.0 * s, 15.0 * s, with_alpha(t.track, a));
     }
-    r.icon('\u{E711}', close, 11.0 * s, fg);
+    r.icon(crate::ui::G_CLOSE, close, 11.0 * s, fg);
     push(close, Action::ComposeCancel);
 
     let top = isl.y + 54.0 * s;

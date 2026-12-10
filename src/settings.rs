@@ -374,7 +374,7 @@ pub const ITEMS: &[Item] = &[
     sec(INTEG, "SSH e RDP"),
     it(INTEG, "ssh", "Aba de conexões salvas", T),
     sec(INTEG, "API local"),
-    it(INTEG, "api_enabled", "API local para scripts", T).h("Scripts e extensões mostram avisos na ilha"),
+    it(INTEG, "api_enabled", "API local para scripts", T).h("Scripts e extensões mostram avisos na ilha · desligar vale ao reiniciar"),
     it(INTEG, "api_port", "Porta (reinicie a Ilhota)", Kind::Number).se("api_enabled"),
     // ---------- Sistema ----------
     it(SIST, "start_with_windows", "Iniciar com o Windows", T),
@@ -653,7 +653,7 @@ pub fn draw(r: &mut Renderer, cfg: &Config, t: &Theme, isl: Rect, alpha: f32, v:
     if hovered == Some(Action::SettingsClose) {
         r.circle(close.x + close.w / 2.0, close.y + close.h / 2.0, 15.0 * s, track);
     }
-    r.icon('\u{E711}', close, 11.0 * s, fg);
+    r.icon(crate::ui::G_CLOSE, close, 11.0 * s, fg);
     if live {
         hits.push((close, Action::SettingsClose));
     }

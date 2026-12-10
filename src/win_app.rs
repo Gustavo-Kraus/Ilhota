@@ -5,7 +5,7 @@ use std::time::Instant;
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_LAST_WRITE};
+use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_LAST_WRITE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
@@ -236,7 +236,6 @@ struct App {
     /// Lembrete escolhido na Ilhota por evento: id → (minutos antes, repetir a cada).
     event_reminders: std::collections::HashMap<String, (u32, u32)>,
     api_q: Option<api::Queue>,
-    focus_total: u32,
     /// Termina neste instante (rodando).
     focus_end: Option<Instant>,
     /// Segundos restantes quando pausado.

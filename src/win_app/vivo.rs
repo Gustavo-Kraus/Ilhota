@@ -40,6 +40,9 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, T_FACE);
         }
+        if !self.cfg.face {
+            return; // rostinho desligado: apply_config arma o timer de novo ao ligar
+        }
         let now = Instant::now();
         let wait = if self.face_visible() {
             if self.face.mood() == face::Mood::Asleep && self.cfg.face_routine && idle_secs() < self.cfg.face_sleep_min.max(1) * 60 {

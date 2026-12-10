@@ -93,7 +93,7 @@ const G_PC: char = '\u{E7F8}';
 const G_DRIVE: char = '\u{EDA2}';
 const G_SORT_UP: char = '\u{E70E}';
 const G_SORT_DOWN: char = '\u{E70D}';
-const G_CLOSE: char = '\u{E711}';
+use crate::ui::G_CLOSE;
 const G_ADD: char = '\u{E710}';
 const G_LIST: char = '\u{E8FD}';
 const G_GRID: char = '\u{E80A}';
@@ -428,7 +428,7 @@ fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
 pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, single: bool, grid: bool) -> windows::core::Result<()> {
     batch::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
     OFFSCREEN.with(|o| o.set(true));
-    create([0.35, 0.78, 0.98, 1.0])?;
+    create(crate::ui::COR_DESTAQUE_PADRAO)?;
     with_exp(|e| {
         unsafe {
             let _ = ShowWindow(e.hwnd, SW_HIDE);

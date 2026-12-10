@@ -334,16 +334,22 @@ fn criar(accent: Color) -> windows::core::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let ico = crate::icon::hicon(GetSystemMetrics(SM_CXICON).max(32));
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             lpszClassName: w!("IlhotaConexoes"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: crate::icon::hicon(GetSystemMetrics(SM_CXICON).max(32)).unwrap_or_default(),
+            hIcon: ico.unwrap_or_default(),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        // a classe só fica com o ícone na primeira vez: nas outras o ícone novo é descartado
+        if RegisterClassW(&wc) == 0 {
+            if let Some(i) = ico {
+                let _ = DestroyIcon(i);
+            }
+        }
         // no monitor do cursor (o ponto (0,0) caía sempre no primário); sem cursor, fica o primário
         let mut cur = POINT::default();
         let _ = GetCursorPos(&mut cur);
@@ -646,7 +652,7 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
     let s = 1.5;
     let (lista, cofre) = dados_falsos();
     let mut r = Renderer::new((LARGURA * s) as i32, (ALTURA * s) as i32, s, "Segoe UI Variable Text").map_err(|e| format!("{e:?}"))?;
-    let pal = Pal::new([0.35, 0.78, 0.98, 1.0]);
+    let pal = Pal::new(crate::ui::COR_DESTAQUE_PADRAO);
     let sel = lista.iter().position(|c| c.id == "demo-matriz");
     let mut v = Vista { lista, busca: String::new(), sel, form: None, erro: None, rolagem: 0.0 };
     // cada quadro termina no save_png; o primeiro aquece as fontes

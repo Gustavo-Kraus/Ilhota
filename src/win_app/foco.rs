@@ -32,7 +32,6 @@ impl App {
         } else {
             let full = if self.focus_break { self.break_len() } else { self.cfg.focus_minutes.max(1) * 60 };
             let left = self.focus_paused.take().unwrap_or(full);
-            self.focus_total = self.focus_total.max(left);
             self.focus_end = Some(now + std::time::Duration::from_secs(left as u64));
             unsafe { SetTimer(self.hwnd, T_FOCUS, 1000, None) };
         }

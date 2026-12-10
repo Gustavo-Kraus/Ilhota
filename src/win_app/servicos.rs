@@ -271,7 +271,6 @@ impl App {
                 "neutral" | "skipped" => (ui::G_INFO, format!("{} pulado", d.name)),
                 _ => (ui::G_ERROR, format!("{} falhou", d.name)),
             };
-            let _ = d.ok;
             self.show_notice(glyph, title, d.repo.clone(), Tab::Media);
         }
         if let Some(e) = err {

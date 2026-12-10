@@ -358,6 +358,8 @@ impl App {
                         self.notes.save();
                         log(&format!("lembrete: {text} em {} s", at - notes::now_unix()));
                         self.show_notice(ui::G_BELL, "Lembrete criado".into(), format!("{text} · {}", item.sub), Tab::Notes);
+                    } else {
+                        self.show_notice(ui::G_WARN, "Lista de notas cheia".into(), "Marque alguma como feita para abrir espaço".into(), Tab::Notes);
                     }
                 }
                 Cmd::Join => match self.join_index().and_then(|i| self.cal_state.events.get(i)).cloned() {
@@ -385,7 +387,11 @@ impl App {
                 Cmd::LayoutSave(n) => {
                     let count = layouts::save(&n);
                     log(&format!("layout: salvou {n} ({count} janelas)"));
-                    self.show_notice(ui::G_WINDOWS, format!("Layout \"{n}\" salvo"), format!("{count} janelas · \"layout {n}\" arruma de novo"), self.tab);
+                    if count == 0 {
+                        self.show_notice(ui::G_WARN, format!("Layout \"{n}\" não salvo"), "Nenhuma janela para guardar, ou o arquivo não gravou".into(), self.tab);
+                    } else {
+                        self.show_notice(ui::G_WINDOWS, format!("Layout \"{n}\" salvo"), format!("{count} janelas · \"layout {n}\" arruma de novo"), self.tab);
+                    }
                 }
                 Cmd::LayoutLoad(n) => self.load_layout(&n),
                 Cmd::LayoutDelete(n) => {

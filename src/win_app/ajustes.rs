@@ -361,6 +361,8 @@ impl App {
                     *caret = 0;
                     if self.notes.add(&t) {
                         self.notes.save();
+                    } else if !t.trim().is_empty() {
+                        self.show_notice(ui::G_WARN, "Lista de notas cheia".into(), "Marque alguma como feita para abrir espaço".into(), Tab::Notes);
                     }
                 }
                 0x16 => {
@@ -554,6 +556,12 @@ impl App {
         shelf::ENABLED.store(cfg.shelf, std::sync::atomic::Ordering::Relaxed);
         games::ENABLED.store(cfg.game_downloads, std::sync::atomic::Ordering::Relaxed);
         self.frames.set_fps(cfg.fps);
+        if cfg.osd_brightness && !self.cfg.osd_brightness {
+            audio::watch_brightness(self.hwnd);
+        }
+        if cfg.face && !self.cfg.face {
+            unsafe { SetTimer(self.hwnd, T_FACE, 50, None) };
+        }
         self.theme = Theme::from(&cfg);
         self.r.set_font(&cfg.font_family);
         if cfg.weather_city != self.cfg.weather_city {

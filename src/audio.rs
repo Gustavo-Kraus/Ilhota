@@ -417,10 +417,13 @@ pub fn brightness_supported() -> bool {
     }
 }
 
-/// Thread que espera eventos de brilho e avisa a janela.
-/// shortcut: a thread fica bloqueada até o fim do processo e só é criada no boot;
-/// ligar o aviso de brilho em tempo de execução exige reiniciar a Ilhota.
+/// Thread que espera eventos de brilho e avisa a janela. Só uma por processo: fica
+/// bloqueada até o fim; desligar o aviso só faz a janela ignorar os eventos.
 pub fn watch_brightness(hwnd: HWND) {
+    static INICIADA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if INICIADA.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let raw = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("brightness".into()).spawn(move || unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -559,12 +562,6 @@ pub fn outputs() -> Vec<Output> {
 /// Microfones ligados (o padrão marcado).
 pub fn inputs() -> Vec<Output> {
     endpoints(windows::Win32::Media::Audio::eCapture)
-}
-
-/// Apelido de `set_output` (vale para saída e microfone). Quem chama deve usar `set_output`:
-/// shortcut: mantido porque painel.rs ainda chama `set_input`; apagar quando ele mudar.
-pub fn set_input(id: &str) -> bool {
-    set_output(id)
 }
 
 fn endpoints(flow: windows::Win32::Media::Audio::EDataFlow) -> Vec<Output> {
