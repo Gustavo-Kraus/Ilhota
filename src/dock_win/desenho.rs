@@ -30,7 +30,12 @@ impl Dock {
             }
         }
         // ícones dos membros dos grupos que não estão na dock
-        let extra: Vec<String> = self.apps.iter().flat_map(|a| a.group.iter()).filter(|m| self.member(m).is_none() && (Path::new(m.as_str()).exists() || m.to_lowercase().starts_with("shell:"))).cloned().collect();
+        // o disco é checado no máximo a cada 3 s: paint roda a cada quadro da animação
+        if self.extra_em.is_none_or(|t| t.elapsed().as_secs() >= 3) {
+            self.extra = self.apps.iter().flat_map(|a| a.group.iter()).filter(|m| self.member(m).is_none() && (Path::new(m.as_str()).exists() || m.to_lowercase().starts_with("shell:"))).cloned().collect();
+            self.extra_em = Some(Instant::now());
+        }
+        let extra = self.extra.clone();
         for m in extra {
             let key = format!("dock:{}", norm(&m));
             if !self.r.has_image(&key) && self.tried.insert(key.clone()) {
@@ -237,6 +242,7 @@ impl Dock {
         self.apps.retain(|a| !(a.leaving && a.appear <= 0.0));
         if self.apps.len() != before {
             self.place();
+            self.drag_idx();
         }
         // esconder sozinha
         if self.autohide() {
@@ -332,7 +338,7 @@ impl Dock {
             Kind::Start => Some(Do::Main(1)),
             Kind::Files => Some(Do::Explorer),
             Kind::Sep => None,
-            Kind::Trash => Some(Do::Launch(format!("shell:RecycleBinFolder"))),
+            Kind::Trash => Some(Do::Launch("shell:RecycleBinFolder".to_string())),
             Kind::Tray => Some(Do::TrayPanel),
             Kind::Clock => Some(Do::Calendar),
             Kind::Desktop => Some(Do::WinKey(b'D')),

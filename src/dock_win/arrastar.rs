@@ -21,11 +21,7 @@ impl Dock {
             self.close_panel();
         }
         let m = self.metrics();
-        let Some(ai) = self.drag.as_ref().map(|d| d.ai) else { return };
-        if ai >= self.apps.len() {
-            self.drag = None;
-            return;
-        }
+        let Some(ai) = self.drag_idx() else { return };
         // no meio de outro ícone: vira pasta em vez de trocar de lugar
         if let Some(tkey) = self.merge_target(ai, x, y) {
             if let Some(dr) = self.drag.as_mut() {
@@ -116,8 +112,31 @@ impl Dock {
         self.slot_of(ai)
     }
 
+    /// Índice do arrastado em `apps`: a lista muda durante o arrasto (um app que fecha antes dele),
+    /// então acha pela chave. Se o app sumiu, cancela o arrasto.
+    pub(super) fn drag_idx(&mut self) -> Option<usize> {
+        let key = self.drag.as_ref()?.key.clone();
+        match self.apps.iter().position(|a| a.key == key) {
+            Some(ai) => {
+                if let Some(dr) = self.drag.as_mut() {
+                    dr.ai = ai;
+                }
+                Some(ai)
+            }
+            None => {
+                self.drag = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let _ = KillTimer(self.hwnd, T_MERGE);
+                }
+                None
+            }
+        }
+    }
+
     /// Soltou o ícone arrastado.
     pub(super) fn drag_end(&mut self) {
+        let Some(ai) = self.drag_idx() else { return };
         let Some(dr) = self.drag.take() else { return };
         unsafe {
             let _ = ReleaseCapture();
@@ -132,13 +151,13 @@ impl Dock {
                     if dr.changed {
                         self.save_pins();
                     }
-                    self.merge_apps(dr.ai, to);
+                    self.merge_apps(ai, to);
                     return;
                 }
             }
         }
         if dr.out {
-            if let Some(a) = self.apps.get_mut(dr.ai) {
+            if let Some(a) = self.apps.get_mut(ai) {
                 a.pinned = false;
                 a.folder = false;
                 if a.wins.is_empty() {
@@ -164,7 +183,7 @@ impl Dock {
         let slot = dock::hit(&self.rects, &kinds, x, y, &self.bar);
         let ok = slot.and_then(|i| self.app_at(i).map(|ai| (i, ai))).filter(|(_, ai)| {
             let a = &self.apps[*ai];
-            !a.leaving && !a.path.is_empty() && !a.spacer()
+            !a.leaving && !a.path.is_empty() && !a.spacer() && !a.appfolder()
         });
         self.reveal = true;
         self.left_at = None;
@@ -197,7 +216,7 @@ impl Dock {
     }
 
     /// Soltou arquivos em (x, y) da tela: (caminho do app, é pasta).
-    fn file_drop(&mut self, sx: i32, sy: i32) -> Option<(String, bool)> {
+    fn file_drop(&mut self, sx: i32, sy: i32, has_files: bool) -> Option<(String, bool)> {
         let (x, y) = ((sx - self.pos.0) as f32, (sy - self.pos.1) as f32);
         self.file_over = None;
         self.mouse = None;
@@ -209,10 +228,11 @@ impl Dock {
         }
         let ai = self.app_at(i)?;
         let a = &mut self.apps[ai];
-        if a.leaving || a.path.is_empty() || a.spacer() {
+        if a.leaving || a.path.is_empty() || a.spacer() || a.appfolder() {
             return None;
         }
-        if !a.folder {
+        // só pula o ícone quando algo foi de fato aberto (texto solto não abre nada)
+        if !a.folder && has_files {
             a.launched = Some(Instant::now());
         }
         Some((a.path.clone(), a.folder))
@@ -252,7 +272,7 @@ impl IDropTarget_Impl for DropT_Impl {
 
     fn Drop(&self, data: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
         let files = if self.ok.get() { data.map(crate::shelf::files_of).unwrap_or_default() } else { Vec::new() };
-        let target = with(|d| d.file_drop(pt.x, pt.y)).flatten();
+        let target = with(|d| d.file_drop(pt.x, pt.y, !files.is_empty())).flatten();
         let ok = target.is_some() && !files.is_empty();
         unsafe { *effect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
         if let (Some((path, folder)), true) = (target, ok) {

@@ -177,8 +177,9 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
             _ => m.icon * s,
         })
         .collect();
-    let n_eff: f32 = (0..kinds.len()).map(a).sum();
-    let total: f32 = widths.iter().sum::<f32>() + m.gap * (n_eff - 1.0).max(0.0);
+    // a mesma folga que o laço de posições usa: entre um item e o próximo (a do último não conta)
+    let n_gap: f32 = (0..kinds.len().saturating_sub(1)).map(a).sum();
+    let total: f32 = widths.iter().sum::<f32>() + m.gap * n_gap;
     let left = center - total / 2.0;
     let bar = Rect::new(left - m.pad, bottom - m.bar_h(), total + m.pad * 2.0, m.bar_h());
     let base_y = bottom - m.pad;

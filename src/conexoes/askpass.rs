@@ -28,23 +28,31 @@ pub fn classificar(p: &str) -> Pergunta {
 
 /// Incrementa e devolve o contador de tentativas do token; limpa contadores com mais de 1 dia.
 pub fn tentativa(token: &str, dir: &Path) -> u32 {
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let nome = e.file_name().to_string_lossy().into_owned();
-            if nome.starts_with("ilhota-ssh-") && nome.ends_with(".n") {
-                let velho = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .map_or(false, |d| d.as_secs() > 86_400);
-                if velho {
-                    let _ = std::fs::remove_file(e.path());
+    // o token vem do ambiente: só alfanumérico, senão o nome do arquivo sairia da pasta.
+    // Sem contador: 0 não entrega segredo, e a pergunta vai para o usuário.
+    if token.is_empty() || token.len() > 64 || !token.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return 0;
+    }
+    let arq = dir.join(format!("ilhota-ssh-{token}.n"));
+    // a varredura da pasta temporária só quando o contador é novo (não a cada pergunta de senha)
+    if !arq.exists() {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let nome = e.file_name().to_string_lossy().into_owned();
+                if nome.starts_with("ilhota-ssh-") && nome.ends_with(".n") {
+                    let velho = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map_or(false, |d| d.as_secs() > 86_400);
+                    if velho {
+                        let _ = std::fs::remove_file(e.path());
+                    }
                 }
             }
         }
     }
-    let arq = dir.join(format!("ilhota-ssh-{token}.n"));
     let n = std::fs::read_to_string(&arq).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0) + 1;
     let _ = std::fs::write(&arq, n.to_string());
     n
@@ -133,7 +141,11 @@ pub fn rodar(prompt: &str) -> i32 {
     let conexao = super::carregar().into_iter().find(|c| c.id == id);
     let auth = conexao.as_ref().map(|c| c.auth);
     let host_conexao = conexao.map(|c| c.host);
-    let segredo = |p: &Pergunta| segredo_para(p, auth, segredo());
+    // o cofre só é lido quando a pergunta combina com a autenticação (senão nem toca no segredo)
+    let segredo = |p: &Pergunta| {
+        let combina = matches!((p, auth), (Pergunta::Senha, Some(Auth::Senha)) | (Pergunta::Frase, Some(Auth::Chave)));
+        segredo_para(p, auth, if combina { segredo() } else { None })
+    };
     let perguntar = |p: Pergunta, prompt: &str| -> Option<String> {
         if let Some(r) = resposta_de_teste(&p, std::env::var("ILHOTA_SSH_TESTE_RESPOSTA").ok().as_deref()) {
             return Some(r);
@@ -371,6 +383,16 @@ mod tests {
         assert_eq!(responder(chave, "tf", &tmp, &seg, &sim), Some("yes".into()));
         assert_eq!(responder("u@h's password: ", "tf", &tmp, &seg, &sim), Some("segredo".into()));
         assert_eq!(responder("u@h's password: ", "tf", &tmp, &seg, &|_, _| None), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn token_com_separador_nao_escreve_fora_da_pasta() {
+        let tmp = std::env::temp_dir().join(format!("ilhota-askpass-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(tentativa("..\\..\\x", &tmp), 0);
+        assert_eq!(tentativa("", &tmp), 0);
+        assert_eq!(tentativa("abc123", &tmp), 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

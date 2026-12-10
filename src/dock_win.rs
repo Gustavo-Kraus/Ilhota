@@ -49,7 +49,7 @@ pub use ilha::{bring, folder_key, nudge, nudge_download, open_nth, set_agenda, s
 use apps::{activate, app_key, app_name, big_icon, copy_into, file_image, folder_parse, folder_pin, launch, launch_args, lnk_target, norm, open_with, pin_form, recent_files, repair_path, to_trash, trash_has_items, trash_icon, win_key, window_icon, window_title};
 use arrastar::DropT;
 use janela::{blur_proc, genie_proc, panel_proc, proc_};
-use menus::{context_menu, fit_text, is_own_exe, kill_exe, live_preview, own_explorer, popup, tray_apps, tray_menu};
+use menus::{confirma_forcar, context_menu, fit_text, is_own_exe, kill_exe, live_preview, own_explorer, popup, tray_apps, tray_menu};
 use vidro::{make_blur, Glass};
 
 /// Para a janela principal: wp 1 = abrir o lançador, 2 = configurações da dock,
@@ -135,7 +135,13 @@ struct App {
     ram: u32,
     /// O .exe de verdade (minúsculas), para CPU e nomes; vazio = não sei.
     exe: String,
+    /// Fixado: `folder` e `existe` vêm do disco e são reaproveitados até `CHECA_PIN` (rede offline trava a UI).
+    checado: Option<Instant>,
+    existe: bool,
 }
+
+/// Quanto tempo vale a checagem do caminho fixado no disco.
+const CHECA_PIN: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl App {
     /// Pasta de apps (como no celular): o clique mostra os apps dela.
@@ -144,8 +150,7 @@ impl App {
     }
 
     fn new(key: String, path: String, name: String, pinned: bool) -> App {
-        let folder = pinned && Path::new(&path).is_dir();
-        App { key, path, name, pinned, folder, wins: Vec::new(), launched: None, attention: None, focused: false, cur: 1.0, appear: 1.0, leaving: false, group: Vec::new(), newest: None, title_badge: 0, hung: false, cpu: 0.0, ram: 0, exe: String::new() }
+        App { key, path, name, pinned, folder: false, wins: Vec::new(), launched: None, attention: None, focused: false, cur: 1.0, appear: 1.0, leaving: false, group: Vec::new(), newest: None, title_badge: 0, hung: false, cpu: 0.0, ram: 0, exe: String::new(), checado: None, existe: false }
     }
 
     /// Parte do nome para casar com avisos e mídia ("spotify", "chrome").
@@ -190,7 +195,8 @@ fn app_matches(stem: &str, name: &str, hint: &str) -> bool {
     if hint.trim().is_empty() {
         return false;
     }
-    (stem.len() >= 3 && hint.contains(stem)) || (name.len() >= 3 && (hint.contains(name) || name.contains(hint)))
+    // hint curto ("e", "a") não pode casar com qualquer nome que tenha essa letra
+    (stem.len() >= 3 && hint.contains(stem)) || (name.len() >= 3 && (hint.contains(name) || (hint.len() >= 3 && name.contains(hint))))
 }
 
 /// O que a ilha manda: notificações por app e barras de progresso.
@@ -295,7 +301,9 @@ struct Genie {
 }
 
 struct Drag {
+    /// Índice atual em `apps` (resolvido pela `key`, que não muda durante o arrasto).
     ai: usize,
+    key: String,
     start: (f32, f32),
     active: bool,
     out: bool,
@@ -372,6 +380,9 @@ struct Dock {
     reveal: bool,
     left_at: Option<Instant>,
     tried: HashSet<String>,
+    /// Membros de grupo fora da dock (e quando foi checado): o disco não é tocado a cada quadro.
+    extra: Vec<String>,
+    extra_em: Option<Instant>,
     /// Linha de baixo da área da dock (px de tela) e o retângulo do monitor.
     floor: i32,
     mon: RECT,
@@ -606,6 +617,11 @@ pub fn configure(main: HWND, cfg: &Config) {
         d.tried.clear();
         d.pin_cache.clear();
         d.blur_rect = (0, 0, 0, 0);
+        // a fonte só é lida na criação: sem isso, trocar a fonte exigia reiniciar
+        d.r.set_font(&cfg.font_family);
+        if let Some(p) = d.panel.as_mut() {
+            p.r.set_font(&cfg.font_family);
+        }
         d.refresh();
         d.place();
         d.update_spin();
@@ -625,11 +641,16 @@ pub fn shutdown() {
             }
             let _ = RevokeDragDrop(d.hwnd);
             let _ = DeregisterShellHookWindow(d.hwnd);
+            // desliga a prévia ao vivo antes de destruir o painel (ela usa o hwnd dele)
+            d.stop_live();
             if let Some(p) = d.panel.take() {
-                if let Some(Mode::Peek { thumbs, .. }) = &p.mode {
-                    for t in thumbs.iter().filter(|t| **t != 0) {
-                        let _ = DwmUnregisterThumbnail(*t);
-                    }
+                // miniaturas do painel atual e as que ainda estão na animação de saída
+                let live: &[isize] = match &p.mode {
+                    Some(Mode::Peek { thumbs, .. }) => thumbs,
+                    _ => &[],
+                };
+                for t in live.iter().chain(p.dying.iter()).filter(|t| **t != 0) {
+                    let _ = DwmUnregisterThumbnail(*t);
                 }
                 let _ = DestroyWindow(p.hwnd);
             }
@@ -659,7 +680,14 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let hwnd = CreateWindowExW(ex, w!("IlhotaDock"), w!("Ilhota Dock"), WS_POPUP, 0, 0, 10, 10, None, None, hinst, None)?;
         let scale = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
-        let r = Renderer::new(10, 10, scale, &cfg.font_family)?;
+        // sem destruir, a janela invisível ficaria viva (e se acumularia a cada mudança de config)
+        let r = match Renderer::new(10, 10, scale, &cfg.font_family) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
         let blur = make_blur(hinst).unwrap_or_default();
         let d = Dock {
             hwnd,
@@ -686,6 +714,8 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
             reveal: false,
             left_at: None,
             tried: HashSet::new(),
+            extra: Vec::new(),
+            extra_em: None,
             floor: 0,
             mon: RECT::default(),
             ready: false,
@@ -956,6 +986,9 @@ mod tests {
         let chrome = App::new(r"c:\program files\google\chrome\application\chrome.exe".into(), String::new(), "Google Chrome".into(), false);
         assert!(chrome.matches("Google Chrome"));
         assert!(!chrome.matches(""));
+        // dica de uma letra (ex.: "e" de um aviso) não pode casar com qualquer app que tenha essa letra
+        assert!(!chrome.matches("e"));
+        assert!(!spotify.matches("e"));
         assert_eq!(abgr([1.0, 0.0, 0.0, 1.0], 1.0), 0xFF00_00FF);
         let dir = std::env::temp_dir().join("ilhota-dock-test");
         let _ = std::fs::remove_dir_all(&dir);

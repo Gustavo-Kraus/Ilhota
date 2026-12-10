@@ -33,6 +33,8 @@ pub struct Conexao {
     pub host: String,
     #[serde(default = "porta_padrao")]
     pub porta: u16,
+    // RDP aceita usuário vazio: uma linha sem ele não pode derrubar o arquivo inteiro
+    #[serde(default)]
     pub usuario: String,
     #[serde(default)]
     pub auth: Auth,
@@ -72,10 +74,11 @@ pub fn arquivo() -> PathBuf {
     crate::config::dir().join("conexoes.toml")
 }
 
-fn agora() -> u64 {
+/// Segundos desde a época Unix (o `ultimo_uso` é guardado assim).
+pub fn agora() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
 
@@ -95,26 +98,37 @@ fn fazer_backup(path: &Path) -> Result<(), String> {
     std::fs::rename(path, &bak).map_err(|e| format!("Não foi possível guardar o backup: {e}"))
 }
 
-/// Lê e interpreta o arquivo. `Ok(None)` = não existe; `Err` = ilegível/corrompido.
-fn ler(path: &Path) -> Result<Option<Vec<Conexao>>, String> {
+/// Por que `ler` falhou. Erro de I/O pode ser transitório (antivírus, outro processo gravando);
+/// corrompido é o conteúdo mesmo. Só o segundo justifica mover o arquivo.
+enum Falha {
+    Io(String),
+    Corrompido(String),
+}
+
+/// Lê e interpreta o arquivo. `Ok(None)` = não existe.
+fn ler(path: &Path) -> Result<Option<Vec<Conexao>>, Falha> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{e}")),
+        Err(e) => return Err(Falha::Io(format!("{e}"))),
     };
-    let txt = String::from_utf8(bytes).map_err(|e| format!("{e}"))?;
+    let txt = String::from_utf8(bytes).map_err(|e| Falha::Corrompido(format!("{e}")))?;
     toml::from_str::<Arquivo>(&txt)
         .map(|a| Some(a.conexao))
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| Falha::Corrompido(format!("{e}")))
 }
 
-/// Lê a lista. Ausente → vazia. Ilegível/corrompido → vazia, e o arquivo vira
+/// Lê a lista. Ausente → vazia. Corrompido → vazia, e o arquivo vira
 /// `<nome>.bak-<unix>` (nunca é sobrescrito em silêncio: se o backup falhar,
-/// `salvar_em` recusa gravar por cima).
+/// `salvar_em` recusa gravar por cima). Erro de leitura transitório não mexe no arquivo.
 pub fn carregar_de(path: &Path) -> Vec<Conexao> {
     match ler(path) {
         Ok(v) => v.unwrap_or_default(),
-        Err(e) => {
+        Err(Falha::Io(e)) => {
+            crate::log(&format!("conexoes: não consegui ler o arquivo ({e})"));
+            Vec::new()
+        }
+        Err(Falha::Corrompido(e)) => {
             crate::log(&format!("conexoes: arquivo ilegível ({e}); guardando backup"));
             if let Err(e) = fazer_backup(path) {
                 crate::log(&format!("conexoes: {e}"));
@@ -127,8 +141,10 @@ pub fn carregar_de(path: &Path) -> Vec<Conexao> {
 /// Grava de forma atômica: escreve `.tmp` e renomeia.
 pub fn salvar_em(path: &Path, v: &[Conexao]) -> Result<(), String> {
     // Nunca grava por cima de um arquivo existente que não conseguimos ler.
-    if ler(path).is_err() {
-        fazer_backup(path)?;
+    match ler(path) {
+        Ok(_) => {}
+        Err(Falha::Io(e)) => return Err(format!("Não foi possível ler o arquivo atual ({e}); nada foi gravado.")),
+        Err(Falha::Corrompido(_)) => fazer_backup(path)?,
     }
     let txt = toml::to_string_pretty(&Arquivo { conexao: v.to_vec() })
         .map_err(|e| format!("Não foi possível gerar o arquivo: {e}"))?;
@@ -138,7 +154,11 @@ pub fn salvar_em(path: &Path, v: &[Conexao]) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, txt).map_err(|e| format!("Não foi possível gravar: {e}"))?;
+    // escrita que falha no meio (disco cheio) não pode deixar o .tmp parcial para trás
+    if let Err(e) = std::fs::write(&tmp, txt) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Não foi possível gravar: {e}"));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("Não foi possível salvar: {e}")
@@ -170,6 +190,11 @@ pub fn validar(c: &Conexao) -> Result<(), String> {
     }
     if c.porta == 0 {
         return Err("Porta inválida: use um valor de 1 a 65535.".into());
+    }
+    // ":" no host sem colchetes: "host:porta" digitado com porta fora da faixa (ou inválida) não pode virar host
+    let dois_pontos = c.host.matches(':').count();
+    if dois_pontos == 1 || (c.rdp() && dois_pontos > 0 && !c.host.starts_with('[')) {
+        return Err("Porta inválida, ou IPv6 no RDP sem colchetes: use host:porta ou [endereço]:porta.".into());
     }
     // RDP: o usuário é opcional (o mstsc pergunta) e não há chave
     if c.rdp() {
@@ -290,6 +315,35 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), txt);
         let baks = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".bak-")).count();
         assert_eq!(baks, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn porta_no_host_e_rejeitada() {
+        let mut c = con("x", "", 0);
+        c.host = "1.2.3.4:99999".into();
+        assert!(validar(&c).is_err());
+        c.host = "host:abc".into();
+        assert!(validar(&c).is_err());
+        // IPv6 no SSH sem colchetes continua valendo
+        c.host = "fe80::1".into();
+        assert!(validar(&c).is_ok());
+        // RDP: IPv6 só com colchetes
+        c.tipo = "rdp".into();
+        assert!(validar(&c).is_err());
+        c.host = "[fe80::1]".into();
+        assert!(validar(&c).is_ok());
+    }
+
+    #[test]
+    fn erro_de_leitura_nao_move_o_arquivo() {
+        let d = tmp("io");
+        let p = d.join("conexoes.toml");
+        // um diretório no lugar do arquivo: a leitura falha com erro de I/O, não com corrupção
+        std::fs::create_dir_all(&p).unwrap();
+        assert!(carregar_de(&p).is_empty());
+        assert!(p.is_dir(), "não pode ser renomeado para .bak");
+        assert!(salvar_em(&p, &[con("a", "", 0)]).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

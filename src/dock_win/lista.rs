@@ -4,6 +4,8 @@
 
 use super::*;
 use std::sync::Mutex;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
 /// Lixeira e pastas das pilhas custam disco (e travam em pasta grande ou de rede): uma
 /// thread de fundo olha a cada 3 s e a dock só lê o resultado.
@@ -12,23 +14,56 @@ pub(super) static BG_TRASH: AtomicBool = AtomicBool::new(false);
 static BG_WANT: AtomicBool = AtomicBool::new(false);
 static BG_DIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static BG_NEWEST: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Option<PathBuf>>>> = std::sync::LazyLock::new(Default::default);
+/// Miniatura do topo de cada pilha, já pronta (HBITMAP como isize; `None` = sem ícone). A UI consome.
+static BG_IMG: Mutex<Option<std::collections::HashMap<String, Option<isize>>>> = Mutex::new(None);
+/// Tamanho do ícone da pilha (a UI avisa; a thread de fundo gera nesse tamanho).
+static BG_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(32);
+
+/// A thread de fundo, para acordá-la quando a dock pede trabalho (ela dorme com `park` quando ninguém pede).
+static BG_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+fn bg_acorda() {
+    if let Some(t) = BG_THREAD.get() {
+        t.unpark();
+    }
+}
 
 fn bg_start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("dock-fundo".into()).spawn(|| loop {
-            if !BG_WANT.swap(false, Ordering::Relaxed) {
+        let h = std::thread::Builder::new().name("dock-fundo".into()).spawn(|| {
+            // o ícone do arquivo (SHCreateItemFromParsingName) precisa de COM nesta thread
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            loop {
+                if !BG_WANT.swap(false, Ordering::Relaxed) {
+                    // sem pedido nenhum: dorme de vez (sem acordar a cada 3 s) até `bg_acorda`
+                    std::thread::park();
+                    continue;
+                }
+                BG_TRASH.store(trash_has_items(), Ordering::Relaxed);
+                let dirs = BG_DIRS.lock().unwrap().clone();
+                for d in dirs {
+                    let newest = recent_files(Path::new(&d), 1).into_iter().next().map(|f| f.0);
+                    let antes = BG_NEWEST.lock().unwrap().get(&d).cloned();
+                    if antes.as_ref() == Some(&newest) {
+                        continue;
+                    }
+                    // imagem antes de anunciar o topo: quando a UI vê o topo novo, a imagem já está pronta
+                    if let Some(f) = &newest {
+                        let bmp = file_image(&f.display().to_string(), BG_PX.load(Ordering::Relaxed).max(32)).map(|b| b.0 as isize);
+                        let k = format!("stacktop:{}", f.display());
+                        BG_IMG.lock().unwrap().get_or_insert_with(Default::default).insert(k, bmp);
+                    }
+                    BG_NEWEST.lock().unwrap().insert(d, newest);
+                }
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                continue;
             }
-            BG_TRASH.store(trash_has_items(), Ordering::Relaxed);
-            let dirs = BG_DIRS.lock().unwrap().clone();
-            for d in dirs {
-                let newest = recent_files(Path::new(&d), 1).into_iter().next().map(|f| f.0);
-                BG_NEWEST.lock().unwrap().insert(d, newest);
-            }
-            std::thread::sleep(std::time::Duration::from_secs(3));
         });
+        if let Ok(h) = h {
+            let _ = BG_THREAD.set(h.thread().clone());
+        }
     });
 }
 
@@ -122,6 +157,7 @@ impl Dock {
         }
         bg_start();
         BG_WANT.store(true, Ordering::Relaxed);
+        bg_acorda();
         let full = BG_TRASH.load(Ordering::Relaxed);
         let changed = full != self.trash_full;
         self.trash_full = full;
@@ -152,6 +188,22 @@ impl Dock {
                     a.appear = o.appear;
                 }
                 None => a.appear = fresh,
+            }
+            // disco só de tempos em tempos: stat em caminho de rede offline travaria a UI a cada tique
+            if a.pinned {
+                match old {
+                    Some(o) if o.path == a.path && o.checado.is_some_and(|t| t.elapsed() < CHECA_PIN) => {
+                        a.folder = o.folder;
+                        a.existe = o.existe;
+                        a.checado = o.checado;
+                    }
+                    _ => {
+                        let p = Path::new(&a.path);
+                        a.folder = p.is_dir();
+                        a.existe = p.exists();
+                        a.checado = Some(Instant::now());
+                    }
+                }
             }
             a
         };
@@ -215,15 +267,22 @@ impl Dock {
                 continue;
             }
             let uwp = l.exe.to_lowercase().ends_with("\\applicationframehost.exe");
-            let key = if uwp { format!("uwp:{}", l.title.to_lowercase()) } else { app_key(&l.exe) };
+            // a Loja muda o título a cada navegação: a chave é a da janela (hwnd), não o título
+            let key = if uwp {
+                self.apps.iter().find(|a| a.key.starts_with("uwp:") && a.wins.contains(&l.hwnd)).map(|a| a.key.clone()).unwrap_or_else(|| format!("uwp:{}", l.title.to_lowercase()))
+            } else {
+                app_key(&l.exe)
+            };
             let tb = title_count(&l.title);
             let hung = unsafe { IsHungAppWindow(l.hwnd).as_bool() };
             if let Some(a) = list.iter_mut().find(|a| a.key == key) {
                 if !uwp {
                     a.exe = norm(&l.exe);
                     // fixado apontando para uma pasta velha: passa a apontar para o que está aberto
-                    if a.pinned && !a.spacer() && !a.path.to_lowercase().starts_with("shell:") && !a.path.to_lowercase().ends_with(".lnk") && !Path::new(&a.path).exists() {
+                    if a.pinned && !a.spacer() && !a.path.to_lowercase().starts_with("shell:") && !a.path.to_lowercase().ends_with(".lnk") && a.checado.is_some() && !a.existe {
                         a.path = pin_form(&l.exe);
+                        // o caminho novo precisa ser checado no próximo refresh (o cache é do caminho antigo)
+                        a.checado = None;
                         heal = true;
                     }
                 }
@@ -251,6 +310,8 @@ impl Dock {
             if o.appear > 0.01 && !list.iter().any(|a| a.key == o.key) {
                 let mut g = App::new(o.key.clone(), o.path.clone(), o.name.clone(), o.pinned);
                 g.folder = o.folder;
+                g.existe = o.existe;
+                g.checado = o.checado;
                 g.group = o.group.clone();
                 g.cur = o.cur;
                 g.appear = o.appear;
@@ -282,6 +343,7 @@ impl Dock {
         let changed = list.len() != self.apps.len() || list.iter().zip(&self.apps).any(|(a, b)| a.key != b.key || a.wins.len() != b.wins.len() || a.name != b.name || a.leaving != b.leaving || a.focused != b.focused || a.pinned != b.pinned || a.title_badge != b.title_badge || a.hung != b.hung);
         let anim = list.iter().any(|a| a.appear < 1.0 || a.leaving);
         self.apps = list;
+        self.drag_idx();
         if heal && self.ready {
             crate::log("dock: fixados com caminho velho consertados");
             self.save_pins();
@@ -535,8 +597,10 @@ impl Dock {
         }
         bg_start();
         BG_WANT.store(true, Ordering::Relaxed);
+        bg_acorda();
         *BG_DIRS.lock().unwrap() = dirs;
         let px = (self.metrics().icon * 0.7).ceil() as i32;
+        BG_PX.store(px, Ordering::Relaxed);
         let mut changed = false;
         for i in 0..self.apps.len() {
             if !self.apps[i].folder || self.apps[i].leaving {
@@ -545,15 +609,29 @@ impl Dock {
             // ainda não varreu esta pasta: espera (não apaga o que já tinha)
             let Some(newest) = BG_NEWEST.lock().unwrap().get(&self.apps[i].path).cloned() else { continue };
             if newest != self.apps[i].newest {
+                // o topo antigo saiu: solta a imagem dele (senão cresce para sempre), se outra pilha não usa
+                if let Some(old) = self.apps[i].newest.clone() {
+                    if !self.apps.iter().enumerate().any(|(j, b)| j != i && b.newest.as_ref() == Some(&old)) {
+                        self.r.remove_image(&format!("stacktop:{}", old.display()));
+                    }
+                }
                 if let Some(f) = &newest {
                     let k = format!("stacktop:{}", f.display());
-                    if !self.r.has_image(&k) {
-                        match file_image(&f.display().to_string(), px.max(32)) {
-                            Some(b) => {
-                                self.r.add_hbitmap(&k, b);
-                            }
-                            None => self.r.add_marker(&k),
+                    let pronta = BG_IMG.lock().unwrap().get_or_insert_with(Default::default).remove(&k);
+                    match pronta {
+                        Some(Some(h)) if !self.r.has_image(&k) => {
+                            self.r.add_hbitmap(&k, HBITMAP(h as *mut std::ffi::c_void));
                         }
+                        Some(Some(h)) => unsafe {
+                            let _ = DeleteObject(HBITMAP(h as *mut std::ffi::c_void));
+                        },
+                        Some(None) if !self.r.has_image(&k) => self.r.add_marker(&k),
+                        // pronta já foi usada (a dock foi recriada e perdeu as imagens): pede de novo à thread de fundo
+                        None if !self.r.has_image(&k) => {
+                            BG_NEWEST.lock().unwrap().remove(&self.apps[i].path);
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 self.apps[i].newest = newest;
