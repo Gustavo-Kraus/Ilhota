@@ -116,7 +116,7 @@ pub fn cleanup_snoozed() -> bool {
 }
 
 pub fn tagged(c: u8) -> Vec<PathBuf> {
-    with_tags(|m| m.iter().filter(|(_, v)| **v == c).map(|(p, _)| PathBuf::from(p)).filter(|p| p.exists()).collect())
+    with_tags(|m| m.iter().filter(|(_, v)| **v == c).map(|(p, _)| PathBuf::from(p)).filter(|p| super::fs::is_shell(p) || p.exists()).collect())
 }
 
 /// Marcadores que têm alguma coisa.
@@ -266,7 +266,16 @@ pub fn rename_pairs(plan: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
         if std::fs::rename(&t, &plan[k].1).is_ok() {
             ok.push(plan[k].clone());
         } else {
-            let _ = std::fs::rename(&t, &plan[k].0);
+            // o arquivo pode estar seguro por antivírus ou indexador: tenta mais algumas vezes
+            let voltou = (0..3).any(|tentativa| {
+                if tentativa > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                std::fs::rename(&t, &plan[k].0).is_ok()
+            });
+            if !voltou {
+                crate::log(&format!("renomear em lote: {} ficou com o nome temporário", t.display()));
+            }
         }
     }
     ok
@@ -339,6 +348,17 @@ pub fn is_image(p: &Path) -> bool {
 }
 
 /// Converte para PNG (`png`) ou JPG; o original fica. Devolve o arquivo novo.
+/// Pixels BGRA (sem pré-multiplicar) viram BGR sobre fundo branco: o transparente
+/// sai branco no JPG, e não com a cor escondida (quase sempre preta).
+fn sobre_branco(bgra: &[u8]) -> Vec<u8> {
+    bgra.chunks_exact(4)
+        .flat_map(|p| {
+            let a = p[3] as u32;
+            [0, 1, 2].map(|c| ((p[c] as u32 * a + 255 * (255 - a) + 127) / 255) as u8)
+        })
+        .collect()
+}
+
 pub fn convert_image(src: &Path, png: bool) -> Result<PathBuf, String> {
     use windows::core::HSTRING;
     use windows::Win32::Graphics::Imaging::*;
@@ -349,9 +369,9 @@ pub fn convert_image(src: &Path, png: bool) -> Result<PathBuf, String> {
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let dec = wic.CreateDecoderFromFilename(&HSTRING::from(src.as_os_str()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
             let frame = dec.GetFrame(0)?;
-            let fmt_in = if png { GUID_WICPixelFormat32bppBGRA } else { GUID_WICPixelFormat24bppBGR };
+            // sempre com alfa: o JPG compõe sobre branco (não dá para descartar o alfa sem isso)
             let conv = wic.CreateFormatConverter()?;
-            conv.Initialize(&frame, &fmt_in, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
+            conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
             let (mut w, mut h) = (0, 0);
             conv.GetSize(&mut w, &mut h)?;
             let stream = wic.CreateStream()?;
@@ -363,9 +383,17 @@ pub fn convert_image(src: &Path, png: bool) -> Result<PathBuf, String> {
             let fr = fr.ok_or_else(windows::core::Error::empty)?;
             fr.Initialize(None)?;
             fr.SetSize(w, h)?;
-            let mut fmt = fmt_in;
+            let mut fmt = if png { GUID_WICPixelFormat32bppBGRA } else { GUID_WICPixelFormat24bppBGR };
             fr.SetPixelFormat(&mut fmt)?;
-            fr.WriteSource(&conv, std::ptr::null())?;
+            if png {
+                fr.WriteSource(&conv, std::ptr::null())?;
+            } else {
+                let mut px = vec![0u8; w as usize * h as usize * 4];
+                conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
+                let rgb = sobre_branco(&px);
+                let bmp = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat24bppBGR, w * 3, &rgb)?;
+                fr.WriteSource(&bmp, std::ptr::null())?;
+            }
             fr.Commit()?;
             enc.Commit()?;
         }
@@ -383,6 +411,13 @@ pub fn convert_image(src: &Path, png: bool) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparente_vira_branco_no_jpg() {
+        assert_eq!(sobre_branco(&[0, 0, 0, 0]), vec![255, 255, 255]); // totalmente transparente
+        assert_eq!(sobre_branco(&[10, 20, 30, 255]), vec![10, 20, 30]); // opaco: cor intacta
+        assert_eq!(sobre_branco(&[0, 0, 0, 128]), vec![127, 127, 127]); // meio-termo
+    }
 
     #[test]
     fn cleanup() {

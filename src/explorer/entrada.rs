@@ -2,6 +2,7 @@
 //! campos (endereço, busca, renomear).
 
 use super::*;
+use std::collections::HashSet;
 
 impl Explorer {
     // ---------- entrada ----------
@@ -22,15 +23,12 @@ impl Explorer {
         match hit {
             Some(h @ (Hit::WinMin | Hit::WinMax | Hit::WinClose)) => self.win_press = Some(h),
             Some(Hit::Undo) => self.do_undo(),
-            Some(Hit::Crumb(k)) => {
-                if let Some(Some(p)) = self.crumb_paths.get(k).cloned() {
-                    if Some(&p) != self.path.as_ref() {
-                        self.navigate(Some(p), true);
-                    }
-                } else if self.path.is_some() && self.crumb_paths.get(k).is_some_and(|p| p.is_none()) && k == 0 && self.crumbs().first().is_some_and(|c| c.1.is_none()) {
-                    self.navigate(None, true);
-                }
-            }
+            Some(Hit::Crumb(k)) => match self.crumb_paths.get(k).cloned() {
+                Some(Some(p)) if Some(&p) != self.path.as_ref() => self.navigate(Some(p), true),
+                // a migalha 0 sem caminho é "Este Computador"
+                Some(None) if k == 0 && self.path.is_some() => self.navigate(None, true),
+                _ => {}
+            },
             Some(Hit::Cmd(c)) => match c {
                 0 => self.new_folder(),
                 1 => self.verb("cut", true),
@@ -67,7 +65,7 @@ impl Explorer {
             }
             Some(Hit::CleanShow) => {
                 if let Some((items, _)) = self.cleanup.take() {
-                    self.show_list(items, "para limpar (Delete manda para a Lixeira)".into(), "limpeza".into());
+                    self.show_list(items.into_iter().map(|(p, _)| p).collect(), "para limpar (Delete manda para a Lixeira)".into(), "limpeza".into());
                 }
             }
             Some(Hit::CleanLater) => {
@@ -131,7 +129,7 @@ impl Explorer {
                     self.desc = matches!(k, SortKey::Modified | SortKey::Size);
                 }
                 LAST_SORT.with(|m| *m.borrow_mut() = Some((self.sort, self.desc)));
-                let keep = self.selected_paths();
+                let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
                 let focus = self.focused().map(|e| e.path.clone());
                 self.resort();
                 self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
@@ -155,14 +153,10 @@ impl Explorer {
             }
             Some(Hit::DownloadPreview) => self.update_preview(true),
             Some(Hit::PeekItem(j)) => {
-                // pasta: entra nela; arquivo: abre no app padrão
+                // pasta: entra nela; arquivo só abre no duplo clique (como na lista)
                 if let PreviewKind::Folder(peek) = &self.preview_kind {
-                    if let Some(e) = peek.items.get(j).cloned() {
-                        if e.is_dir {
-                            self.navigate(Some(e.path), true);
-                        } else {
-                            shell::open(&e.path);
-                        }
+                    if let Some(e) = peek.items.get(j).filter(|e| e.is_dir).cloned() {
+                        self.navigate(Some(e.path), true);
                     }
                 }
             }
@@ -228,14 +222,22 @@ impl Explorer {
     }
 
     pub(super) fn double_click(&mut self, x: f32, y: f32) {
-        if let Some(Hit::Row(i)) | Some(Hit::Drive(i)) = self.hit(x, y) {
-            self.set_single(i);
-            self.open_selected();
-        } else if self.hit(x, y).is_none() || matches!(self.hit(x, y), Some(Hit::Tab(_))) {
-            // duplo clique no vazio da barra de abas: nova aba
-            if y < TABS_H * self.s {
-                self.new_tab(self.path.clone());
+        match self.hit(x, y) {
+            Some(Hit::Row(i)) | Some(Hit::Drive(i)) => {
+                self.set_single(i);
+                self.open_selected();
             }
+            // arquivo da prévia de pasta: abre (o clique simples não abre)
+            Some(Hit::PeekItem(j)) => {
+                if let PreviewKind::Folder(peek) = &self.preview_kind {
+                    if let Some(e) = peek.items.get(j).filter(|e| !e.is_dir) {
+                        shell::open(&e.path);
+                    }
+                }
+            }
+            // duplo clique no vazio da barra de abas (não sobre o nome de uma aba): nova aba
+            None if y < TABS_H * self.s => self.new_tab(self.path.clone()),
+            _ => {}
         }
     }
 
@@ -284,6 +286,21 @@ impl Explorer {
         if h != self.hover {
             self.hover = h;
             self.invalidate();
+        }
+    }
+
+    /// O texto da busca mudou: sai da busca nas subpastas e agenda a nova (depois de 600 ms).
+    fn search_changed(&mut self) {
+        if self.deep.is_some() {
+            self.end_deep(); // voltou a digitar: filtra a pasta de novo
+        }
+        self.resort();
+        // parou de digitar: procura nas subpastas também
+        unsafe {
+            let _ = KillTimer(self.hwnd, T_DEEP);
+            if self.search.trim().chars().count() >= 2 {
+                SetTimer(self.hwnd, T_DEEP, 600, None);
+            }
         }
     }
 
@@ -340,19 +357,9 @@ impl Explorer {
             _ => {
                 if edit == Edit::Search {
                     crate::edit_char(&mut self.search, &mut self.caret, ch);
-                    if self.deep.is_some() {
-                        self.end_deep(); // voltou a digitar: filtra a pasta de novo
-                    }
                     self.clear_sel();
                     self.scroll = 0.0;
-                    self.resort();
-                    // parou de digitar: procura nas subpastas também
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, T_DEEP);
-                        if self.search.trim().chars().count() >= 2 {
-                            SetTimer(self.hwnd, T_DEEP, 600, None);
-                        }
-                    }
+                    self.search_changed();
                 } else {
                     crate::edit_char(&mut self.text, &mut self.caret, ch);
                 }
@@ -397,7 +404,7 @@ impl Explorer {
                         c.remove(self.caret);
                         *target = c.into_iter().collect();
                         if edit == Edit::Search {
-                            self.resort();
+                            self.search_changed();
                         }
                     }
                 }

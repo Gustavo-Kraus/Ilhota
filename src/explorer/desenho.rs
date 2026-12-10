@@ -597,6 +597,7 @@ impl Explorer {
                 let ext = (!is_dir && !self.types.contains_key(&e.ext)).then(|| e.ext.clone());
                 self.pedir_icone(&key, &path, is_dir, ext);
             }
+            // clone: a pintura chama métodos &mut self (ícones, tipos) enquanto usa a linha
             let e = self.all[k].clone();
             let selected = self.multi.contains(&i);
             let dropping = e.is_dir && drop_hover.as_ref() == Some(&e.path);
@@ -832,8 +833,11 @@ impl Explorer {
                 }
                 PreviewKind::Handler => {} // o Windows desenha na caixa da prévia
                 PreviewKind::Thumb(k) => {
+                    // enquanto a miniatura não chega, a área fica vazia
                     let k = k.clone();
-                    self.r.draw_image(&k, area, 1.0);
+                    if self.r.has_image(&k) {
+                        self.r.draw_image(&k, area, 1.0);
+                    }
                 }
                 PreviewKind::Text(lines) => {
                     let lh = 17.0 * s;

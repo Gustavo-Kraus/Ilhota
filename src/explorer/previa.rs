@@ -61,11 +61,12 @@ impl Explorer {
             self.preview_kind = PreviewKind::Handler;
         } else if let Some(lines) = text_preview(&e) {
             self.preview_kind = PreviewKind::Text(lines);
-        } else if let Some(bmp) = shell::thumbnail(&e.path, if self.look { self.layout().preview.w as i32 } else { (PREV_W * self.s) as i32 }, false) {
-            let key = format!("t:{}", e.path.display());
-            self.preview_kind = if self.r.add_hbitmap(&key, bmp) { PreviewKind::Thumb(key) } else { PreviewKind::None };
         } else {
-            self.preview_kind = PreviewKind::None;
+            // miniatura na thread de ícones (o shell pode levar segundos): chega por icone_chegou
+            let key = format!("t:{}", e.path.display());
+            let tam = if self.look { self.layout().preview.w as i32 } else { (PREV_W * self.s) as i32 };
+            self.icones.pedir(&key, super::icones::Pedido::Miniatura { path: e.path.clone(), tam, so_cache: false });
+            self.preview_kind = PreviewKind::Thumb(key);
         }
         self.invalidate();
     }

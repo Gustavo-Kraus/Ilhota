@@ -3,6 +3,7 @@
 
 use super::*;
 use super::janela::caption_ht;
+use std::collections::HashSet;
 
 impl Explorer {
     // ---------- abas ----------
@@ -22,13 +23,18 @@ impl Explorer {
         self.back = t.back;
         self.fwd = t.fwd;
         self.navigate(t.path, false);
-        if let Some(f) = t.focus {
+        self.restaura_foco(t.focus);
+        self.scroll = t.scroll.min(self.max_scroll());
+        self.invalidate();
+    }
+
+    /// Seleciona de volta o item que estava em foco quando a aba foi deixada.
+    fn restaura_foco(&mut self, focus: Option<PathBuf>) {
+        if let Some(f) = focus {
             if let Some(i) = self.view.iter().position(|&k| self.all[k].path == f) {
                 self.set_single(i);
             }
         }
-        self.scroll = t.scroll.min(self.max_scroll());
-        self.invalidate();
     }
 
     pub(super) fn new_tab(&mut self, path: Option<PathBuf>) {
@@ -57,6 +63,7 @@ impl Explorer {
         self.back = t.back;
         self.fwd = t.fwd;
         self.navigate(t.path, false);
+        self.restaura_foco(t.focus);
         self.scroll = t.scroll.min(self.max_scroll());
     }
 
@@ -185,7 +192,7 @@ impl Explorer {
         self.sort = key;
         self.desc = desc;
         LAST_SORT.with(|m| *m.borrow_mut() = Some((self.sort, self.desc)));
-        let keep = self.selected_paths();
+        let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
         let focus = self.focused().map(|e| e.path.clone());
         self.resort();
         self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
@@ -194,8 +201,6 @@ impl Explorer {
     }
 
     pub(super) fn navigate(&mut self, to: Option<PathBuf>, push: bool) {
-        self.stop_deep();
-        self.look = false;
         let to = to.map(|p| normalize(&p));
         let (list, err) = match &to {
             Some(p) => match fs::list(p, &self.onedrive_roots) {
@@ -208,8 +213,10 @@ impl Explorer {
             // não sai da pasta atual: só avisa
             self.error = err;
             self.invalidate();
-            return;
+            return; // a busca nas subpastas continua: nada mudou de pasta
         }
+        self.stop_deep();
+        self.look = false;
         if push && self.path != to {
             self.back.push(self.path.clone());
             self.fwd.clear();
@@ -287,10 +294,13 @@ impl Explorer {
     pub(super) fn refresh(&mut self) {
         self.refresh_caches();
         if self.deep.is_some() {
-            self.invalidate(); // resultados de busca não são a pasta: não recarrega
+            // na busca nas subpastas a lista é de resultados: só tira o que foi apagado daqui
+            self.all.retain(|e| fs::is_shell(&e.path) || e.path.exists());
+            self.resort();
+            self.invalidate();
             return;
         }
-        let keep: Vec<PathBuf> = self.selected_paths();
+        let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
         let focus = self.focused().map(|e| e.path.clone());
         if let Some(p) = self.path.clone() {
             match fs::list(&p, &self.onedrive_roots) {
@@ -328,17 +338,20 @@ impl Explorer {
         let list = batch::cleanup_candidates(&self.all, fs::now_ft());
         let bytes: u64 = list.iter().map(|e| e.size).sum();
         if list.len() >= 3 || bytes >= 300 << 20 {
-            self.cleanup = Some((list.into_iter().map(|e| e.path.clone()).collect(), bytes));
+            self.cleanup = Some((list.into_iter().map(|e| (e.path.clone(), e.size)).collect(), bytes));
         }
     }
 
     pub(super) fn cleanup_now(&mut self) {
-        let Some((items, bytes)) = self.cleanup.take() else { return };
-        match shell::recycle(self.hwnd, &items) {
-            Ok(()) => {
-                let gone: Vec<PathBuf> = items.into_iter().filter(|p| !p.exists()).collect();
+        let Some((items, _)) = self.cleanup.take() else { return };
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        match shell::recycle(self.hwnd, &paths) {
+            Ok(sumidos) => {
+                // só o que saiu de fato, com o tamanho dele (não o do lote inteiro)
+                let gone: Vec<PathBuf> = paths.into_iter().filter(|p| !p.exists() && !sumidos.contains(p)).collect();
+                let liberado: u64 = items.iter().filter(|(p, _)| gone.contains(p)).map(|(_, n)| n).sum();
                 if !gone.is_empty() {
-                    self.offer_undo(format!("{} foram para a Lixeira ({} liberados)", plural(gone.len(), "item", "itens"), fs::size_text(bytes)), UndoOp::Trashed(gone));
+                    self.offer_undo(format!("{} foram para a Lixeira ({} liberados)", plural(gone.len(), "item", "itens"), fs::size_text(liberado)), UndoOp::Trashed(gone));
                 }
             }
             Err(e) if e == "Cancelado" => {}
@@ -349,14 +362,21 @@ impl Explorer {
 
     /// Começa a somar as pastas da lista (as que aparecem primeiro, antes).
     fn start_sizes(&mut self) {
+        // dentro de celular não há tamanho de pasta (cada uma seria lida pelo aparelho)
+        let dirs: Vec<PathBuf> = if self.path.as_deref().is_none_or(fs::is_shell) || self.deep.is_some() {
+            Vec::new()
+        } else {
+            self.view.iter().map(|&k| &self.all[k]).filter(|e| e.is_dir).map(|e| e.path.clone()).collect()
+        };
+        // mesma lista e a conta ainda rodando (a thread guarda uma cópia do Arc): não recomeça do zero
+        let rodando = self.sizes_job.as_ref().is_some_and(|j| std::sync::Arc::strong_count(j) > 1);
+        if rodando && self.sizes_dirs == dirs {
+            return;
+        }
         if let Some(c) = self.sizes_job.take() {
             c.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        // dentro de celular não há tamanho de pasta (cada uma seria lida pelo aparelho)
-        if self.path.as_deref().is_none_or(fs::is_shell) || self.deep.is_some() {
-            return;
-        }
-        let dirs: Vec<PathBuf> = self.view.iter().map(|&k| &self.all[k]).filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+        self.sizes_dirs = dirs.clone();
         if dirs.is_empty() {
             return;
         }

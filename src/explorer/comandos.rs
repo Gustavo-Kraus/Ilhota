@@ -2,6 +2,7 @@
 //! marcadores, cesta e as ações do menu de contexto.
 
 use super::*;
+use std::collections::HashSet;
 
 impl Explorer {
     // ---------- comandos do shell ----------
@@ -21,6 +22,11 @@ impl Explorer {
         } else {
             Vec::new()
         };
+        if !shell::mesma_pasta(&items) {
+            self.error = Some("Os itens estão em pastas diferentes".into());
+            self.invalidate();
+            return;
+        }
         if shell::invoke_verb(self.hwnd, &folder, &items, verb) {
             unsafe { SetTimer(self.hwnd, T_REFRESH, 300, None) };
         }
@@ -51,9 +57,15 @@ impl Explorer {
         }
         match shell::rename(self.hwnd, &e.path, &new) {
             Ok(()) => {
-                self.offer_undo(format!("\"{}\" virou \"{new}\"", e.name), UndoOp::Renamed(vec![(e.path.with_file_name(&new), e.path.clone())]));
+                let novo = e.path.with_file_name(&new);
+                self.offer_undo(format!("\"{}\" virou \"{new}\"", e.name), UndoOp::Renamed(vec![(novo.clone(), e.path.clone())]));
+                // na busca nas subpastas a lista não é relida: troca o caminho do resultado aqui
+                if self.deep.is_some() {
+                    self.all[k].path = novo.clone();
+                    self.all[k].name = new.clone();
+                }
                 self.refresh();
-                if let Some(i) = self.view.iter().position(|&k| self.all[k].name == new) {
+                if let Some(i) = self.view.iter().position(|&k| self.all[k].path == novo) {
                     self.set_single(i);
                 }
             }
@@ -74,16 +86,14 @@ impl Explorer {
 
     pub(super) fn basket_drop(&mut self, mv: bool) {
         let Some(dest) = self.path.clone() else { return };
-        let items: Vec<PathBuf> = basket().into_iter().filter(|p| p.parent() != Some(dest.as_path())).collect();
+        // sem diferença de caixa no Windows (a barra de endereço mantém a caixa digitada)
+        let items: Vec<PathBuf> = basket().into_iter().filter(|p| !p.parent().is_some_and(|d| d.to_string_lossy().eq_ignore_ascii_case(&dest.to_string_lossy()))).collect();
         if items.is_empty() {
             return;
         }
-        self.paste_files(&items, &dest, mv);
-        if mv {
-            basket_remove(&items);
-        } else {
-            basket_clear();
-        }
+        // tira da cesta só o que foi feito: o que falhou continua lá
+        let feitos = self.paste_files(&items, &dest, mv);
+        basket_remove(&feitos);
         self.refresh_caches();
         self.invalidate();
     }
@@ -105,7 +115,8 @@ impl Explorer {
         }
         for (dir, want) in by_dir {
             if let Ok(list) = fs::list(&dir, &self.onedrive_roots) {
-                entries.extend(list.into_iter().filter(|e| want.iter().any(|w| w.to_string_lossy().eq_ignore_ascii_case(&e.path.to_string_lossy()))));
+                let want: HashSet<String> = want.iter().map(|w| w.to_string_lossy().to_ascii_lowercase()).collect();
+                entries.extend(list.into_iter().filter(|e| want.contains(&e.path.to_string_lossy().to_ascii_lowercase())));
             }
         }
         self.watch_gen += 1;
@@ -196,6 +207,55 @@ impl Explorer {
         v
     }
 
+    /// Compacta (0x11) ou extrai (0x12) numa thread, para a janela seguir respondendo.
+    /// Um comando novo espera o anterior terminar.
+    fn arquivar(&mut self, k: u32, folder: &Path, items: &[PathBuf]) {
+        if self.arquivo.is_some() {
+            self.error = Some("Espere a compactação ou extração anterior terminar".into());
+            return;
+        }
+        if items.is_empty() {
+            return;
+        }
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        self.arquivo = Some(slot.clone());
+        self.error = Some(if k == 0x11 { "Compactando…" } else { "Extraindo…" }.into());
+        let (hwnd, folder, items) = (self.hwnd.0 as isize, folder.to_path_buf(), items.to_vec());
+        let _ = std::thread::Builder::new().name("explorer-arquivo".into()).spawn(move || {
+            let r = if k == 0x11 { batch::zip(&folder, &items) } else { batch::unzip(&items[0]) };
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((k, r));
+            }
+            // se a janela já fechou, a mensagem se perde e o Arc cai junto com o explorador
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as _), WM_ARQUIVO, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// Chega o resultado de compactar/extrair (na thread da janela).
+    pub(super) fn arquivo_chegou(&mut self) {
+        let Some(slot) = self.arquivo.clone() else { return };
+        let Some((k, r)) = slot.lock().ok().and_then(|mut g| g.take()) else { return };
+        self.arquivo = None;
+        self.error = None;
+        match (k, r) {
+            (0x11, Ok(z)) => {
+                crate::log(&format!("explorador: compactado em {}", z.display()));
+                let name = z.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                self.offer_undo(format!("Criado {name}"), UndoOp::Created(vec![z]));
+            }
+            (0x11, Err(e)) => self.error = Some(format!("Não deu para compactar: {e}")),
+            (_, Ok(d)) => {
+                crate::log(&format!("explorador: extraído em {}", d.display()));
+                self.offer_undo("Extraído".into(), UndoOp::Created(vec![d]));
+            }
+            (_, Err(e)) => self.error = Some(format!("Não deu para extrair: {e}")),
+        }
+        self.rebuild_side();
+        self.refresh();
+    }
+
     pub(super) fn menu_action(&mut self, id: u32, folder: &Path, items: &[PathBuf]) {
         let k = id - shell::EXTRA_FIRST;
         match k {
@@ -205,21 +265,10 @@ impl Explorer {
                 self.begin_batch();
                 return;
             }
-            0x11 => match batch::zip(folder, items) {
-                Ok(z) => {
-                    crate::log(&format!("explorador: compactado em {}", z.display()));
-                    let name = z.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    self.offer_undo(format!("Criado {name}"), UndoOp::Created(vec![z]));
-                }
-                Err(e) => self.error = Some(format!("Não deu para compactar: {e}")),
-            },
-            0x12 => match batch::unzip(&items[0]) {
-                Ok(d) => {
-                    crate::log(&format!("explorador: extraído em {}", d.display()));
-                    self.offer_undo("Extraído".into(), UndoOp::Created(vec![d]));
-                }
-                Err(e) => self.error = Some(format!("Não deu para extrair: {e}")),
-            },
+            0x11 | 0x12 => {
+                self.arquivar(k, folder, items);
+                return;
+            }
             0x40 => {
                 basket_add(items);
                 self.refresh_caches();
@@ -258,13 +307,16 @@ impl Explorer {
                 return;
             }
             0x20 | 0x21 => {
-                let mut bad = None;
+                // conta as falhas e guarda o primeiro erro (o último escondia os outros)
+                let (mut total, mut falhas, mut primeiro) = (0, 0, None);
                 for p in items.iter().filter(|p| batch::is_image(p)) {
+                    total += 1;
                     if let Err(e) = batch::convert_image(p, k == 0x20) {
-                        bad = Some(e);
+                        falhas += 1;
+                        primeiro.get_or_insert(e);
                     }
                 }
-                self.error = bad;
+                self.error = primeiro.map(|e| format!("{falhas} de {total} não converteram: {e}"));
             }
             _ => {}
         }

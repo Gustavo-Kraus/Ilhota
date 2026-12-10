@@ -21,8 +21,11 @@ impl Explorer {
             return;
         }
         match shell::recycle(self.hwnd, &items) {
-            Ok(()) => {
-                let still: Vec<PathBuf> = items.iter().filter(|p| !p.exists()).cloned().collect();
+            Ok(sumidos) => {
+                if !sumidos.is_empty() {
+                    self.error = Some(format!("Não encontrado: {}", sumidos.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
+                }
+                let still: Vec<PathBuf> = items.iter().filter(|p| !p.exists() && !sumidos.contains(p)).cloned().collect();
                 if !still.is_empty() {
                     let text = if still.len() == 1 {
                         format!("\"{}\" foi para a Lixeira", still[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
@@ -51,7 +54,8 @@ impl Explorer {
         self.paste_files(&files, &dest, mv);
     }
 
-    pub(super) fn paste_files(&mut self, files: &[PathBuf], dest: &Path, mv: bool) {
+    /// Devolve as origens que o shell de fato copiou/moveu (a cesta tira só essas).
+    pub(super) fn paste_files(&mut self, files: &[PathBuf], dest: &Path, mv: bool) -> Vec<PathBuf> {
         let before: std::collections::HashSet<PathBuf> = pares::listing(dest).unwrap_or_default().into_iter().collect();
         // como eram as origens (para casar pelo conteúdo se o shell não contar nada)
         let mut srcs: Vec<pares::Src> = files.iter().filter_map(|f| pares::Src::new(f.clone())).collect();
@@ -61,18 +65,24 @@ impl Explorer {
                 self.error = Some(format!("Não deu para colar: {e}"));
             }
         }
+        let feitos: Vec<PathBuf>;
         let outcome = if !t.done.is_empty() {
+            feitos = t.done.iter().map(|(a, _)| a.clone()).collect();
             Some(if mv { pares::Outcome::Moved(t.done.into_iter().map(|(a, b)| (b, a)).collect()) } else { pares::Outcome::Copied(t.done.into_iter().map(|(_, b)| b).collect()) })
         } else {
             // o shell não contou: compara a pasta antes e depois
             let new: Vec<(PathBuf, pares::Meta)> = pares::new_items(&before, &pares::listing(dest).unwrap_or_default()).into_iter().filter_map(|p| pares::Meta::of(&p).map(|m| (p, m))).collect();
             srcs.iter_mut().for_each(|s| s.recheck());
-            pares::decide(&srcs, &pares::pair(&srcs, &new))
+            let o = pares::decide(&srcs, &pares::pair(&srcs, &new));
+            // shortcut: sem a lista do shell, tudo que foi pedido conta como feito (como antes)
+            feitos = if o.is_some() { files.to_vec() } else { Vec::new() };
+            o
         };
         if let Some(o) = outcome {
             self.offer_transfer_undo(o, None);
         }
         self.refresh();
+        feitos
     }
 
     /// Barra "Desfazer" para o que foi copiado/movido. `to`: nome da pasta,
@@ -107,7 +117,8 @@ impl Explorer {
                 // o que sumiu de onde foi parar não volta (e não mexe em mais nada)
                 let here: Vec<(PathBuf, PathBuf)> = pairs.iter().filter(|(now, _)| now.exists()).cloned().collect();
                 let t = shell::move_back(self.hwnd, &here);
-                t.result.is_ok() && t.done.len() == pairs.len()
+                // compara com o que ainda estava lá: sem nada lá, não há o que desfazer
+                t.result.is_ok() && !here.is_empty() && t.done.len() == here.len()
             }
         };
         if !ok {
@@ -133,6 +144,8 @@ impl Explorer {
         if fs::is_shell(&dir) {
             return;
         }
+        // a pasta nova fica na pasta aberta, não entre os resultados da busca
+        self.end_deep();
         let mut name = "Nova pasta".to_string();
         let mut n = 2;
         while dir.join(&name).exists() {

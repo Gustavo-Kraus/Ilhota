@@ -83,11 +83,12 @@ pub fn measure(dir: &Path, cancel: &AtomicBool) -> Size {
                 return Size { bytes, complete: false };
             }
             let Ok(md) = de.metadata() else { continue };
-            if md.file_attributes() & ATTR_REPARSE != 0 {
-                continue;
-            }
+            // arquivo com o atributo (placeholder "somente online" do OneDrive) conta pelo tamanho;
+            // pasta só não desce se for junção/atalho (senão laço), não placeholder
             if md.is_dir() {
-                stack.push(de.path());
+                if md.file_attributes() & ATTR_REPARSE == 0 || std::fs::read_link(de.path()).is_err() {
+                    stack.push(de.path());
+                }
             } else {
                 bytes += md.file_size();
             }

@@ -9,6 +9,8 @@ use std::time::SystemTime;
 
 /// Pastas maiores que isso não são conferidas por dentro (fica lento demais).
 const SIG_CAP: usize = 2000;
+/// Pasta de origem é relida no máximo nesse intervalo (a soma dela custa caro na UI).
+const RECHECK_PASTA: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// O que dá para comparar de um item sem abrir o arquivo.
 #[derive(Clone, Debug, PartialEq)]
@@ -131,16 +133,22 @@ pub struct Src {
     pub path: PathBuf,
     pub meta: Meta,
     pub still: Option<bool>,
+    /// Quando a origem foi conferida pela última vez (para limitar as pastas).
+    ultima: Option<std::time::Instant>,
 }
 
 impl Src {
     pub fn new(path: PathBuf) -> Option<Src> {
         let meta = Meta::of(&path)?;
-        Some(Src { path, meta, still: Some(true) })
+        Some(Src { path, meta, still: Some(true), ultima: None })
     }
 
     /// Confere de novo se a origem continua lá, igual.
     pub fn recheck(&mut self) {
+        if self.meta.dir && self.ultima.is_some_and(|t| t.elapsed() < RECHECK_PASTA) {
+            return; // ainda vale a conferência de agora pouco: 'complete' e 'wait' seguem como estão
+        }
+        self.ultima = Some(std::time::Instant::now());
         self.still = match Meta::of(&self.path) {
             None if !self.path.exists() => Some(false),
             None => None,
@@ -294,7 +302,7 @@ mod tests {
     }
 
     fn src(p: &str, m: Meta, still: Option<bool>) -> Src {
-        Src { path: PathBuf::from(p), meta: m, still }
+        Src { path: PathBuf::from(p), meta: m, still, ultima: None }
     }
 
     #[test]

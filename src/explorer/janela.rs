@@ -62,16 +62,22 @@ unsafe fn place(h: HWND, want: RECT) {
 pub(super) fn create(accent: Color) -> windows::core::Result<()> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let ico = crate::icon::hicon(GetSystemMetrics(SM_CXICON).max(32));
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             lpszClassName: w!("IlhotaExplorer"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: crate::icon::hicon(GetSystemMetrics(SM_CXICON).max(32)).unwrap_or_default(),
+            hIcon: ico.unwrap_or_default(),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        // a classe só fica com o ícone na primeira vez: nas outras o ícone novo é descartado
+        if RegisterClassW(&wc) == 0 {
+            if let Some(i) = ico {
+                super::shell::destroy_icon(i);
+            }
+        }
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
@@ -87,14 +93,21 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
         let cap = Pal::rgb(pal.side);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &cap as *const _ as _, 4);
-        let _ = RegisterDragDrop(hwnd, &dnd::Target::new(hwnd));
         // recalcula a moldura (tira a barra de título; ver WM_NCCALCSIZE)
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
         let s = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let r = Renderer::new((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1), s, "Segoe UI Variable Text")?;
+        let r = match Renderer::new((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1), s, "Segoe UI Variable Text") {
+            Ok(r) => r,
+            Err(e) => {
+                // sem o renderizador a janela não serve: não pode ficar viva e oculta
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
+        let _ = RegisterDragDrop(hwnd, &dnd::Target::new(hwnd));
         let onedrive = fs::onedrive_roots();
         let mut e = Explorer {
             hwnd,
@@ -132,7 +145,7 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             preview_kind: PreviewKind::Nothing,
             error: None,
             onedrive_roots: onedrive.iter().map(|(_, p)| p.clone()).collect(),
-            side: Vec::new(),
+            side: std::rc::Rc::new(Vec::new()),
             watch_stop: 0,
             watch_gen: 0,
             icones: super::icones::Carregador::new(hwnd),
@@ -145,7 +158,10 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             tab_drag: None,
             groups: Vec::new(),
             sizes_job: None,
+            sizes_dirs: Vec::new(),
             undo: None,
+            arquivo: None,
+            quick_recebe: Default::default(),
             cleanup: None,
             crumb_paths: Vec::new(),
             sort_btn: Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -287,7 +303,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             });
             let _ = UpdateWindow(hwnd);
-            if let Some(Some((folder, items))) = target {
+            // itens de pastas diferentes (busca nas subpastas, cesta): o shell não resolve
+            let target = target.flatten().filter(|(_, items)| {
+                let ok = shell::mesma_pasta(items);
+                if !ok {
+                    with_win(hwnd, |e| {
+                        e.error = Some("Os itens estão em pastas diferentes".into());
+                        e.invalidate();
+                    });
+                }
+                ok
+            });
+            if let Some((folder, items)) = target {
                 let mut pt = POINT { x: x as i32, y: y as i32 };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -410,6 +437,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_DEVICES => {
                     with_win(hwnd, |e| reler_dispositivos(e));
                 }
+                T_ARQUIVO => {
+                    if with_win(hwnd, |e| e.arquivo_chegou()).is_none() {
+                        SetTimer(hwnd, T_ARQUIVO, 200, None);
+                    }
+                }
                 T_PREVIEW => {
                     with_win(hwnd, |e| e.update_preview(false));
                 }
@@ -429,10 +461,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     dnd::Watch::Wait => {
                         SetTimer(hwnd, dnd::T_DROP, dnd::WATCH_MS, None);
                     }
-                    dnd::Watch::Done(Some((o, dest))) => {
-                        with_win(hwnd, |e| e.dropped(o, &dest));
+                    dnd::Watch::Done(resultado) => {
+                        if let Some((o, dest)) = resultado {
+                            with_win(hwnd, |e| e.dropped(o, &dest));
+                        }
+                        if dnd::pendente(hwnd) {
+                            SetTimer(hwnd, dnd::T_DROP, dnd::WATCH_MS, None);
+                        }
                     }
-                    dnd::Watch::Done(None) => {}
                 },
                 T_CACHES => {
                     SetTimer(hwnd, T_CACHES, CACHES_MS, None);
@@ -531,9 +567,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CACHES => {
             with_win(hwnd, |e| e.refresh_caches());
         }
+        WM_ARQUIVO => {
+            if with_win(hwnd, |e| e.arquivo_chegou()).is_none() {
+                SetTimer(hwnd, T_ARQUIVO, 200, None);
+            }
+        }
         WM_QUICK => {
-            let list = *Box::from_raw(lp.0 as *mut Vec<PathBuf>);
-            with_win(hwnd, |e| e.quick_arrived(list));
+            with_win(hwnd, |e| {
+                let list = e.quick_recebe.lock().ok().and_then(|mut g| g.take());
+                if let Some(list) = list {
+                    e.quick_arrived(list);
+                }
+            });
             return LRESULT(0);
         }
         WM_DIRCHANGED => {
@@ -552,6 +597,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_DESTROY => {
+            // ícones que ainda iam chegar para esta janela: solta os handles (ninguém mais os recebe)
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, hwnd, super::icones::WM_ICONE, super::icones::WM_ICONE, PM_REMOVE).as_bool() {
+                    (*Box::from_raw(msg.lParam.0 as *mut super::icones::Resposta)).descartar();
+                }
+            }
+            let h = hwnd.0 as isize;
+            ICONES_ESPERANDO.with(|q| {
+                let mut q = q.borrow_mut();
+                let (minhas, outras): (Vec<_>, Vec<_>) = q.drain(..).partition(|(w, _)| *w == h);
+                *q = outras;
+                for (_, r) in minhas {
+                    r.descartar();
+                }
+            });
             // devolve memória (renderizador, ícones, prévia)
             let gone = EXPS.with(|x| x.try_borrow_mut().ok().and_then(|mut v| v.iter().position(|(h, _)| *h == hwnd.0 as isize).map(|i| v.remove(i))));
             drop(gone);
