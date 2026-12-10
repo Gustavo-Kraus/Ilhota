@@ -42,7 +42,8 @@ pub fn de_fabrica(nome: &str) -> Option<Vec<(&'static str, Value)>> {
 
 /// Nome do tema de fábrica igual ao visual atual, ou "Personalizado".
 pub fn atual(cfg: &Config) -> &'static str {
-    nomes().find(|n| de_fabrica(n).is_some_and(|t| t.iter().all(|(k, v)| igual(&settings::get(cfg, k), v)))).unwrap_or("Personalizado")
+    let j = settings::json(cfg);
+    nomes().find(|n| de_fabrica(n).is_some_and(|t| t.iter().all(|(k, v)| igual(&settings::at(&j, k), v)))).unwrap_or("Personalizado")
 }
 
 /// Números do Config são f32 (0.72 vira 0.7199…): compara com folga.

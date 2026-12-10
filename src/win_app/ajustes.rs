@@ -104,6 +104,7 @@ impl App {
 
     pub(super) fn close_settings(&mut self) {
         self.end_edit(true);
+        self.set_view.defaults_armed = false;
         self.dragging = None;
         unsafe {
             let _ = ReleaseCapture();
@@ -215,6 +216,8 @@ impl App {
             Action::SettingsClose => self.close_settings(),
             Action::SettingsCat(c) => {
                 self.end_edit(true);
+                self.set_view.search.clear();
+                self.set_view.defaults_armed = false;
                 self.set_view.cat = c as usize;
                 self.set_view.scroll = 0.0;
                 if c as usize == settings::EXT_CAT {
@@ -233,10 +236,21 @@ impl App {
                         self.save_settings();
                         open(&config::path());
                     }
+                    settings::Kind::Button(settings::Btn::Defaults) if !self.set_view.defaults_armed => {
+                        self.set_view.defaults_armed = true;
+                        self.paint();
+                    }
                     settings::Kind::Button(settings::Btn::Defaults) => {
-                        let _ = std::fs::write(config::path(), config::DEFAULT_FILE);
+                        self.set_view.defaults_armed = false;
+                        let p = config::path();
+                        let backup = std::fs::copy(&p, p.with_extension("toml.bak")).is_ok();
+                        if let Err(e) = settings::write_atomic(&p, config::DEFAULT_FILE) {
+                            return self.show_notice(ui::G_ERROR, "Não deu para restaurar".into(), e, self.tab);
+                        }
                         self.pending_save.clear();
                         self.reload_config();
+                        let sub = if backup { "A anterior ficou em config.toml.bak" } else { "Tudo voltou ao original" };
+                        self.show_notice(ui::G_CHECK, "Configuração restaurada".into(), sub.into(), self.tab);
                     }
                     settings::Kind::Button(settings::Btn::Tema) => self.tema(tema::proximo(&self.cfg)),
                     settings::Kind::Button(settings::Btn::Spotify) => {
@@ -276,8 +290,7 @@ impl App {
             }
             Action::SettingsPreset(i, j) => {
                 let key = settings::ITEMS[i as usize].key;
-                let presets = ["#5AC8FA", "#FF6B6B", "#FFD166", "#06D6A0", "#B388FF", "#FF8FAB", "#FFFFFF"];
-                if let Some(p) = presets.get(j as usize) {
+                if let Some(p) = settings::PRESETS.get(j as usize) {
                     self.apply_setting(key, serde_json::Value::from(*p));
                 }
             }
@@ -307,7 +320,7 @@ impl App {
             return;
         }
         self.end_edit(true);
-        let text = settings::display(&settings::get(&self.cfg, settings::ITEMS[idx].key));
+        let text = if idx == settings::SEARCH { self.set_view.search.clone() } else { settings::display(&settings::get(&self.cfg, settings::ITEMS[idx].key)) };
         let caret = text.chars().count();
         self.set_view.editing = Some((idx, text, caret));
         self.begin_keyboard();
@@ -317,13 +330,19 @@ impl App {
     pub(super) fn end_edit(&mut self, commit: bool) {
         let Some((idx, text, _)) = self.set_view.editing.take() else { return };
         self.end_keyboard();
-        if commit {
+        if idx == settings::SEARCH {
+            // Enter guarda a busca; Esc limpa
+            self.set_view.search = if commit { text } else { String::new() };
+            self.set_view.scroll = 0.0;
+        } else if commit {
             let it = &settings::ITEMS[idx];
-            if let Some(v) = settings::text_value(it, &text) {
-                if settings::get(&self.cfg, it.key) != v {
+            match settings::text_value(it, &text).filter(|v| settings::set(&self.cfg, it.key, v.clone()).is_some()) {
+                Some(v) if settings::get(&self.cfg, it.key) != v => {
                     self.apply_setting(it.key, v);
                     self.save_settings();
                 }
+                Some(_) => {}
+                None => self.show_notice(ui::G_WARN, "Valor inválido".into(), format!("{} continua como estava", it.label), self.tab),
             }
         }
         self.paint();
@@ -426,6 +445,9 @@ impl App {
                 }
             }
             _ => return,
+        }
+        if self.set_view.editing.as_ref().is_some_and(|(i, _, _)| *i == settings::SEARCH) {
+            self.set_view.scroll = 0.0;
         }
         self.paint();
     }

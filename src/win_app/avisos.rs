@@ -243,7 +243,7 @@ impl App {
         }
         if self.settings_open() {
             let s = self.r.scale;
-            let max = settings::max_scroll(self.set_view.cat, s);
+            let max = settings::max_scroll(&self.cfg, &self.set_view, s);
             self.set_view.scroll = (self.set_view.scroll - delta as f32 / 120.0 * 40.0 * s).clamp(0.0, max);
             self.paint();
             return;

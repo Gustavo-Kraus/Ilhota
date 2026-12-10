@@ -43,7 +43,10 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
     }
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
     let set_a = settings::View { cat: 1, ..Default::default() };
-    let set_b = settings::View { cat: 0, editing: Some((10, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
+    let fonte = settings::ITEMS.iter().position(|i| i.key == "font_family").unwrap_or(0);
+    let set_b = settings::View { cat: 0, editing: Some((fonte, "Segoe UI Varia".into(), 14)), calendar_label: "Conectar".into(), ..Default::default() };
+    let set_busca = settings::View { cat: 0, editing: Some((settings::SEARCH, "dock".into(), 4)), ..Default::default() };
+    let set_jogos = settings::View { cat: 5, ..Default::default() };
     let (cy, cm, cd) = gcal::date_after(2);
     let compose_demo = ui::Compose { title: "Call com o time".into(), caret: 15, editing: true, year: cy, month: cm, day: cd, view_year: cy, view_month: cm, start_min: 15 * 60 + 30, dur: 60, before: 30, every: 5, meet: true, busy: false, ..Default::default() };
     let island_phone = Config { phone: true, ..island.clone() };
@@ -86,7 +89,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 60] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 62] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -147,6 +150,8 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         ("57-controles-casa", &island, 1.0, true, None),
         ("73-confete", &island, 0.0, false, None),
         ("74-tour", &island, 1.0, true, None),
+        ("75-config-busca", &island, 1.0, true, None),
+        ("76-config-jogos", &island, 1.0, true, None),
     ];
     let compose_edit = {
         let mut c = compose_demo.clone();
@@ -207,7 +212,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
         let theme = Theme::from(cfg);
-        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-") || name.starts_with("42-") || name.starts_with("46-") || name.starts_with("74-");
+        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-") || name.starts_with("42-") || name.starts_with("46-") || name.starts_with("74-") || name.starts_with("75-") || name.starts_with("76-");
         let (w, h) = window_size(cfg, s, big);
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
@@ -257,7 +262,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             lyrics_mix: if name.starts_with("12-") { 1.0 } else { 0.0 },
             focus: if name.starts_with("13-") { ui::Focus { left: 17 * 60 + 42, running: true, active: true, ..Default::default() } } else { ui::Focus { left: 25 * 60, running: false, active: false, ..Default::default() } },
             settings_mix: if big { 1.0 } else { 0.0 },
-            settings: if name.starts_with("17-") { &set_b } else { &set_a },
+            settings: if name.starts_with("17-") { &set_b } else if name.starts_with("75-") { &set_busca } else if name.starts_with("76-") { &set_jogos } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else if name.starts_with("42-") { Some(&compose_edit) } else { None },
             launcher: if name.starts_with("29-") { Some(&launch_demo) } else if name.starts_with("46-") { Some(&ask_demo) } else { None },
             tour: name.starts_with("74-").then_some(1),

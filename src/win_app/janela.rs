@@ -144,7 +144,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 n if n > 100 => dock_win::open_nth(n - 100),
                 _ => {
                     a.open_settings();
-                    a.set_view.cat = 7;
+                    a.set_view.cat = settings::DOCK_CAT;
                     a.set_view.scroll = 0.0;
                     a.paint();
                 }
