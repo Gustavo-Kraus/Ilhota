@@ -499,7 +499,10 @@ impl App {
         self.save_settings();
         let (cfg, err) = config::load();
         if let Some(e) = err {
+            // erro de sintaxe: mantém a config em memória, senão o padrão trocaria autostart, dock e tokens
             eprintln!("config: {e}");
+            self.show_notice(ui::G_WARN, "config.toml com erro".into(), e, self.tab);
+            return;
         }
         // a pasta também tem outros arquivos (log, token): nada mudou, nada faz
         if serde_json::to_value(&cfg).ok() == serde_json::to_value(&self.cfg).ok() {

@@ -283,6 +283,10 @@ impl App {
         if let Kind::Command(Cmd::Ask(q)) = &item.kind {
             return self.ask_start(q.clone()); // a resposta aparece no próprio lançador
         }
+        // aviso sem conteúdo (ex.: "Nenhum layout ainda"): não copia nem apaga a área de transferência
+        if matches!(item.kind, Kind::Answer | Kind::Clip) && item.target.is_empty() {
+            return;
+        }
         if let Kind::Command(Cmd::Kill(pid, name)) = &item.kind {
             // 1º Enter: pede confirmação no próprio item; 2º Enter (abaixo) encerra
             let Some(l) = self.launcher.as_mut() else { return };
@@ -296,7 +300,8 @@ impl App {
             }
         }
         self.close_launcher();
-        log(&format!("lançador: {:?} {}", std::mem::discriminant(&item.kind), item.title));
+        // sem o título: pode ser texto copiado ou pergunta digitada
+        log(&format!("lançador: {:?}", std::mem::discriminant(&item.kind)));
         // recentes do Windows (.lnk) não contam: o atalho muda de nome a cada uso
         if self.cfg.launcher_learn && item.sub != "Recente" {
             self.learn.usage.record(&item, notes::now_unix());
