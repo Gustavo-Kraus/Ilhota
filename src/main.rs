@@ -35,6 +35,7 @@ mod lyrics;
 mod media;
 mod netspeed;
 mod notes;
+mod obs;
 mod phone;
 mod ping;
 #[allow(dead_code)]

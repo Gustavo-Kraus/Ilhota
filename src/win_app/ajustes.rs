@@ -554,6 +554,7 @@ impl App {
             self.cal.send(gcal::Cmd::Configure(cfg.google_client_id.clone(), cfg.google_client_secret.clone()));
         }
         let phone_toggled = cfg.phone != self.cfg.phone;
+        let obs_changed = cfg.obs != self.cfg.obs || cfg.obs_password != self.cfg.obs_password;
         let lyrics_turned_on = cfg.lyrics && !self.cfg.lyrics;
         if !cfg.lyrics {
             self.lyrics_now = None;
@@ -583,6 +584,9 @@ impl App {
         }
         if phone_toggled {
             self.update_phone();
+        }
+        if obs_changed {
+            self.update_obs();
         }
         if let Some(u) = &self.updater {
             u.auto.store(self.cfg.auto_update, std::sync::atomic::Ordering::Relaxed);

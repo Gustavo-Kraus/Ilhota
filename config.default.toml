@@ -80,6 +80,10 @@ phone_notices = true
 # Crie um app em https://discord.com/developers/applications, em OAuth2 adicione o
 # redirect http://127.0.0.1 e cole aqui o Client ID e o Client Secret.
 discord = false
+# modo live seguro: com o OBS (Ferramentas > Configurações do servidor WebSocket) ligado, avisos, histórico
+# do copiar e respostas mostram só o app enquanto você transmite ou grava. Comando "discreto" liga à mão.
+obs = false
+obs_password = ""
 discord_client_id = ""
 discord_client_secret = ""
 # Home Assistant: botões na aba Controles e aviso da campainha. Token em

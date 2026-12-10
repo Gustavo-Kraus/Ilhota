@@ -61,6 +61,8 @@ pub enum Cmd {
     Ext(String, Vec<String>),
     /// Abre a pasta das extensões.
     Extensoes,
+    /// Liga/desliga à mão o modo seguro (o mesmo do OBS ao vivo).
+    Discreto,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -916,6 +918,7 @@ fn commands(q: &str) -> Vec<Item> {
         (&["pausar", "tocar", "play", "pause", "musica"], "Tocar / pausar", "Música", Cmd::PlayPause),
         (&["proxima", "next", "pular"], "Próxima música", "Música", Cmd::Next),
         (&["anterior", "prev", "voltar"], "Música anterior", "Música", Cmd::Prev),
+        (&["discreto", "seguro", "live"], "Modo discreto", "Liga ou desliga: avisos e histórico do copiar sem conteúdo", Cmd::Discreto),
         (&["tour", "boas-vindas", "ajuda"], "Tour da Ilhota", "Rever a apresentação rápida", Cmd::Tour),
         (&["config", "configuracoes", "ajustes", "settings"], "Configurações da Ilhota", "", Cmd::Settings),
         (&["explorador", "arquivos", "explorer"], "Explorador de arquivos", "", Cmd::Explorer),

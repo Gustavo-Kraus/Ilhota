@@ -72,7 +72,7 @@ impl App {
         let idx = self.indexer.index.lock().unwrap();
         let empty = launcher::Index::default();
         let index = idx.as_ref().map(|(i, _)| i).unwrap_or(&empty);
-        let clips: &[String] = if self.cfg.launcher_clipboard { &self.clips } else { &[] };
+        let clips: &[String] = if self.cfg.launcher_clipboard && !obs::seguro() { &self.clips } else { &[] };
         // aprender desligado: os recentes ainda aparecem, mas sem o peso do uso
         let no_usage;
         let learn = if self.cfg.launcher_learn {
@@ -332,6 +332,12 @@ impl App {
                 Cmd::Prev => self.media.send(Cmd_::Prev),
                 Cmd::Settings => self.open_settings(),
                 Cmd::Tour => self.open_tour(),
+                Cmd::Discreto => {
+                    let on = obs::alternar_manual();
+                    self.obs_changed();
+                    let (t, s) = if on { ("Modo discreto ligado", "Avisos, histórico do copiar e respostas sem conteúdo") } else { ("Modo discreto desligado", "Tudo volta ao normal (se não estiver ao vivo)") };
+                    self.show_notice(ui::G_EYE, t.into(), s.into(), self.tab);
+                }
                 Cmd::Explorer => explorer::toggle(self.theme.accent),
                 Cmd::Shelf => {
                     self.tab = Tab::Shelf;

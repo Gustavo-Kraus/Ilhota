@@ -112,6 +112,30 @@ impl App {
         }
     }
 
+    /// Liga, troca de senha ou desliga a conexão com o OBS conforme a config.
+    pub(super) fn update_obs(&mut self) {
+        self.obs = None; // o Drop encerra a thread e limpa o estado
+        if self.cfg.obs {
+            self.obs = Some(obs::Handle::start(self.hwnd.0 as isize, &self.cfg.obs_password));
+            log("obs: ligado (procurando ws://127.0.0.1:4455)");
+        }
+        self.obs_changed();
+    }
+
+    /// Mudou o vivo/gravando (ou o modo discreto): selo, relógio e lançador seguem o `obs::seguro()`.
+    pub(super) fn obs_changed(&mut self) {
+        if obs::faixa().is_some() {
+            unsafe { SetTimer(self.hwnd, T_OBS, 1000, None) };
+        }
+        log(&format!("obs: {} (modo seguro {})", obs::faixa().unwrap_or_else(|| "parado".into()), if obs::seguro() { "ligado" } else { "desligado" }));
+        if self.launcher.is_some() {
+            self.launcher_search(); // o histórico do copiar entra ou sai da lista
+        }
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
     /// O aparelho mostrado na aba (o que pede atenção, senão o conectado).
     pub(super) fn phone_current(&self) -> Option<&phone::Device> {
         let d = &self.phone_devs;
@@ -172,6 +196,7 @@ impl App {
                     if !self.cfg.phone_notices {
                         continue;
                     }
+                    let (title, text) = obs::aviso(&app, title, text);
                     let t = if title.is_empty() { app.clone() } else { title };
                     // "WhatsApp · Chego em 10 min": dá para saber de onde veio
                     let sub = match (app.is_empty() || app == t, text.is_empty()) {
@@ -182,8 +207,8 @@ impl App {
                     let long = sub.chars().count() > 40;
                     (ui::G_PHONE, t, sub, long)
                 }
-                E::Ringing { who } => (ui::G_CALL, format!("{who} ligando"), "Celular · aba Celular silencia".into(), true),
-                E::Missed { who } => (ui::G_CALL, "Ligação perdida".into(), who, false),
+                E::Ringing { who } => (ui::G_CALL, if obs::seguro() { "Ligação no celular".into() } else { format!("{who} ligando") }, "Celular · aba Celular silencia".into(), true),
+                E::Missed { who } => (ui::G_CALL, "Ligação perdida".into(), if obs::seguro() { String::new() } else { who }, false),
                 E::PairRequest { device, code } => (ui::G_PHONE, format!("{device} quer parear"), format!("Código {code} · confirme na aba Celular"), true),
                 E::Paired { device } => (ui::G_CHECK, "Celular pareado".into(), device, false),
                 E::Unpaired { device } => (ui::G_INFO, "Pareamento desfeito".into(), device, false),
@@ -208,7 +233,7 @@ impl App {
             if let Some(p) = &self.phone {
                 p.send(phone::Cmd::Reply { device: dev, reply_id: rid, text: text.trim().to_string() });
             }
-            self.show_notice(ui::G_CHECK, "Resposta enviada".into(), text.chars().take(60).collect(), Tab::Phone);
+            self.show_notice(ui::G_CHECK, "Resposta enviada".into(), if obs::seguro() { String::new() } else { text.chars().take(60).collect() }, Tab::Phone);
         }
         self.paint();
     }
