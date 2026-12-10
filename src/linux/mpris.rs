@@ -228,10 +228,10 @@ fn fetch_art(url: &str) -> Option<Vec<u8>> {
     if let Some(path) = url.strip_prefix("file://") {
         let path = percent_decode(path);
         // o player escolhe o caminho: só imagem de tamanho razoável, para não ler qualquer arquivo
-        if !imagem_local(&path) || !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 10 << 20) {
+        if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 10 << 20) {
             return None;
         }
-        return std::fs::read(&path).ok();
+        return std::fs::read(&path).ok().filter(|b| e_imagem(b));
     }
     if url.starts_with("https://") || url.starts_with("http://") {
         let r = crate::http::get(url, &[]).ok()?;
@@ -240,9 +240,13 @@ fn fetch_art(url: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// Extensão de imagem (a capa é só imagem, nunca outro tipo de arquivo).
-fn imagem_local(path: &str) -> bool {
-    std::path::Path::new(path).extension().is_some_and(|e| ["jpg", "jpeg", "png", "webp", "gif"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+/// Cabeçalho de imagem (JPEG, PNG, GIF, WebP): confere o conteúdo, não o nome, porque
+/// players nem sempre dão extensão ao arquivo da capa.
+fn e_imagem(b: &[u8]) -> bool {
+    b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"\x89PNG\r\n\x1a\n")
+        || b.starts_with(b"GIF8")
+        || (b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP")
 }
 
 fn percent_decode(s: &str) -> String {
@@ -277,8 +281,11 @@ mod tests {
 
     #[test]
     fn capa_local_so_imagem() {
-        assert!(super::imagem_local("/home/u/capa.JPG"));
-        assert!(!super::imagem_local("/etc/passwd"));
-        assert!(!super::imagem_local("/home/u/.ssh/id_rsa"));
+        assert!(super::e_imagem(b"\x89PNG\r\n\x1a\nresto"));
+        assert!(super::e_imagem(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(super::e_imagem(b"RIFF\0\0\0\0WEBPVP8 "));
+        assert!(!super::e_imagem(b"root:x:0:0:root:/root:/bin/bash"));
+        assert!(!super::e_imagem(b"RIFF\0\0\0\0WAVE"));
+        assert!(!super::e_imagem(b""));
     }
 }
