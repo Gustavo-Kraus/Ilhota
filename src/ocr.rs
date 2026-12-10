@@ -14,6 +14,8 @@ pub fn recognize(bytes: &[u8]) -> Result<String, String> {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    // sem pacote de idioma com OCR o Windows recusa: mensagem clara em vez do erro cru
+    let eng = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| "Instale um pacote de idioma com OCR nas configurações do Windows.".to_string())?;
     let run = || -> windows::core::Result<String> {
         let stream = InMemoryRandomAccessStream::new()?;
         let w = DataWriter::CreateDataWriter(&stream)?;
@@ -24,7 +26,6 @@ pub fn recognize(bytes: &[u8]) -> Result<String, String> {
         stream.Seek(0)?;
         let dec = BitmapDecoder::CreateAsync(&stream)?.get()?;
         let bmp = dec.GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied)?.get()?;
-        let eng = OcrEngine::TryCreateFromUserProfileLanguages()?;
         let res = eng.RecognizeAsync(&bmp)?.get()?;
         let mut lines = Vec::new();
         for l in res.Lines()? {

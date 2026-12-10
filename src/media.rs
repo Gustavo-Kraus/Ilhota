@@ -1,6 +1,6 @@
 //! "Tocando agora" de qualquer app (Spotify, navegador, etc.) pelo
 //! Global System Media Transport Controls do Windows. Roda numa thread MTA própria;
-//! tudo é por evento, sem polling.
+//! eventos do Windows; além disso, uma checagem de segurança a cada 5 s para apps que não avisam.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -154,36 +154,24 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
                     }
                     if let Some(s) = &session {
                         let mut removers: Vec<Box<dyn Fn()>> = Vec::new();
-                        let t1 = tx.clone();
-                        if let Ok(tok) = s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                            let _ = t1.send(Cmd::Refresh);
-                            Ok(())
-                        })) {
-                            let s2 = s.clone();
-                            removers.push(Box::new(move || {
-                                let _ = s2.RemoveMediaPropertiesChanged(tok);
-                            }));
+                        // registra o evento e guarda como soltar; um aviso a mais só faz um Refresh
+                        macro_rules! ouvir {
+                            ($registrar:ident, $remover:ident) => {{
+                                let t = tx.clone();
+                                if let Ok(tok) = s.$registrar(&TypedEventHandler::new(move |_, _| {
+                                    let _ = t.send(Cmd::Refresh);
+                                    Ok(())
+                                })) {
+                                    let s2 = s.clone();
+                                    removers.push(Box::new(move || {
+                                        let _ = s2.$remover(tok);
+                                    }));
+                                }
+                            }};
                         }
-                        let t2 = tx.clone();
-                        if let Ok(tok) = s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                            let _ = t2.send(Cmd::Refresh);
-                            Ok(())
-                        })) {
-                            let s2 = s.clone();
-                            removers.push(Box::new(move || {
-                                let _ = s2.RemovePlaybackInfoChanged(tok);
-                            }));
-                        }
-                        let t3 = tx.clone();
-                        if let Ok(tok) = s.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                            let _ = t3.send(Cmd::Refresh);
-                            Ok(())
-                        })) {
-                            let s2 = s.clone();
-                            removers.push(Box::new(move || {
-                                let _ = s2.RemoveTimelinePropertiesChanged(tok);
-                            }));
-                        }
+                        ouvir!(MediaPropertiesChanged, RemoveMediaPropertiesChanged);
+                        ouvir!(PlaybackInfoChanged, RemovePlaybackInfoChanged);
+                        ouvir!(TimelinePropertiesChanged, RemoveTimelinePropertiesChanged);
                         hooked = Some((s.clone(), removers));
                     }
                 }
@@ -206,6 +194,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<Option<NowPlaying>>>
                     Some(s) => read(s, &mut last_art_key, &mut art_id, &state).ok(),
                     None => None,
                 };
+                // sem faixa agora: esquece a capa, senão a mesma faixa voltando não a recarrega
+                if np.is_none() {
+                    last_art_key.clear();
+                }
                 let changed = {
                     let mut g = state.lock().unwrap();
                     // O Spotify avisa a posição a cada segundo; se ela só confirma o

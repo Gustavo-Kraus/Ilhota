@@ -81,7 +81,8 @@ impl Gpu {
             if size == 0 {
                 return Some(0.0);
             }
-            let mut buf = vec![0u8; size as usize];
+            // u64 garante alinhamento de PDH_FMT_COUNTERVALUE_ITEM_W (size segue em bytes)
+            let mut buf = vec![0u64; (size as usize + 7) / 8];
             let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
             if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items)) != 0 {
                 return None;

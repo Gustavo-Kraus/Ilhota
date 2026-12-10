@@ -35,6 +35,8 @@ fn publico(ip: &Ipv4Addr) -> bool {
 }
 
 /// O servidor: o IP público de `atual` se ainda está conectado (estável); senão o que tem mais conexões.
+/// shortcut: a heurística pega o IP com mais conexões, e CDN ou chat de voz podem enganar; a escolha
+/// fica fixa enquanto a conexão existir. Upgrade: filtrar pela porta de jogo ou pelo tráfego.
 pub fn escolher(ips: &[Ipv4Addr], atual: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
     let pub_: Vec<Ipv4Addr> = ips.iter().copied().filter(publico).collect();
     if let Some(a) = atual.filter(|a| pub_.contains(a)) {

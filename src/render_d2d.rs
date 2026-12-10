@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 use windows::core::Interface;
 
-use super::{vivid, Align, Color, Fill, Rect, Shape, SPARK};
+use super::{Align, Color, Fill, Rect, Shape, SPARK, SPARK_RAYS};
 
 pub fn c(col: Color) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: col[0], g: col[1], b: col[2], a: col[3] }
@@ -59,6 +59,10 @@ pub struct Renderer {
     images: std::collections::HashMap<String, (IWICBitmap, Option<ID2D1Bitmap>)>,
     /// Chaves "já tentei, não tem imagem" (ex.: arquivo sem miniatura).
     markers: std::collections::HashSet<String>,
+    /// Capa que já falhou ao decodificar: não tenta de novo a cada quadro.
+    falhou: Option<u64>,
+    /// Larguras de texto já medidas: (texto, tamanho*10, negrito) → largura.
+    larguras: std::collections::HashMap<(String, u32, bool), f32>,
 }
 
 impl Renderer {
@@ -99,6 +103,8 @@ impl Renderer {
                 art: None,
                 images: std::collections::HashMap::new(),
                 markers: std::collections::HashSet::new(),
+                falhou: None,
+                larguras: std::collections::HashMap::new(),
             };
             r.resize(width, height)?;
             Ok(r)
@@ -110,6 +116,7 @@ impl Renderer {
         if f != self.font {
             self.font = f;
             self.formats.clear();
+            self.larguras.clear();
         }
     }
 
@@ -117,6 +124,7 @@ impl Renderer {
         if (scale - self.scale).abs() > f32::EPSILON {
             self.scale = scale;
             self.formats.clear();
+            self.larguras.clear();
         }
     }
 
@@ -160,6 +168,20 @@ impl Renderer {
             let _ = DeleteDC(self.mem_dc);
             self.mem_dc = HDC::default();
         }
+        // os pixels sumiram com o bitmap: zera, senão um resize que falhou deixa ponteiro pendurado
+        self.bits = std::ptr::null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+
+    /// Descarta os bitmaps do D2D (a capa e as imagens), que valem só para o alvo atual.
+    fn tira_bitmaps(&mut self) {
+        if let Some(a) = self.art.as_mut() {
+            a.bmp = None;
+        }
+        for (_, b) in self.images.values_mut() {
+            *b = None;
+        }
     }
 
     pub fn begin(&self) {
@@ -191,9 +213,7 @@ impl Renderer {
         unsafe {
             if let Err(e) = self.target.EndDraw(None, None) {
                 if e.code() == D2DERR_RECREATE_TARGET {
-                    if let Some(a) = self.art.as_mut() {
-                        a.bmp = None;
-                    }
+                    self.tira_bitmaps();
                 }
                 return Err(e);
             }
@@ -208,6 +228,9 @@ impl Renderer {
 
     /// Termina o quadro e devolve os pixels BGRA (alfa pré-multiplicado), linha a linha.
     pub fn end_pixels(&mut self) -> Option<Vec<u8>> {
+        if self.bits.is_null() {
+            return None;
+        }
         unsafe {
             self.target.EndDraw(None, None).ok()?;
             let _ = GdiFlush();
@@ -218,6 +241,9 @@ impl Renderer {
 
     /// Termina o quadro e salva como PNG (usado pelo modo `--snapshot`).
     pub fn save_png(&mut self, path: &str) -> Result<()> {
+        if self.bits.is_null() {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
         unsafe {
             self.target.EndDraw(None, None)?;
             let _ = GdiFlush();
@@ -372,18 +398,7 @@ impl Renderer {
 
     /// Sombra suave: camadas sobrepostas, cada uma um pouco maior e mais fraca.
     pub fn shadow(&self, sh: &Shape, size: f32, opacity: f32) {
-        const N: usize = 12;
-        for i in 0..N {
-            let k = (i + 1) as f32 / N as f32;
-            let d = size * k;
-            let mut s = *sh;
-            s.rect = sh.rect.inflate(d * 0.6);
-            s.rect.y += size * 0.25;
-            s.rect.h += d * 0.4;
-            s.top_r += d * 0.6;
-            s.bottom_r += d * 0.6;
-            s.ear_r = 0.0;
-            let a = opacity * (1.0 - k).powf(1.6) / N as f32 * 2.2;
+        for (s, a) in super::sombra_camadas(sh, size, opacity) {
             self.fill_shape(&s, &Fill::Solid([0.0, 0.0, 0.0, a]));
         }
     }
@@ -498,34 +513,42 @@ impl Renderer {
     }
 
     pub fn text_width(&mut self, s: &str, size: f32, bold: bool) -> f32 {
+        let chave = (s.to_string(), (size * 10.0) as u32, bold);
+        if let Some(w) = self.larguras.get(&chave) {
+            return *w;
+        }
         let Some(f) = self.format(size, false, Align::Left, bold) else { return 0.0 };
         let w: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&w, &f, 100_000.0, 100.0) else { return 0.0 };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut m).is_ok() {
-                m.widthIncludingTrailingWhitespace
-            } else {
-                0.0
+        let largura = unsafe {
+            match self.dwrite.CreateTextLayout(&w, &f, 100_000.0, 100.0) {
+                Ok(layout) => {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut m).is_ok() {
+                        m.widthIncludingTrailingWhitespace
+                    } else {
+                        0.0
+                    }
+                }
+                Err(_) => 0.0,
             }
+        };
+        if self.larguras.len() > 400 {
+            self.larguras.clear();
         }
+        self.larguras.insert(chave, largura);
+        largura
     }
 
     /// Faísca do Claude: raios afinando do centro, com comprimentos irregulares.
     pub fn spark(&self, cx: f32, cy: f32, rad: f32, rot: f32, col: Color) {
-        // (ângulo em graus, comprimento relativo)
-        const RAYS: [(f32, f32); 12] = [
-            (0.0, 1.0), (31.0, 0.8), (59.0, 0.97), (91.0, 0.85), (121.0, 1.0), (151.0, 0.79),
-            (181.0, 0.95), (211.0, 0.87), (240.0, 1.0), (271.0, 0.82), (301.0, 0.96), (331.0, 0.86),
-        ];
         let wb = rad * 0.13; // meia largura na base
         let wt = rad * 0.075; // meia largura na ponta
         unsafe {
             let Ok(g) = self.factory.CreatePathGeometry() else { return };
             let Ok(sink) = g.Open() else { return };
             sink.SetFillMode(D2D1_FILL_MODE_WINDING);
-            let mut tips = Vec::with_capacity(RAYS.len());
-            for (deg, len) in RAYS {
+            let mut tips = Vec::with_capacity(SPARK_RAYS.len());
+            for (deg, len) in SPARK_RAYS {
                 let a = deg.to_radians() + rot;
                 let (dx, dy) = (a.cos(), a.sin());
                 let (nx, ny) = (-dy, dx);
@@ -561,8 +584,16 @@ impl Renderer {
     }
 
     fn ensure_art(&mut self, id: u64, bytes: &[u8]) {
-        if self.art.as_ref().map(|a| a.id) != Some(id) {
-            self.art = decode(&self.wic, bytes).ok().map(|(conv, color)| Art { id, conv, bmp: None, color });
+        if self.art.as_ref().map(|a| a.id) == Some(id) {
+            return;
+        }
+        if self.falhou == Some(id) {
+            self.art = None;
+            return;
+        }
+        self.art = decode(&self.wic, bytes).ok().map(|(conv, color)| Art { id, conv, bmp: None, color });
+        if self.art.is_none() {
+            self.falhou = Some(id);
         }
     }
 
@@ -861,8 +892,7 @@ fn decode(wic: &IWICImagingFactory, bytes: &[u8]) -> Result<(IWICFormatConverter
     }
 }
 
-/// Média ponderada pela saturação: puxa a cor "viva" da capa, ignorando
-/// pretos, brancos e cinzas. Depois clareia para servir de destaque no fundo escuro.
+/// Cor predominante da capa (BGRA: o WIC entrega nessa ordem).
 fn dominant(bmp: &IWICBitmap) -> Option<Color> {
     unsafe {
         let (mut w, mut h) = (0u32, 0u32);
@@ -870,28 +900,8 @@ fn dominant(bmp: &IWICBitmap) -> Option<Color> {
         let stride = w * 4;
         let mut px = vec![0u8; (stride * h) as usize];
         bmp.CopyPixels(std::ptr::null(), stride, &mut px).ok()?;
-        let (mut r, mut g, mut b, mut wt) = (0f32, 0f32, 0f32, 0f32);
-        let (mut ar, mut ag, mut ab, mut n) = (0f32, 0f32, 0f32, 0f32);
-        for p in px.chunks_exact(4 * 3) {
-            let (pb, pg, pr) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
-            let mx = pr.max(pg).max(pb);
-            let mn = pr.min(pg).min(pb);
-            let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
-            ar += pr;
-            ag += pg;
-            ab += pb;
-            n += 1.0;
-            if mx < 0.15 || sat < 0.2 {
-                continue;
-            }
-            let k = sat * sat * mx;
-            r += pr * k;
-            g += pg * k;
-            b += pb * k;
-            wt += k;
-        }
-        let base = if wt > 0.5 { [r / wt, g / wt, b / wt] } else if n > 0.0 { [ar / n, ag / n, ab / n] } else { return None };
-        Some(vivid(base))
+        // todos os pixels (antes era 1 de cada 3)
+        super::dominante(px.chunks_exact(4).map(|p| [p[2] as f32 / 255.0, p[1] as f32 / 255.0, p[0] as f32 / 255.0]))
     }
 }
 

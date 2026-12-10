@@ -7,10 +7,10 @@ use windows::core::HSTRING;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
-/// Pasta das capturas: `%USERPROFILE%\Pictures\Ilhota`.
+/// Pasta das capturas: `Imagens\Ilhota` (a pasta Imagens do usuário, mesmo se redirecionada, ex. OneDrive).
 pub fn dir() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join("Pictures").join("Ilhota")
+    crate::explorer::fs::known_folder(&windows::Win32::UI::Shell::FOLDERID_Pictures).unwrap_or_else(|| home.join("Pictures")).join("Ilhota")
 }
 
 /// Bytes de um formato da área de transferência.
@@ -23,9 +23,13 @@ fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
         let out = (|| {
             let h = GetClipboardData(format).ok()?;
             let g = windows::Win32::Foundation::HGLOBAL(h.0);
+            // tamanho antes do lock: se sair por aqui, não fica memória travada
             let size = GlobalSize(g);
+            if size < 40 {
+                return None;
+            }
             let p = GlobalLock(g) as *const u8;
-            if p.is_null() || size < 40 {
+            if p.is_null() {
                 return None;
             }
             let bytes = std::slice::from_raw_parts(p, size).to_vec();

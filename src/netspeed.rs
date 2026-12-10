@@ -4,7 +4,8 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub struct Meter {
-    last: Option<(u64, u64, Instant)>,
+    /// (rx, tx, quantas placas somadas) da amostra anterior.
+    last: Option<(u64, u64, usize, Instant)>,
     /// Última leitura (bytes/s baixando, enviando), suavizada.
     pub rate: Option<(f64, f64)>,
 }
@@ -12,14 +13,15 @@ pub struct Meter {
 impl Meter {
     /// Lê os contadores; a primeira chamada só guarda a base.
     pub fn sample(&mut self) {
-        let Some((rx, tx)) = totals() else {
+        let Some((rx, tx, n)) = totals() else {
             self.rate = None;
             return;
         };
         let now = Instant::now();
-        if let Some((lrx, ltx, at)) = self.last {
+        if let Some((lrx, ltx, ln, at)) = self.last {
             let dt = now.duration_since(at).as_secs_f64();
-            if dt > 0.2 {
+            // placa que sai ou volta muda a soma sem ser tráfego: essa amostra não entra na taxa
+            if dt > 0.2 && n == ln {
                 let d = rx.saturating_sub(lrx) as f64 / dt;
                 let u = tx.saturating_sub(ltx) as f64 / dt;
                 self.rate = Some(match self.rate {
@@ -28,7 +30,7 @@ impl Meter {
                 });
             }
         }
-        self.last = Some((rx, tx, now));
+        self.last = Some((rx, tx, n, now));
     }
 
     /// Ilha fechou: a próxima abertura recomeça do zero.
@@ -39,7 +41,7 @@ impl Meter {
 }
 
 #[cfg(windows)]
-fn totals() -> Option<(u64, u64)> {
+fn totals() -> Option<(u64, u64, usize)> {
     use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
     unsafe {
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
@@ -48,7 +50,7 @@ fn totals() -> Option<(u64, u64)> {
         }
         let n = (*table).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
-        let (mut rx, mut tx) = (0u64, 0u64);
+        let (mut rx, mut tx, mut n) = (0u64, 0u64, 0usize);
         for r in rows {
             // bits: 0 = placa física, 1 = filtro (cópia da mesma placa), 2 = conector
             let flags = r.InterfaceAndOperStatusFlags._bitfield;
@@ -57,18 +59,19 @@ fn totals() -> Option<(u64, u64)> {
             if hardware && !filter && r.OperStatus.0 == 1 {
                 rx += r.InOctets;
                 tx += r.OutOctets;
+                n += 1;
             }
         }
         FreeMibTable(table as *const _);
-        Some((rx, tx))
+        Some((rx, tx, n))
     }
 }
 
 #[cfg(not(windows))]
-fn totals() -> Option<(u64, u64)> {
+fn totals() -> Option<(u64, u64, usize)> {
     // /proc/net/dev: interface: rx_bytes ... (8 campos) tx_bytes
     let t = std::fs::read_to_string("/proc/net/dev").ok()?;
-    let (mut rx, mut tx) = (0u64, 0u64);
+    let (mut rx, mut tx, mut n) = (0u64, 0u64, 0usize);
     for line in t.lines().skip(2) {
         let Some((name, rest)) = line.split_once(':') else { continue };
         let name = name.trim();
@@ -79,9 +82,10 @@ fn totals() -> Option<(u64, u64)> {
         if f.len() >= 9 {
             rx += f[0];
             tx += f[8];
+            n += 1;
         }
     }
-    Some((rx, tx))
+    Some((rx, tx, n))
 }
 
 #[cfg(test)]

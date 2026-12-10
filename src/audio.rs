@@ -4,6 +4,8 @@
 //!   dispositivo sozinhos quando o padrão muda (fone conectado, etc.).
 //! - Brilho: uma thread bloqueada esperando `WmiMonitorBrightnessEvent` (0% de CPU).
 
+use std::cell::RefCell;
+
 use windows::core::{implement, w, Result, BSTR, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{IAudioMeterInformation, IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl};
@@ -73,13 +75,15 @@ impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
 }
 
 pub struct Audio {
-    hwnd: isize,
     enumerator: IMMDeviceEnumerator,
     watcher: IMMNotificationClient,
     endpoint: Option<IAudioEndpointVolume>,
     callback: IAudioEndpointVolumeCallback,
     /// Nível do som saindo agora (para o equalizador da ilha).
     meter: Option<IAudioMeterInformation>,
+    /// Medidores do último app consultado em `app_peak` (id, medidores), para não enumerar a cada chamada.
+    /// shortcut: sessão nova do app só é vista depois que um medidor antigo falha; `rebind` zera o cache.
+    peak_cache: RefCell<Option<(String, Vec<IAudioMeterInformation>)>>,
 }
 
 impl Audio {
@@ -90,7 +94,7 @@ impl Audio {
             let watcher: IMMNotificationClient = DeviceWatcher { hwnd }.into();
             enumerator.RegisterEndpointNotificationCallback(&watcher)?;
             let callback: IAudioEndpointVolumeCallback = VolumeCallback { hwnd }.into();
-            let mut a = Audio { hwnd, enumerator, watcher, endpoint: None, callback, meter: None };
+            let mut a = Audio { enumerator, watcher, endpoint: None, callback, meter: None, peak_cache: RefCell::new(None) };
             a.rebind();
             Ok(a)
         }
@@ -102,13 +106,15 @@ impl Audio {
             if let Some(e) = self.endpoint.take() {
                 let _ = e.UnregisterControlChangeNotify(&self.callback);
             }
+            // zera antes de qualquer retorno antecipado: não pode sobrar medidor do dispositivo antigo
+            self.meter = None;
+            *self.peak_cache.borrow_mut() = None;
             let Ok(dev) = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
             self.meter = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
             let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return };
             let _ = ep.RegisterControlChangeNotify(&self.callback);
             self.endpoint = Some(ep);
         }
-        let _ = self.hwnd;
     }
 
     /// Pico do som (0..1) por canal: (esquerdo, direito).
@@ -185,10 +191,30 @@ impl Audio {
     /// ativa (o Discord costuma falar no fone, não na saída padrão).
     /// `None` = o app não tem som aberto.
     pub fn app_peak(&self, app_id: &str) -> Option<f32> {
+        let mut cache = self.peak_cache.borrow_mut();
+        if let Some((_, meters)) = cache.as_ref().filter(|(id, _)| id == app_id) {
+            // se algum medidor falhar, a sessão acabou: cai para a enumeração
+            let vals: Option<Vec<f32>> = meters.iter().map(|m| unsafe { m.GetPeakValue().ok() }).collect();
+            if let Some(vals) = vals {
+                return vals.into_iter().reduce(f32::max);
+            }
+        }
+        *cache = None;
+        let meters = self.app_meters(app_id);
+        if meters.is_empty() {
+            return None;
+        }
+        let best = meters.iter().map(|m| unsafe { m.GetPeakValue().unwrap_or(0.0) }).fold(0.0f32, f32::max);
+        *cache = Some((app_id.to_string(), meters));
+        Some(best)
+    }
+
+    /// Medidores das sessões do app `app_id` em todas as saídas ativas.
+    fn app_meters(&self, app_id: &str) -> Vec<IAudioMeterInformation> {
         use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+        let mut out = Vec::new();
         unsafe {
-            let devs = self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
-            let mut best: Option<f32> = None;
+            let Ok(devs) = self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
             for d in 0..devs.GetCount().unwrap_or(0) {
                 let Ok(dev) = devs.Item(d) else { continue };
                 let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
@@ -200,13 +226,13 @@ impl Audio {
                     if pid == 0 || !process_matches(pid, app_id) {
                         continue;
                     }
-                    let Ok(m) = ctl.cast::<IAudioMeterInformation>() else { continue };
-                    let v = m.GetPeakValue().unwrap_or(0.0);
-                    best = Some(best.unwrap_or(0.0).max(v));
+                    if let Ok(m) = ctl.cast::<IAudioMeterInformation>() {
+                        out.push(m);
+                    }
                 }
             }
-            best
         }
+        out
     }
 
     /// Apps com som aberto na saída padrão, um por programa: (chave = caminho do
@@ -305,10 +331,19 @@ impl Drop for Audio {
 fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let path = caminho_do_handle(h);
+        let _ = CloseHandle(h);
+        path
+    }
+}
+
+/// Caminho do executável de um processo já aberto (com QUERY_LIMITED_INFORMATION).
+/// Quem chama fecha o handle. Outros módulos (menus, layouts, win_app) ainda têm a cópia.
+pub(crate) fn caminho_do_handle(h: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    unsafe {
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(h);
         ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
 }
@@ -347,7 +382,8 @@ fn path_matches(path: &str, app_id: &str) -> bool {
     let stem = id.trim_end_matches(".exe");
     let file = path.rsplit('\\').next().unwrap_or(&path);
     let file_stem = file.trim_end_matches(".exe");
-    !stem.is_empty() && (file_stem == stem || file_stem.starts_with(stem))
+    // só o nome exato ou com sufixo separado ("msedge" não pega "msedgewebview2")
+    !stem.is_empty() && (file_stem == stem || file_stem.strip_prefix(stem).is_some_and(|r| r.starts_with(['-', '_', ' '])))
 }
 
 fn connect_wmi() -> Result<IWbemServices> {
@@ -382,6 +418,8 @@ pub fn brightness_supported() -> bool {
 }
 
 /// Thread que espera eventos de brilho e avisa a janela.
+/// shortcut: a thread fica bloqueada até o fim do processo e só é criada no boot;
+/// ligar o aviso de brilho em tempo de execução exige reiniciar a Ilhota.
 pub fn watch_brightness(hwnd: HWND) {
     let raw = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("brightness".into()).spawn(move || unsafe {
@@ -429,13 +467,31 @@ mod tests {
         assert!(path_matches(r"C:\Users\x\AppData\Roaming\Spotify\Spotify.exe", "Spotify.exe"));
         assert!(!path_matches(r"C:\Windows\explorer.exe", "Brave"));
     }
+
+    #[test]
+    fn nao_pega_processo_auxiliar() {
+        assert!(!path_matches(r"C:\Program Files (x86)\Microsoft\EdgeWebView\msedgewebview2.exe", "msedge"));
+        assert!(!path_matches(r"C:\x\DiscordPTB.exe", "discord"));
+        assert!(path_matches(r"C:\x\msedge.exe", "msedge"));
+        assert!(path_matches(r"C:\x\Discord-Helper.exe", "discord"));
+    }
 }
 
 /// Microfone padrão (chamadas e geral): `Some(mudo)`. Com `toggle`, inverte antes.
 pub fn mic_mute(toggle: bool) -> Option<bool> {
     use windows::Win32::Media::Audio::{eCapture, eCommunications};
+    thread_local! {
+        // criado uma vez por thread: mic_mute roda a cada segundo durante a chamada
+        static MIC_ENUM: RefCell<Option<IMMDeviceEnumerator>> = const { RefCell::new(None) };
+    }
+    let en = MIC_ENUM.with(|c| -> Option<IMMDeviceEnumerator> {
+        let mut c = c.borrow_mut();
+        if c.is_none() {
+            *c = Some(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?);
+        }
+        c.clone()
+    })?;
     unsafe {
-        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let main = en.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?;
         let ep = main.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
         let muted = ep.GetMute().ok()?.as_bool();
@@ -505,7 +561,8 @@ pub fn inputs() -> Vec<Output> {
     endpoints(windows::Win32::Media::Audio::eCapture)
 }
 
-/// Microfone padrão (o mesmo que `set_output`, para entrada).
+/// Apelido de `set_output` (vale para saída e microfone). Quem chama deve usar `set_output`:
+/// shortcut: mantido porque painel.rs ainda chama `set_input`; apagar quando ele mudar.
 pub fn set_input(id: &str) -> bool {
     set_output(id)
 }

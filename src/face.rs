@@ -273,6 +273,9 @@ impl Face {
         }
         if self.mood == Mood::Asleep {
             self.blink_at = self.blink_at.max(now + Duration::from_secs(30));
+        }
+        // dormindo ou sonolento não olha em volta: sem isso, next_wake cairia no piso de 16 ms
+        if matches!(self.mood, Mood::Asleep | Mood::Sleepy) {
             self.glance_at = self.glance_at.max(now + Duration::from_secs(30));
         }
         if self.blink_start.is_none() && now >= self.blink_at {
@@ -364,6 +367,10 @@ impl Groove {
     /// Um quadro: `t` em segundos, `level` 0..1 (pico do som), `dt` desde o último.
     /// Devolve true numa batida.
     pub fn feed(&mut self, t: f32, level: f32, dt: f32) -> bool {
+        // NaN na entrada contaminaria energia e média para sempre: ignora o quadro
+        if !(t.is_finite() && level.is_finite() && dt.is_finite()) {
+            return false;
+        }
         let dt = dt.clamp(0.001, 0.2);
         self.start.get_or_insert(t);
         let level = level.clamp(0.0, 1.0);
@@ -450,6 +457,15 @@ pub fn mood_for(i: &Inputs) -> Mood {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sonolento_nao_acorda_a_cada_16_ms() {
+        let t0 = Instant::now();
+        let mut f = Face::new(t0);
+        f.set_mood(Mood::Sleepy, t0);
+        f.tick(t0);
+        assert!(f.next_wake(t0) >= Duration::from_millis(500));
+    }
 
     #[test]
     fn blinks_then_rests() {
@@ -553,6 +569,11 @@ mod tests {
         assert_eq!(sky_for(0, 33.0, false), Sky::Hot);
         assert_eq!(sky_for(3, 9.0, false), Sky::Cold);
         assert_eq!(sky_for(1, 22.0, false), Sky::Clear);
+        // NaN não pode travar a detecção das batidas seguintes
+        let mut g = Groove::default();
+        g.feed(0.0, 0.0, 0.016);
+        assert!(!g.feed(0.2, f32::NAN, 0.016));
+        assert!(g.feed(0.5, 0.8, 0.016));
         // pulinho some depois da batida
         let mut g = Groove::default();
         g.feed(0.0, 0.0, 0.016);

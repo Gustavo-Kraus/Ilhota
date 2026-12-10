@@ -22,7 +22,7 @@ use windows::UI::Notifications::Management::{UserNotificationListener, UserNotif
 #[cfg(windows)]
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 #[cfg(windows)]
-use windows::Win32::Storage::FileSystem::{FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE};
+use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE};
 #[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 #[cfg(windows)]
@@ -175,14 +175,13 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, state: Arc<Mutex<State>>, hwnd: isize
             state.lock().unwrap().notif_access = ok;
             if ok {
                 let t = tx.clone();
-                let evt = l.NotificationChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = l.NotificationChanged(&TypedEventHandler::new(move |_, _| {
                     let _ = t.send(Cmd::RefreshNotifs);
                     Ok(())
                 }));
                 // Apps fora da Store nem sempre recebem esse evento (às vezes o registro
                 // "funciona" e ele nunca chega). Por garantia, observa também o banco de
                 // notificações do Windows; refreshes repetidos são juntados no loop.
-                let _ = evt;
                 watch_notification_db(tx.clone());
                 ctx.listener = Some(l);
                 refresh_notifs(&mut ctx, &state, false);
@@ -364,13 +363,15 @@ fn watch_notification_db(tx: Sender<Cmd>) {
         loop {
             WaitForSingleObject(h, INFINITE);
             if tx.send(Cmd::RefreshNotifs).is_err() {
-                return;
+                break;
             }
             // o banco escreve várias vezes por notificação: espera assentar
             std::thread::sleep(std::time::Duration::from_millis(300));
             if FindNextChangeNotification(h).is_err() {
-                return;
+                break;
             }
         }
+        // fecha o handle ao sair (antes não era fechado nunca)
+        let _ = FindCloseChangeNotification(h);
     });
 }
