@@ -361,7 +361,12 @@ Funciona no KDE Plasma (Wayland) e em compositores com `layer-shell` (Hyprland, 
 - Música de qualquer player MPRIS (Spotify, Firefox, Chromium, VLC, Elisa…): capa,
   título, anterior / play-pause / próxima, barra de progresso clicável
 - Aba Hoje (clima), aba Letra (LRCLIB), CPU / RAM / bateria, relógio e o rostinho
-- Atualiza sozinha pelos Releases (`ilhota-linux-x86_64` + `.sha256` + `.sig`)
+- Atualiza sozinha pelos Releases (`ilhota-linux-x86_64` + `.sha256` + `.sig`): no Linux
+  a troca acontece sem clique, assim que a versão é baixada e conferida (no Windows, o
+  aviso espera o clique)
+
+No Linux o equalizador é decorativo: não mede o áudio, então anima enquanto algo toca,
+mesmo em silêncio.
 
 Ainda só no Windows: Bluetooth/rede, notificações, prateleira, celular, explorador,
 pop-ups de volume e o painel de configurações. No Linux a engrenagem abre o

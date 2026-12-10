@@ -98,8 +98,22 @@ pub fn open(target: &str) {
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        // espera o xdg-open numa thread: sem isso cada abertura deixa um processo zumbi
+        let t = target.to_owned();
+        let _ = std::thread::spawn(move || {
+            let _ = std::process::Command::new("xdg-open").arg(t).status();
+        });
     }
+}
+
+/// Pasta do usuário dada por uma variável (APPDATA, LOCALAPPDATA). Sem ela, sai com
+/// erro em vez de gravar no diretório atual.
+#[cfg(windows)]
+pub fn pasta_do_usuario(var: &str) -> std::path::PathBuf {
+    std::env::var_os(var).map(std::path::PathBuf::from).unwrap_or_else(|| {
+        eprintln!("Ilhota: a variável {var} não existe; não dá para achar a pasta do usuário.");
+        std::process::exit(1)
+    })
 }
 
 /// Pasta de configuração: %APPDATA%\Ilhota ou ~/.config/ilhota.
@@ -113,7 +127,7 @@ pub fn config_dir() -> std::path::PathBuf {
     }
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into()).join("Ilhota")
+        pasta_do_usuario("APPDATA").join("Ilhota")
     }
     #[cfg(not(windows))]
     {

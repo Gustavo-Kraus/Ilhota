@@ -18,7 +18,8 @@ jobs:
     runs-on: windows-latest
     steps:
       # histórico e tags inteiros: as notas listam os commits desde a tag anterior
-      - uses: actions/checkout@v4
+      # pinado no commit da tag v4.4.0 (tag mutável não pode receber o token com escrita)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Versão da tag confere com o Cargo.toml
@@ -91,7 +92,13 @@ jobs:
     needs: windows
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # falha cedo, antes de gastar tempo compilando
+      - name: Segredo de assinatura presente
+        env:
+          ILHOTA_SIGN_KEY: ${{ secrets.ILHOTA_SIGN_KEY }}
+        run: |
+          test -n "$ILHOTA_SIGN_KEY" || { echo "::error::falta o segredo ILHOTA_SIGN_KEY; veja packaging/LEIA-ME-assinatura.md"; exit 1; }
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release
       - run: cargo build --release
@@ -119,4 +126,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          gh release upload "$GITHUB_REF_NAME" ilhota-linux-x86_64 ilhota-linux-x86_64.sha256 ilhota-linux-x86_64.sig --repo "$GITHUB_REPOSITORY"
+          gh release upload "$GITHUB_REF_NAME" ilhota-linux-x86_64 ilhota-linux-x86_64.sha256 ilhota-linux-x86_64.sig --repo "$GITHUB_REPOSITORY" --clobber

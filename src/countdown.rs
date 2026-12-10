@@ -15,8 +15,18 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn valid(m: i64, d: i64) -> bool {
-    (1..=12).contains(&m) && (1..=31).contains(&d)
+/// Confere se o dia existe no mês (31/04 e 29/02 de ano comum não existem).
+/// Sem ano (y = 0) usa 2000, que é bissexto, para aceitar 29/02 de aniversário.
+fn valid(y: i64, m: i64, d: i64) -> bool {
+    let ano = if y == 0 { 2000 } else { y };
+    let bissexto = (ano % 4 == 0 && ano % 100 != 0) || ano % 400 == 0;
+    let dias = match m {
+        2 if bissexto => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=12).contains(&m) && (1..=dias).contains(&d)
 }
 
 /// "2026-12-20", "20/12/2026", "20/12", "20-12", "12-20" (com ano na frente).
@@ -26,12 +36,13 @@ fn parse_date(s: &str) -> Option<(i64, i64, i64)> {
     let sep = if s.contains('/') { '/' } else { '-' };
     let p: Vec<i64> = s.split(sep).map(|x| x.trim().parse::<i64>().ok()).collect::<Option<Vec<_>>>()?;
     let (y, m, d) = match p.as_slice() {
-        [a, b, c] if *a >= 1000 => (*a, *b, *c),
-        [a, b, c] if *c >= 1000 => (*c, *b, *a),
+        // ano só de 4 dígitos: ano enorme estoura a conta de dias
+        [a, b, c] if (1000..=9999).contains(a) => (*a, *b, *c),
+        [a, b, c] if (1000..=9999).contains(c) => (*c, *b, *a),
         [a, b] => (0, *b, *a), // dia/mês
         _ => return None,
     };
-    valid(m, d).then_some((y, m, d))
+    valid(y, m, d).then_some((y, m, d))
 }
 
 /// Lê a lista e devolve as datas que ainda vão chegar, mais perto primeiro.
@@ -90,5 +101,14 @@ mod tests {
         assert_eq!(upcoming("Hoje=04/12/2026", today)[0].1, 0);
         assert_eq!(label("Férias", 12), "Férias em 12 dias");
         assert_eq!(label("Mãe", 1), "Amanhã: Mãe");
+    }
+
+    #[test]
+    fn datas_invalidas_sao_recusadas() {
+        let today = (2026, 12, 4);
+        assert!(upcoming("X=31/04", today).is_empty());
+        assert!(upcoming("X=29/02/2026", today).is_empty());
+        assert!(parse_date("29/02").is_some()); // aniversário sem ano: 29/02 é aceito
+        assert!(upcoming("X=99999999999999999-01-01", today).is_empty());
     }
 }

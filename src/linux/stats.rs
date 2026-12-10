@@ -53,7 +53,9 @@ fn battery() -> Option<Battery> {
         if kind.trim() != "Battery" || std::fs::read_to_string(p.join("scope")).is_ok_and(|s| s.trim() == "Device") {
             continue; // mouse/fone sem fio aparecem aqui também
         }
-        let pct: u8 = std::fs::read_to_string(p.join("capacity")).ok()?.trim().parse().ok()?;
+        // sem capacity legível, pula esta e vê a próxima bateria
+        let Ok(raw) = std::fs::read_to_string(p.join("capacity")) else { continue };
+        let Ok(pct) = raw.trim().parse::<u8>() else { continue };
         let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
         let st = status.trim();
         return Some(Battery { percent: pct.min(100), charging: st == "Charging" || st == "Full" || st == "Not charging" });

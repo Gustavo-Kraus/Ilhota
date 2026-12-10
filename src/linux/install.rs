@@ -18,8 +18,9 @@ fn bin_path() -> PathBuf {
     home().join(".local/bin/ilhota")
 }
 
+/// Pasta de config do XDG, sem passar por `config_dir()` (que muda com ILHOTA_DIR).
 fn autostart_path() -> PathBuf {
-    crate::platform::config_dir().parent().map(Path::to_path_buf).unwrap_or_else(|| home().join(".config")).join("autostart/ilhota.desktop")
+    std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("autostart/ilhota.desktop")
 }
 
 fn menu_path() -> PathBuf {
@@ -30,10 +31,30 @@ fn pid_path() -> PathBuf {
     data_dir().join("pid")
 }
 
+/// Caminho para o `Exec=`: entre aspas, com `"`, `` ` ``, `$`, `\` e `%` escapados
+/// (a spec pede isso; sem aspas um espaço no caminho corta o comando).
+fn exec_quote(p: &Path) -> String {
+    let mut s = String::from("\"");
+    for c in p.display().to_string().chars() {
+        match c {
+            '%' => s.push_str("%%"),
+            // no arquivo: barra escapada (\\) seguida do caractere reservado
+            '"' | '`' | '$' => {
+                s.push_str("\\\\");
+                s.push(c);
+            }
+            '\\' => s.push_str("\\\\\\\\"),
+            _ => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
 fn desktop_entry(exe: &Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Ilhota\nComment=Ilha dinâmica no topo da tela\nExec={}\nIcon=media-playback-start\nTerminal=false\nCategories=Utility;\nX-KDE-autostart-after=panel\n",
-        exe.display()
+        exec_quote(exe)
     )
 }
 
@@ -59,13 +80,22 @@ fn stop_running() {
     }
 }
 
+/// Trava do PID, mantida até o processo sair (sem ela, duas inicializações quase juntas passam).
+static TRAVA: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
 /// Começo do app: se já tem outra rodando, sai. Senão marca o PID.
 pub fn claim_single_instance() -> bool {
-    if running_pid().is_some() {
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+    let _ = std::fs::create_dir_all(data_dir());
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(pid_path()) else { return true };
+    // flock é atômico; running_pid cobre a instância de versão antiga, sem trava
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 || running_pid().is_some() {
         return false;
     }
-    let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(pid_path(), std::process::id().to_string());
+    let _ = f.set_len(0);
+    let _ = f.write_all(std::process::id().to_string().as_bytes());
+    let _ = TRAVA.set(f);
     true
 }
 
@@ -102,4 +132,15 @@ pub fn uninstall() {
         let _ = std::fs::remove_file(p);
     }
     println!("Ilhota removida. A configuração continua em {}.", crate::platform::config_dir().display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_com_aspas_e_escapes() {
+        assert_eq!(exec_quote(Path::new("/home/joao/ilhota")), "\"/home/joao/ilhota\"");
+        assert_eq!(exec_quote(Path::new("/home/Joao Silva/100%/$x")), r#""/home/Joao Silva/100%%/\\$x""#);
+    }
 }
