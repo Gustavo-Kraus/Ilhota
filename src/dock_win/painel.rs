@@ -1015,6 +1015,6 @@ mod tests {
         assert!(!link_https(""));
         assert!(!link_https("http://zoom.us/j/1"));
         assert!(!link_https("file:///C:/x.exe"));
-        assert!(!link_https("https://evil.example/zoom.us/j/1 x"));
+        assert!(!link_https("https://zoom.us/j/1 2"));
     }
 }

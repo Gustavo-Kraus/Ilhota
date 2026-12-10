@@ -626,6 +626,11 @@ impl Dock {
                             let _ = DeleteObject(HBITMAP(h as *mut std::ffi::c_void));
                         },
                         Some(None) if !self.r.has_image(&k) => self.r.add_marker(&k),
+                        // pronta já foi usada (a dock foi recriada e perdeu as imagens): pede de novo à thread de fundo
+                        None if !self.r.has_image(&k) => {
+                            BG_NEWEST.lock().unwrap().remove(&self.apps[i].path);
+                            continue;
+                        }
                         _ => {}
                     }
                 }

@@ -113,6 +113,7 @@ impl Estado {
             return;
         }
         // a lista é relida do disco: o lançador pode ter gravado o `ultimo_uso` desde a última leitura
+        let (antes, sel) = (self.v.lista.clone(), self.v.sel);
         self.recarregar();
         let Some(f) = self.v.form.as_ref() else { return };
         let id = f.c.id.clone();
@@ -122,7 +123,12 @@ impl Estado {
                 self.v.erro = None;
                 self.selecionar_id(&id);
             }
-            Err(e) => self.v.erro = Some(e),
+            Err(e) => {
+                // ler o disco pode ter falhado (lista vazia): a tela volta à lista que tinha
+                self.v.lista = antes;
+                self.v.sel = sel;
+                self.v.erro = Some(e);
+            }
         }
     }
 
