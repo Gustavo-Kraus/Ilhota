@@ -94,6 +94,7 @@ const T_FACE: usize = 20;
 const T_CAPTURE: usize = 22; // tenta ler a captura de novo (o recorte demora a soltar a imagem)
 const T_CALL: usize = 21; // 1 s durante uma chamada (tempo na ilha fechada)
 const T_LAYOUT: usize = 23; // layout de janelas: arruma de novo o que acabou de abrir
+const T_OBS: usize = 25; // 1 s enquanto ao vivo (tempo no selo da ilha fechada)
 const T_PICKER: usize = 24; // conta-gotas esquecido aberto: fecha sozinho
 /// Rodízio da ilha fechada: tempo da música e tempo do Claude.
 const CLAUDE_MUSIC_MS: u32 = 7000;
@@ -302,6 +303,8 @@ struct App {
     clips: Vec<String>,
     /// Celular (KDE Connect): serviço, cópia do estado e resposta sendo escrita.
     phone: Option<phone::Phone>,
+    /// Conexão com o OBS (modo live seguro); `None` = módulo desligado.
+    obs: Option<obs::Handle>,
     phone_devs: Vec<phone::Device>,
     phone_name: String,
     /// (aparelho, id da resposta, índice da notificação, texto, cursor)

@@ -153,6 +153,10 @@ pub struct Config {
     pub phone: bool,
     /// Aba do Discord (call, quem fala, mutar/ensurdecer) pelo RPC do app.
     pub discord: bool,
+    /// Modo live seguro: fala com o OBS (obs-websocket v5, porta 4455) e esconde conteúdo pessoal enquanto você transmite ou grava.
+    pub obs: bool,
+    /// Senha do obs-websocket (vazia = sem senha).
+    pub obs_password: String,
     /// Dock: barra de apps embaixo, no centro (estilo da ilha, lupa no hover).
     pub dock: bool,
     /// Tour da primeira execução já feito. Config antiga sem a chave conta como feito
@@ -473,6 +477,8 @@ impl Default for Config {
             ssh: true,
             phone: false,
             discord: false,
+            obs: false,
+            obs_password: String::new(),
             dock: true,
             tour_feito: false,
             dock_icon_size: 42.0,

@@ -165,6 +165,9 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         WM_LAUNCH_INDEX => {
             with_app(|a| a.launcher_search());
         }
+        obs::WM_OBS => {
+            with_app(|a| a.obs_changed());
+        }
         WM_PHONE => {
             with_app(|a| a.phone_changed());
         }
@@ -268,6 +271,13 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                             log("captura: a imagem não chegou na área de transferência");
                         }
                         let _ = KillTimer(hwnd, T_CAPTURE);
+                    }
+                }
+                T_OBS => {
+                    if obs::faixa().is_none() {
+                        let _ = KillTimer(hwnd, T_OBS);
+                    } else if !a.animating() {
+                        a.paint();
                     }
                 }
                 T_CALL => {

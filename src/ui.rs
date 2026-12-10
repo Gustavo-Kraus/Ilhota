@@ -692,6 +692,8 @@ pub const G_SSH: char = '\u{E756}';
 pub const G_ADD: char = '\u{E710}';
 pub const G_EYE: char = '\u{E890}';
 pub const G_RAIN: char = G_CLOUD;
+/// Selo "ao vivo": no lugar do ícone, um ponto vermelho.
+pub const G_LIVE: char = '\u{25CF}';
 pub const G_CALL: char = '\u{E717}';
 pub const G_RENDER: char = '\u{E714}';
 pub const G_SYNC: char = '\u{E895}';
@@ -967,7 +969,10 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
 
                 // título: rolando (com clip) ou parado com reticências; ou a linha da letra
                 let timer = f.pill_timer.active || f.badge.is_some();
-                let tb = collapsed_title_box(isl, s, timer);
+                let mut tb = collapsed_title_box(isl, s, timer);
+                // "AO VIVO 01:23:45" é mais largo que o espaço do selo: o título cede
+                let badge_w = f.badge.map_or(0.0, |b| if b.glyph == G_LIVE { r.text_width(b.text, 12.5 * s, true) + 14.0 * s } else { 46.0 * s }).max(46.0 * s);
+                tb.w = (tb.w - (badge_w - 46.0 * s).max(0.0)).max(0.0);
                 let fg = with_alpha(t.fg, a_small * f.media_mix.clamp(0.0, 1.0));
                 let size = COLLAPSED_TITLE_SIZE * s;
                 let lyric = if f.lyrics_mix > 0.0 { f.lyric_line() } else { None };
@@ -988,9 +993,14 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 }
 
                 if let Some(b) = f.badge {
-                    let tr = Rect::new(isl.x + isl.w - pad - 46.0 * s, isl.y, 46.0 * s, h);
+                    let tr = Rect::new(isl.x + isl.w - pad - badge_w, isl.y, badge_w, h);
                     let col = if b.hot { RED } else { accent };
-                    r.text(b.text, tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
+                    if b.glyph == G_LIVE {
+                        r.circle(tr.x + 4.0 * s, isl.y + h / 2.0, 4.0 * s, with_alpha(RED, a_small));
+                        r.text(b.text, Rect::new(tr.x + 14.0 * s, tr.y, tr.w - 14.0 * s, h), 12.5 * s, with_alpha(col, a_small), Align::Right, true);
+                    } else {
+                        r.text(b.text, tr, 12.5 * s, with_alpha(col, a_small), Align::Right, true);
+                    }
                 } else if timer {
                     let tr = Rect::new(isl.x + isl.w - pad - 46.0 * s, isl.y, 46.0 * s, h);
                     let col = if f.pill_timer.brk { GREEN } else if f.pill_timer.running { accent } else { t.dim };
@@ -1023,7 +1033,11 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 let col = if b.hot { RED } else { accent };
                 let tw = r.text_width(b.text, 13.0 * s, true);
                 let x0 = isl.x + (isl.w - 20.0 * s - tw) / 2.0;
-                r.icon(b.glyph, Rect::new(x0, isl.y, 18.0 * s, isl.h), 12.0 * s, with_alpha(col, a_small));
+                if b.glyph == G_LIVE {
+                    r.circle(x0 + 7.0 * s, isl.y + isl.h / 2.0, 4.0 * s, with_alpha(RED, a_small));
+                } else {
+                    r.icon(b.glyph, Rect::new(x0, isl.y, 18.0 * s, isl.h), 12.0 * s, with_alpha(col, a_small));
+                }
                 r.text(b.text, Rect::new(x0 + 20.0 * s, isl.y, tw + 2.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
             }
             None if f.pill_timer.active => {
@@ -2175,6 +2189,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Tour => G_STAR,
                     Cmd::Ssh(_) | Cmd::Conexoes => '\u{E968}',
                     Cmd::Kill(..) => G_POWER,
+                    Cmd::Discreto => G_EYE,
                 },
             };
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });
@@ -2429,6 +2444,7 @@ fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     let tx = body.x + ic + 10.0 * s;
     let tw = (right - tx).max(0.0);
     let title = match &d.ringing {
+        Some(_) if crate::obs::seguro() => "Ligação no celular".to_string(),
         Some(who) => format!("{who} ligando"),
         None => d.name.clone(),
     };
@@ -2450,16 +2466,25 @@ fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     }
     let rh = 29.0 * s;
     let rows = ((area_h / rh).floor() as usize).max(1);
+    let seguro = crate::obs::seguro();
     for (i, n) in d.notifs.iter().take(rows).enumerate() {
         let row = Rect::new(body.x, top + i as f32 * rh, body.w, rh - 4.0 * s);
         if let Some((ri, text, caret)) = pv.reply.filter(|(ri, _, _)| *ri == i) {
             let _ = ri;
             r.round_rect(row, 10.0 * s, with_alpha(t.track, a * 2.0));
             let right = button(r, row.x + row.w - 6.0 * s, row.y + row.h / 2.0, "Enviar", Action::PhoneSend, true, hits);
-            let label = format!("{}: ", if n.title.is_empty() { &n.app } else { &n.title });
+            let label = if seguro { format!("{}: ", crate::obs::so_app(&n.app)) } else { format!("{}: ", if n.title.is_empty() { &n.app } else { &n.title }) };
             let lw = r.text_width(&label, 11.5 * s, true).min(row.w * 0.35);
             r.text(&label, Rect::new(row.x + 10.0 * s, row.y, lw, row.h), 11.5 * s, dim, Align::Left, true);
             let inner = Rect::new(row.x + 12.0 * s + lw, row.y, (right - row.x - 18.0 * s - lw).max(0.0), row.h);
+            // modo seguro: a resposta aparece como bolinhas (dá para digitar, não para ler)
+            let ocultado: String;
+            let text = if seguro {
+                ocultado = "•".repeat(text.chars().count());
+                ocultado.as_str()
+            } else {
+                text
+            };
             let before: String = text.chars().take(caret).collect();
             let bw = r.text_width(&before, 12.0 * s, false);
             let shift = (bw - inner.w + 4.0 * s).max(0.0);
@@ -2492,6 +2517,10 @@ fn draw_phone(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         let app_w = r.text_width(&n.app, 10.5 * s, false).min(110.0 * s);
         r.text(&n.app, Rect::new(row.x + 8.0 * s, row.y, app_w, row.h), 10.5 * s, dim, Align::Left, false);
         let tx = row.x + 16.0 * s + app_w;
+        if seguro {
+            r.text(&crate::obs::so_app(&n.app), Rect::new(tx, row.y, (right - tx - 4.0 * s).max(0.0), row.h), 12.0 * s, fg, Align::Left, true);
+            continue;
+        }
         let line = if n.text.is_empty() { n.title.clone() } else if n.title.is_empty() { n.text.clone() } else { format!("{}  {}", n.title, n.text) };
         let tw = (right - tx - 4.0 * s).max(0.0);
         let title_w = r.text_width(&n.title, 12.0 * s, true).min(tw);
@@ -2559,7 +2588,13 @@ fn draw_notifs(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<
         let when = ago(f.now_ft, n.time);
         let meta = if when.is_empty() { n.app.clone() } else { format!("{} · {}", n.app, when) };
         r.text(&meta, Rect::new(body.x, y + 1.0 * s, body.w, 13.0 * s), 10.5 * s, dim, Align::Left, false);
-        let line = if n.body.is_empty() { n.title.clone() } else { format!("{} — {}", n.title, n.body) };
+        let line = if crate::obs::seguro() {
+            crate::obs::so_app(&n.app)
+        } else if n.body.is_empty() {
+            n.title.clone()
+        } else {
+            format!("{} — {}", n.title, n.body)
+        };
         r.text(&line, Rect::new(body.x, y + 13.0 * s, body.w, 17.0 * s), 12.0 * s, fg, Align::Left, false);
         if c.live {
             hits.push((rect, act));

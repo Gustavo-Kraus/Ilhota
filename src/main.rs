@@ -34,6 +34,7 @@ mod lyrics;
 mod media;
 mod netspeed;
 mod notes;
+mod obs;
 mod phone;
 #[allow(dead_code)]
 mod platform;

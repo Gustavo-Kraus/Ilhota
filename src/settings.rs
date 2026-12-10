@@ -157,6 +157,8 @@ pub const ITEMS: &[Item] = &[
     Item { cat: 5, key: "ha_entities", label: "Home Assistant: botões (light.sala, switch.tomada)", kind: Kind::Text { secret: false } },
     Item { cat: 5, key: "ha_doorbell", label: "Home Assistant: campainha (binary_sensor ou event)", kind: Kind::Text { secret: false } },
     Item { cat: 5, key: "discord", label: "Aba do Discord (call, mutar)", kind: Kind::Toggle },
+    Item { cat: 5, key: "obs", label: "Modo live seguro (OBS)", kind: Kind::Toggle },
+    Item { cat: 5, key: "obs_password", label: "OBS: senha do WebSocket (se houver)", kind: Kind::Text { secret: true } },
     Item { cat: 5, key: "discord_client_id", label: "Discord: Client ID do app", kind: Kind::Text { secret: false } },
     Item { cat: 5, key: "discord_client_secret", label: "Discord: Client Secret", kind: Kind::Text { secret: true } },
     Item { cat: 5, key: "phone_notices", label: "Avisos do celular", kind: Kind::Toggle },

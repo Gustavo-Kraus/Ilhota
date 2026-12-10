@@ -457,6 +457,7 @@ pub(super) fn main() -> Result<()> {
             launcher_key_text: String::new(),
             clips: Vec::new(),
             phone: None,
+            obs: None,
             phone_devs: Vec::new(),
             phone_name: String::new(),
             phone_reply: None,
@@ -502,6 +503,7 @@ pub(super) fn main() -> Result<()> {
             a.update_hook();
             a.hotkey_text = hotkeys_key(&a.cfg);
             a.update_phone();
+            a.update_obs();
             SetTimer(a.hwnd, T_FACE, 1000, None);
             if update::is_installed_copy() {
                 let h = a.hwnd.0 as isize;

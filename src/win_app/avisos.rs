@@ -52,7 +52,10 @@ impl App {
         }
     }
 
-    pub(super) fn show_notice(&mut self, glyph: char, title: String, sub: String, tab: Tab) {
+    pub(super) fn show_notice(&mut self, glyph: char, title: String, mut sub: String, tab: Tab) {
+        if glyph == ui::G_COPY && obs::seguro() {
+            sub.clear(); // "Copiado" sem mostrar o que foi copiado
+        }
         let urgent = glyph == ui::G_CALL; // ligação no celular sempre aparece
         // foco do Pomodoro: só o que importa (chamada, lembrete, agenda, timer, o que você pediu)
         let focusing = self.cfg.focus_silence && self.focus_end.is_some() && !self.focus_break;
@@ -134,8 +137,9 @@ impl App {
                 }
                 sys::Event::BtDisconnected(name) if self.cfg.notice_bluetooth => self.show_notice(ui::G_BT, name, "Desconectado".into(), Tab::Controls),
                 sys::Event::Notification(n) if self.cfg.notice_notifications => {
-                    let title = if n.app.is_empty() { n.title.clone() } else { format!("{} · {}", n.app, n.title) };
-                    self.show_notice(ui::G_BELL, title, n.body.clone(), Tab::Notifs);
+                    let (ntitle, nbody) = obs::aviso(&n.app, n.title.clone(), n.body.clone());
+                    let title = if n.app.is_empty() || ntitle == obs::so_app(&n.app) { ntitle } else { format!("{} · {}", n.app, ntitle) };
+                    self.show_notice(ui::G_BELL, title, nbody, Tab::Notifs);
                     self.notice_app = Some(n.app.clone()).filter(|a| !a.is_empty());
                     dock_win::nudge(&n.app);
                 }
@@ -515,6 +519,9 @@ impl App {
 
     /// Selo da ilha fechada: chamada (vermelho) > timer > evento chegando.
     pub(super) fn badge(&self) -> Option<(char, String, bool)> {
+        if let Some(t) = obs::faixa() {
+            return Some((ui::G_LIVE, t, true));
+        }
         if let Some((_, since)) = &self.call {
             let g = if self.mic_muted { ui::G_MIC_OFF } else { ui::G_MIC };
             return Some((g, mmss_u32(since.elapsed().as_secs() as u32), true));
