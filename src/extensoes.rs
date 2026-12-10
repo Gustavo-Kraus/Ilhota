@@ -391,7 +391,9 @@ mod tests {
 
     #[test]
     fn caminho_fora_da_pasta() {
-        for ruim in ["../x.py", "sub/../../x.py", "/etc/x.py", "C:\\x.py", "\\x.py", "", ".."] {
+        // letra de unidade e barra invertida só são caminho no Windows (no Linux são nome de arquivo)
+        let win: &[&str] = if cfg!(windows) { &["C:\\x.py", "\\x.py"] } else { &[] };
+        for ruim in ["../x.py", "sub/../../x.py", "/etc/x.py", "", ".."].iter().chain(win) {
             assert!(caminho_seguro(ruim).is_err(), "{ruim}");
             assert!(parse(&format!("nome = \"X\"\nexecutar = {ruim:?}"), &p()).is_err(), "{ruim}");
         }
