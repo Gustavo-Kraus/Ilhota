@@ -11,7 +11,8 @@ toml = "0.8"
 toml_edit = "0.22"
 # Celular (KDE Connect): TLS com certificado próprio, puro Rust (serve no Linux também)
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.1.0-pre.0"
+# pré-lançamento, sem auditoria declarada; fixado (=) para o caret não subir sozinho. Usado também no HTTP (http.rs).
+rustls-rustcrypto = "=0.1.0-pre.0"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 sha2 = "0.10"
 

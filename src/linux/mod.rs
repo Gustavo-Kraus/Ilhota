@@ -204,6 +204,8 @@ struct App {
     leave_at: Option<Instant>,
     tab: Tab,
     dirty: bool,
+    /// Última região de entrada enviada ao compositor (só recria quando muda).
+    regiao: Option<(i32, i32, i32, i32)>,
 
     open: Tween,
     mix: Tween,
@@ -590,13 +592,19 @@ impl App {
 
         // só a ilha recebe o ponteiro; o resto da superfície deixa passar
         let isl = if peek_only { crate::render::Rect::new(shape.rect.x, 0.0, shape.rect.w, 6.0 * s) } else { shape.rect.inflate(2.0 * s) };
-        if let Ok(region) = Region::new(&self.compositor) {
-            region.add((isl.x / s).floor() as i32, (isl.y / s).floor() as i32, (isl.w / s).ceil() as i32, (isl.h / s).ceil() as i32);
-            self.layer.wl_surface().set_input_region(Some(region.wl_region()));
+        let r4 = ((isl.x / s).floor() as i32, (isl.y / s).floor() as i32, (isl.w / s).ceil() as i32, (isl.h / s).ceil() as i32);
+        if self.regiao != Some(r4) {
+            if let Ok(region) = Region::new(&self.compositor) {
+                region.add(r4.0, r4.1, r4.2, r4.3);
+                self.layer.wl_surface().set_input_region(Some(region.wl_region()));
+                self.regiao = Some(r4);
+            }
         }
 
         let (bw, bh) = (self.r.width, self.r.height);
         let Ok((buffer, canvas)) = self.pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888) else {
+            // update() zerou o pedido: sem isto a ilha fica com o quadro antigo até o próximo evento
+            self.dirty = true;
             return;
         };
         self.r.copy_bgra(canvas);
@@ -617,6 +625,14 @@ impl App {
 fn fake_eq(t: f32) -> [f32; 3] {
     let f = |a: f32, b: f32, p: f32| (0.5 + 0.28 * (t * a + p).sin() + 0.18 * (t * b + p * 2.3).sin()).clamp(0.08, 1.0);
     [f(7.1, 12.3, 0.0), f(9.4, 5.7, 1.9), f(6.2, 14.1, 3.7)]
+}
+
+/// Falha ao iniciar no Wayland: mensagem que diz o que fazer, em vez de panic.
+fn ou_sai<T, E: std::fmt::Display>(r: Result<T, E>, etapa: &str) -> T {
+    r.unwrap_or_else(|e| {
+        eprintln!("Ilhota: não deu para {etapa} ({e}). Rode dentro de uma sessão Plasma (Wayland).");
+        std::process::exit(1)
+    })
 }
 
 pub fn main() {
@@ -656,18 +672,18 @@ pub fn main() {
             std::process::exit(1);
         }
     };
-    let (globals, queue) = registry_queue_init::<App>(&conn).expect("registro do Wayland");
+    let (globals, queue) = ou_sai(registry_queue_init::<App>(&conn), "ler os programas do compositor");
     let qh = queue.handle();
-    let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("calloop");
-    WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).expect("fonte do Wayland");
+    let mut event_loop: EventLoop<App> = ou_sai(EventLoop::try_new(), "criar o laço de eventos");
+    ou_sai(WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()), "ligar a conexão ao laço");
 
-    let (ping, ping_src) = calloop::ping::make_ping().expect("ping");
-    event_loop.handle().insert_source(ping_src, |_, _, app: &mut App| app.messages()).expect("ping no laço");
+    let (ping, ping_src) = ou_sai(calloop::ping::make_ping(), "criar o aviso de repintura");
+    ou_sai(event_loop.handle().insert_source(ping_src, |_, _, app: &mut App| app.messages()), "ligar o aviso ao laço");
     let ping = Mutex::new(ping);
     crate::platform::set_waker(move || ping.lock().unwrap().ping());
 
-    let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
-    let shm = Shm::bind(&globals, &qh).expect("wl_shm");
+    let compositor = ou_sai(CompositorState::bind(&globals, &qh), "achar o compositor (wl_compositor)");
+    let shm = ou_sai(Shm::bind(&globals, &qh), "achar a memória compartilhada (wl_shm)");
     let surface = compositor.create_surface(&qh);
     let (w, h) = window_size(&cfg);
     let test_window = args.iter().any(|a| a == "--window");
@@ -684,7 +700,7 @@ pub fn main() {
                 eprintln!("Ilhota: o compositor não tem layer-shell (precisa do KDE Plasma, Hyprland, Sway…). Para testar numa janela comum: ilhota --window");
                 std::process::exit(1);
             }
-            let xdg = XdgShell::bind(&globals, &qh).expect("xdg-shell");
+            let xdg = ou_sai(XdgShell::bind(&globals, &qh), "achar o xdg-shell");
             let win = xdg.create_window(surface, WindowDecorations::ServerDefault, &qh);
             win.set_title("Ilhota (teste)");
             win.set_app_id("ilhota");
@@ -695,8 +711,8 @@ pub fn main() {
     layer.set_size(w, h);
     layer.commit();
 
-    let pool = SlotPool::new((w * h * 4) as usize, &shm).expect("memória compartilhada");
-    let r = Renderer::new(w as i32, h as i32, 1.0, &cfg.font_family).expect("renderizador");
+    let pool = ou_sai(SlotPool::new((w * h * 4) as usize, &shm), "reservar memória para os quadros");
+    let r = ou_sai(Renderer::new(w as i32, h as i32, 1.0, &cfg.font_family), "preparar o desenho");
     let now = Instant::now();
     let mut app = App {
         registry: RegistryState::new(&globals),
@@ -723,6 +739,7 @@ pub fn main() {
         leave_at: None,
         tab: Tab::Media,
         dirty: true,
+        regiao: None,
         open: Tween::new(0.0, true),
         mix: Tween::new(0.0, false),
         fit_w: Tween::new(0.0, false),

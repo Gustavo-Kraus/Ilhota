@@ -132,8 +132,7 @@ pub fn change(q: &Quote) -> String {
 
 /// Linhas da aba Hoje (uma por cotação).
 pub fn line(list: &[Quote]) -> String {
-    list.iter().map(|q| format!("{}  {}", money(q), change(q))).collect::<Vec<_>>().join("
-")
+    list.iter().map(|q| format!("{}  {}", money(q), change(q))).collect::<Vec<_>>().join("\n")
 }
 
 /// Avisos que dispararam agora. `armed` guarda quais regras podem avisar
@@ -152,6 +151,12 @@ pub fn fired(rules: &[Alert], list: &[Quote], armed: &mut Vec<bool>) -> Vec<(Ale
         }
     }
     out
+}
+
+/// Ao mudar as regras: regra igual à anterior mantém o estado de aviso (senão
+/// repetiria o aviso); regra nova ou alterada começa armada.
+fn rearma(antigas: &[Alert], novas: &[Alert], armed: &[bool]) -> Vec<bool> {
+    novas.iter().map(|n| antigas.iter().position(|a| a == n).and_then(|j| armed.get(j).copied()).unwrap_or(true)).collect()
 }
 
 pub struct Handle {
@@ -204,7 +209,7 @@ impl Handle {
                     Ok((l, r)) => {
                         list = l;
                         if r != rules {
-                            armed.clear();
+                            armed = rearma(&alerts(&rules), &alerts(&r), &armed);
                         }
                         rules = r;
                     }
@@ -234,9 +239,13 @@ mod tests {
         let cs = codes("USD, EUR, BTC");
         let q = parse(&j, &cs);
         assert_eq!(q.len(), 2);
-        assert_eq!(line(&q), "US$ 5,70  ▲0,8%
-BTC 275,5 mil  ▼7,9%");
+        assert_eq!(line(&q), "US$ 5,70  ▲0,8%\nBTC 275,5 mil  ▼7,9%");
         assert_eq!(url(&cs), "https://economia.awesomeapi.com.br/json/last/USD-BRL,EUR-BRL,BTC-BRL");
+        // regra inalterada mantém o desarme; a alterada começa armada
+        let a = alerts("USD > 5.5; EUR > 6");
+        let b = alerts("EUR > 6; USD > 5.5");
+        assert_eq!(rearma(&a, &b, &[false, true]), vec![true, false]);
+        assert_eq!(rearma(&a, &alerts("USD > 5.6"), &[false, true]), vec![true]);
         // avisa uma vez, rearma quando volta
         let mut armed = Vec::new();
         let rule = alerts("USD > 5.5");

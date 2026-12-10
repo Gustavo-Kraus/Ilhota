@@ -21,8 +21,7 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Ilhota";
 
 pub fn install_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into());
-    base.join("Programs").join("Ilhota")
+    crate::platform::pasta_do_usuario("LOCALAPPDATA").join("Programs").join("Ilhota")
 }
 
 pub fn installed_exe() -> PathBuf {
@@ -36,11 +35,13 @@ fn shortcut_path() -> Option<PathBuf> {
 
 /// Liga/desliga o "iniciar com o Windows" (chave Run do usuário).
 pub fn set_autostart(on: bool) {
+    // só aponta para a instalação: um exe de Downloads ou target\ sumiria no login seguinte
+    if on && !installed_exe().exists() {
+        return;
+    }
     unsafe {
         if on {
-            let exe = if installed_exe().exists() { installed_exe() } else { std::env::current_exe().unwrap_or_else(|_| installed_exe()) };
-            let value: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), w!("Ilhota"), REG_SZ.0, Some(value.as_ptr() as *const _), (value.len() * 2) as u32);
+            set_str(RUN_KEY, "Ilhota", &format!("\"{}\"", installed_exe().display()));
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), w!("Ilhota"));
         }
@@ -201,7 +202,9 @@ pub fn install(start: bool) -> Result<String, String> {
 /// `ilhota --uninstall`: tira atalho e início automático (a configuração fica).
 pub fn uninstall() -> String {
     let mut log = Vec::new();
-    if running() && quit_running() {
+    let rodando = running();
+    let fechou = !rodando || quit_running();
+    if rodando && fechou {
         log.push("fechei a Ilhota".to_string());
     }
     set_autostart(false);
@@ -218,12 +221,15 @@ pub fn uninstall() -> String {
     let inside = me.is_some_and(|m| install_dir().canonicalize().is_ok_and(|d| m.starts_with(d)));
     if !inside && std::fs::remove_dir_all(install_dir()).is_ok() {
         log.push(format!("apaguei {}", install_dir().display()));
-    } else if inside {
+    } else if inside && fechou {
         // o próprio executável está na pasta: apaga logo depois de sair
         use std::os::windows::process::CommandExt;
         let dir = install_dir();
         let _ = std::process::Command::new("cmd.exe").raw_arg(format!("/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"{}\"", dir.display())).creation_flags(0x0800_0000).spawn();
         log.push(format!("a pasta {} some em alguns segundos", dir.display()));
+    } else if !fechou {
+        // exe travado: a pasta não some, então não prometer a remoção
+        log.push(format!("a Ilhota não fechou: feche-a pela bandeja e apague a pasta {} depois", install_dir().display()));
     } else {
         log.push(format!("pode apagar a pasta {}", install_dir().display()));
     }
@@ -234,7 +240,7 @@ pub fn uninstall() -> String {
 /// Aberta com dois cliques fora da pasta de instalação (ex.: em Downloads):
 /// pergunta se instala. `true` = instalou (ou falhou e avisou): não abre esta cópia.
 pub fn offer_install() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDCANCEL, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO};
     let Ok(me) = std::env::current_exe() else { return false };
     let low = me.display().to_string().to_lowercase();
     if low.contains("\\target\\") || me.canonicalize().ok() == installed_exe().canonicalize().ok() {
@@ -246,10 +252,8 @@ pub fn offer_install() -> bool {
     } else {
         format!("Instalar a Ilhota {}?\n\nFica em {}, no menu Iniciar e abre com o Windows (sem precisar de administrador). Dá para desinstalar em Configurações › Aplicativos.\n\nSim: instala e abre.\nNão: só abre este arquivo agora.", env!("CARGO_PKG_VERSION"), install_dir().display())
     };
-    let r = unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Ilhota"), MB_YESNOCANCEL | MB_ICONQUESTION) };
-    if r == IDCANCEL {
-        return true;
-    }
+    // sem Cancelar: Não e o X abrem só este arquivo, como o texto diz
+    let r = unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Ilhota"), MB_YESNO | MB_ICONQUESTION) };
     if r != IDYES {
         return false;
     }

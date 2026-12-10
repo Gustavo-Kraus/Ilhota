@@ -90,19 +90,34 @@ fn iso_to_unix(s: &str) -> i64 {
     days * 86_400 + num(11, 13) * 3600 + num(14, 16) * 60
 }
 
+/// Quão bem um nome de time casa com o que foi pedido: 2 = igual, 1 = prefixo
+/// ("atletico" casa com "Atlético-MG"), 0 = não casa.
+fn nivel_casa(nome: &str, want: &str) -> u8 {
+    let f = crate::launcher::fold(nome);
+    if f.is_empty() {
+        0
+    } else if f == want {
+        2
+    } else if f.starts_with(&format!("{want} ")) || f.starts_with(&format!("{want}-")) {
+        1
+    } else {
+        0
+    }
+}
+
 /// Procura o time num placar da ESPN (JSON de `scoreboard`).
 pub fn find(j: &serde_json::Value, team: &str, league: &str) -> Vec<Match> {
     let want = crate::launcher::fold(team.trim());
-    let mut out = Vec::new();
+    let mut out: Vec<(u8, Match)> = Vec::new();
     if want.is_empty() {
-        return out;
+        return Vec::new();
     }
-    let Some(evs) = j.get("events").and_then(|e| e.as_array()) else { return out };
+    let Some(evs) = j.get("events").and_then(|e| e.as_array()) else { return Vec::new() };
     for e in evs {
         let Some(c) = e.get("competitions").and_then(|c| c.get(0)) else { continue };
         let Some(teams) = c.get("competitors").and_then(|t| t.as_array()) else { continue };
         let mut m = Match { id: e.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(), league: league.to_string(), start: iso_to_unix(e.get("date").and_then(|v| v.as_str()).unwrap_or("")), ..Default::default() };
-        let mut hit = false;
+        let mut nivel = 0u8;
         for t in teams {
             let tm = t.get("team");
             let s = |k: &str| tm.and_then(|x| x.get(k)).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -111,21 +126,18 @@ pub fn find(j: &serde_json::Value, team: &str, league: &str) -> Vec<Match> {
             let abbr = s("abbreviation");
             let score = t.get("score").and_then(|v| v.as_str()).and_then(|v| v.parse().ok()).unwrap_or(0);
             let home = t.get("homeAway").and_then(|v| v.as_str()) == Some("home");
-            let is_mine = [&name, &short, &abbr].iter().any(|n| {
-                let f = crate::launcher::fold(n);
-                !f.is_empty() && (f == want || f.starts_with(&format!("{want} ")) || f.starts_with(&format!("{want}-")))
-            });
+            let n = [&name, &short, &abbr].iter().map(|x| nivel_casa(x, &want)).max().unwrap_or(0);
             if home {
                 (m.home, m.home_abbr, m.hs) = (name, abbr, score);
             } else {
                 (m.away, m.away_abbr, m.aws) = (name, abbr, score);
             }
-            if is_mine {
-                hit = true;
+            if n > nivel {
+                nivel = n;
                 m.mine_home = home;
             }
         }
-        if !hit {
+        if nivel == 0 {
             continue;
         }
         let st = e.get("status");
@@ -136,9 +148,11 @@ pub fn find(j: &serde_json::Value, team: &str, league: &str) -> Vec<Match> {
             _ => Phase::Pre,
         };
         m.clock = ty.and_then(|t| t.get("shortDetail")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        out.push(m);
+        out.push((nivel, m));
     }
-    out
+    // Nome igual ganha de prefixo: só os jogos do melhor casamento seguem adiante
+    let melhor = out.iter().map(|(n, _)| *n).max().unwrap_or(0);
+    out.into_iter().filter(|(n, _)| *n == melhor).map(|(_, m)| m).collect()
 }
 
 /// O jogo que interessa agora: rolando > começa em até 12 h > acabou há até 3 h.
@@ -172,16 +186,20 @@ impl Handle {
                 let mut live_or_soon = false;
                 if !team.trim().is_empty() {
                     let mut all = Vec::new();
+                    let mut ok_all = true;
                     for lg in leagues.split(',').map(str::trim).filter(|l| !l.is_empty()) {
                         let url = format!("https://site.api.espn.com/apis/site/v2/sports/soccer/{}/scoreboard", http::encode(lg));
-                        if let Some(j) = http::get(&url, &[]).ok().filter(|r| r.ok()).and_then(|r| r.json()) {
-                            all.extend(find(&j, &team, lg));
+                        match http::get(&url, &[]).ok().filter(|r| r.ok()).and_then(|r| r.json()) {
+                            Some(j) => all.extend(find(&j, &team, lg)),
+                            None => ok_all = false,
                         }
                     }
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
                     let m = pick(all, now);
-                    live_or_soon = m.as_ref().is_some_and(|m| m.phase == Phase::Live || (m.phase == Phase::Pre && m.start - now <= 15 * 60));
                     let mut cur = st.lock().unwrap();
+                    // Liga que falhou pode ter o jogo: mantém o estado atual (senão gols e fim da falha somem)
+                    let m = if m.is_none() && !ok_all { (*cur).clone() } else { m };
+                    live_or_soon = m.as_ref().is_some_and(|m| m.phase == Phase::Live || (m.phase == Phase::Pre && m.start - now <= 15 * 60));
                     let changed = *cur != m;
                     if let Some(new) = &m {
                         let evs = events(cur.as_ref(), new);
@@ -200,6 +218,8 @@ impl Handle {
                     Ok((t, l)) => {
                         if t != team {
                             *st.lock().unwrap() = None;
+                            // sem isso, o novo time sem jogo na janela deixa o placar antigo na tela
+                            crate::platform::post(hwnd, WM_FOOTBALL, 0, 0);
                         }
                         (team, leagues) = (t, l);
                         if team.trim().is_empty() {
@@ -268,6 +288,24 @@ mod tests {
         assert_eq!(done.goals(), (2, 1));
         // jogo novo (outro id) não avisa nada
         assert!(events(None, &done).is_empty());
+    }
+
+    #[test]
+    fn nome_exato_ganha_de_prefixo() {
+        let j = serde_json::json!({"events": [
+            {"id": "1", "date": "2026-12-03T00:30Z", "status": {"type": {"state": "pre"}}, "competitions": [{"competitors": [
+                {"homeAway": "home", "score": "0", "team": {"displayName": "Atlético-GO", "shortDisplayName": "Atlético-GO", "abbreviation": "ACG"}},
+                {"homeAway": "away", "score": "0", "team": {"displayName": "Vasco", "shortDisplayName": "Vasco", "abbreviation": "VAS"}}
+            ]}]},
+            {"id": "2", "date": "2026-12-04T00:30Z", "status": {"type": {"state": "pre"}}, "competitions": [{"competitors": [
+                {"homeAway": "home", "score": "0", "team": {"displayName": "Outro", "shortDisplayName": "Outro", "abbreviation": "OUT"}},
+                {"homeAway": "away", "score": "0", "team": {"displayName": "Atlético", "shortDisplayName": "Atlético", "abbreviation": "CAM"}}
+            ]}]}
+        ]});
+        let r = find(&j, "atletico", "bra.1");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].id, "2");
+        assert!(!r[0].mine_home);
     }
 
     #[test]

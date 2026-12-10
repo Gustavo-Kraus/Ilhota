@@ -33,7 +33,13 @@ pub fn now_unix() -> i64 {
 
 impl Store {
     pub fn load() -> Store {
-        std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let p = path();
+        let Ok(t) = std::fs::read_to_string(&p) else { return Store::default() };
+        serde_json::from_str(&t).unwrap_or_else(|_| {
+            // guarda o arquivo ilegível antes que o próximo save o sobrescreva
+            let _ = std::fs::copy(&p, p.with_extension("json.bak"));
+            Store::default()
+        })
     }
 
     pub fn save(&self) {
@@ -49,14 +55,22 @@ impl Store {
         }
     }
 
-    /// Nova nota no topo. Texto vazio não entra.
+    /// Nova nota no topo. Texto vazio não entra; lista cheia sem feita para
+    /// sair também não (nunca se apaga uma nota pendente, que pode ter lembrete).
     pub fn add(&mut self, text: &str) -> bool {
         let t = text.trim();
         if t.is_empty() {
             return false;
         }
+        if self.items.len() >= MAX {
+            match self.items.iter().rposition(|n| n.done) {
+                Some(i) => {
+                    self.items.remove(i);
+                }
+                None => return false,
+            }
+        }
         self.items.insert(0, Note { text: t.chars().take(200).collect(), done: false, remind_at: None });
-        self.items.truncate(MAX);
         true
     }
 
@@ -165,6 +179,22 @@ mod tests {
         assert!(s.due(now + 899).is_empty());
         assert_eq!(s.due(now + 900), vec!["x".to_string()]);
         assert_eq!(s.items[0].remind_at, None);
+    }
+
+    #[test]
+    fn lista_cheia_nao_apaga_pendente() {
+        let mut s = Store::default();
+        for i in 0..MAX {
+            s.add(&format!("n{i}"));
+        }
+        s.cycle_reminder(MAX - 1, 0, 0); // a mais antiga tem lembrete
+        assert!(!s.add("nova"));
+        assert_eq!(s.items.len(), MAX);
+        s.toggle(3); // uma feita: é ela que sai
+        assert!(s.add("nova"));
+        assert_eq!(s.items.len(), MAX);
+        assert!(s.items.iter().all(|n| !n.done));
+        assert!(s.items.last().unwrap().remind_at.is_some());
     }
 
     #[test]

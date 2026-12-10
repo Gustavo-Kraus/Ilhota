@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,13 +34,21 @@ fn path() -> PathBuf {
 }
 
 fn load_all() -> BTreeMap<String, Vec<Win>> {
-    std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let p = path();
+    let Ok(t) = std::fs::read_to_string(&p) else { return BTreeMap::new() };
+    serde_json::from_str(&t).unwrap_or_else(|_| {
+        // guarda o arquivo ilegível antes que o próximo save o sobrescreva
+        let _ = std::fs::copy(&p, p.with_extension("json.bak"));
+        BTreeMap::new()
+    })
 }
 
-fn save_all(m: &BTreeMap<String, Vec<Win>>) {
-    if let Ok(t) = serde_json::to_string_pretty(m) {
-        let _ = std::fs::write(path(), t);
-    }
+/// Grava por arquivo temporário + rename, para um corte no meio não deixar o JSON truncado.
+fn save_all(m: &BTreeMap<String, Vec<Win>>) -> bool {
+    let Ok(t) = serde_json::to_string_pretty(m) else { return false };
+    let p = path();
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &p).is_ok()
 }
 
 /// Nomes guardados.
@@ -131,7 +140,10 @@ pub fn save(name: &str) -> usize {
     let mut m = load_all();
     let key = key_of(&m, name).unwrap_or_else(|| name.trim().to_string());
     m.insert(key, list);
-    save_all(&m);
+    // falha de escrita não conta como salvo
+    if !save_all(&m) {
+        return 0;
+    }
     n
 }
 
@@ -139,8 +151,7 @@ pub fn delete(name: &str) -> bool {
     let mut m = load_all();
     let Some(k) = key_of(&m, name) else { return false };
     m.remove(&k);
-    save_all(&m);
-    true
+    save_all(&m)
 }
 
 /// Palavras do título em comum (para achar a janela certa do mesmo programa).
@@ -181,9 +192,54 @@ fn pair(saved: &[Win], live: &[(String, String)]) -> Vec<Option<usize>> {
 }
 
 /// Programas que não dá (ou não faz sentido) abrir de novo pelo .exe.
+/// Só caminho absoluto de .exe: o caminho vem de um JSON editável.
 fn can_launch(exe: &str) -> bool {
-    let name = std::path::Path::new(exe).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    !["explorer.exe", "applicationframehost.exe", "systemsettings.exe", "taskmgr.exe", "ilhota.exe"].contains(&name.as_str()) && !exe.to_lowercase().contains("\\windowsapps\\")
+    let p = std::path::Path::new(exe);
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    p.is_absolute()
+        && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && !["explorer.exe", "applicationframehost.exe", "systemsettings.exe", "taskmgr.exe", "ilhota.exe"].contains(&name.as_str())
+        && !exe.to_lowercase().contains("\\windowsapps\\")
+}
+
+/// Leva o retângulo para dentro da área de trabalho `t`, mantendo o tamanho (o que couber).
+fn encaixa(r: RECT, t: RECT) -> RECT {
+    let w = (r.right - r.left).min(t.right - t.left);
+    let h = (r.bottom - r.top).min(t.bottom - t.top);
+    let x = r.left.clamp(t.left, t.right - w);
+    let y = r.top.clamp(t.top, t.bottom - h);
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// Se o retângulo salvo não cai em nenhum monitor (monitor desligado, DPI mudado),
+/// devolve para a área de trabalho do primário.
+fn na_tela(r: RECT) -> RECT {
+    unsafe {
+        if !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).0.is_null() {
+            return r;
+        }
+        let prim = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(prim, &mut mi).as_bool() {
+            encaixa(r, mi.rcWork)
+        } else {
+            r
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_encaixa {
+    use super::*;
+
+    #[test]
+    fn encaixa_na_area_de_trabalho() {
+        let t = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let r = RECT { left: 2400, top: 100, right: 3000, bottom: 500 };
+        assert_eq!(encaixa(r, t), RECT { left: 1320, top: 100, right: 1920, bottom: 500 });
+        let grande = RECT { left: -50, top: -50, right: 3000, bottom: 2000 };
+        assert_eq!(encaixa(grande, t), RECT { left: 0, top: 0, right: 1920, bottom: 1040 });
+    }
 }
 
 /// Devolve as janelas para o lugar. Com `launch`, abre os programas que
@@ -206,14 +262,14 @@ pub fn restore(name: &str, launch: bool) -> Option<(usize, usize)> {
                         3 => SW_SHOWMAXIMIZED.0 as u32,
                         _ => SW_SHOWNORMAL.0 as u32,
                     },
-                    rcNormalPosition: RECT { left: w.x, top: w.y, right: w.x + w.w, bottom: w.y + w.h },
+                    rcNormalPosition: na_tela(RECT { left: w.x, top: w.y, right: w.x + w.w, bottom: w.y + w.h }),
                     ..Default::default()
                 };
                 if unsafe { SetWindowPlacement(live[*j].hwnd, &wp) }.is_ok() {
                     moved += 1;
                 }
             }
-            None if launch && can_launch(&w.exe) && !started.iter().any(|s| s.eq_ignore_ascii_case(&w.exe)) && !keys.iter().any(|(e, _)| e.eq_ignore_ascii_case(&w.exe)) => {
+            None if launch && can_launch(&w.exe) && std::path::Path::new(&w.exe).exists() && !started.iter().any(|s| s.eq_ignore_ascii_case(&w.exe)) && !keys.iter().any(|(e, _)| e.eq_ignore_ascii_case(&w.exe)) => {
                 if std::process::Command::new(&w.exe).spawn().is_ok() {
                     started.push(w.exe.clone());
                 }

@@ -316,7 +316,14 @@ fn check_and_download_into(current: &str, dir: &std::path::Path) -> Result<Optio
 
 /// Roda o executável novo com `--install` (ele fecha esta Ilhota e troca).
 pub fn apply(path: &std::path::Path) {
-    let _ = std::process::Command::new(path).arg("--install").spawn();
+    // uma troca por vez: "procurar de novo" com a versão já baixada não abre outro --install
+    static TROCANDO: AtomicBool = AtomicBool::new(false);
+    if TROCANDO.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if std::process::Command::new(path).arg("--install").spawn().is_err() {
+        TROCANDO.store(false, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]

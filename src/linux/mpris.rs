@@ -1,6 +1,6 @@
 //! Música no Linux: qualquer player com MPRIS (Spotify, Firefox, VLC, Elisa…).
 //!
-//! Uma thread pergunta ao D-Bus a cada segundo (barato) e avisa a janela
+//! Uma thread pergunta ao D-Bus a cada segundo (3 s quando nada toca) e avisa a janela
 //! quando algo muda. Comandos (tocar/pausar, próxima…) vão por um canal.
 
 use crate::media::{Cmd, NowPlaying};
@@ -27,10 +27,19 @@ impl Media {
         let now = Arc::new(Mutex::new(None));
         let shared = now.clone();
         std::thread::spawn(move || {
+            // sem D-Bus a thread tenta de novo a cada 5 s; o aviso sai só na primeira falha
+            let mut avisou = false;
             loop {
                 match Connection::session() {
-                    Ok(c) => run(&c, &rx, &shared),
-                    Err(e) => crate::log(&format!("mpris: sem D-Bus: {e}")),
+                    Ok(c) => {
+                        avisou = false;
+                        run(&c, &rx, &shared)
+                    }
+                    Err(e) if !avisou => {
+                        crate::log(&format!("mpris: sem D-Bus: {e}"));
+                        avisou = true;
+                    }
+                    Err(_) => {}
                 }
                 std::thread::sleep(Duration::from_secs(5));
             }
@@ -102,33 +111,33 @@ fn run(conn: &Connection, rx: &Receiver<Cmd>, shared: &Mutex<Option<NowPlaying>>
                     anchor: Some(Instant::now()),
                 },
                 t.id,
-                (pos / 2_000_000) as i64, // posição grosseira: pulo de faixa/seek muda a chave
-            ))
+                ))
         });
 
         let key = match &np {
-            Some((m, id, _)) => format!("{}|{}|{}|{}|{}|{}", id, m.title, m.artist, m.playing, m.art_id, m.duration as i64),
+            Some((m, id)) => format!("{}|{}|{}|{}|{}|{}", id, m.title, m.artist, m.playing, m.art_id, m.duration as i64),
             None => String::new(),
         };
         let seek_moved = {
             let g = shared.lock().unwrap();
             match (&*g, &np) {
-                (Some(old), Some((new, _, _))) => (old.position_now() - new.position).abs() > 2.5,
+                (Some(old), Some((new, _))) => (old.position_now() - new.position).abs() > 2.5,
                 _ => false,
             }
         };
         if key != last_key || seek_moved {
             last_key = key;
-            *shared.lock().unwrap() = np.as_ref().map(|(m, _, _)| m.clone());
+            *shared.lock().unwrap() = np.as_ref().map(|(m, _)| m.clone());
             crate::platform::post(0, WM_MEDIA, 0, 0);
         }
 
-        // espera comandos por até 1 s
-        let deadline = Instant::now() + Duration::from_millis(1000);
+        // espera comandos; sem nada tocando, confere a cada 3 s (chamadas D-Bus cada vez mais raras)
+        let tocando = np.as_ref().is_some_and(|(m, _)| m.playing);
+        let deadline = Instant::now() + Duration::from_millis(if tocando { 1000 } else { 3000 });
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match rx.recv_timeout(left) {
                 Ok(cmd) => {
-                    if let (Some(n), Some((_, id, _))) = (&current, &np) {
+                    if let (Some(n), Some((_, id))) = (&current, &np) {
                         command(conn, n, id, cmd);
                     }
                     std::thread::sleep(Duration::from_millis(120));
@@ -217,13 +226,27 @@ fn fetch_art(url: &str) -> Option<Vec<u8>> {
         return None;
     }
     if let Some(path) = url.strip_prefix("file://") {
-        return std::fs::read(percent_decode(path)).ok();
+        let path = percent_decode(path);
+        // o player escolhe o caminho: só imagem de tamanho razoável, para não ler qualquer arquivo
+        if !std::fs::metadata(&path).is_ok_and(|m| m.len() <= 10 << 20) {
+            return None;
+        }
+        return std::fs::read(&path).ok().filter(|b| e_imagem(b));
     }
     if url.starts_with("https://") || url.starts_with("http://") {
         let r = crate::http::get(url, &[]).ok()?;
         return (r.status == 200 && !r.body.is_empty()).then_some(r.body);
     }
     None
+}
+
+/// Cabeçalho de imagem (JPEG, PNG, GIF, WebP): confere o conteúdo, não o nome, porque
+/// players nem sempre dão extensão ao arquivo da capa.
+fn e_imagem(b: &[u8]) -> bool {
+    b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"\x89PNG\r\n\x1a\n")
+        || b.starts_with(b"GIF8")
+        || (b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP")
 }
 
 fn percent_decode(s: &str) -> String {
@@ -254,5 +277,15 @@ mod tests {
         // "%" + letra + "ã" sem codificar: antes cortava a &str no meio do "ã"
         assert_eq!(super::percent_decode("/home/u/100%aã.jpg"), "/home/u/100%aã.jpg");
         assert_eq!(super::percent_decode("/fim%4"), "/fim%4");
+    }
+
+    #[test]
+    fn capa_local_so_imagem() {
+        assert!(super::e_imagem(b"\x89PNG\r\n\x1a\nresto"));
+        assert!(super::e_imagem(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(super::e_imagem(b"RIFF\0\0\0\0WEBPVP8 "));
+        assert!(!super::e_imagem(b"root:x:0:0:root:/root:/bin/bash"));
+        assert!(!super::e_imagem(b"RIFF\0\0\0\0WAVE"));
+        assert!(!super::e_imagem(b""));
     }
 }

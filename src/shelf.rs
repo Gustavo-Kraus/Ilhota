@@ -42,7 +42,11 @@ pub fn load() -> Vec<PathBuf> {
 
 pub fn save(items: &[PathBuf]) {
     let text: String = items.iter().map(|p| format!("{}\n", p.display())).collect();
-    let _ = std::fs::write(file(), text);
+    // tmp + rename: um corte no meio não deixa a prateleira truncada
+    let (tmp, p) = (file().with_extension("txt.tmp"), file());
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
 }
 
 /// Junta sem repetir, na ordem em que chegaram.
@@ -82,11 +86,13 @@ pub(crate) fn files_of(data: &IDataObject) -> Vec<PathBuf> {
 #[implement(IDropTarget)]
 pub struct Target {
     hwnd: isize,
+    /// O que está sobre a ilha tem arquivos (ajusta o cursor no DragOver).
+    files: AtomicBool,
 }
 
 impl Target {
     pub fn new(hwnd: HWND) -> IDropTarget {
-        Target { hwnd: hwnd.0 as isize }.into()
+        Target { hwnd: hwnd.0 as isize, files: AtomicBool::new(false) }.into()
     }
 }
 
@@ -100,7 +106,9 @@ impl Target_Impl {
 
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let ok = ENABLED.load(Ordering::Relaxed) && !DRAGGING_OUT.load(Ordering::Relaxed) && data.is_some_and(has_files);
+        let files = data.is_some_and(has_files);
+        self.files.store(files, Ordering::Relaxed);
+        let ok = ENABLED.load(Ordering::Relaxed) && !DRAGGING_OUT.load(Ordering::Relaxed) && files;
         unsafe { *effect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
         if ok {
             self.post(1);
@@ -110,7 +118,7 @@ impl IDropTarget_Impl for Target_Impl {
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         // só guardamos o caminho: para quem arrasta, é uma cópia (nunca apaga o original)
-        let ok = ENABLED.load(Ordering::Relaxed) && !DRAGGING_OUT.load(Ordering::Relaxed);
+        let ok = ENABLED.load(Ordering::Relaxed) && !DRAGGING_OUT.load(Ordering::Relaxed) && self.files.load(Ordering::Relaxed);
         unsafe { *effect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
         Ok(())
     }

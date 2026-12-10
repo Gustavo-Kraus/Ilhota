@@ -64,7 +64,8 @@ impl WeatherHandle {
             loop {
                 if !place.trim().is_empty() {
                     if coords.is_none() {
-                        coords = locate(&place);
+                        // coordenadas não têm nome: mostra o texto da config
+                        coords = locate(&place).map(|(la, lo, n)| (la, lo, if n.is_empty() { place.clone() } else { n }));
                     }
                     if let Some((lat, lon, name)) = &coords {
                         if let Some(w) = forecast(*lat, *lon, name) {
@@ -81,9 +82,9 @@ impl WeatherHandle {
                         if new != place {
                             place = new;
                             coords = None;
-                            if place.trim().is_empty() {
-                                *st.lock().unwrap() = None;
-                            }
+                            // sem limpar, a cidade antiga fica na tela se a busca da nova falhar
+                            *st.lock().unwrap() = None;
+                            crate::platform::post(raw, WM_WEATHER, 0, 0);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
