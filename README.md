@@ -135,7 +135,8 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
 - Abas na ilha aberta: Música, Controles (Bluetooth e rede/Wi-Fi; botão direito abre
   as Configurações) e Notificações (central de notificações; clique remove, "Limpar").
 - Avisos rápidos: aparelho Bluetooth conectou/desconectou, notificação nova.
-- Aba Hoje: clima (Open-Meteo, `weather_city`) e próximos eventos do Google Agenda,
+- Aba Hoje: clima completo com os próximos 5 dias (Open-Meteo, `weather_city`; de hora em
+  hora a ilha fechada mostra o clima, `weather_peek`) e próximos eventos do Google Agenda,
   com aviso antes de cada evento.
 - Letras sincronizadas (LRCLIB): linha cantada na ilha fechada e aba Letra (clique pula).
 - Timer de foco (aba Controles): contagem na ilha fechada, aviso ao terminar.
@@ -225,6 +226,10 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
     pelo próprio Windows), botão da bandeja (configurações rápidas, notificações, ícones da
     bandeja, Gerenciador de Tarefas) e relógio com bateria — clique abre um calendário com
     os próximos eventos da agenda.
+  - Gerenciador de tarefas próprio, no botão ao lado da bandeja (`dock_tasks`): processos
+    agrupados por programa, como no do Windows, com busca, ordem por coluna e "Finalizar
+    tarefa" (botão, Delete ou botão direito), e a aba Desempenho com CPU, memória, disco,
+    rede e GPU. Processos de administrador só fecham com a Ilhota como administrador.
   - Ações rápidas no botão direito (janela anônima nos navegadores, pastas no Explorer,
     tocar/pular na música, abrir local do arquivo) e grupos de apps (`dock_groups`:
     "Trabalho = code, chrome") que abrem juntos.

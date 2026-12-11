@@ -31,7 +31,7 @@ use crate::dock::{self, Kind, Metrics, ViewItem};
 use crate::launcher::fold;
 use crate::render::{Align, Color, Rect, Renderer};
 
-mod apps;
+pub(crate) mod apps;
 mod arrastar;
 mod desenho;
 mod ilha;

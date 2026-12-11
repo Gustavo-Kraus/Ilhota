@@ -118,6 +118,7 @@ notice_width = 360
 # Clima (Open-Meteo, grátis): cidade ou "latitude,longitude". Vazio = sem clima.
 weather_city = ""
 rain_alert = true             # aviso na ilha quando a chuva está chegando
+weather_peek = true           # de hora em hora a ilha fechada mostra o clima por 8 s
 
 # Placar do seu time (placar público da ESPN; só a liga sai do PC). Vazio = desligado.
 # Ex.: "Flamengo", "Athletico-PR", "Corinthians". Ligas: bra.1, bra.2, bra.copa_do_brazil,
@@ -335,6 +336,7 @@ dock_hotkeys = true           # Win+1…9 abre o app na posição N da dock
 dock_hide_taskbar = true      # esconde a barra de tarefas do Windows enquanto a dock está ligada
 dock_trash = true             # lixeira na ponta da dock
 dock_tray = true              # botão da bandeja (configurações rápidas, notificações)
+dock_tasks = true             # botão do gerenciador de tarefas da Ilhota, ao lado da bandeja
 dock_clock = true             # relógio (e bateria) na ponta; clique abre o calendário
 dock_groups = ""              # grupos de apps: "Trabalho = C:.exe, C:.exe; Jogos = ..."
 dock_reflection = true

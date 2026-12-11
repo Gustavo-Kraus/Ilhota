@@ -205,6 +205,7 @@ pub struct Config {
     pub dock_trash: bool,
     /// Botão da bandeja (configurações rápidas, notificações, ícones do Windows).
     pub dock_tray: bool,
+    pub dock_tasks: bool,
     /// Relógio (e bateria) na ponta; clique abre o calendário.
     pub dock_clock: bool,
     /// Grupos de apps: "Trabalho = C:.exe, C:.exe; Jogos = ...".
@@ -270,6 +271,8 @@ pub struct Config {
     pub focus_silence: bool,
     /// Aviso "chuva em ~15 min" (precisa de `weather_city`).
     pub rain_alert: bool,
+    /// De hora em hora a ilha fechada mostra o clima por 8 s.
+    pub weather_peek: bool,
     /// Aba Notas (lista de tarefas com lembrete).
     pub notes: bool,
     /// Lembrete de pausa depois de tanto tempo usando o PC sem parar.
@@ -507,6 +510,7 @@ impl Default for Config {
             dock_hide_taskbar: true,
             dock_trash: true,
             dock_tray: true,
+            dock_tasks: true,
             dock_clock: true,
             dock_groups: String::new(),
             dock_reflection: true,
@@ -544,6 +548,7 @@ impl Default for Config {
             break_auto_start: true,
             focus_silence: true,
             rain_alert: true,
+            weather_peek: true,
             notes: true,
             break_reminder: true,
             break_minutes: 50,

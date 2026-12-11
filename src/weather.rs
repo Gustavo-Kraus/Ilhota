@@ -21,6 +21,28 @@ pub struct Weather {
     pub min: f32,
     /// Minutos até a chuva começar (próximas 2 h, de 15 em 15 min); 0 = chovendo.
     pub rain_in: Option<u32>,
+    pub feels: Option<f32>,
+    pub humidity: Option<u32>,
+    /// km/h.
+    pub wind: Option<f32>,
+    /// Chance de chuva hoje (%).
+    pub rain_prob: Option<u32>,
+    pub uv: Option<f32>,
+    /// "HH:MM".
+    pub sunrise: String,
+    pub sunset: String,
+    /// Os próximos dias (sem hoje).
+    pub days: Vec<Day>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Day {
+    /// 0 = domingo.
+    pub weekday: u8,
+    pub code: i32,
+    pub max: f32,
+    pub min: f32,
+    pub rain_prob: Option<u32>,
 }
 
 impl Weather {
@@ -117,24 +139,59 @@ fn locate(place: &str) -> Option<(f64, f64, String)> {
 
 fn forecast(lat: f64, lon: f64, name: &str) -> Option<Weather> {
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&minutely_15=precipitation&forecast_minutely_15=8&timezone=auto&forecast_days=1"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&minutely_15=precipitation&forecast_minutely_15=8&timezone=auto&forecast_days=6"
     );
     let r = http::get(&url, &[]).ok()?;
     if !r.ok() {
         return None;
     }
-    let j = r.json()?;
+    parse(&r.json()?, name)
+}
+
+fn parse(j: &serde_json::Value, name: &str) -> Option<Weather> {
     let cur = j.get("current")?;
     let daily = j.get("daily")?;
+    let day = |k: &str, i: usize| daily.get(k).and_then(|v| v.get(i));
+    let num = |k: &str, i: usize| day(k, i).and_then(|v| v.as_f64()).map(|v| v as f32);
+    let hour = |k: &str| day(k, 0).and_then(|v| v.as_str()).and_then(|t| t.split_once('T')).map(|(_, h)| h.to_string()).unwrap_or_default();
+    let cur_num = |k: &str| cur.get(k).and_then(|v| v.as_f64()).map(|v| v as f32);
+    // um dia sem dado fica de fora, em vez de derrubar a previsão toda
+    let days = (1..6)
+        .filter_map(|i| {
+            Some(Day {
+                weekday: weekday(day("time", i)?.as_str()?)?,
+                code: day("weather_code", i)?.as_i64()? as i32,
+                max: num("temperature_2m_max", i)?,
+                min: num("temperature_2m_min", i)?,
+                rain_prob: num("precipitation_probability_max", i).map(|v| v as u32),
+            })
+        })
+        .collect();
     Some(Weather {
         place: name.to_string(),
         temp: cur.get("temperature_2m")?.as_f64()? as f32,
         code: cur.get("weather_code")?.as_i64()? as i32,
         is_day: cur.get("is_day").and_then(|v| v.as_i64()).unwrap_or(1) == 1,
-        max: daily.get("temperature_2m_max")?.get(0)?.as_f64()? as f32,
-        min: daily.get("temperature_2m_min")?.get(0)?.as_f64()? as f32,
-        rain_in: rain_in(&j),
+        max: num("temperature_2m_max", 0)?,
+        min: num("temperature_2m_min", 0)?,
+        rain_in: rain_in(j),
+        feels: cur_num("apparent_temperature"),
+        humidity: cur_num("relative_humidity_2m").map(|v| v as u32),
+        wind: cur_num("wind_speed_10m"),
+        rain_prob: num("precipitation_probability_max", 0).map(|v| v as u32),
+        uv: num("uv_index_max", 0),
+        sunrise: hour("sunrise"),
+        sunset: hour("sunset"),
+        days,
     })
+}
+
+/// "2026-12-11" → dia da semana (0 = domingo).
+fn weekday(date: &str) -> Option<u8> {
+    let mut p = date.split('-').map(|v| v.parse::<i64>().ok());
+    let (y, m, d) = (p.next()??, p.next()??, p.next()??);
+    // 1970-01-01 foi quinta
+    Some((crate::countdown::days_from_civil(y, m, d) + 4).rem_euclid(7) as u8)
 }
 
 /// Chuva chegando: primeiro quarto de hora (a partir de agora) com chuva de verdade.
@@ -175,7 +232,7 @@ pub fn debug(place: &str) {
         Some((lat, lon, name)) => {
             println!("local: {name} ({lat:.3}, {lon:.3})");
             match forecast(lat, lon, &name) {
-                Some(w) => println!("agora {:.0}° {} (máx {:.0}° mín {:.0}°) dia={} chuva_em={:?}", w.temp, w.describe(), w.max, w.min, w.is_day, w.rain_in),
+                Some(w) => println!("agora {:.0}° {} {w:#?}", w.temp, w.describe()),
                 None => println!("previsão falhou"),
             }
         }
@@ -189,6 +246,25 @@ mod tests {
 
     fn resp(now: &str, times: &[&str], mm: &[f64]) -> serde_json::Value {
         serde_json::json!({"current": {"time": now}, "minutely_15": {"time": times, "precipitation": mm}})
+    }
+
+    #[test]
+    fn proximos_dias() {
+        let j = serde_json::json!({
+            "current": {"temperature_2m": 27.0, "weather_code": 2, "apparent_temperature": 29.4},
+            "daily": {
+                "time": ["2026-12-11", "2026-12-12", "2026-12-13"],
+                "weather_code": [2, 61, null],
+                "temperature_2m_max": [28.0, 26.0, 25.0],
+                "temperature_2m_min": [20.0, 19.0, 18.0],
+                "sunrise": ["2026-12-11T05:11"],
+            }
+        });
+        let w = parse(&j, "X").unwrap();
+        assert_eq!((w.max, w.feels, w.sunrise.as_str(), w.uv), (28.0, Some(29.4), "05:11", None));
+        // o dia sem código fica de fora; 2026-12-12 é sábado
+        assert_eq!(w.days, vec![Day { weekday: 6, code: 61, max: 26.0, min: 19.0, rain_prob: None }]);
+        assert_eq!(weekday("2026-12-11"), Some(5));
     }
 
     #[test]

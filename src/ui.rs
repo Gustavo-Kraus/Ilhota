@@ -56,15 +56,43 @@ pub fn is_list_tab(cfg: &Config, tab: Tab) -> bool {
     tab == Tab::Ssh || cfg.list_tabs.iter().any(|n| n.trim().eq_ignore_ascii_case(tab.key()))
 }
 
-/// Tamanho da ilha aberta: 0 = compacta (música), 1 = grande (abas com lista).
+/// Quanto a aba Hoje cresce para a fileira dos próximos dias.
+pub const FORECAST_H: f32 = 112.0;
+/// Largura mínima da aba Hoje com a previsão.
+const FORECAST_W: f32 = 620.0;
+
+fn forecast_size(cfg: &Config) -> (f32, f32) {
+    (cfg.list_width.max(FORECAST_W), cfg.list_height + FORECAST_H)
+}
+
+/// Para onde `size_mix` vai: 0 = compacta, 1 = lista, 2 = Hoje com a previsão.
+pub fn size_target(cfg: &Config, tab: Tab, wx: Option<&Weather>) -> f32 {
+    if tab == Tab::Today && !cfg.weather_city.trim().is_empty() && wx.is_some_and(|w| !w.days.is_empty()) {
+        2.0
+    } else if is_list_tab(cfg, tab) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Tamanho da ilha aberta: 0 = compacta (música), 1 = grande (abas com lista), 2 = previsão.
 pub fn open_size(cfg: &Config, size_mix: f32) -> (f32, f32) {
     let m = size_mix.clamp(0.0, 1.0);
-    (lerp(cfg.expanded_width, cfg.list_width, m), lerp(cfg.expanded_height, cfg.list_height, m))
+    let (w, h) = (lerp(cfg.expanded_width, cfg.list_width, m), lerp(cfg.expanded_height, cfg.list_height, m));
+    let f = (size_mix - 1.0).clamp(0.0, 1.0);
+    let (fw, fh) = forecast_size(cfg);
+    (lerp(w, fw, f), lerp(h, fh, f))
 }
 
 /// Maior tamanho aberto possível (para o tamanho da janela).
 pub fn max_open_size(cfg: &Config) -> (f32, f32) {
-    (cfg.expanded_width.max(cfg.list_width), cfg.expanded_height.max(cfg.list_height))
+    let (w, h) = (cfg.expanded_width.max(cfg.list_width), cfg.expanded_height.max(cfg.list_height));
+    if !cfg.modules.today || cfg.weather_city.trim().is_empty() {
+        return (w, h);
+    }
+    let (fw, fh) = forecast_size(cfg);
+    (w.max(fw), h.max(fh))
 }
 
 /// Altura do rodapé (cresce com os botões das abas).
@@ -74,6 +102,26 @@ pub fn footer_h(cfg: &Config) -> f32 {
 
 fn tab_btn(cfg: &Config) -> f32 {
     cfg.tab_button_size.clamp(18.0, 48.0)
+}
+
+/// Lado do botão de aba: o tamanho da config em todas as abas, qualquer que seja a largura
+/// (só encolhe se os botões não couberem em 82% do rodapé).
+fn tab_size(cfg: &Config, s: f32, body_w: f32, n: usize) -> f32 {
+    let fit = (body_w * 0.82 - (n as f32 - 1.0) * 3.0 * s) / n as f32;
+    (tab_btn(cfg) * s).min(fit).max(20.0 * s)
+}
+
+#[cfg(test)]
+mod tests_tab_size {
+    use super::*;
+
+    #[test]
+    fn mesmo_botao_em_todas_as_larguras() {
+        let cfg = Config::default();
+        // compacta (música), lista e Hoje com a previsão
+        let sizes: Vec<f32> = [440.0, 500.0, 620.0].iter().map(|w| tab_size(&cfg, 1.0, w - 36.0, 9)).collect();
+        assert_eq!(sizes, [cfg.tab_button_size; 3]);
+    }
 }
 
 /// Formulário "novo evento" na aba Hoje.
@@ -1233,12 +1281,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let tabs = visible_tabs(cfg, !f.activities.is_empty());
         let gap = 3.0 * s;
         let nt = tabs.len() as f32;
-        let tsz = if tabs.len() > 1 {
-            let fit = (body.w * 0.6 - (nt - 1.0) * gap) / nt;
-            (tab_btn(cfg) * s).min(fit).max(20.0 * s)
-        } else {
-            tab_btn(cfg) * s
-        };
+        let tsz = if tabs.len() > 1 { tab_size(cfg, s, body.w, tabs.len()) } else { tab_btn(cfg) * s };
         let tabs_w = if tabs.len() > 1 { nt * tsz + (nt - 1.0) * gap } else { 0.0 };
         let tx0 = body.x + body.w - tabs_w;
         // tudo que fica à esquerda termina antes deste ponto
@@ -2700,7 +2743,7 @@ fn draw_lyrics(r: &mut Renderer, f: &Frame, c: &Ctx, media: Option<&NowPlaying>,
     }
 }
 
-fn weather_glyph(w: &Weather) -> char {
+pub fn weather_glyph(w: &Weather) -> char {
     match w.code {
         0 | 1 => {
             if w.is_day {
@@ -2713,11 +2756,99 @@ fn weather_glyph(w: &Weather) -> char {
     }
 }
 
+const SUN: Color = [1.0, 0.76, 0.22, 1.0];
+const CLOUD: Color = [0.80, 0.84, 0.90, 1.0];
+const CLOUD_DARK: Color = [0.52, 0.57, 0.66, 1.0];
+const DROP: Color = [0.38, 0.68, 1.0, 1.0];
+
+/// Ícone colorido do tempo (código WMO), desenhado com formas; `k` = escala (1 ≈ 30 px).
+fn draw_sky(r: &mut Renderer, code: i32, day: bool, cx: f32, cy: f32, k: f32, a: f32) {
+    if code <= 1 && !day {
+        r.icon(G_MOON, Rect::new(cx - 15.0 * k, cy - 15.0 * k, 30.0 * k, 30.0 * k), 22.0 * k, with_alpha(CLOUD, a));
+        return;
+    }
+    let sun = |r: &mut Renderer, x: f32, y: f32, k: f32| {
+        r.circle(x, y, 7.0 * k, with_alpha(SUN, a));
+        for (dx, dy) in [(1.0, 0.0), (0.7, 0.7), (0.0, 1.0), (-0.7, 0.7), (-1.0, 0.0), (-0.7, -0.7), (0.0, -1.0), (0.7, -0.7)] {
+            r.circle(x + dx * 11.5 * k, y + dy * 11.5 * k, 1.7 * k, with_alpha(SUN, a));
+        }
+    };
+    let cloud = |r: &mut Renderer, x: f32, y: f32, col: Color| {
+        let col = with_alpha(col, a);
+        r.circle(x - 6.0 * k, y + 1.0 * k, 6.0 * k, col);
+        r.circle(x + 2.0 * k, y - 3.0 * k, 8.5 * k, col);
+        r.circle(x + 9.0 * k, y + 2.0 * k, 5.0 * k, col);
+        r.round_rect(Rect::new(x - 12.0 * k, y + 1.0 * k, 26.0 * k, 7.0 * k), 3.5 * k, col);
+    };
+    let drops = |r: &mut Renderer, h: f32, col: Color| {
+        for (i, dx) in [-7.0, 0.0, 7.0].into_iter().enumerate() {
+            let y = cy + (6.0 + (i % 2) as f32 * 2.0) * k;
+            r.round_rect(Rect::new(cx + dx * k - 1.2 * k, y, 2.4 * k, h * k), 1.2 * k, with_alpha(col, a));
+        }
+    };
+    match code {
+        0 | 1 => sun(r, cx, cy, k),
+        2 => {
+            sun(r, cx - 4.0 * k, cy - 4.0 * k, 0.85 * k);
+            cloud(r, cx + 2.0 * k, cy + 3.0 * k, CLOUD);
+        }
+        45 | 48 => {
+            for (i, w) in [22.0, 28.0, 18.0].into_iter().enumerate() {
+                r.round_rect(Rect::new(cx - w * k / 2.0, cy + (i as f32 * 6.0 - 7.0) * k, w * k, 3.0 * k), 1.5 * k, with_alpha(CLOUD, a));
+            }
+        }
+        51..=67 | 80..=82 => {
+            cloud(r, cx, cy - 4.0 * k, CLOUD_DARK);
+            drops(r, if code <= 57 { 3.0 } else { 6.0 }, DROP);
+        }
+        71..=77 | 85 | 86 => {
+            cloud(r, cx, cy - 4.0 * k, CLOUD);
+            drops(r, 2.4, [1.0, 1.0, 1.0, 1.0]);
+        }
+        95..=99 => {
+            cloud(r, cx, cy - 4.0 * k, CLOUD_DARK);
+            r.round_rect(Rect::new(cx - 1.0 * k, cy + 4.0 * k, 5.0 * k, 5.0 * k), 1.0 * k, with_alpha(SUN, a));
+            r.round_rect(Rect::new(cx - 4.0 * k, cy + 8.0 * k, 5.0 * k, 6.0 * k), 1.0 * k, with_alpha(SUN, a));
+        }
+        _ => cloud(r, cx, cy, CLOUD),
+    }
+}
+
+/// Fileira dos próximos dias.
+fn draw_forecast(r: &mut Renderer, c: &Ctx, area: Rect, days: &[crate::weather::Day]) {
+    let s = r.scale;
+    let (t, a) = (c.t, c.a);
+    let n = days.len().min(5);
+    let gap = 8.0 * s;
+    let w = (area.w - gap * (n as f32 - 1.0)) / n as f32;
+    for (i, d) in days.iter().take(n).enumerate() {
+        let card = Rect::new(area.x + i as f32 * (w + gap), area.y, w, area.h);
+        let mid = card.x + w / 2.0;
+        r.round_rect(card, 12.0 * s, with_alpha(t.track, a));
+        r.text(WEEKDAYS[d.weekday as usize % 7], Rect::new(card.x, card.y + 7.0 * s, w, 16.0 * s), 11.5 * s, with_alpha(t.dim, a), Align::Center, true);
+        draw_sky(r, d.code, true, mid, card.y + 41.0 * s, s, a);
+        r.text(&format!("{:.0}° / {:.0}°", d.max, d.min), Rect::new(card.x, card.y + 62.0 * s, w, 18.0 * s), 12.5 * s, with_alpha(t.fg, a), Align::Center, true);
+        if let Some(p) = d.rain_prob {
+            r.text(&format!("chuva {p}%"), Rect::new(card.x, card.y + 82.0 * s, w, 15.0 * s), 10.5 * s, with_alpha(c.accent, a), Align::Center, false);
+        }
+    }
+}
+
 fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(Rect, Action)>) {
     let s = r.scale;
     let (t, a) = (c.t, c.a);
     let fg = with_alpha(t.fg, a);
     let dim = with_alpha(t.dim, a);
+    // com a previsão: resumo e agenda em cima, os próximos dias embaixo (quando a aba já cresceu)
+    let days = f.weather.map(|w| w.days.as_slice()).unwrap_or_default();
+    let forecast = f.size_mix > 1.5 && !days.is_empty() && body.h >= (FORECAST_H + 90.0) * s;
+    let body = if forecast {
+        let top_h = body.h - FORECAST_H * s;
+        draw_forecast(r, c, Rect::new(body.x, body.y + top_h + 8.0 * s, body.w, (FORECAST_H - 8.0) * s), days);
+        Rect::new(body.x, body.y, body.w, top_h)
+    } else {
+        body
+    };
     let left_w = (body.w * 0.40).floor();
     let left = Rect::new(body.x, body.y, left_w, body.h);
     let right = Rect::new(body.x + left_w + 16.0 * s, body.y, body.w - left_w - 16.0 * s, body.h);
@@ -2729,7 +2860,7 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
         let mut y = left.y + left.h - 18.0 * s;
         // de baixo para cima: contagem, placar, cotações (uma por linha); as cotações não sobem sobre o clima
         let bottom = left.y + left.h - 18.0 * s;
-        let topo = if f.weather.is_some() { left.y + 110.0 * s } else { left.y };
+        let topo = if forecast { left.y + 172.0 * s } else if f.weather.is_some() { left.y + 110.0 * s } else { left.y };
         let cap = (((bottom - topo) / (20.0 * s)).floor() + 1.0).max(0.0) as usize;
         let mut rows: Vec<(char, &str)> = Vec::new();
         rows.extend(f.countdown.map(|t| (G_HOURGLASS, t)));
@@ -2749,7 +2880,7 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
     // ---- esquerda: clima (ou hora/data) ----
     match f.weather {
         Some(w) => {
-            r.icon(weather_glyph(w), Rect::new(left.x, left.y + 4.0 * s, 30.0 * s, 40.0 * s), 22.0 * s, with_alpha(c.accent, a));
+            draw_sky(r, w.code, w.is_day, left.x + 15.0 * s, left.y + 24.0 * s, s, a);
             r.text(&format!("{:.0}°", w.temp), Rect::new(left.x + 36.0 * s, left.y, left.w - 36.0 * s, 48.0 * s), 30.0 * s, fg, Align::Left, true);
             r.text(w.describe(), Rect::new(left.x, left.y + 52.0 * s, left.w, 18.0 * s), 12.0 * s, fg, Align::Left, false);
             let place = if w.place.is_empty() { String::new() } else { format!("{} · ", w.place) };
@@ -2758,6 +2889,27 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
                 let txt = if m == 0 { "Chovendo agora".to_string() } else { format!("Chuva em ~{m} min") };
                 r.icon(G_RAIN, Rect::new(left.x, left.y + 92.0 * s, 16.0 * s, 18.0 * s), 11.0 * s, with_alpha(c.accent, a));
                 r.text(&txt, Rect::new(left.x + 20.0 * s, left.y + 92.0 * s, left.w - 20.0 * s, 18.0 * s), 11.5 * s, with_alpha(c.accent, a), Align::Left, true);
+            }
+            if forecast && left.h >= 168.0 * s {
+                let half = left.w / 2.0;
+                let cells = [
+                    w.feels.map(|v| format!("Sensação {v:.0}°")),
+                    w.humidity.map(|v| format!("Umidade {v}%")),
+                    w.rain_prob.map(|v| format!("Chuva {v}%")),
+                    w.wind.map(|v| format!("Vento {v:.0} km/h")),
+                ];
+                for (i, txt) in cells.iter().enumerate() {
+                    if let Some(txt) = txt {
+                        let cell = Rect::new(left.x + (i % 2) as f32 * half, left.y + (116.0 + (i / 2) as f32 * 18.0) * s, half, 16.0 * s);
+                        r.text(txt, cell, 11.0 * s, fg, Align::Left, false);
+                    }
+                }
+                let mut last = Vec::new();
+                if !w.sunrise.is_empty() && !w.sunset.is_empty() {
+                    last.push(format!("Sol {}–{}", w.sunrise, w.sunset));
+                }
+                last.extend(w.uv.map(|v| format!("UV {v:.0}")));
+                r.text(&last.join(" · "), Rect::new(left.x, left.y + 152.0 * s, left.w, 16.0 * s), 11.0 * s, dim, Align::Left, false);
             }
         }
         None => {

@@ -31,7 +31,7 @@ pub fn run(dir: &str) -> Result<(), String> {
     let mut notch = island.clone();
     notch.mode = config::Mode::Notch;
     let sys_st = crate::sys::State::default();
-    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0, rain_in: Some(15) };
+    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0, rain_in: Some(15), feels: Some(29.0), humidity: Some(70), wind: Some(12.0), rain_prob: Some(60), uv: Some(6.0), sunrise: "05:11".into(), sunset: "18:50".into(), days: [(6, 0, 30.0, 21.0, 10), (0, 3, 26.0, 19.0, 30), (1, 63, 22.0, 17.0, 80), (2, 95, 24.0, 18.0, 70), (3, 2, 28.0, 20.0, 5)].map(|(weekday, code, max, min, p)| weather::Day { weekday, code, max, min, rain_prob: Some(p) }).to_vec() };
     let cal_st = gcal::CalState::default();
     let ly = lyrics::Lyrics { key: String::new(), lines: vec![(60.0, "Primeira linha da música".into()), (70.0, "Segunda linha".into()), (80.0, "Esta é a linha cantada agora".into()), (90.0, "Próxima linha".into()), (100.0, "Mais uma".into())] };
     let set_v = crate::settings::View::default();
@@ -104,7 +104,7 @@ pub fn run(dir: &str) -> Result<(), String> {
             face: mood.map(|m| face::View { p: face::Params::of(m), blink: 0.0, look: 0.0, bob: 0.0, sky: face::Sky::Clear }),
             confetti: None,
             tour: None,
-            size_mix: if ui::is_list_tab(cfg, tab) { 1.0 } else { 0.0 },
+            size_mix: ui::size_target(cfg, tab, Some(&wx)),
             mixer: &[],
             notes: None,
             badge: None,

@@ -36,7 +36,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
     for (i, (app, title, body)) in [("WhatsApp", "Maria", "Chego em 10 minutos, pode descer"), ("Segurança do Windows", "Resumo do Microsoft Defender", "Nenhuma ameaça encontrada"), ("Outlook", "Reunião às 15h", "Sala 3 · Planejamento")].iter().enumerate() {
         sys_st.notifs.push(sys::Notif { id: i as u32, app: app.to_string(), title: title.to_string(), body: body.to_string(), time: now_ft - (i as i64 * 7 + 2) * 600_000_000 });
     }
-    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0, rain_in: Some(15) };
+    let wx = weather::Weather { place: "São Paulo".into(), temp: 27.0, code: 2, is_day: true, max: 28.0, min: 20.0, rain_in: Some(15), feels: Some(29.0), humidity: Some(70), wind: Some(12.0), rain_prob: Some(60), uv: Some(6.0), sunrise: "05:11".into(), sunset: "18:50".into(), days: [(6, 0, 30.0, 21.0, 10), (0, 3, 26.0, 19.0, 30), (1, 63, 22.0, 17.0, 80), (2, 95, 24.0, 18.0, 70), (3, 2, 28.0, 20.0, 5)].map(|(weekday, code, max, min, p)| weather::Day { weekday, code, max, min, rain_prob: Some(p) }).to_vec() };
     let mut cal_st = gcal::CalState { configured: true, connected: true, ..Default::default() };
     for (t, title, day) in [("15:00", "Reunião de planejamento", ""), ("18:30", "Academia", ""), ("09:00", "Dentista", "amanhã")] {
         cal_st.events.push(gcal::Event { id: title.into(), title: title.into(), time: t.into(), day: day.into(), start: 0, end: 0, meet: false, link: String::new() });
@@ -89,7 +89,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 62] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 63] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -101,6 +101,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         ("9-controles", &island, 1.0, true, None),
         ("10-notificacoes", &island, 1.0, true, None),
         ("11-aviso", &island, 0.0, true, None),
+        ("77-clima-fechada", &island, 0.0, false, None),
         ("12-fechada-letra", &island, 0.0, true, None),
         ("13-fechada-foco", &island, 0.0, true, None),
         ("14-hoje", &island, 1.0, true, None),
@@ -211,6 +212,14 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
     let bat_demo = vec![battery::Dev { name: "MX Master 3S".into(), pct: 50, kind: battery::Kind::Mouse }, battery::Dev { name: "HS80".into(), pct: 43, kind: battery::Kind::Headset }];
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
+        // a aba Hoje com a previsão só cresce com uma cidade na config
+        let com_cidade;
+        let cfg = if name.starts_with("14-") || name.starts_with("47-") || name.starts_with("53-") {
+            com_cidade = Config { weather_city: "São Paulo".into(), ..cfg.clone() };
+            &com_cidade
+        } else {
+            cfg
+        };
         let theme = Theme::from(cfg);
         let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-") || name.starts_with("42-") || name.starts_with("46-") || name.starts_with("74-") || name.starts_with("75-") || name.starts_with("76-");
         let (w, h) = window_size(cfg, s, big);
@@ -249,13 +258,13 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             clock: (14, 37, 2, 12, 3),
             hovered: if p == 1.0 { Some(Action::TogglePlay) } else { None },
             marquee,
-            osd: if name.starts_with("8-") || name.starts_with("11-") || name.starts_with("40-") || name.starts_with("45-") { 1.0 } else { 0.0 },
-            osd_kind: if name.starts_with("11-") || name.starts_with("45-") { OsdKind::Notice } else if name.starts_with("40-") { OsdKind::Charge } else { OsdKind::Volume },
+            osd: if name.starts_with("8-") || name.starts_with("11-") || name.starts_with("40-") || name.starts_with("45-") || name.starts_with("77-") { 1.0 } else { 0.0 },
+            osd_kind: if name.starts_with("11-") || name.starts_with("45-") || name.starts_with("77-") { OsdKind::Notice } else if name.starts_with("40-") { OsdKind::Charge } else { OsdKind::Volume },
             osd_value: 0.64,
             osd_muted: false,
-            osd_glyph: if name.starts_with("45-") { ui::G_COLOR } else { ui::G_BT },
-            osd_title: if name.starts_with("45-") { "#3B9EFF" } else { "MX Master 3S" },
-            osd_sub: if name.starts_with("45-") { "rgb(59, 158, 255) · clique copia · Esc sai" } else { "Conectado" },
+            osd_glyph: if name.starts_with("77-") { ui::weather_glyph(&wx) } else if name.starts_with("45-") { ui::G_COLOR } else { ui::G_BT },
+            osd_title: if name.starts_with("77-") { "27° · Parcialmente nublado" } else if name.starts_with("45-") { "#3B9EFF" } else { "MX Master 3S" },
+            osd_sub: if name.starts_with("77-") { "São Paulo · 28° / 20° · chuva 60%" } else if name.starts_with("45-") { "rgb(59, 158, 255) · clique copia · Esc sai" } else { "Conectado" },
             weather: Some(&wx),
             cal: &cal_st,
             lyrics: Some(&ly),
@@ -322,7 +331,7 @@ BTC 275,5 mil  ▼7,9%"),
             football: name.starts_with("47-").then_some("FLA 1 × 0 PAL · 67'"),
         };
         let mut frame = frame;
-        frame.size_mix = if ui::is_list_tab(cfg, frame.tab) { 1.0 } else { 0.0 };
+        frame.size_mix = ui::size_target(cfg, frame.tab, frame.weather);
         {
             let (mw, sw) = ui::fit_widths(&mut sr, cfg, frame.media, false, frame.claude, frame.transfer);
             frame.media_w = if frame.media.is_some() { mw + (sw - mw) * frame.claude_mix } else { sw };
@@ -427,6 +436,7 @@ BTC 275,5 mil  ▼7,9%"),
                     items.push(it(dock::Kind::Sep, "", 0));
                     items.push(it(dock::Kind::Trash, "Lixeira", 0));
                     items.push(it(dock::Kind::Tray, "Bandeja e atalhos", 0));
+                    items.push(it(dock::Kind::Tasks, "Gerenciador de tarefas", 0));
                     let mut c = it(dock::Kind::Clock, "", 0);
                     c.text = dock_win::clock_text(18, 42, 4, 4, 12, None);
                     items.push(c);
@@ -461,6 +471,8 @@ BTC 275,5 mil  ▼7,9%"),
     }
     // janela "Conexões" (dados falsos): 70-conexoes.png e 71-conexao-editar.png
     conexoes::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    // gerenciador de tarefas (dados falsos): 80 e 81
+    tarefas::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
     Ok(())
 }
 

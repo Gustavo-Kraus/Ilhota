@@ -169,7 +169,7 @@ fn display_name(path: &str) -> Option<String> {
 }
 
 /// Nome bonito do programa ("Google Chrome"), da descrição do exe.
-pub(super) fn app_name(path: &str) -> String {
+pub(crate) fn app_name(path: &str) -> String {
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     if path.to_lowercase().starts_with("shell:") {
@@ -201,7 +201,8 @@ pub(super) fn app_name(path: &str) -> String {
                     let q = HSTRING::from(format!("\\StringFileInfo\\{l}\\FileDescription"));
                     if VerQueryValueW(buf.as_ptr() as *const _, &q, &mut ptr, &mut len).as_bool() && len > 1 {
                         let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr as *const u16, len as usize - 1));
-                        let s = s.trim().to_string();
+                        // há exe com o tamanho errado na versão: o texto acaba no primeiro zero
+                        let s = s.split('\0').next().unwrap_or("").trim().to_string();
                         if !s.is_empty() && s.len() < 40 {
                             return s;
                         }

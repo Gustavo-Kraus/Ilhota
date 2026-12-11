@@ -324,6 +324,33 @@ impl App {
         self.show_notice(ui::G_RAIN, title, sub, Tab::Today);
     }
 
+    /// De hora em hora a ilha fechada se alarga por 8 s e mostra o clima.
+    pub(super) fn weather_peek(&mut self) {
+        if !self.cfg.weather_peek || self.weather_peeked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600)) {
+            return;
+        }
+        // ninguém olhando ou ilha ocupada: tenta de novo no próximo minuto
+        if self.hidden || self.video || self.game.is_some() || self.open.value > 0.0 || self.osd.to > 0.0 || idle_secs() > 300 {
+            return;
+        }
+        let Some(w) = &self.weather_now else { return };
+        let glyph = ui::weather_glyph(w);
+        if self.silenciado(glyph) {
+            return;
+        }
+        let title = format!("{:.0}° · {}", w.temp, w.describe());
+        let mut sub = if w.place.is_empty() { String::new() } else { format!("{} · ", w.place) };
+        sub += &format!("{:.0}° / {:.0}°", w.max, w.min);
+        if let Some(p) = w.rain_prob {
+            sub += &format!(" · chuva {p}%");
+        }
+        self.weather_peeked = Some(Instant::now());
+        self.show_notice(glyph, title, sub, Tab::Today);
+        unsafe {
+            SetTimer(self.hwnd, T_OSD, 8000, None);
+        }
+    }
+
     /// Uso contínuo: parar 5 min zera; passou de `break_minutes`, aviso de pausa.
     pub(super) fn break_check(&mut self) {
         let idle = std::time::Duration::from_secs(idle_secs() as u64);

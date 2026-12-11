@@ -501,7 +501,7 @@ impl App {
             self.fit_w.go(target);
         }
 
-        let target = if ui::is_list_tab(&self.cfg, self.tab) { 1.0 } else { 0.0 };
+        let target = ui::size_target(&self.cfg, self.tab, self.weather_now.as_ref());
         if self.open.value < 0.05 && !self.open.active {
             self.size_mix = Tween::new(target, true);
         } else {

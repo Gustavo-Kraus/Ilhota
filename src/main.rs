@@ -45,6 +45,8 @@ mod settings;
 mod tema;
 mod tour;
 mod stats;
+#[cfg(windows)]
+mod tarefas;
 mod sys;
 mod ui;
 mod update;

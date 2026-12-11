@@ -330,6 +330,7 @@ struct App {
     active_since: Option<Instant>,
     /// Último aviso de chuva (um por chuva, no máximo a cada 3 h).
     rain_alerted: Option<Instant>,
+    weather_peeked: Option<Instant>,
     /// Velocidade da rede (lida só com a ilha aberta).
     net: netspeed::Meter,
     /// Chamada em andamento: (app, desde quando).
@@ -624,7 +625,7 @@ impl App {
         }
         {
             // aba com lista abre maior; trocar de aba anima o tamanho (fechada: pula)
-            let target = if ui::is_list_tab(&self.cfg, self.tab) { 1.0 } else { 0.0 };
+            let target = ui::size_target(&self.cfg, self.tab, self.weather_now.as_ref());
             if self.open.value < 0.05 && !self.open.active {
                 self.size_mix = Tween::new(target, true);
             } else if self.size_mix.go(target) {
@@ -1000,7 +1001,7 @@ mod tests {
         let ev = |title: &str, time: &str, start: i64, day: &str| crate::gcal::Event { id: title.into(), title: title.into(), time: time.into(), day: day.into(), start, end: start + 1800, meet: false, link: String::new() };
         let now = 1_000_000;
         let events = vec![ev("Daily", "09:00", now - 600, ""), ev("Cliente GOInternet", "10:00", now + 3600, ""), ev("Dentista", "09:00", now + 90_000, "amanhã")];
-        let wx = crate::weather::Weather { place: "X".into(), temp: 26.6, code: 0, is_day: true, max: 30.0, min: 20.0, rain_in: None };
+        let wx = crate::weather::Weather { place: "X".into(), temp: 26.6, code: 0, is_day: true, max: 30.0, min: 20.0, rain_in: None, ..Default::default() };
         let (t, sub) = morning_text(8, &events, Some(&wx), 2, now);
         assert_eq!(t, "Bom dia");
         assert!(sub.starts_with("2 eventos · 10:00 Cliente GOInternet · 27° "), "{sub}");

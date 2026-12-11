@@ -477,6 +477,7 @@ pub(super) fn main() -> Result<()> {
             note_edit: None,
             active_since: None,
             rain_alerted: None,
+            weather_peeked: None,
             net: netspeed::Meter::default(),
             call: None,
             mic_muted: false,

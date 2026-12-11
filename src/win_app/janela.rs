@@ -115,6 +115,11 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             // Win+E: o nosso explorador, na pasta de sempre
             with_app(|a| explorer::toggle(a.theme.accent));
         }
+        // botão do gerenciador de tarefas: fora do with_app, criar a janela manda mensagens para a ilha
+        dock_win::WM_DOCK if wp.0 == 10 => {
+            let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
+            crate::tarefas::janela::abrir(accent);
+        }
         dock_win::WM_DOCK => {
             with_app(|a| match wp.0 {
                 1 => a.open_launcher(),
@@ -309,6 +314,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                     a.join_check();
                     a.morning_check();
                     a.temp_check();
+                    a.weather_peek();
                     a.bat_minutes += 1;
                     if a.bat_minutes % 5 == 0 {
                         a.batteries.refresh(0);
