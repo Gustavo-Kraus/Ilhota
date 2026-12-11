@@ -7,8 +7,8 @@ use super::armazem;
 use super::campo::Campo;
 use super::desenho::*;
 use super::modelo::{Editor, Mov, Pagina, Pos, Tipo};
-use super::quadro::Quadro;
-use super::quadro_desenho::{self, AcaoQuadro, Ferramenta, VistaQuadro};
+use super::quadro::{caixa, Figura, Forma, Quadro};
+use super::quadro_desenho::{self, AcaoQuadro, Edicao, Ferramenta, VistaQuadro};
 use super::quadro_gesto::{Cursor as CursorQuadro, Efeito, Gesto, Mods};
 use crate::conexoes::modelo::novo_id;
 use crate::render::{Color, Rect, Renderer};
@@ -92,6 +92,11 @@ fn conteudo(p: &Pagina) -> Aberta {
     }
 }
 
+/// Um Texto solto sem nada escrito não existe: não vai para o arquivo.
+fn gravaveis(quadro: &Quadro) -> Vec<Forma> {
+    quadro.formas.iter().filter(|f| !(f.figura == Figura::Texto && f.texto.trim().is_empty())).cloned().collect()
+}
+
 struct Doc {
     dir: PathBuf,
     r: Renderer,
@@ -137,12 +142,160 @@ impl Doc {
         Rect::new(lado, 0.0, self.r.width as f32 - lado, self.r.height as f32)
     }
 
-    /// O teclado escreve em alguma coisa: no texto ou no título do desenho.
+    /// O teclado escreve em alguma coisa: no texto, no título do desenho ou numa forma.
     fn tem_cursor(&self) -> bool {
-        match self.aberta {
+        match &self.aberta {
             Aberta::Texto(_) => true,
-            Aberta::Desenho { .. } => self.no_titulo,
+            Aberta::Desenho { vista, .. } => self.no_titulo || vista.edicao.is_some(),
         }
+    }
+
+    fn edicao(&self) -> Option<&Edicao> {
+        match &self.aberta {
+            Aberta::Texto(_) => None,
+            Aberta::Desenho { vista, .. } => vista.edicao.as_ref(),
+        }
+    }
+
+    /// Começa a escrever dentro da forma `id`. Até `terminar_edicao` é um passo de desfazer só.
+    fn editar(&mut self, id: u64) {
+        self.terminar_edicao();
+        let Aberta::Desenho { quadro, vista, gesto, .. } = &mut self.aberta else { return };
+        let Some(f) = quadro.formas.iter().find(|f| f.id == id) else { return };
+        let mut campo = Campo::novo(f.texto.clone(), true);
+        campo.ir_para(usize::MAX, false);
+        // forma recém-criada: o passo já está aberto e inclui a criação
+        quadro.comecar();
+        quadro.sel = vec![id];
+        gesto.soltar_espaco();
+        vista.edicao = Some(Edicao { id, campo, depois: false, x_desejado: None, aceso: true });
+        (self.no_titulo, self.alta) = (false, None);
+    }
+
+    /// Fim da digitação: o Texto vazio some e o passo se fecha. `true` se havia edição.
+    fn terminar_edicao(&mut self) -> bool {
+        let Aberta::Desenho { quadro, vista, .. } = &mut self.aberta else { return false };
+        let Some(e) = vista.edicao.take() else { return false };
+        if quadro.formas.iter().any(|f| f.id == e.id && f.figura == Figura::Texto && f.texto.trim().is_empty()) {
+            // por `apagar_sel`, que também solta as setas presas
+            let mut sel = std::mem::replace(&mut quadro.sel, vec![e.id]);
+            quadro.apagar_sel();
+            sel.retain(|&x| x != e.id);
+            quadro.sel = sel;
+        }
+        quadro.terminar();
+        true
+    }
+
+    /// Leva o texto digitado para a forma. A caixa do Texto solto acompanha, presa pelo
+    /// meio do topo, e as setas se religam.
+    fn escreveu(&mut self) {
+        let Aberta::Desenho { quadro, vista, .. } = &mut self.aberta else { return };
+        let Some(e) = &vista.edicao else { return };
+        let Some(f) = quadro.formas.iter_mut().find(|f| f.id == e.id) else { return };
+        if f.texto == e.campo.texto() {
+            return;
+        }
+        f.texto = e.campo.texto().into();
+        if f.figura == Figura::Texto {
+            let (a, b) = caixa(f);
+            let (w, h) = quadro_desenho::medir_texto(&mut self.r, e.campo.texto());
+            // folga para o arredondamento do zoom não quebrar a última letra
+            let (meio, w) = ((a.0 + b.0) / 2.0, w + 4.0);
+            quadro.esticar(e.id, (meio - w / 2.0, a.1), (meio + w / 2.0, a.1 + h), false);
+        }
+    }
+
+    /// O (x, y) cai na forma em edição ou no texto dela.
+    fn na_edicao(&mut self, x: f32, y: f32) -> bool {
+        let (area, s) = (self.area(), self.r.scale);
+        let Aberta::Desenho { quadro, vista, .. } = &self.aberta else { return false };
+        let Some(e) = &vista.edicao else { return false };
+        let Some(f) = quadro.formas.iter().find(|f| f.id == e.id) else { return false };
+        let (a, b) = caixa(f);
+        let (a, b) = (quadro_desenho::para_tela(vista.camera, area, s, a), quadro_desenho::para_tela(vista.camera, area, s, b));
+        if Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1).inflate(8.0 * s).contains(x, y) {
+            return true;
+        }
+        // linhas que passam da forma
+        let lugar = quadro_desenho::lugar_texto(area, s, vista.camera, f);
+        let Some(t) = lugar.layout(&mut self.r, e.campo.texto()) else { return false };
+        let o = lugar.origem(&t);
+        Rect::new(o.0, o.1, lugar.largura, t.altura()).contains(x, y)
+    }
+
+    /// Cursor da forma no ponto (x, y) da janela.
+    fn apontar_na_forma(&mut self, x: f32, y: f32, selecionando: bool) {
+        let area = self.area();
+        let Aberta::Desenho { quadro, vista, .. } = &mut self.aberta else { return };
+        let camera = vista.camera;
+        let Some(e) = &mut vista.edicao else { return };
+        let Some((_, t, o)) = quadro_desenho::cursor_na_forma(&mut self.r, area, camera, quadro, e) else { return };
+        let (i, depois) = t.indice_em(x - o.0, y - o.1);
+        e.campo.ir_para(i, selecionando);
+        (e.depois, e.x_desejado) = (depois, None);
+    }
+
+    /// Onde está o cursor da forma em edição, na tela.
+    fn cursor_na_forma(&mut self) -> Option<Rect> {
+        let area = self.area();
+        let Aberta::Desenho { quadro, vista, .. } = &self.aberta else { return None };
+        Some(quadro_desenho::cursor_na_forma(&mut self.r, area, vista.camera, quadro, vista.edicao.as_ref()?)?.0)
+    }
+
+    /// Teclas dentro de uma forma. `true` se o texto mudou.
+    fn executar_na_forma(&mut self, c: Comando) -> bool {
+        let area = self.area();
+        let Aberta::Desenho { quadro, vista, .. } = &mut self.aberta else { return false };
+        let camera = vista.camera;
+        let Some(e) = &mut vista.edicao else { return false };
+        let antes = e.campo.texto().to_string();
+        let mut coluna = None;
+        let mut depois = false;
+        match c {
+            Comando::Mover(m, shift) => e.campo.mover(m, shift),
+            Comando::Vertical { desce: _, shift } | Comando::Inicio(shift) | Comando::Fim(shift) => {
+                let Some((_, t, o)) = quadro_desenho::cursor_na_forma(&mut self.r, area, camera, quadro, e) else { return false };
+                let atual = t.cursor(e.campo.cursor(), e.depois);
+                let meio = atual.y + atual.h / 2.0;
+                let (i, d) = match c {
+                    Comando::Inicio(_) => t.indice_em(-1.0, meio),
+                    Comando::Fim(_) => t.indice_em(1.0e6, meio),
+                    _ => {
+                        let desce = matches!(c, Comando::Vertical { desce: true, .. });
+                        // a coluna é contada na tela, com o mesmo canto para todas as linhas
+                        let x = *coluna.insert(e.x_desejado.unwrap_or(o.0 + atual.x)) - o.0;
+                        let y = if desce { atual.y + atual.h + 1.0 } else { atual.y - 1.0 };
+                        if y < 0.0 {
+                            (0, false)
+                        } else if y >= t.altura() {
+                            (usize::MAX, false)
+                        } else {
+                            t.indice_em(x, y)
+                        }
+                    }
+                };
+                e.campo.ir_para(i, shift);
+                depois = d;
+            }
+            Comando::SelecionarTudo => e.campo.selecionar_tudo(),
+            Comando::Enter => e.campo.enter(),
+            Comando::ApagarAtras => e.campo.apagar_atras(),
+            Comando::ApagarFrente => e.campo.apagar_frente(),
+            Comando::Desfazer => {
+                e.campo.desfazer();
+            }
+            Comando::Refazer => {
+                e.campo.refazer();
+            }
+            Comando::Copiar | Comando::Recortar | Comando::Colar => return false,
+        }
+        (e.depois, e.x_desejado) = (depois, coluna);
+        let mudou = antes != e.campo.texto();
+        if mudou {
+            self.escreveu();
+        }
+        mudou
     }
 
     /// A aberta como vai para o arquivo.
@@ -154,7 +307,7 @@ impl Doc {
                 titulo: titulo.texto().into(),
                 blocos: Vec::new(),
                 tipo: Tipo::Desenho,
-                formas: quadro.formas.clone(),
+                formas: gravaveis(quadro),
             },
         }
     }
@@ -162,7 +315,7 @@ impl Doc {
     fn vazia(&self) -> bool {
         match &self.aberta {
             Aberta::Texto(ed) => (0..ed.linhas()).all(|l| ed.texto(l).is_empty()),
-            Aberta::Desenho { quadro, titulo, .. } => titulo.texto().is_empty() && quadro.formas.is_empty(),
+            Aberta::Desenho { quadro, titulo, .. } => titulo.texto().is_empty() && gravaveis(quadro).is_empty(),
         }
     }
 
@@ -171,7 +324,7 @@ impl Doc {
         // um gesto interrompido pode mudar formas sem ter avisado com `Editou`
         match &self.aberta {
             Aberta::Texto(_) => {}
-            Aberta::Desenho { quadro, .. } => self.suja |= quadro.formas != self.paginas[self.v.atual].formas,
+            Aberta::Desenho { quadro, .. } => self.suja |= gravaveis(quadro) != self.paginas[self.v.atual].formas,
         }
         // página nova só vira arquivo quando tiver conteúdo
         if !self.suja || (self.nova && self.vazia()) {
@@ -209,6 +362,7 @@ impl Doc {
 
     // shortcut: sem gravar não troca de página (e o desfazer não sobrevive à troca)
     fn abrir_pagina(&mut self, mut i: usize) {
+        self.terminar_edicao();
         if i == self.v.atual || i >= self.paginas.len() || !self.salvar() {
             return;
         }
@@ -222,6 +376,7 @@ impl Doc {
     }
 
     fn nova_pagina(&mut self, tipo: Tipo) {
+        self.terminar_edicao();
         if self.nova && self.vazia() {
             let atual = &mut self.paginas[self.v.atual];
             if atual.tipo != tipo {
@@ -274,7 +429,12 @@ impl Doc {
         match &mut self.aberta {
             Aberta::Texto(ed) => ed.inserir(s),
             Aberta::Desenho { titulo, .. } if self.no_titulo => titulo.inserir(s),
-            Aberta::Desenho { .. } => return false,
+            Aberta::Desenho { vista, .. } => {
+                let Some(e) = &mut vista.edicao else { return false };
+                e.campo.inserir(s);
+                (e.depois, e.x_desejado) = (false, None);
+                self.escreveu();
+            }
         }
         self.editado();
         self.seguir();
@@ -301,12 +461,19 @@ impl Doc {
         match &self.aberta {
             Aberta::Texto(ed) => ed.texto_selecionado(),
             Aberta::Desenho { titulo, .. } if self.no_titulo => titulo.texto_selecionado(),
-            Aberta::Desenho { .. } => String::new(),
+            Aberta::Desenho { vista, .. } => vista.edicao.as_ref().map_or_else(String::new, |e| e.campo.texto_selecionado()),
         }
     }
 
     /// Teclas, menos a área de transferência (que é da janela). `true` se o texto mudou.
     fn executar(&mut self, c: Comando) -> bool {
+        if self.edicao().is_some() {
+            let mudou = self.executar_na_forma(c);
+            if mudou {
+                self.editado();
+            }
+            return mudou;
+        }
         let editou = match &mut self.aberta {
             Aberta::Texto(ed) => {
                 let (r, v) = (&mut self.r, &mut self.v);
@@ -451,6 +618,8 @@ struct Arrasto {
     px: (f32, f32),
     /// Arrasto do botão do meio: a ferramenta a devolver ao soltar.
     meio: Option<Ferramenta>,
+    /// Começou dentro do texto de uma forma: arrastar seleciona.
+    texto: bool,
 }
 
 /// O que a janela faz depois de um clique, já fora do empréstimo.
@@ -511,6 +680,9 @@ impl Estado {
                 Some(rect_cursor(&mut d.r, ed, &mut d.v, ed.cursor, fim))
             }
             Aberta::Desenho { quadro, vista, titulo, .. } => {
+                if let Some(e) = &mut vista.edicao {
+                    e.aceso = d.v.cursor_visivel;
+                }
                 d.r.begin();
                 self.hits.clear();
                 barra(&mut d.r, &d.paginas, titulo.texto(), &mut d.v, self.hover, &mut self.hits);
@@ -520,6 +692,7 @@ impl Estado {
                 c.filter(|_| d.no_titulo)
             }
         };
+        let cursor = cursor.or_else(|| self.d.cursor_na_forma());
         // o cursor do sistema (escondido) acompanha: o painel Win+. e o IME abrem nele
         if let Some(c) = cursor.filter(|_| self.foco) {
             unsafe {
@@ -571,9 +744,19 @@ impl Estado {
     fn efeito(&mut self, e: Efeito) {
         match e {
             Efeito::Nada => {}
-            // `EditarTexto`: escrever dentro das formas ainda não existe
-            Efeito::Redesenhar | Efeito::EditarTexto(_) => self.invalidar(),
+            Efeito::Redesenhar => self.invalidar(),
             Efeito::Editou => self.mudou(true),
+            Efeito::EditarTexto(id) => {
+                self.d.editar(id);
+                // arma a gravação; quem diz se há o que gravar é `salvar`
+                self.mudou(true);
+            }
+        }
+    }
+
+    fn terminar_edicao(&mut self) {
+        if self.d.terminar_edicao() {
+            self.mudou(true);
         }
     }
 
@@ -595,8 +778,18 @@ impl Estado {
         if self.arrasto.is_some() {
             return Clique::Nada;
         }
-        let Some(alvo) = self.alvo_em(x, y) else { return Clique::Nada };
-        let arrasto = Arrasto { px: (x, y), meio: None };
+        let alvo = self.alvo_em(x, y);
+        let mut arrasto = Arrasto { px: (x, y), meio: None, texto: false };
+        // dentro do texto o clique move o cursor; fora, encerra antes de chegar a qualquer outro
+        if matches!(alvo, Some(Alvo::Quadro(AcaoQuadro::Quadro))) && self.d.na_edicao(x, y) {
+            self.d.apontar_na_forma(x, y, m.shift);
+            arrasto.texto = true;
+            self.arrasto = Some(arrasto);
+            self.mudou(false);
+            return Clique::Capturar;
+        }
+        self.terminar_edicao();
+        let Some(alvo) = alvo else { return Clique::Nada };
         match alvo {
             Alvo::Lado(Acao::Texto) => {
                 let Aberta::Texto(ed) = &mut self.d.aberta else { return Clique::Nada };
@@ -626,7 +819,10 @@ impl Estado {
             Alvo::Quadro(a) => {
                 self.d.no_titulo = false;
                 let e = self.d.no_desenho(|g, q, v, area, s| g.apertar(q, v, a, (x, y), area, s, m, duplo));
-                self.arrasto = Some(arrasto);
+                // abriu um texto: o botão solto não é mais do gesto
+                if !matches!(e, Efeito::EditarTexto(_)) {
+                    self.arrasto = Some(arrasto);
+                }
                 self.efeito(e);
             }
         }
@@ -640,7 +836,11 @@ impl Estado {
 
     /// Botão do meio no desenho: arrasta a tela, com a mão emprestada. `true`: capturar.
     fn apertar_meio(&mut self, x: f32, y: f32, m: Mods) -> bool {
-        if self.arrasto.is_some() || x < LATERAL * self.d.r.scale {
+        if self.arrasto.is_some() {
+            return false;
+        }
+        self.terminar_edicao();
+        if x < LATERAL * self.d.r.scale {
             return false;
         }
         let mut antes = None;
@@ -651,7 +851,7 @@ impl Estado {
         if antes.is_none() {
             return false;
         }
-        self.arrasto = Some(Arrasto { px: (x, y), meio: antes });
+        self.arrasto = Some(Arrasto { px: (x, y), meio: antes, texto: false });
         self.efeito(e);
         self.invalidar();
         true
@@ -680,6 +880,7 @@ impl Estado {
 
     /// Perdeu o foco ou a captura: fecha o arrasto e o gesto.
     fn cancelar(&mut self) {
+        self.d.terminar_edicao();
         let meio = self.arrasto.take().and_then(|a| a.meio);
         self.d.no_desenho(|g, q, v, _, _| {
             g.cancelar(q, v);
@@ -696,7 +897,10 @@ impl Estado {
         if let Some(a) = self.arrasto {
             if a.px != (x, y) {
                 self.arrasto = Some(Arrasto { px: (x, y), ..a });
-                if let Aberta::Texto(ed) = &mut self.d.aberta {
+                if a.texto {
+                    self.d.apontar_na_forma(x, y, true);
+                    self.mudou(false);
+                } else if let Aberta::Texto(ed) = &mut self.d.aberta {
                     let p = pos_em(&mut self.d.r, ed, &mut self.d.v, x, y);
                     ir(ed, &mut self.d.v, p, true);
                     // shortcut: só rola enquanto o mouse mexe; timer de rolagem se fizer falta
@@ -730,7 +934,11 @@ impl Estado {
     }
 
     /// O cursor do mouse em (x, y).
-    fn cursor(&self, x: f32, y: f32) -> PCWSTR {
+    fn cursor(&mut self, x: f32, y: f32) -> PCWSTR {
+        let texto = self.arrasto.map_or_else(|| matches!(self.alvo_em(x, y), Some(Alvo::Quadro(AcaoQuadro::Quadro))) && self.d.na_edicao(x, y), |a| a.texto);
+        if texto {
+            return IDC_IBEAM;
+        }
         match &self.d.aberta {
             Aberta::Texto(_) => {
                 if self.arrasto.is_some() || x >= LATERAL * self.d.r.scale {
@@ -769,6 +977,10 @@ impl Estado {
             if solta {
                 return None;
             }
+            if vk == VK_ESCAPE.0 && self.d.edicao().is_some() {
+                self.terminar_edicao();
+                return None;
+            }
             if vk == VK_ESCAPE.0 && self.d.no_titulo {
                 self.d.no_titulo = false;
                 self.mudou(false);
@@ -802,7 +1014,10 @@ pub fn abrir(accent: Color) {
 /// recebe `WM_CLOSE`: a principal chama isto antes de morrer.
 pub fn salvar_tudo() {
     if let Some(hwnd) = aberta() {
-        com(hwnd, |e| e.gravar());
+        com(hwnd, |e| {
+            e.terminar_edicao();
+            e.gravar()
+        });
     }
 }
 
@@ -1108,7 +1323,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             com(hwnd, |e| e.gravar());
         }
         WM_CLOSE => {
-            if com(hwnd, |e| e.gravar()) == Some(false) {
+            let gravou = com(hwnd, |e| {
+                e.terminar_edicao();
+                e.gravar()
+            });
+            if gravou == Some(false) {
                 // fora do empréstimo: a pergunta roda um laço de mensagens próprio
                 let r = MessageBoxW(hwnd, w!("Não consegui gravar a página (veja o ilhota.log).\n\nFechar mesmo assim e perder as últimas mudanças?"), w!("Páginas"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
                 if r != IDYES {
@@ -1212,6 +1431,80 @@ mod tests {
         assert!(d.salvar());
         let d2 = Doc::novo(t.0.clone(), renderer());
         assert_eq!((d2.paginas[0].titulo.as_str(), formas(&d2)), ("Mapa", 1));
+    }
+
+    /// Duplo clique no vazio da tela, como na janela.
+    fn duplo_clique(d: &mut Doc, px: (f32, f32)) -> u64 {
+        let e = d.no_desenho(|g, q, v, area, s| g.apertar(q, v, AcaoQuadro::Quadro, (area.x + px.0, area.y + px.1), area, s, Mods::default(), true));
+        let Efeito::EditarTexto(id) = e else { panic!("{e:?}") };
+        d.editar(id);
+        id
+    }
+
+    fn quadro(d: &mut Doc) -> &mut Quadro {
+        match &mut d.aberta {
+            Aberta::Desenho { quadro, .. } => quadro,
+            Aberta::Texto(_) => panic!("é um texto"),
+        }
+    }
+
+    #[test]
+    fn texto_na_forma_e_um_passo_e_vazio_nao_deixa_rastro() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        d.nova_pagina(Tipo::Desenho);
+        duplo_clique(&mut d, (300.0, 300.0));
+        // o timer pode gravar no meio: o Texto ainda vazio não conta
+        assert!(d.tem_cursor() && d.salvar() && !d.suja && !t.0.exists());
+        assert!(d.terminar_edicao() && !d.tem_cursor());
+        assert!(quadro(&mut d).formas.is_empty() && !quadro(&mut d).desfazer() && !d.suja);
+
+        let id = duplo_clique(&mut d, (300.0, 300.0));
+        escrever(&mut d, "oi");
+        d.executar(Comando::Enter);
+        escrever(&mut d, "você");
+        d.executar(Comando::Vertical { desce: false, shift: false });
+        d.executar(Comando::Inicio(false));
+        escrever(&mut d, "> ");
+        d.executar(Comando::Fim(true));
+        assert_eq!(d.texto_selecionado(), "oi");
+        d.terminar_edicao();
+        assert_eq!(quadro(&mut d).formas[0].texto, "> oi\nvocê");
+        // reabrir e sair sem digitar não gasta passo
+        d.editar(id);
+        d.terminar_edicao();
+        assert!(quadro(&mut d).desfazer());
+        assert!(quadro(&mut d).formas.is_empty() && !quadro(&mut d).desfazer());
+        assert!(quadro(&mut d).refazer() && d.salvar());
+        // apagar tudo tira o Texto; trocar de página encerra sozinho
+        d.editar(id);
+        d.executar(Comando::SelecionarTudo);
+        d.executar(Comando::ApagarAtras);
+        d.nova_pagina(Tipo::Texto);
+        assert!(armazem::listar(&t.0)[0].formas.is_empty());
+    }
+
+    #[test]
+    fn caixa_do_texto_acompanha_e_a_seta_se_religa() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        d.nova_pagina(Tipo::Desenho);
+        let curto = quadro_desenho::medir_texto(&mut d.r, "a");
+        let longo = quadro_desenho::medir_texto(&mut d.r, "uma frase bem comprida que não quebra em lugar nenhum, mesmo larga");
+        let duas = quadro_desenho::medir_texto(&mut d.r, "a\na");
+        assert!(longo.0 > curto.0 * 10.0 && (longo.1 - curto.1).abs() < 0.5 && duas.1 > curto.1 * 1.5, "{curto:?} {longo:?} {duas:?}");
+
+        let id = duplo_clique(&mut d, (300.0, 300.0));
+        let topo = caixa(&quadro(&mut d).formas[0]).0 .1;
+        let q = quadro(&mut d);
+        let seta = q.criar(&Forma { figura: Figura::Seta, pontos: vec![(700.0, 300.0), (400.0, 300.0)], liga_b: Some(id), ..Default::default() });
+        escrever(&mut d, "oi");
+        let (a, b) = caixa(&quadro(&mut d).formas[0]);
+        let ponta = quadro(&mut d).formas.iter().find(|f| f.id == seta).unwrap().pontos[1];
+        assert!(b.0 - a.0 < 60.0 && a.1 == topo && ((a.0 + b.0) / 2.0 - 300.0).abs() < 0.01, "{a:?} {b:?}");
+        assert!(ponta.0 > b.0 && ponta.0 < b.0 + 8.0, "{ponta:?}");
+        escrever(&mut d, " mais comprido");
+        assert!(quadro(&mut d).formas.iter().find(|f| f.id == seta).unwrap().pontos[1].0 > ponta.0 + 20.0);
     }
 
     #[test]

@@ -912,6 +912,13 @@ impl Renderer {
 }
 
 impl TextoLayout {
+    /// Largura da linha mais comprida.
+    pub fn largura(&self) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = unsafe { self.layout.GetMetrics(&mut m) };
+        m.widthIncludingTrailingWhitespace
+    }
+
     /// Texto vazio mede uma linha.
     pub fn altura(&self) -> f32 {
         let mut m = DWRITE_TEXT_METRICS::default();

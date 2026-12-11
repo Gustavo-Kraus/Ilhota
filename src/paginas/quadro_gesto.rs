@@ -226,6 +226,14 @@ impl Gesto {
             Ferramenta::Texto => Figura::Texto,
             Ferramenta::Nota => Figura::Nota,
         };
+        // a ferramenta Texto sobre uma forma de caixa escreve nela, sem criar outra
+        if figura == Figura::Texto {
+            if let Some(id) = q.sobre(p, CLIQUE / v.camera.zoom) {
+                voltar(q, v, id);
+                q.sel = vec![id];
+                return Efeito::EditarTexto(id);
+            }
+        }
         q.comecar();
         q.sel.clear();
         let pontos = if figura == Figura::Caneta { vec![p] } else { vec![p, p] };
@@ -243,9 +251,9 @@ impl Gesto {
             }
             if q.em(p, tol).is_none() {
                 let (a, b) = ((p.0 - TEXTO.0 / 2.0, p.1 - TEXTO.1 / 2.0), (p.0 + TEXTO.0 / 2.0, p.1 + TEXTO.1 / 2.0));
+                // o passo fica aberto: quem edita o texto é que fecha (criar e escrever é um só)
                 q.comecar();
                 let id = q.criar(&Forma { figura: Figura::Texto, pontos: vec![a, b], ..v.estilo.clone() });
-                q.terminar();
                 q.sel = vec![id];
                 return Efeito::EditarTexto(id);
             }
@@ -367,15 +375,16 @@ impl Gesto {
             Modo::Caneta { id } => {
                 if pontos_de(q, id) < 2 {
                     q.formas.retain(|f| f.id != id);
-                } else {
-                    voltar(q, v, id);
                 }
             }
             Modo::Ponta { id, .. } if self.andou => q.ligar_tol(id, PRENDER / v.camera.zoom),
             Modo::Laco { .. } => v.laco = None,
             Modo::Nada | Modo::Mover { .. } | Modo::Alca { .. } | Modo::Ponta { .. } | Modo::Borracha | Modo::Pan => {}
         }
-        q.terminar();
+        // quem abre o texto deixa o passo aberto até o fim da digitação
+        if !matches!(efeito, Efeito::EditarTexto(_)) {
+            q.terminar();
+        }
         efeito
     }
 
@@ -392,13 +401,11 @@ impl Gesto {
             }
         } else if distancia(self.ultimo_px, self.px0) <= ARRASTO * s {
             q.formas.retain(|f| f.id != id);
-            q.terminar();
             return if self.sujo { Efeito::Editou } else { Efeito::Redesenhar };
         }
         if matches!(figura, Figura::Linha | Figura::Seta) {
             q.ligar_tol(id, PRENDER / zoom);
         }
-        q.terminar();
         voltar(q, v, id);
         if escrita {
             Efeito::EditarTexto(id)
@@ -505,6 +512,11 @@ impl Gesto {
         Efeito::Redesenhar
     }
 
+    /// Quem passa a digitar não manda mais o KEYUP do espaço para cá.
+    pub fn soltar_espaco(&mut self) {
+        self.espaco = false;
+    }
+
     /// Perdeu o foco ou a captura: fecha o gesto.
     pub fn cancelar(&mut self, q: &mut Quadro, v: &mut VistaQuadro) {
         self.fechar(q, v);
@@ -515,7 +527,8 @@ impl Gesto {
     /// Encerra o arrasto onde está; o que ainda não passou de um clique some.
     fn fechar(&mut self, q: &mut Quadro, v: &mut VistaQuadro) {
         match std::mem::take(&mut self.modo) {
-            Modo::Criar { id, .. } if !self.andou => q.formas.retain(|f| f.id != id),
+            // um Texto interrompido no meio do arrasto não deixa uma caixa vazia invisível
+            Modo::Criar { id, .. } if !self.andou || q.formas.iter().any(|f| f.id == id && f.figura == Figura::Texto) => q.formas.retain(|f| f.id != id),
             Modo::Caneta { id } if pontos_de(q, id) < 2 => q.formas.retain(|f| f.id != id),
             _ => {}
         }
@@ -695,6 +708,7 @@ mod tests {
         assert_eq!(t.mexer((20.0, 210.0), NADA), Efeito::Editou);
         assert_eq!(t.soltar((30.0, 200.0), NADA), Efeito::Editou);
         assert_eq!(t.pontos(2), [(10.0, 200.0), (20.0, 210.0), (30.0, 200.0)]);
+        assert!(t.v.ferramenta == Ferramenta::Caneta && t.q.sel.is_empty(), "a caneta continua");
         t.com(Ferramenta::Seta, (50.0, 50.0), (250.0, 50.0));
         let s = &t.q.formas[3];
         assert_eq!((s.liga_a, s.liga_b), (Some(t.q.formas[0].id), Some(t.q.formas[1].id)));
@@ -931,6 +945,16 @@ mod tests {
         assert_eq!((e, novo.figura), (Efeito::EditarTexto(novo.id), Figura::Texto));
         assert_eq!(t.acao(AcaoQuadro::Quadro, (500.0, 500.0), NADA, true), Efeito::EditarTexto(novo.id));
         assert_eq!(t.passos(), 1);
+    }
+
+    #[test]
+    fn ferramenta_texto_sobre_forma_escreve_dentro() {
+        let mut t = T::com_duas();
+        let a = t.q.formas[0].id;
+        t.v.ferramenta = Ferramenta::Texto;
+        assert_eq!(t.apertar((50.0, 50.0), NADA), Efeito::EditarTexto(a));
+        assert_eq!(t.soltar((50.0, 50.0), NADA), Efeito::Nada);
+        assert_eq!((t.q.formas.len(), t.q.sel.clone(), t.v.ferramenta), (2, vec![a], Ferramenta::Selecionar));
     }
 
     #[test]

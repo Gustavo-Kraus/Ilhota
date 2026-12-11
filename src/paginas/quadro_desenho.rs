@@ -5,6 +5,7 @@
 //! `area` é o retângulo da tela de desenho em pixels da janela; `s` é a escala do monitor.
 //! px = canto de `area` + `camera.tela(p) * s`.
 
+use super::campo::Campo;
 use super::quadro::{caixa, contorno, rabisco, Camera, Figura, Forma, Ponto, Quadro, Traco};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer, Shape, TextoLayout};
 
@@ -115,7 +116,20 @@ pub struct VistaQuadro {
     pub laco: Option<(Ponto, Ponto)>,
     /// Estilo das próximas formas: é o modelo para `Quadro::criar`.
     pub estilo: Forma,
+    /// Texto sendo digitado dentro de uma forma; o conteúdo vai ao vivo para `Forma::texto`.
+    pub edicao: Option<Edicao>,
     textos: Vec<Escrito>,
+}
+
+pub struct Edicao {
+    pub id: u64,
+    pub campo: Campo,
+    /// O cursor fica no fim da linha quebrada (vem do clique e do End).
+    pub depois: bool,
+    /// Coluna que cima/baixo tentam manter.
+    pub x_desejado: Option<f32>,
+    /// Fase acesa da piscada.
+    pub aceso: bool,
 }
 
 impl Default for VistaQuadro {
@@ -127,6 +141,7 @@ impl Default for VistaQuadro {
             hover: None,
             laco: None,
             estilo: Forma::default(),
+            edicao: None,
             textos: Vec::new(),
         }
     }
@@ -208,8 +223,12 @@ pub fn desenhar(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuad
     r.push_clip(area);
     r.round_rect(area, 0.0, BRANCO);
     formas(r, area, quadro, v);
-    let alcas = alcas(area, s, v.camera, quadro);
-    selecao(r, area, quadro, v, &alcas);
+    cursor_do_texto(r, area, quadro, v);
+    // escrevendo, a moldura e as alças saem da frente
+    let alcas = if v.edicao.is_some() { Vec::new() } else { alcas(area, s, v.camera, quadro) };
+    if v.edicao.is_none() {
+        selecao(r, area, quadro, v, &alcas);
+    }
     barra(r, area, v, &mut hits);
     let mut do_painel = Vec::new();
     if v.ferramenta.desenha() || !quadro.sel.is_empty() {
@@ -281,27 +300,81 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
         if f.texto.is_empty() || matches!(f.figura, Figura::Linha | Figura::Seta | Figura::Caneta) {
             continue;
         }
-        // quanto da caixa o texto pode usar sem vazar do contorno
-        let parte = match f.figura {
-            Figura::Elipse => 0.75,
-            Figura::Losango => 0.65,
-            Figura::Texto => 1.0,
-            Figura::Retangulo | Figura::Nota | Figura::Linha | Figura::Seta | Figura::Caneta => 0.9,
-        };
-        let largura = ((b.0 - a.0) * parte).max(1.0);
-        let tamanho = LETRA * z;
+        let lugar = lugar_texto(area, s, camera, f);
+        let (largura, tamanho) = (lugar.largura, lugar.tamanho);
         let vale = |e: &Escrito| e.id == f.id && e.texto == f.texto && e.largura == largura && e.tamanho == tamanho;
         let pronto = match antigos.iter().position(vale) {
             Some(i) => Some(antigos.swap_remove(i)),
-            None => r
-                .layout_texto_fonte(&f.texto, largura, tamanho, FONTE, true)
+            None => lugar
+                .layout(r, &f.texto)
                 .map(|t| Escrito { id: f.id, texto: f.texto.clone(), largura, tamanho, t }),
         };
         if let Some(e) = pronto {
-            let (x, y) = ((a.0 + b.0 - largura) / 2.0, (a.1 + b.1 - e.t.altura()) / 2.0);
+            let (x, y) = lugar.origem(&e.t);
             r.desenhar_layout(&e.t, x, y, tinta);
             v.textos.push(e);
         }
+    }
+}
+
+/// Onde o texto de uma forma de caixa fica na tela: centrado nela, na largura que não vaza.
+pub struct Lugar {
+    centro: Ponto,
+    pub largura: f32,
+    pub tamanho: f32,
+}
+
+pub fn lugar_texto(area: Rect, s: f32, camera: Camera, f: &Forma) -> Lugar {
+    let (a, b) = caixa(f);
+    let (a, b) = (para_tela(camera, area, s, a), para_tela(camera, area, s, b));
+    // quanto da caixa o texto pode usar sem vazar do contorno
+    let parte = match f.figura {
+        Figura::Elipse => 0.75,
+        Figura::Losango => 0.65,
+        Figura::Texto => 1.0,
+        Figura::Retangulo | Figura::Nota | Figura::Linha | Figura::Seta | Figura::Caneta => 0.9,
+    };
+    Lugar { centro: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), largura: ((b.0 - a.0) * parte).max(1.0), tamanho: LETRA * camera.zoom * s }
+}
+
+impl Lugar {
+    pub fn layout(&self, r: &mut Renderer, texto: &str) -> Option<TextoLayout> {
+        r.layout_texto_fonte(texto, self.largura, self.tamanho, FONTE, true)
+    }
+
+    /// O canto onde o layout é desenhado.
+    pub fn origem(&self, t: &TextoLayout) -> Ponto {
+        (self.centro.0 - self.largura / 2.0, self.centro.1 - t.altura() / 2.0)
+    }
+}
+
+/// Tamanho do texto sem quebra de linha, em unidades do mundo.
+pub fn medir_texto(r: &mut Renderer, texto: &str) -> Ponto {
+    let t = r.layout_texto_fonte(texto, 100_000.0, LETRA, FONTE, false);
+    t.map_or((0.0, LETRA), |t| (t.largura(), t.altura()))
+}
+
+/// O cursor do texto em edição, na tela (largura zero), com o layout e o canto dele.
+pub fn cursor_na_forma(r: &mut Renderer, area: Rect, camera: Camera, quadro: &Quadro, e: &Edicao) -> Option<(Rect, TextoLayout, Ponto)> {
+    let f = quadro.formas.iter().find(|f| f.id == e.id)?;
+    let lugar = lugar_texto(area, r.scale, camera, f);
+    let t = lugar.layout(r, e.campo.texto())?;
+    let o = lugar.origem(&t);
+    let c = t.cursor(e.campo.cursor(), e.depois);
+    Some((Rect::new(o.0 + c.x, o.1 + c.y, 0.0, c.h), t, o))
+}
+
+/// Seleção e cursor do texto em edição.
+fn cursor_do_texto(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro) {
+    let Some(e) = &v.edicao else { return };
+    let Some((c, t, o)) = cursor_na_forma(r, area, v.camera, quadro, e) else { return };
+    if let Some((de, ate)) = e.campo.selecao() {
+        for q in t.selecao(de, ate) {
+            r.round_rect(Rect::new(o.0 + q.x, o.1 + q.y, q.w, q.h), 0.0, with_alpha(ROXO, 0.3));
+        }
+    }
+    if e.aceso {
+        r.round_rect(Rect::new(c.x, c.y, (1.5 * r.scale).max(1.0), c.h), 0.0, TINTA);
     }
 }
 
