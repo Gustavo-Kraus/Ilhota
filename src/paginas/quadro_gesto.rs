@@ -152,8 +152,10 @@ fn zoom_no_meio(v: &mut VistaQuadro, area: Rect, s: f32, fator: f32) -> Efeito {
     Efeito::Redesenhar
 }
 
-fn cursor_da_alca(n: u8) -> Cursor {
-    match n % 4 {
+/// A alça `n` gira junto com a forma: cada 45 graus empurra o cursor uma alça adiante.
+fn cursor_da_alca(n: u8, giro: f32) -> Cursor {
+    let passos = (giro / (std::f32::consts::PI / 4.0)).round() as i32;
+    match (n as i32 + passos).rem_euclid(8) % 4 {
         0 => Cursor::NoSe,
         1 => Cursor::Ns,
         2 => Cursor::NeSo,
@@ -609,7 +611,7 @@ impl Gesto {
         match self.modo {
             Modo::Pan | Modo::Girar { .. } => Cursor::MaoFechada,
             Modo::Mover { .. } | Modo::Ponta { .. } => Cursor::Mover,
-            Modo::Alca { n, .. } => cursor_da_alca(n),
+            Modo::Alca { n, .. } => cursor_da_alca(n, v.giro_sel),
             Modo::Criar { .. } | Modo::Caneta { .. } | Modo::Borracha => Cursor::Cruz,
             Modo::Laco { .. } => Cursor::Seta,
             Modo::Nada => {
@@ -617,7 +619,7 @@ impl Gesto {
                 match sob {
                     Some(AcaoQuadro::Alca(_) | AcaoQuadro::Ponta(_) | AcaoQuadro::Quadro) if mao => Cursor::Mao,
                     Some(AcaoQuadro::Girar) => Cursor::Mao,
-                    Some(AcaoQuadro::Alca(n)) => cursor_da_alca(n),
+                    Some(AcaoQuadro::Alca(n)) => cursor_da_alca(n, v.giro_sel),
                     Some(AcaoQuadro::Ponta(_)) => Cursor::Mover,
                     Some(AcaoQuadro::Quadro) if v.ferramenta != Ferramenta::Selecionar => Cursor::Cruz,
                     Some(AcaoQuadro::Quadro) if self.sob_forma => Cursor::Mover,
@@ -878,6 +880,11 @@ mod tests {
         assert_eq!(t.soltar((126.0, 50.0), NADA), Efeito::Editou);
         assert!((graus(&t, 0) - 90.0).abs() < 0.01);
         assert_eq!(t.g.cursor(&t.v, Some(AcaoQuadro::Girar)), Cursor::Mao);
+        // girada 90 graus, a alça NO (0) aponta como a NE
+        t.v.giro_sel = std::f32::consts::FRAC_PI_2;
+        assert_eq!(t.g.cursor(&t.v, Some(AcaoQuadro::Alca(0))), Cursor::NeSo);
+        assert_eq!(t.g.cursor(&t.v, Some(AcaoQuadro::Alca(1))), Cursor::Lo);
+        t.v.giro_sel = 0.0;
         // Shift trava o giro final em 15 graus
         t.q.formas[0].angulo = 7f32.to_radians();
         t.acao(AcaoQuadro::Girar, (50.0, -26.0), SHIFT, false);

@@ -495,6 +495,21 @@ impl Renderer {
         unsafe { self.target.PopAxisAlignedClip() };
     }
 
+    /// Gira o que for pintado de `angulo` rad (horário) em torno de `centro`, até `pop_rotacao`.
+    // shortcut: não empilha (o pop volta à identidade); nada aqui aninha rotações.
+    pub fn push_rotacao(&self, centro: (f32, f32), angulo: f32) {
+        if angulo == 0.0 {
+            return;
+        }
+        let (sn, cs) = angulo.sin_cos();
+        let m = Matrix3x2 { M11: cs, M12: sn, M21: -sn, M22: cs, M31: centro.0 - cs * centro.0 + sn * centro.1, M32: centro.1 - sn * centro.0 - cs * centro.1 };
+        unsafe { self.target.SetTransform(&m) };
+    }
+
+    pub fn pop_rotacao(&self) {
+        unsafe { self.target.SetTransform(&Matrix3x2::identity()) };
+    }
+
     fn format(&mut self, size: f32, icon: bool, align: Align, bold: bool) -> Option<IDWriteTextFormat> {
         let key = (size * 10.0) as u32 * 2 + bold as u32;
         let al = align as u8;

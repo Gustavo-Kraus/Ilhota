@@ -6,7 +6,7 @@
 //! px = canto de `area` + `camera.tela(p) * s`.
 
 use super::campo::Campo;
-use super::quadro::{caixa, caixa_girada, contorno, girar, nome_de_imagem_ok, rabisco, Caixa, Camera, Figura, Forma, Ponto, Quadro, Traco};
+use super::quadro::{angulo_de, caixa, caixa_girada, contorno, girar, nome_de_imagem_ok, rabisco, Caixa, Camera, Figura, Forma, Ponto, Quadro, Traco};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer, Shape, TextoLayout};
 use std::path::{Path, PathBuf};
 
@@ -133,6 +133,8 @@ pub struct VistaQuadro {
     pub edicao: Option<Edicao>,
     /// Pasta das imagens da página aberta (vazia: nenhuma é lida).
     pub pasta: PathBuf,
+    /// Giro da moldura da seleção no último desenho (o cursor das alças gira junto).
+    pub giro_sel: f32,
     textos: Vec<Escrito>,
 }
 
@@ -158,6 +160,7 @@ impl Default for VistaQuadro {
             estilo: Forma::default(),
             edicao: None,
             pasta: PathBuf::new(),
+            giro_sel: 0.0,
             textos: Vec::new(),
         }
     }
@@ -243,6 +246,7 @@ pub fn alcas(area: Rect, s: f32, camera: Camera, quadro: &Quadro) -> Vec<(Rect, 
 pub fn desenhar(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) -> Vec<(Rect, AcaoQuadro)> {
     let s = r.scale;
     let mut hits = Vec::new();
+    v.giro_sel = quadro.angulo_sel();
     r.push_clip(area);
     r.round_rect(area, 0.0, BRANCO);
     formas(r, area, quadro, v);
@@ -288,8 +292,11 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
         let (a, b) = caixa(f);
         let (a, b) = (tela(&a), tela(&b));
         let alfa = f.opacidade.clamp(0.0, 1.0);
+        let (giro, meio) = (angulo_de(f), ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0));
         if f.figura == Figura::Imagem {
+            r.push_rotacao(meio, giro);
             imagem(r, &v.pasta, &f.arquivo, Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1), alfa);
+            r.pop_rotacao();
             continue;
         }
         let tinta = with_alpha(rgb(f.cor), alfa);
@@ -297,7 +304,9 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
         if f.figura == Figura::Nota {
             if let Some((c, _)) = limpos.first() {
                 let sombra = Shape { rect: Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1), top_r: 8.0 * z, bottom_r: 8.0 * z, ear_r: 0.0 };
+                r.push_rotacao(meio, giro);
                 r.shadow(&sombra, 7.0 * z, 0.22 * alfa);
+                r.pop_rotacao();
                 let c: Vec<Ponto> = c.iter().map(tela).collect();
                 r.fill_poly(&c, with_alpha(rgb(f.fundo.unwrap_or(NOTA_PADRAO)), alfa));
             }
@@ -340,7 +349,9 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
         };
         if let Some(e) = pronto {
             let (x, y) = lugar.origem(&e.t);
+            r.push_rotacao(lugar.centro, giro);
             r.desenhar_layout(&e.t, x, y, tinta);
+            r.pop_rotacao();
             v.textos.push(e);
         }
     }
@@ -371,7 +382,9 @@ fn imagem(r: &mut Renderer, pasta: &Path, arquivo: &str, q: Rect, alfa: f32) {
 
 /// Onde o texto de uma forma de caixa fica na tela: centrado nela, na largura que não vaza.
 pub struct Lugar {
-    centro: Ponto,
+    pub centro: Ponto,
+    /// Giro da forma: o texto gira com ela, em torno de `centro`.
+    pub angulo: f32,
     pub largura: f32,
     pub tamanho: f32,
 }
@@ -386,10 +399,20 @@ pub fn lugar_texto(area: Rect, s: f32, camera: Camera, f: &Forma) -> Lugar {
         Figura::Texto => 1.0,
         Figura::Retangulo | Figura::Nota | Figura::Linha | Figura::Seta | Figura::Caneta | Figura::Imagem => 0.9,
     };
-    Lugar { centro: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), largura: ((b.0 - a.0) * parte).max(1.0), tamanho: LETRA * camera.zoom * s }
+    Lugar { centro: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), angulo: angulo_de(f), largura: ((b.0 - a.0) * parte).max(1.0), tamanho: LETRA * camera.zoom * s }
 }
 
 impl Lugar {
+    /// Ponto da tela no referencial do texto (sem o giro).
+    pub fn ao_local(&self, p: Ponto) -> Ponto {
+        girar(p, self.centro, -self.angulo)
+    }
+
+    /// Ponto do referencial do texto na tela.
+    pub fn na_tela(&self, p: Ponto) -> Ponto {
+        girar(p, self.centro, self.angulo)
+    }
+
     pub fn layout(&self, r: &mut Renderer, texto: &str) -> Option<TextoLayout> {
         r.layout_texto_fonte(texto, self.largura, self.tamanho, FONTE, true)
     }
@@ -420,6 +443,9 @@ pub fn cursor_na_forma(r: &mut Renderer, area: Rect, camera: Camera, quadro: &Qu
 fn cursor_do_texto(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro) {
     let Some(e) = &v.edicao else { return };
     let Some((c, t, o)) = cursor_na_forma(r, area, v.camera, quadro, e) else { return };
+    let Some(f) = quadro.formas.iter().find(|f| f.id == e.id) else { return };
+    let lugar = lugar_texto(area, r.scale, v.camera, f);
+    r.push_rotacao(lugar.centro, lugar.angulo);
     if let Some((de, ate)) = e.campo.selecao() {
         for q in t.selecao(de, ate) {
             r.round_rect(Rect::new(o.0 + q.x, o.1 + q.y, q.w, q.h), 0.0, with_alpha(ROXO, 0.3));
@@ -428,6 +454,7 @@ fn cursor_do_texto(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadr
     if e.aceso {
         r.round_rect(Rect::new(c.x, c.y, (1.5 * r.scale).max(1.0), c.h), 0.0, TINTA);
     }
+    r.pop_rotacao();
 }
 
 fn cantos(q: Rect) -> [Ponto; 4] {
@@ -438,7 +465,9 @@ fn selecao(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, alcas
     let s = r.scale;
     let sozinha = linha_sozinha(quadro).is_some();
     if let Some(m) = moldura(area, s, v.camera, quadro).filter(|_| !sozinha) {
-        r.stroke_poly(&cantos(m), true, 1.0 * s, ROXO, 1);
+        let c = (m.x + m.w / 2.0, m.y + m.h / 2.0);
+        let girados: Vec<Ponto> = cantos(m).iter().map(|&p| girar(p, c, quadro.angulo_sel())).collect();
+        r.stroke_poly(&girados, true, 1.0 * s, ROXO, 1);
     }
     for &(q, a) in alcas {
         let (borda, dentro) = (q.w / 2.0, q.inflate(-1.2 * s));
@@ -845,7 +874,7 @@ fn dados_falsos() -> Quadro {
     por(forma(Figura::Retangulo, (250.0, 180.0), (430.0, 270.0), "Receber o pedido", Some(0xA5D8FF)));
     por(forma(Figura::Losango, (545.0, 160.0), (765.0, 290.0), "Tem em estoque?", Some(0xFFEC99)));
     por(forma(Figura::Elipse, (565.0, 395.0), (745.0, 485.0), "Enviar 📦", Some(0xB2F2BB)));
-    let avisar = por(forma(Figura::Retangulo, (270.0, 400.0), (440.0, 480.0), "Avisar o cliente", Some(0xFFC9C9)));
+    let avisar = por(Forma { angulo: -0.14, ..forma(Figura::Retangulo, (270.0, 400.0), (440.0, 480.0), "Avisar o cliente", Some(0xFFC9C9)) });
     let setas = [
         por(forma(Figura::Seta, (400.0, 225.0), (600.0, 225.0), "", None)),
         por(forma(Figura::Seta, (655.0, 260.0), (655.0, 430.0), "", None)),
@@ -853,7 +882,7 @@ fn dados_falsos() -> Quadro {
     ];
     por(forma(Figura::Texto, (660.0, 325.0), (710.0, 355.0), "sim", None));
     por(forma(Figura::Texto, (455.0, 305.0), (505.0, 335.0), "não", None));
-    por(forma(Figura::Nota, (590.0, 530.0), (760.0, 640.0), "Conferir o frete antes de enviar!", None));
+    por(Forma { angulo: 0.1, ..forma(Figura::Nota, (590.0, 530.0), (760.0, 640.0), "Conferir o frete antes de enviar!", None) });
     por(Forma {
         traco: Traco::Tracejado,
         cor: 0x1971C2,
@@ -972,6 +1001,31 @@ mod tests {
         perto(meio(AcaoQuadro::Alca(1)), 60.0 + FOLGA_SEL, 10.0);
         perto(meio(AcaoQuadro::Girar), 60.0 + FOLGA_SEL + GIRO, 10.0);
         perto(meio(AcaoQuadro::Alca(4)), 40.0 - FOLGA_SEL, 60.0 + FOLGA_SEL);
+    }
+
+    #[test]
+    fn texto_de_forma_girada_cai_na_caixa_girada() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut r = Renderer::new(300, 300, 1.0, "Segoe UI").unwrap();
+        let area = Rect::new(0.0, 0.0, 300.0, 300.0);
+        // deitada 200x40 em volta de (150, 120); girada 90 graus fica de pé em x 130..170
+        let f = Forma { pontos: vec![(50.0, 100.0), (250.0, 140.0)], texto: "WWWWWWWW".into(), angulo: std::f32::consts::FRAC_PI_2, ..Default::default() };
+        let q = Quadro::novo(vec![f]);
+        let mut v = VistaQuadro::default();
+        let mut escuros = |x: std::ops::Range<usize>, y: std::ops::Range<usize>| {
+            let mut n = 0;
+            for _ in 0..2 {
+                r.begin();
+                r.round_rect(area, 0.0, BRANCO);
+                formas(&mut r, area, &q, &mut v);
+                let px = r.end_pixels().unwrap();
+                n = y.clone().flat_map(|j| x.clone().map(move |i| (i, j))).filter(|&(i, j)| px[(j * 300 + i) * 4] < 100).count();
+            }
+            n
+        };
+        // dentro da caixa de pé, longe do contorno: tem letra; onde a deitada estaria, não
+        assert!(escuros(134..166, 70..170) > 30);
+        assert_eq!(escuros(50..120, 110..130), 0);
     }
 
     #[test]

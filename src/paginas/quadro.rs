@@ -186,7 +186,7 @@ fn centro(f: &Forma) -> Ponto {
 }
 
 /// O giro que vale para a forma.
-fn angulo_de(f: &Forma) -> f32 {
+pub fn angulo_de(f: &Forma) -> f32 {
     if f.figura.e_caixa() && f.angulo.is_finite() { f.angulo } else { 0.0 }
 }
 
@@ -538,6 +538,21 @@ impl Quadro {
             };
         }
         f.pontos = vec![a, b];
+        self.religar();
+    }
+
+    /// Dá ao Texto `id` o tamanho `w` x `h` (da caixa sem giro) mantendo o meio do topo parado
+    /// no mundo, mesmo girado.
+    pub fn medir_texto_forma(&mut self, id: u64, w: f32, h: f32) {
+        let Some(f) = self.forma_mut(id) else { return };
+        let ((a, b), angulo) = (caixa(f), angulo_de(f));
+        let meio = (a.0 + b.0) / 2.0;
+        let fixo = girar((meio, a.1), centro(f), angulo);
+        f.pontos = vec![(meio - w / 2.0, a.1), (meio + w / 2.0, a.1 + h)];
+        let agora = girar((meio, a.1), centro(f), angulo);
+        for p in &mut f.pontos {
+            *p = (p.0 + fixo.0 - agora.0, p.1 + fixo.1 - agora.1);
+        }
         self.religar();
     }
 
@@ -1147,6 +1162,22 @@ mod tests {
         assert!(!q.so_proporcional());
         q.sel.push(outra);
         assert!(q.so_proporcional());
+    }
+
+    #[test]
+    fn texto_girado_cresce_com_o_topo_parado() {
+        let mut q = Quadro::novo(vec![]);
+        let id = q.criar(&girada(Figura::Texto, (0.0, 0.0), (20.0, 10.0), 90.0));
+        let topo = |q: &Quadro| {
+            let f = &q.formas[0];
+            let (a, b) = caixa(f);
+            girar(((a.0 + b.0) / 2.0, a.1), centro(f), f.angulo)
+        };
+        let antes = topo(&q);
+        q.medir_texto_forma(id, 80.0, 12.0);
+        perto(topo(&q), antes);
+        let (a, b) = caixa(&q.formas[0]);
+        perto((b.0 - a.0, b.1 - a.1), (80.0, 12.0));
     }
 
     #[test]

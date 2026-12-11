@@ -208,11 +208,9 @@ impl Doc {
         }
         f.texto = e.campo.texto().into();
         if f.figura == Figura::Texto {
-            let (a, b) = caixa(f);
             let (w, h) = quadro_desenho::medir_texto(&mut self.r, e.campo.texto());
             // folga para o arredondamento do zoom não quebrar a última letra
-            let (meio, w) = ((a.0 + b.0) / 2.0, w + 4.0);
-            quadro.esticar(e.id, (meio - w / 2.0, a.1), (meio + w / 2.0, a.1 + h), false);
+            quadro.medir_texto_forma(e.id, w + 4.0, h);
         }
     }
 
@@ -222,13 +220,15 @@ impl Doc {
         let Aberta::Desenho { quadro, vista, .. } = &self.aberta else { return false };
         let Some(e) = &vista.edicao else { return false };
         let Some(f) = quadro.formas.iter().find(|f| f.id == e.id) else { return false };
+        // o mouse no referencial da forma (sem o giro)
+        let lugar = quadro_desenho::lugar_texto(area, s, vista.camera, f);
+        let (x, y) = lugar.ao_local((x, y));
         let (a, b) = caixa(f);
         let (a, b) = (quadro_desenho::para_tela(vista.camera, area, s, a), quadro_desenho::para_tela(vista.camera, area, s, b));
         if Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1).inflate(8.0 * s).contains(x, y) {
             return true;
         }
         // linhas que passam da forma
-        let lugar = quadro_desenho::lugar_texto(area, s, vista.camera, f);
         let Some(t) = lugar.layout(&mut self.r, e.campo.texto()) else { return false };
         let o = lugar.origem(&t);
         Rect::new(o.0, o.1, lugar.largura, t.altura()).contains(x, y)
@@ -241,6 +241,8 @@ impl Doc {
         let camera = vista.camera;
         let Some(e) = &mut vista.edicao else { return };
         let Some((_, t, o)) = quadro_desenho::cursor_na_forma(&mut self.r, area, camera, quadro, e) else { return };
+        let Some(f) = quadro.formas.iter().find(|f| f.id == e.id) else { return };
+        let (x, y) = quadro_desenho::lugar_texto(area, self.r.scale, camera, f).ao_local((x, y));
         let (i, depois) = t.indice_em(x - o.0, y - o.1);
         e.campo.ir_para(i, selecionando);
         (e.depois, e.x_desejado) = (depois, None);
@@ -250,7 +252,11 @@ impl Doc {
     fn cursor_na_forma(&mut self) -> Option<Rect> {
         let area = self.area();
         let Aberta::Desenho { quadro, vista, .. } = &self.aberta else { return None };
-        Some(quadro_desenho::cursor_na_forma(&mut self.r, area, vista.camera, quadro, vista.edicao.as_ref()?)?.0)
+        let c = quadro_desenho::cursor_na_forma(&mut self.r, area, vista.camera, quadro, vista.edicao.as_ref()?)?.0;
+        let f = quadro.formas.iter().find(|f| Some(f.id) == vista.edicao.as_ref().map(|e| e.id))?;
+        // o cursor está no referencial do texto: o caret do sistema vai para onde ele aparece
+        let (x, y) = quadro_desenho::lugar_texto(area, self.r.scale, vista.camera, f).na_tela((c.x, c.y));
+        Some(Rect::new(x, y, c.w, c.h))
     }
 
     /// Teclas dentro de uma forma. `true` se o texto mudou.
