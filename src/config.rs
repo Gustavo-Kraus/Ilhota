@@ -206,6 +206,8 @@ pub struct Config {
     /// Botão da bandeja (configurações rápidas, notificações, ícones do Windows).
     pub dock_tray: bool,
     pub dock_tasks: bool,
+    /// Botão das Páginas, logo depois da lixeira.
+    pub dock_paginas: bool,
     /// Relógio (e bateria) na ponta; clique abre o calendário.
     pub dock_clock: bool,
     /// Grupos de apps: "Trabalho = C:.exe, C:.exe; Jogos = ...".
@@ -511,6 +513,7 @@ impl Default for Config {
             dock_trash: true,
             dock_tray: true,
             dock_tasks: true,
+            dock_paginas: true,
             dock_clock: true,
             dock_groups: String::new(),
             dock_reflection: true,

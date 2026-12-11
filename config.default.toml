@@ -337,6 +337,7 @@ dock_hide_taskbar = true      # esconde a barra de tarefas do Windows enquanto a
 dock_trash = true             # lixeira na ponta da dock
 dock_tray = true              # botão da bandeja (configurações rápidas, notificações)
 dock_tasks = true             # botão do gerenciador de tarefas da Ilhota, ao lado da bandeja
+dock_paginas = true           # botão das Páginas (notas em páginas), logo depois da lixeira
 dock_clock = true             # relógio (e bateria) na ponta; clique abre o calendário
 dock_groups = ""              # grupos de apps: "Trabalho = C:.exe, C:.exe; Jogos = ..."
 dock_reflection = true

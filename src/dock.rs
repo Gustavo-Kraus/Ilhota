@@ -18,6 +18,8 @@ pub enum Kind {
     Sep,
     /// Lixeira (soltar arquivos manda para ela).
     Trash,
+    /// Botão das Páginas.
+    Paginas,
     /// Botão da bandeja (seta para cima).
     Tray,
     /// Botão do gerenciador de tarefas.
@@ -120,7 +122,7 @@ impl Metrics {
             Kind::Sep => self.sep,
             Kind::Clock => self.icon * 1.75,
             Kind::Tray => self.icon * 0.5,
-            Kind::Tasks => self.icon * 0.6,
+            Kind::Tasks | Kind::Paginas => self.icon * 0.6,
             Kind::Space => self.icon * 0.5,
             Kind::Desktop => self.icon * 0.28,
             _ => self.icon,
@@ -155,7 +157,7 @@ pub fn targets(kinds: &[Kind], m: &Metrics, center: f32, mouse_x: Option<f32>) -
             let cx = x + w / 2.0;
             x += w + m.gap;
             match (k, mouse_x) {
-                (Kind::Sep | Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Space | Kind::Desktop, _) | (_, None) => 1.0,
+                (Kind::Sep | Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop, _) | (_, None) => 1.0,
                 (_, Some(mx)) => grow((mx - cx).abs(), m.icon, m.mag),
             }
         })
@@ -176,7 +178,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .enumerate()
         .map(|(i, (k, s))| match k {
             Kind::Sep => m.sep * a(i),
-            Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Space | Kind::Desktop => m.base_w(*k) * a(i),
+            Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop => m.base_w(*k) * a(i),
             _ => m.icon * s,
         })
         .collect();
@@ -192,7 +194,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .zip(kinds)
         .enumerate()
         .map(|(i, (w, k))| {
-            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Space | Kind::Desktop) { m.icon } else { *w };
+            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop) { m.icon } else { *w };
             let r = Rect::new(x, base_y - h, *w, h);
             x += w + m.gap * a(i);
             r
@@ -501,6 +503,22 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
                 let pulso = [(-1.2, 0.1), (-0.55, 0.1), (-0.2, -0.55), (0.25, 0.55), (0.6, 0.1), (1.2, 0.1)];
                 for par in pulso.windows(2) {
                     linha(r, (cx + par[0].0 * k, cy + par[0].1 * k), (cx + par[1].0 * k, cy + par[1].1 * k));
+                }
+            }
+            Kind::Paginas => {
+                // folha com linhas
+                let (cx, cy) = (rc.x + rc.w / 2.0, rc.y + rc.h / 2.0);
+                let k = m.icon * 0.19;
+                let col = with_alpha(p.fg, if p.hover == Some(i) { 0.95 } else { 0.7 } * a);
+                let linha = |r: &mut Renderer, a: (f32, f32), b: (f32, f32)| {
+                    let (a, b) = ((cx + a.0 * k, cy + a.1 * k), (cx + b.0 * k, cy + b.1 * k));
+                    r.stroke_curve(a, ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), b, 1.6 * s, col);
+                };
+                for (de, ate) in [((-0.95, -1.2), (0.95, -1.2)), ((0.95, -1.2), (0.95, 1.2)), ((0.95, 1.2), (-0.95, 1.2)), ((-0.95, 1.2), (-0.95, -1.2))] {
+                    linha(r, de, ate);
+                }
+                for (y, fim) in [(-0.55, 0.45), (0.0, 0.45), (0.55, 0.05)] {
+                    linha(r, (-0.45, y), (fim, y));
                 }
             }
             Kind::Start | Kind::Files | Kind::App | Kind::Trash => {

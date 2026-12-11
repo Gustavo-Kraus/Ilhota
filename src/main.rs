@@ -47,6 +47,8 @@ mod tour;
 mod stats;
 #[cfg(windows)]
 mod tarefas;
+#[cfg(windows)]
+mod paginas;
 mod sys;
 mod ui;
 mod update;

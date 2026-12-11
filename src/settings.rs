@@ -327,6 +327,7 @@ pub const ITEMS: &[Item] = &[
     it(DK, "dock_clock", "Relógio (clique abre o calendário)", T).se("dock"),
     it(DK, "dock_desktop", "Mostrar a área de trabalho", T).se("dock"),
     it(DK, "dock_trash", "Lixeira na ponta", T).se("dock"),
+    it(DK, "dock_paginas", "Botão das Páginas", T).se("dock"),
     sec(DK, "Apps"),
     it(DK, "dock_groups", "Grupos", TX).se("dock").h("Nome = caminho, caminho; Outro = ..."),
     it(DK, "dock_apps", "Fixados", TX).se("dock").h("Caminhos separados por |; mais fácil arrastar para a dock"),

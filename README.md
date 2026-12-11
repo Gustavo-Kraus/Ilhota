@@ -230,6 +230,10 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
     agrupados por programa, como no do Windows, com busca, ordem por coluna e "Finalizar
     tarefa" (botão, Delete ou botão direito), e a aba Desempenho com CPU, memória, disco,
     rede e GPU. Processos de administrador só fecham com a Ilhota como administrador.
+  - Páginas, no botão logo depois da Lixeira (`dock_paginas`): uma janela para escrever,
+    com a lista de páginas ao lado, título e texto. Grava sozinha enquanto você digita, em
+    `%APPDATA%\Ilhota\paginas` (um arquivo por página), e tem desfazer (Ctrl+Z), refazer
+    (Ctrl+Y ou Ctrl+Shift+Z) e copiar/colar. Só no Windows.
   - Ações rápidas no botão direito (janela anônima nos navegadores, pastas no Explorer,
     tocar/pular na música, abrir local do arquivo) e grupos de apps (`dock_groups`:
     "Trabalho = code, chrome") que abrem juntos.

@@ -388,7 +388,7 @@ pub(super) fn context_menu(hwnd: HWND, i: usize) {
         Some(Kind::Trash) => return trash_menu(hwnd),
         Some(Kind::Tray) => return tray_menu(hwnd),
         Some(Kind::Clock) => return clock_menu(hwnd),
-        Some(Kind::Desktop | Kind::Tasks) => return,
+        Some(Kind::Desktop | Kind::Tasks | Kind::Paginas) => return,
         Some(Kind::App) if with(|d| d.app_at(i).is_some_and(|ai| d.apps[ai].appfolder())).unwrap_or(false) => {
             with(|d| d.close_panel());
             let key = with(|d| d.app_at(i).map(|ai| d.apps[ai].key.clone())).flatten().unwrap_or_default();

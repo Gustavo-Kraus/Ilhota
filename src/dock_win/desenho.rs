@@ -122,11 +122,12 @@ impl Dock {
                 (Kind::Sep, _) => {
                     let mut it = ViewItem::new(Kind::Sep, "", None);
                     // a divisória da lixeira/relógio fica sempre
-                    let tail = slots.get(items.len() + 1).is_some_and(|n| matches!(n.0, Kind::Trash | Kind::Tray | Kind::Tasks | Kind::Clock | Kind::Desktop));
+                    let tail = slots.get(items.len() + 1).is_some_and(|n| matches!(n.0, Kind::Trash | Kind::Paginas | Kind::Tray | Kind::Tasks | Kind::Clock | Kind::Desktop));
                     it.appear = if tail { 1.0 } else { sep_a };
                     items.push(it);
                 }
                 (Kind::Trash, _) => items.push(ViewItem::new(Kind::Trash, "Lixeira", Some(format!("dock:trash:{}", self.trash_full as u8)))),
+                (Kind::Paginas, _) => items.push(ViewItem::new(Kind::Paginas, "Páginas", None)),
                 (Kind::Tray, _) => items.push(ViewItem::new(Kind::Tray, "Bandeja e atalhos", None)),
                 (Kind::Tasks, _) => items.push(ViewItem::new(Kind::Tasks, "Gerenciador de tarefas", None)),
                 (Kind::Clock, _) => {
@@ -342,6 +343,7 @@ impl Dock {
             Kind::Trash => Some(Do::Launch("shell:RecycleBinFolder".to_string())),
             Kind::Tray => Some(Do::TrayPanel),
             Kind::Tasks => Some(Do::Main(10)),
+            Kind::Paginas => Some(Do::Main(11)),
             Kind::Clock => Some(Do::Calendar),
             Kind::Desktop => Some(Do::WinKey(b'D')),
             Kind::Space => None,

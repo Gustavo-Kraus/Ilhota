@@ -120,6 +120,11 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
             crate::tarefas::janela::abrir(accent);
         }
+        // botão das Páginas: idem (CreateWindow e SetForegroundWindow mandam mensagens de volta)
+        dock_win::WM_DOCK if wp.0 == 11 => {
+            let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
+            crate::paginas::janela::abrir(accent);
+        }
         dock_win::WM_DOCK => {
             with_app(|a| match wp.0 {
                 1 => a.open_launcher(),
@@ -469,12 +474,14 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             if wp.0 != 0 {
                 // o processo pode morrer antes do WM_DESTROY: salva o que está pendente (save adiado de 600 ms)
                 with_app(|a| a.save_settings());
+                crate::paginas::janela::salvar_tudo();
                 queda::saindo();
             }
         }
         WM_DESTROY => {
             // mudanças dos últimos 600 ms ainda não gravadas (o timer de salvar morre com a janela)
             with_app(|a| a.save_settings());
+            crate::paginas::janela::salvar_tudo();
             queda::saindo();
             dock_win::shutdown();
             HOOK_ON.store(false, Ordering::Relaxed);

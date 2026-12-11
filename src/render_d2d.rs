@@ -796,6 +796,158 @@ impl Renderer {
     }
 }
 
+// ---------- texto com cursor e seleção (editor de Páginas) ----------
+
+/// Texto já quebrado em linhas. Coordenadas relativas à origem do desenho, nas
+/// mesmas unidades de `text()`; índices em chars (o UTF-16 só existe aqui dentro).
+pub struct TextoLayout {
+    layout: IDWriteTextLayout,
+    /// Posição UTF-16 de cada char, mais a do fim.
+    u16s: Vec<u32>,
+}
+
+impl Renderer {
+    pub fn layout_texto(&mut self, s: &str, largura: f32, tamanho: f32, negrito: bool) -> Option<TextoLayout> {
+        let f = self.format(tamanho, false, Align::Left, negrito)?;
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut u16s = vec![0];
+        let mut p = 0;
+        for c in s.chars() {
+            p += c.len_utf16() as u32;
+            u16s.push(p);
+        }
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(&w, &f, largura.max(1.0), 100_000.0).ok()?;
+            // o formato em cache é de uma linha, centralizado e com reticências: troca só no layout
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).ok()?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
+            layout.SetTrimming(&DWRITE_TRIMMING::default(), None).ok()?;
+            Some(TextoLayout { layout, u16s })
+        }
+    }
+
+    pub fn desenhar_layout(&self, t: &TextoLayout, x: f32, y: f32, cor: Color) {
+        unsafe {
+            self.target.DrawTextLayout(D2D_POINT_2F { x, y }, &t.layout, self.color(cor), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+    }
+}
+
+impl TextoLayout {
+    /// Texto vazio mede uma linha.
+    pub fn altura(&self) -> f32 {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let _ = unsafe { self.layout.GetMetrics(&mut m) };
+        m.height
+    }
+
+    /// Posição do cursor mais próxima do ponto; `true` = pegou a borda de trás do
+    /// char anterior (passe a `cursor`: na quebra, as duas bordas têm o mesmo índice).
+    pub fn indice_em(&self, x: f32, y: f32) -> (usize, bool) {
+        let (mut depois, mut dentro) = Default::default();
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe { self.layout.HitTestPoint(x, y, &mut depois, &mut dentro, &mut m) }.is_err() {
+            return (0, false);
+        }
+        let p = m.textPosition + if depois.as_bool() { m.length } else { 0 };
+        (self.u16s.partition_point(|&o| o < p).min(self.u16s.len() - 1), depois.as_bool())
+    }
+
+    /// Onde desenhar o cursor na posição `i` (largura zero). `depois` o prende ao
+    /// char anterior (fim da linha quebrada) em vez do começo do seguinte.
+    pub fn cursor(&self, i: usize, depois: bool) -> Rect {
+        let i = i.min(self.u16s.len() - 1);
+        let depois = depois && i > 0;
+        let p = self.u16s[i - depois as usize];
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        let _ = unsafe { self.layout.HitTestTextPosition(p, depois, &mut x, &mut y, &mut m) };
+        Rect::new(x, m.top, 0.0, m.height)
+    }
+
+    /// Um retângulo por trecho visual de `de..ate`.
+    pub fn selecao(&self, de: usize, ate: usize) -> Vec<Rect> {
+        let fim = self.u16s.len() - 1;
+        let (a, b) = (self.u16s[de.min(fim)], self.u16s[ate.min(fim)]);
+        if a >= b {
+            return Vec::new();
+        }
+        let mut n = 0;
+        // a primeira chamada só conta (devolve "buffer pequeno")
+        let _ = unsafe { self.layout.HitTestTextRange(a, b - a, 0.0, 0.0, None, &mut n) };
+        let mut v = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
+        if unsafe { self.layout.HitTestTextRange(a, b - a, 0.0, 0.0, Some(&mut v), &mut n) }.is_err() {
+            return Vec::new();
+        }
+        v.iter().take(n as usize).map(|m| Rect::new(m.left, m.top, m.width, m.height)).collect()
+    }
+}
+
+#[cfg(test)]
+mod testes_layout {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    fn renderer() -> Renderer {
+        // a fábrica WIC precisa de COM na thread do teste
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Renderer::new(64, 64, 1.0, "Segoe UI").unwrap()
+    }
+
+    #[test]
+    fn cursor_e_clique_contam_chars() {
+        let t = renderer().layout_texto("a😀b", 500.0, 20.0, false).unwrap();
+        let x = |i| t.cursor(i, false).x;
+        assert!(x(1) < x(2) && x(2) < x(3));
+        for i in 0..=3 {
+            let c = t.cursor(i, false);
+            assert_eq!(t.indice_em(c.x, c.y + c.h / 2.0).0, i);
+            assert!((t.cursor(i, true).x - c.x).abs() < 0.5);
+        }
+        assert_eq!(t.indice_em(499.0, 5.0), (3, true));
+        let s = t.selecao(1, 2);
+        assert_eq!(s.len(), 1);
+        assert!((s[0].x - x(1)).abs() < 0.5 && (s[0].x + s[0].w - x(2)).abs() < 0.5, "{s:?}");
+        assert!(t.selecao(2, 2).is_empty());
+    }
+
+    #[test]
+    fn quebra_linha_e_vazio() {
+        let mut r = renderer();
+        let uma = r.layout_texto("a", 100.0, 14.0, false).unwrap().altura();
+        let longo = "palavra ".repeat(20);
+        let t = r.layout_texto(&longo, 100.0, 14.0, false).unwrap();
+        assert!(t.altura() > uma * 3.0, "{} {uma}", t.altura());
+        assert!(t.selecao(0, longo.chars().count()).len() > 3);
+        assert!(t.cursor(longo.chars().count(), false).y > uma);
+        let vazio = r.layout_texto("", 100.0, 14.0, true).unwrap();
+        assert!(vazio.altura() > 0.0 && vazio.cursor(0, true).h > 0.0 && vazio.cursor(0, false).y < 1.0);
+        assert_eq!(vazio.indice_em(50.0, 5.0).0, 0);
+        assert!(vazio.selecao(0, 0).is_empty());
+    }
+
+    #[test]
+    fn fim_da_linha_quebrada_fica_na_propria_linha() {
+        let t = renderer().layout_texto(&"palavra ".repeat(20), 100.0, 14.0, false).unwrap();
+        let h = t.cursor(0, false).h;
+        let (i, depois) = t.indice_em(99.0, h / 2.0);
+        assert!(depois && i > 0);
+        assert!(t.cursor(i, true).y < 1.0 && t.cursor(i, true).x > 0.0);
+        assert!((t.cursor(i, false).y - h).abs() < 1.0);
+    }
+
+    #[test]
+    fn emoji_sai_colorido() {
+        let mut r = renderer();
+        let t = r.layout_texto("😀", 64.0, 40.0, false).unwrap();
+        r.begin();
+        r.desenhar_layout(&t, 0.0, 0.0, [1.0; 4]);
+        let px = r.end_pixels().unwrap();
+        // BGRA: pincel branco; cor só aparece se a fonte colorida foi usada
+        assert!(px.chunks_exact(4).any(|p| p[3] > 128 && p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap() > 60));
+    }
+}
+
 /// Como o WIC deve ler o alfa de um HBITMAP de 32 bits. Os ícones do shell vêm
 /// com alfa "puro" (cor maior que o alfa): lidos como pré-multiplicados, a borda
 /// semitransparente clareia e vira um halo branco. Miniaturas de foto às vezes

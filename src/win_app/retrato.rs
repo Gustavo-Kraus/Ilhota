@@ -430,11 +430,12 @@ BTC 275,5 mil  ▼7,9%"),
                     hover = Some(4usize);
                 }
                 "62-dock-extras" => {
-                    // grupo, disco com mini player, lixeira, bandeja e relógio
+                    // grupo, disco com mini player, lixeira, Páginas, bandeja e relógio
                     items[1].minis = vec!["a".into(), "Steam".into(), "Code".into()];
                     items[4].cover = Some(0.7);
                     items.push(it(dock::Kind::Sep, "", 0));
                     items.push(it(dock::Kind::Trash, "Lixeira", 0));
+                    items.push(it(dock::Kind::Paginas, "Páginas", 0));
                     items.push(it(dock::Kind::Tray, "Bandeja e atalhos", 0));
                     items.push(it(dock::Kind::Tasks, "Gerenciador de tarefas", 0));
                     let mut c = it(dock::Kind::Clock, "", 0);
@@ -473,6 +474,8 @@ BTC 275,5 mil  ▼7,9%"),
     conexoes::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
     // gerenciador de tarefas (dados falsos): 80 e 81
     tarefas::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    // Páginas (dados falsos): 90
+    paginas::desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
     Ok(())
 }
 

@@ -92,7 +92,7 @@ impl Dock {
             v.push((Kind::App, Some(i)));
         }
         // lixeira, bandeja e relógio no fim
-        let tail: Vec<Kind> = [(self.cfg.dock_trash, Kind::Trash), (self.cfg.dock_tray, Kind::Tray), (self.cfg.dock_tasks, Kind::Tasks), (self.cfg.dock_clock, Kind::Clock), (self.cfg.dock_desktop, Kind::Desktop)].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+        let tail: Vec<Kind> = [(self.cfg.dock_trash, Kind::Trash), (self.cfg.dock_paginas, Kind::Paginas), (self.cfg.dock_tray, Kind::Tray), (self.cfg.dock_tasks, Kind::Tasks), (self.cfg.dock_clock, Kind::Clock), (self.cfg.dock_desktop, Kind::Desktop)].into_iter().filter(|x| x.0).map(|x| x.1).collect();
         if !tail.is_empty() {
             if !v.is_empty() {
                 v.push((Kind::Sep, None));

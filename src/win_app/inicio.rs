@@ -273,6 +273,11 @@ pub(super) fn main() -> Result<()> {
     if args.len() >= 3 && args[1] == "--snapshot" {
         return snapshot(&args[2]);
     }
+    // só a janela das Páginas, sem a ilha (e sem o mutex dela): para testar
+    if args.get(1).map(|s| s.as_str()) == Some("--paginas") {
+        crate::paginas::janela::rodar();
+        return Ok(());
+    }
     // aberta com dois cliques de fora da instalação (ex.: baixada do GitHub)
     if args.len() == 1 && install::offer_install() {
         return Ok(());
