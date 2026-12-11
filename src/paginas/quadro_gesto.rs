@@ -236,7 +236,7 @@ impl Gesto {
             if let Some(id) = q.sobre(p, CLIQUE / v.camera.zoom) {
                 voltar(q, v, id);
                 q.sel = vec![id];
-                return Efeito::EditarTexto(id);
+                return if q.e_imagem(id) { Efeito::Redesenhar } else { Efeito::EditarTexto(id) };
             }
         }
         q.comecar();
@@ -250,7 +250,7 @@ impl Gesto {
     fn selecionar(&mut self, q: &mut Quadro, v: &mut VistaQuadro, p: Ponto, m: Mods, duplo: bool) -> Efeito {
         let tol = CLIQUE / v.camera.zoom;
         if duplo && !m.shift {
-            if let Some(id) = q.sobre(p, tol) {
+            if let Some(id) = q.sobre(p, tol).filter(|&id| !q.e_imagem(id)) {
                 q.sel = vec![id];
                 return Efeito::EditarTexto(id);
             }
@@ -1072,6 +1072,36 @@ mod tests {
         assert_eq!(t.apertar((50.0, 50.0), NADA), Efeito::EditarTexto(a));
         assert_eq!(t.soltar((50.0, 50.0), NADA), Efeito::Nada);
         assert_eq!((t.q.formas.len(), t.q.sel.clone(), t.v.ferramenta), (2, vec![a], Ferramenta::Selecionar));
+    }
+
+    fn com_imagem() -> (T, u64) {
+        let mut t = T::novo();
+        let id = t.q.criar(&Forma { figura: Figura::Imagem, arquivo: "a.png".into(), pontos: vec![(0.0, 0.0), (200.0, 100.0)], ..Default::default() });
+        (t, id)
+    }
+
+    #[test]
+    fn clique_no_meio_da_imagem_seleciona_e_a_borracha_apaga() {
+        let (mut t, id) = com_imagem();
+        t.apertar((100.0, 50.0), NADA);
+        t.soltar((100.0, 50.0), NADA);
+        assert_eq!((t.q.sel.clone(), t.passos()), (vec![id], 0));
+        t.com(Ferramenta::Borracha, (100.0, 50.0), (100.0, 50.0));
+        assert!(t.q.formas.is_empty());
+        assert_eq!(t.passos(), 1);
+    }
+
+    #[test]
+    fn imagem_nao_abre_texto_mas_prende_seta() {
+        let (mut t, id) = com_imagem();
+        assert_eq!(t.acao(AcaoQuadro::Quadro, (100.0, 50.0), NADA, true), Efeito::Redesenhar);
+        t.soltar((100.0, 50.0), NADA);
+        t.v.ferramenta = Ferramenta::Texto;
+        assert_eq!(t.apertar((100.0, 50.0), NADA), Efeito::Redesenhar);
+        t.soltar((100.0, 50.0), NADA);
+        assert_eq!((t.q.formas.len(), t.q.sel.clone(), t.passos()), (1, vec![id], 0));
+        t.com(Ferramenta::Seta, (400.0, 50.0), (150.0, 50.0));
+        assert_eq!(t.q.formas[1].liga_b, Some(id));
     }
 
     #[test]

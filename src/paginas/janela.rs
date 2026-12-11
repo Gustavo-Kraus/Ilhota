@@ -7,7 +7,7 @@ use super::armazem;
 use super::campo::Campo;
 use super::desenho::*;
 use super::modelo::{Editor, Mov, Pagina, Pos, Tipo};
-use super::quadro::{caixa, e_extensao_de_imagem, nome_de_imagem_ok, para_texto, Figura, Forma, Quadro, MARCA};
+use super::quadro::{caixa, e_extensao_de_imagem, nome_de_imagem_ok, para_texto, Figura, Forma, Quadro, MARCA, TEXTO_COLADO};
 use super::quadro_desenho::{self, AcaoQuadro, Edicao, Ferramenta, VistaQuadro};
 use super::quadro_gesto::{Cursor as CursorQuadro, Efeito, Gesto, Mods};
 use crate::conexoes::modelo::novo_id;
@@ -33,8 +33,6 @@ const T_PISCA: usize = 2;
 const GRAVAR_MS: u32 = 800;
 /// Depois de uma falha: tenta de novo sem encher o log.
 const REPETIR_MS: u32 = 5000;
-/// Mais que isto, em caracteres, não vira um Texto no desenho.
-const TEXTO_COLADO: usize = 20_000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Comando {

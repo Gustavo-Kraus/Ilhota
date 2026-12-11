@@ -110,6 +110,8 @@ pub const MARCA: &str = "ilhota-formas:";
 /// Teto do que se copia e se cola.
 const COLAR_BYTES: usize = 8 * 1024 * 1024;
 const COLAR_FORMAS: usize = 5000;
+/// Teto, em caracteres, do texto que vem de fora: o layout de um texto enorme travaria.
+pub const TEXTO_COLADO: usize = 20_000;
 
 impl Figura {
     fn e_linha(self) -> bool {
@@ -395,6 +397,9 @@ pub fn de_texto(t: &str) -> Option<Vec<Forma>> {
     for f in &mut v {
         f.espessura = f.espessura.clamp(0.5, 32.0);
         f.opacidade = f.opacidade.clamp(0.0, 1.0);
+        if let Some((i, _)) = f.texto.char_indices().nth(TEXTO_COLADO) {
+            f.texto.truncate(i);
+        }
     }
     (!v.is_empty() && v.len() <= COLAR_FORMAS).then_some(v)
 }
@@ -511,6 +516,11 @@ impl Quadro {
     pub fn sobre(&self, p: Ponto, tol: f32) -> Option<u64> {
         let serve = |f: &&Forma| f.figura.e_caixa() && (dentro(f, p) || distancia_ao_contorno(f, p) <= tol);
         self.formas.iter().rev().find(serve).map(|f| f.id)
+    }
+
+    /// Imagem não tem texto dentro.
+    pub fn e_imagem(&self, id: u64) -> bool {
+        self.formas.iter().any(|f| f.id == id && f.figura == Figura::Imagem)
     }
 
     /// Laço: seleciona o que está inteiro dentro do retângulo de cantos `a` e `b`.
@@ -1358,6 +1368,13 @@ mod tests {
         assert_eq!(de_texto(&format!("{MARCA}{}", serde_json::to_string(&muitas).unwrap())), None);
         let f = &de_texto("ilhota-formas:[{\"pontos\":[[0,0],[1,1]],\"espessura\":1e30,\"opacidade\":-2}]").unwrap()[0];
         assert_eq!((f.espessura, f.opacidade, f.grupo), (32.0, 0.0, None));
+    }
+
+    #[test]
+    fn texto_colado_dentro_das_formas_tem_teto() {
+        let longa = Forma { texto: "é".repeat(TEXTO_COLADO + 1), ..ret((0.0, 0.0), (10.0, 10.0)) };
+        let v = de_texto(&para_texto(&[longa]).unwrap()).unwrap();
+        assert_eq!(v[0].texto.chars().count(), TEXTO_COLADO);
     }
 
     #[test]
