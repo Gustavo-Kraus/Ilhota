@@ -1,16 +1,21 @@
-//! Janela das Páginas. Uma só instância; o texto vive no `Editor` de `modelo.rs`, o
-//! desenho é o de `desenho.rs` e a gravação a de `armazem.rs`. `Doc` é a parte sem
-//! Win32 (testável); `Estado` é a janela em volta dele.
+//! Janela das Páginas. Uma só instância; a página aberta é um `Editor` (texto) ou um
+//! `Quadro` com o seu `Gesto` (desenho), pintada por `desenho.rs`/`quadro_desenho.rs`
+//! e gravada por `armazem.rs`. `Doc` é a parte sem Win32 (testável); `Estado` é a
+//! janela em volta dele.
 
 use super::armazem;
+use super::campo::Campo;
 use super::desenho::*;
-use super::modelo::{Editor, Mov, Pagina, Pos};
+use super::modelo::{Editor, Mov, Pagina, Pos, Tipo};
+use super::quadro::Quadro;
+use super::quadro_desenho::{self, AcaoQuadro, Ferramenta, VistaQuadro};
+use super::quadro_gesto::{Cursor as CursorQuadro, Efeito, Gesto, Mods};
 use crate::conexoes::modelo::novo_id;
 use crate::render::{Color, Rect, Renderer};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::*;
@@ -69,13 +74,33 @@ fn tecla(vk: u16, ctrl: bool, alt: bool, shift: bool) -> Option<Comando> {
     })
 }
 
+/// O conteúdo da página aberta. O desenho nunca passa pelo `Editor`.
+enum Aberta {
+    Texto(Editor),
+    Desenho { quadro: Quadro, vista: VistaQuadro, gesto: Gesto, titulo: Campo },
+}
+
+fn conteudo(p: &Pagina) -> Aberta {
+    match p.tipo {
+        Tipo::Texto => Aberta::Texto(Editor::novo(p.clone())),
+        Tipo::Desenho => Aberta::Desenho {
+            quadro: Quadro::novo(p.formas.clone()),
+            vista: VistaQuadro::default(),
+            gesto: Gesto::default(),
+            titulo: Campo::novo(p.titulo.clone(), false),
+        },
+    }
+}
+
 struct Doc {
     dir: PathBuf,
     r: Renderer,
-    /// A barra lateral; a página aberta vive em `ed`.
+    /// A barra lateral; a página aberta vive em `aberta`.
     paginas: Vec<Pagina>,
-    ed: Editor,
+    aberta: Aberta,
     v: Vista,
+    /// O título do desenho está sendo editado: o teclado é dele.
+    no_titulo: bool,
     /// A aberta ainda não tem arquivo (só ela pode: saindo vazia, some).
     nova: bool,
     suja: bool,
@@ -89,6 +114,12 @@ fn pagina_nova() -> Pagina {
     Pagina { id: novo_id(), ..Default::default() }
 }
 
+/// Aplica o destino que o desenho calculou.
+fn ir(ed: &mut Editor, v: &mut Vista, (p, depois): (Pos, bool), selecionando: bool) {
+    ed.ir_para(p, selecionando);
+    v.fim_de_linha = depois;
+}
+
 impl Doc {
     fn novo(dir: PathBuf, r: Renderer) -> Doc {
         let mut paginas = armazem::listar(&dir);
@@ -96,23 +127,59 @@ impl Doc {
         if nova {
             paginas.push(pagina_nova());
         }
-        let ed = Editor::novo(paginas[0].clone());
-        Doc { dir, r, paginas, ed, v: Vista::default(), nova, suja: false, falhou: false, alta: None }
+        let aberta = conteudo(&paginas[0]);
+        Doc { dir, r, paginas, aberta, v: Vista::default(), no_titulo: false, nova, suja: false, falhou: false, alta: None }
+    }
+
+    /// A tela do desenho: a janela menos a barra lateral.
+    fn area(&self) -> Rect {
+        let lado = LATERAL * self.r.scale;
+        Rect::new(lado, 0.0, self.r.width as f32 - lado, self.r.height as f32)
+    }
+
+    /// O teclado escreve em alguma coisa: no texto ou no título do desenho.
+    fn tem_cursor(&self) -> bool {
+        match self.aberta {
+            Aberta::Texto(_) => true,
+            Aberta::Desenho { .. } => self.no_titulo,
+        }
+    }
+
+    /// A aberta como vai para o arquivo.
+    fn pagina_aberta(&self) -> Pagina {
+        match &self.aberta {
+            Aberta::Texto(ed) => ed.pagina.clone(),
+            Aberta::Desenho { quadro, titulo, .. } => Pagina {
+                id: self.paginas[self.v.atual].id.clone(),
+                titulo: titulo.texto().into(),
+                blocos: Vec::new(),
+                tipo: Tipo::Desenho,
+                formas: quadro.formas.clone(),
+            },
+        }
     }
 
     fn vazia(&self) -> bool {
-        (0..self.ed.linhas()).all(|l| self.ed.texto(l).is_empty())
+        match &self.aberta {
+            Aberta::Texto(ed) => (0..ed.linhas()).all(|l| ed.texto(l).is_empty()),
+            Aberta::Desenho { quadro, titulo, .. } => titulo.texto().is_empty() && quadro.formas.is_empty(),
+        }
     }
 
     /// Grava a aberta se estiver suja. `false`: não deu, e ela continua suja.
     fn salvar(&mut self) -> bool {
-        // página nova só vira arquivo quando tiver texto
+        // um gesto interrompido pode mudar formas sem ter avisado com `Editou`
+        match &self.aberta {
+            Aberta::Texto(_) => {}
+            Aberta::Desenho { quadro, .. } => self.suja |= quadro.formas != self.paginas[self.v.atual].formas,
+        }
+        // página nova só vira arquivo quando tiver conteúdo
         if !self.suja || (self.nova && self.vazia()) {
             self.suja = false;
             return true;
         }
-        self.paginas[self.v.atual] = self.ed.pagina.clone();
-        if let Err(e) = armazem::salvar(&self.dir, &self.ed.pagina) {
+        self.paginas[self.v.atual] = self.pagina_aberta();
+        if let Err(e) = armazem::salvar(&self.dir, &self.paginas[self.v.atual]) {
             if !self.falhou {
                 crate::log(&format!("paginas: não consegui gravar ({e}); vou tentar de novo"));
             }
@@ -131,11 +198,12 @@ impl Doc {
     }
 
     fn mostrar(&mut self, i: usize) {
-        self.ed = Editor::novo(self.paginas[i].clone());
+        self.aberta = conteudo(&self.paginas[i]);
         self.v.atual = i;
         self.v.rolagem = 0.0;
         self.v.fim_de_linha = false;
         self.v.x_desejado = None;
+        self.no_titulo = false;
         self.alta = None;
     }
 
@@ -153,15 +221,23 @@ impl Doc {
         self.mostrar(i);
     }
 
-    fn nova_pagina(&mut self) {
+    fn nova_pagina(&mut self, tipo: Tipo) {
         if self.nova && self.vazia() {
-            self.ed.ir_para(Pos { linha: 0, car: 0 }, false);
+            let atual = &mut self.paginas[self.v.atual];
+            if atual.tipo != tipo {
+                // a vazia muda de tipo em vez de ganhar companhia
+                *atual = Pagina { id: std::mem::take(&mut atual.id), tipo, ..Default::default() };
+                self.suja = false;
+                self.mostrar(self.v.atual);
+            } else if let Aberta::Texto(ed) = &mut self.aberta {
+                ed.ir_para(Pos { linha: 0, car: 0 }, false);
+            }
             return;
         }
         if !self.salvar() {
             return;
         }
-        self.paginas.push(pagina_nova());
+        self.paginas.push(Pagina { tipo, ..pagina_nova() });
         self.nova = true;
         self.mostrar(self.paginas.len() - 1);
         self.v.rolagem_lista = rolagem_lista_max(&self.r, self.paginas.len());
@@ -175,13 +251,34 @@ impl Doc {
 
     /// A rolagem acompanha o cursor.
     fn seguir(&mut self) {
-        self.v.rolagem = rolar_para_cursor(&mut self.r, &self.ed, &mut self.v);
+        if let Aberta::Texto(ed) = &self.aberta {
+            self.v.rolagem = rolar_para_cursor(&mut self.r, ed, &mut self.v);
+        }
     }
 
-    /// Aplica o destino que o desenho calculou.
-    fn ir(&mut self, (p, depois): (Pos, bool), selecionando: bool) {
-        self.ed.ir_para(p, selecionando);
-        self.v.fim_de_linha = depois;
+    /// Passa um evento ao gesto do desenho; nas páginas de texto, nada acontece.
+    fn no_desenho(&mut self, f: impl FnOnce(&mut Gesto, &mut Quadro, &mut VistaQuadro, Rect, f32) -> Efeito) -> Efeito {
+        let (area, s) = (self.area(), self.r.scale);
+        let efeito = match &mut self.aberta {
+            Aberta::Texto(_) => Efeito::Nada,
+            Aberta::Desenho { quadro, vista, gesto, .. } => f(gesto, quadro, vista, area, s),
+        };
+        if efeito == Efeito::Editou {
+            self.suja = true;
+        }
+        efeito
+    }
+
+    /// Texto no cursor. `true` se havia onde escrever.
+    fn inserir(&mut self, s: &str) -> bool {
+        match &mut self.aberta {
+            Aberta::Texto(ed) => ed.inserir(s),
+            Aberta::Desenho { titulo, .. } if self.no_titulo => titulo.inserir(s),
+            Aberta::Desenho { .. } => return false,
+        }
+        self.editado();
+        self.seguir();
+        true
     }
 
     /// WM_CHAR (uma unidade UTF-16). `true` se o texto mudou.
@@ -197,60 +294,109 @@ impl Doc {
         };
         // Enter, Backspace, Tab, Esc e Ctrl+letra chegam aqui como controle: são do WM_KEYDOWN
         let Some(c) = c.filter(|c| !c.is_control()) else { return false };
-        self.ed.inserir(c.encode_utf8(&mut [0; 4]));
-        self.editado();
-        self.seguir();
-        true
+        self.inserir(c.encode_utf8(&mut [0; 4]))
     }
 
-    fn colar(&mut self, texto: &str) {
-        self.ed.inserir(texto);
-        self.editado();
-        self.seguir();
+    fn texto_selecionado(&self) -> String {
+        match &self.aberta {
+            Aberta::Texto(ed) => ed.texto_selecionado(),
+            Aberta::Desenho { titulo, .. } if self.no_titulo => titulo.texto_selecionado(),
+            Aberta::Desenho { .. } => String::new(),
+        }
     }
 
     /// Teclas, menos a área de transferência (que é da janela). `true` se o texto mudou.
     fn executar(&mut self, c: Comando) -> bool {
-        let mut editou = false;
-        match c {
-            Comando::Mover(m, shift) => {
-                self.ed.mover(m, shift);
-                self.v.x_desejado = None;
-                self.v.fim_de_linha = false;
+        let editou = match &mut self.aberta {
+            Aberta::Texto(ed) => {
+                let (r, v) = (&mut self.r, &mut self.v);
+                match c {
+                    Comando::Mover(m, shift) => {
+                        ed.mover(m, shift);
+                        v.x_desejado = None;
+                        v.fim_de_linha = false;
+                        false
+                    }
+                    Comando::Vertical { desce, shift } => {
+                        let p = cima_baixo(r, ed, v, desce);
+                        ir(ed, v, p, shift);
+                        false
+                    }
+                    Comando::Inicio(shift) => {
+                        let p = inicio_linha(r, ed, v);
+                        ir(ed, v, p, shift);
+                        false
+                    }
+                    Comando::Fim(shift) => {
+                        let p = fim_linha(r, ed, v);
+                        ir(ed, v, p, shift);
+                        false
+                    }
+                    Comando::SelecionarTudo => {
+                        ed.selecionar_tudo();
+                        v.x_desejado = None;
+                        v.fim_de_linha = false;
+                        false
+                    }
+                    Comando::Enter => {
+                        ed.enter();
+                        true
+                    }
+                    Comando::ApagarAtras => {
+                        ed.apagar_atras();
+                        true
+                    }
+                    Comando::ApagarFrente => {
+                        ed.apagar_frente();
+                        true
+                    }
+                    Comando::Desfazer => ed.desfazer(),
+                    Comando::Refazer => ed.refazer(),
+                    Comando::Copiar | Comando::Recortar | Comando::Colar => return false,
+                }
             }
-            Comando::Vertical { desce, shift } => {
-                let p = cima_baixo(&mut self.r, &self.ed, &mut self.v, desce);
-                self.ir(p, shift);
+            Aberta::Desenho { titulo, .. } => {
+                if !self.no_titulo {
+                    return false;
+                }
+                match c {
+                    Comando::Mover(m, shift) => {
+                        titulo.mover(m, shift);
+                        false
+                    }
+                    // uma linha só
+                    Comando::Vertical { .. } => false,
+                    Comando::Inicio(shift) => {
+                        titulo.ir_para(0, shift);
+                        false
+                    }
+                    Comando::Fim(shift) => {
+                        titulo.ir_para(usize::MAX, shift);
+                        false
+                    }
+                    Comando::SelecionarTudo => {
+                        titulo.selecionar_tudo();
+                        false
+                    }
+                    // sai do título (nunca `Campo::enter`)
+                    Comando::Enter => {
+                        self.no_titulo = false;
+                        false
+                    }
+                    Comando::ApagarAtras => {
+                        titulo.apagar_atras();
+                        true
+                    }
+                    Comando::ApagarFrente => {
+                        titulo.apagar_frente();
+                        true
+                    }
+                    Comando::Desfazer => titulo.desfazer(),
+                    Comando::Refazer => titulo.refazer(),
+                    Comando::Copiar | Comando::Recortar | Comando::Colar => return false,
+                }
             }
-            Comando::Inicio(shift) => {
-                let p = inicio_linha(&mut self.r, &self.ed, &mut self.v);
-                self.ir(p, shift);
-            }
-            Comando::Fim(shift) => {
-                let p = fim_linha(&mut self.r, &self.ed, &mut self.v);
-                self.ir(p, shift);
-            }
-            Comando::SelecionarTudo => {
-                self.ed.selecionar_tudo();
-                self.v.x_desejado = None;
-                self.v.fim_de_linha = false;
-            }
-            Comando::Enter => {
-                self.ed.enter();
-                editou = true;
-            }
-            Comando::ApagarAtras => {
-                self.ed.apagar_atras();
-                editou = true;
-            }
-            Comando::ApagarFrente => {
-                self.ed.apagar_frente();
-                editou = true;
-            }
-            Comando::Desfazer => editou = self.ed.desfazer(),
-            Comando::Refazer => editou = self.ed.refazer(),
-            Comando::Copiar | Comando::Recortar | Comando::Colar => return false,
-        }
+        };
         if editou {
             self.editado();
         }
@@ -258,28 +404,75 @@ impl Doc {
         editou
     }
 
-    /// Roda do mouse em `x`; `passos` positivo = para cima.
-    fn rodar_roda(&mut self, x: f32, passos: f32) {
+    /// Roda do mouse em (x, y); `passos` positivo = para cima.
+    fn rodar_roda(&mut self, x: f32, y: f32, passos: f32, m: Mods) -> Efeito {
         let s = self.r.scale;
         let d = passos * 90.0 * s;
         if x < LATERAL * s {
             let max = rolagem_lista_max(&self.r, self.paginas.len());
             self.v.rolagem_lista = (self.v.rolagem_lista - d).clamp(0.0, max);
-        } else {
-            let max = rolagem_max(&mut self.r, &self.ed, &mut self.v);
-            self.v.rolagem = (self.v.rolagem - d).clamp(0.0, max);
+            return Efeito::Redesenhar;
+        }
+        match &mut self.aberta {
+            Aberta::Texto(ed) => {
+                let max = rolagem_max(&mut self.r, ed, &mut self.v);
+                self.v.rolagem = (self.v.rolagem - d).clamp(0.0, max);
+                Efeito::Redesenhar
+            }
+            Aberta::Desenho { .. } => self.no_desenho(|g, q, v, area, s| g.roda(q, v, (x, y), passos, area, s, m)),
         }
     }
+}
+
+/// Onde fica o título do desenho: à esquerda da barra de ferramentas; sem espaço ali,
+/// embaixo à direita (o zoom ocupa a esquerda).
+// shortcut: em janela estreita o título comprido fica apertado; linha própria se incomodar
+fn rect_titulo(area: Rect, s: f32, hits: &[(Rect, AcaoQuadro)]) -> Option<Rect> {
+    let (barra, _) = *hits.iter().find(|h| h.1 == AcaoQuadro::Painel)?;
+    let vao = barra.x - area.x - 32.0 * s;
+    if vao >= 100.0 * s {
+        return Some(Rect::new(area.x + 16.0 * s, barra.y, vao, barra.h));
+    }
+    let largura = (area.w - 250.0 * s).max(0.0);
+    Some(Rect::new(area.x + area.w - largura - 12.0 * s, area.y + area.h - 46.0 * s, largura, 34.0 * s))
+}
+
+/// O que está sob o mouse.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Alvo {
+    Lado(Acao),
+    Titulo,
+    Quadro(AcaoQuadro),
+}
+
+#[derive(Clone, Copy)]
+struct Arrasto {
+    /// Último ponto visto.
+    px: (f32, f32),
+    /// Arrasto do botão do meio: a ferramenta a devolver ao soltar.
+    meio: Option<Ferramenta>,
+}
+
+/// O que a janela faz depois de um clique, já fora do empréstimo.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Clique {
+    Nada,
+    Capturar,
+    Menu,
 }
 
 struct Estado {
     hwnd: HWND,
     destaque: Color,
     d: Doc,
+    /// Áreas da barra lateral e da página de texto: vale a última que contém o ponto.
     hits: Vec<(Rect, Acao)>,
+    /// Áreas do desenho: vale a PRIMEIRA que contém o ponto.
+    hits_quadro: Vec<(Rect, AcaoQuadro)>,
+    titulo: Option<Rect>,
     hover: Option<Acao>,
-    /// Botão apertado na página: último ponto visto do arrasto.
-    arrasto: Option<(f32, f32)>,
+    /// Botão apertado na página.
+    arrasto: Option<Arrasto>,
     foco: bool,
 }
 
@@ -307,29 +500,62 @@ impl Estado {
     }
 
     fn desenhar(&mut self) {
+        let area = self.d.area();
         let d = &mut self.d;
-        self.hits = desenhar(&mut d.r, self.destaque, &d.paginas, &d.ed, &mut d.v, self.hover);
+        self.hits_quadro.clear();
+        self.titulo = None;
+        let cursor = match &mut d.aberta {
+            Aberta::Texto(ed) => {
+                self.hits = desenhar(&mut d.r, self.destaque, &d.paginas, ed, &mut d.v, self.hover);
+                let fim = d.v.fim_de_linha;
+                Some(rect_cursor(&mut d.r, ed, &mut d.v, ed.cursor, fim))
+            }
+            Aberta::Desenho { quadro, vista, titulo, .. } => {
+                d.r.begin();
+                self.hits.clear();
+                barra(&mut d.r, &d.paginas, titulo.texto(), &mut d.v, self.hover, &mut self.hits);
+                self.hits_quadro = quadro_desenho::desenhar(&mut d.r, area, quadro, vista);
+                self.titulo = rect_titulo(area, d.r.scale, &self.hits_quadro);
+                let c = self.titulo.map(|rc| titulo_desenho(&mut d.r, rc, titulo, self.destaque, d.no_titulo, d.v.cursor_visivel));
+                c.filter(|_| d.no_titulo)
+            }
+        };
         // o cursor do sistema (escondido) acompanha: o painel Win+. e o IME abrem nele
-        if self.foco {
-            let fim = d.v.fim_de_linha;
-            let c = rect_cursor(&mut d.r, &d.ed, &mut d.v, d.ed.cursor, fim);
+        if let Some(c) = cursor.filter(|_| self.foco) {
             unsafe {
                 let _ = SetCaretPos(c.x as i32, c.y as i32);
             }
         }
     }
 
-    fn acao_em(&self, x: f32, y: f32) -> Option<Acao> {
-        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a)
+    fn alvo_em(&self, x: f32, y: f32) -> Option<Alvo> {
+        if let Some((_, a)) = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)) {
+            return Some(Alvo::Lado(*a));
+        }
+        if self.titulo.is_some_and(|r| r.contains(x, y)) {
+            return Some(Alvo::Titulo);
+        }
+        self.hits_quadro.iter().find(|(r, _)| r.contains(x, y)).map(|(_, a)| Alvo::Quadro(*a))
     }
 
-    /// Acende o cursor e recomeça a piscada (só com foco).
+    /// As áreas do desenho anterior não valem para a página que acabou de abrir.
+    fn trocou_de_pagina(&mut self) {
+        self.hover = None;
+        self.hits_quadro.clear();
+        self.titulo = None;
+    }
+
+    /// Acende o cursor e recomeça a piscada (só com foco e onde escrever).
     fn acender(&mut self) {
         self.d.v.cursor_visivel = self.foco;
         let t = unsafe { GetCaretBlinkTime() };
         // INFINITE = o usuário desligou a piscada: fica aceso
-        if self.foco && t != 0 && t != u32::MAX {
+        if self.foco && self.d.tem_cursor() && t != 0 && t != u32::MAX {
             unsafe { SetTimer(self.hwnd, T_PISCA, t, None) };
+        } else {
+            unsafe {
+                let _ = KillTimer(self.hwnd, T_PISCA);
+            }
         }
     }
 
@@ -340,6 +566,15 @@ impl Estado {
         }
         self.acender();
         self.invalidar();
+    }
+
+    fn efeito(&mut self, e: Efeito) {
+        match e {
+            Efeito::Nada => {}
+            // `EditarTexto`: escrever dentro das formas ainda não existe
+            Efeito::Redesenhar | Efeito::EditarTexto(_) => self.invalidar(),
+            Efeito::Editou => self.mudou(true),
+        }
     }
 
     fn gravar(&mut self) -> bool {
@@ -354,46 +589,196 @@ impl Estado {
         ok
     }
 
-    /// Botão apertado. `true`: começou um arrasto (capturar o mouse fora do empréstimo).
-    fn apertar(&mut self, x: f32, y: f32, shift: bool) -> bool {
-        match self.acao_em(x, y) {
-            Some(Acao::Texto) => {
-                let p = pos_em(&mut self.d.r, &self.d.ed, &mut self.d.v, x, y);
+    /// Botão esquerdo apertado.
+    fn apertar(&mut self, x: f32, y: f32, m: Mods, duplo: bool) -> Clique {
+        // o outro botão está arrastando
+        if self.arrasto.is_some() {
+            return Clique::Nada;
+        }
+        let Some(alvo) = self.alvo_em(x, y) else { return Clique::Nada };
+        let arrasto = Arrasto { px: (x, y), meio: None };
+        match alvo {
+            Alvo::Lado(Acao::Texto) => {
+                let Aberta::Texto(ed) = &mut self.d.aberta else { return Clique::Nada };
+                let p = pos_em(&mut self.d.r, ed, &mut self.d.v, x, y);
                 // sem rolar aqui: a página fugiria de baixo do mouse e viraria seleção
-                self.d.ir(p, shift);
-                self.arrasto = Some((x, y));
+                ir(ed, &mut self.d.v, p, m.shift);
+                self.arrasto = Some(arrasto);
             }
-            Some(a) => {
+            Alvo::Lado(Acao::Pagina(i)) => {
                 self.gravar();
-                match a {
-                    Acao::Pagina(i) => self.d.abrir_pagina(i),
-                    _ => self.d.nova_pagina(),
-                }
-                self.hover = None;
+                self.d.abrir_pagina(i);
+                self.trocou_de_pagina();
             }
-            None => return false,
+            Alvo::Lado(Acao::Nova) => return Clique::Menu,
+            Alvo::Titulo => {
+                // solta o que o gesto segurava (espaço): o KEYUP agora é do título
+                self.d.no_desenho(|g, q, v, _, _| {
+                    g.cancelar(q, v);
+                    Efeito::Nada
+                });
+                if let (Some(rc), Aberta::Desenho { titulo, .. }) = (self.titulo, &mut self.d.aberta) {
+                    let i = titulo_car_em(&mut self.d.r, rc, titulo, self.d.no_titulo, x);
+                    titulo.ir_para(i, m.shift);
+                    self.d.no_titulo = true;
+                }
+            }
+            Alvo::Quadro(a) => {
+                self.d.no_titulo = false;
+                let e = self.d.no_desenho(|g, q, v, area, s| g.apertar(q, v, a, (x, y), area, s, m, duplo));
+                self.arrasto = Some(arrasto);
+                self.efeito(e);
+            }
         }
         self.mudou(false);
-        self.arrasto.is_some()
+        if self.arrasto.is_some() {
+            Clique::Capturar
+        } else {
+            Clique::Nada
+        }
     }
 
-    fn mexer(&mut self, x: f32, y: f32) {
-        if let Some(antes) = self.arrasto {
-            if antes != (x, y) {
-                self.arrasto = Some((x, y));
-                let p = pos_em(&mut self.d.r, &self.d.ed, &mut self.d.v, x, y);
-                self.d.ir(p, true);
-                // shortcut: só rola enquanto o mouse mexe; timer de rolagem se fizer falta
-                self.d.seguir();
-                self.mudou(false);
+    /// Botão do meio no desenho: arrasta a tela, com a mão emprestada. `true`: capturar.
+    fn apertar_meio(&mut self, x: f32, y: f32, m: Mods) -> bool {
+        if self.arrasto.is_some() || x < LATERAL * self.d.r.scale {
+            return false;
+        }
+        let mut antes = None;
+        let e = self.d.no_desenho(|g, q, v, area, s| {
+            antes = Some(std::mem::replace(&mut v.ferramenta, Ferramenta::Mao));
+            g.apertar(q, v, AcaoQuadro::Quadro, (x, y), area, s, m, false)
+        });
+        if antes.is_none() {
+            return false;
+        }
+        self.arrasto = Some(Arrasto { px: (x, y), meio: antes });
+        self.efeito(e);
+        self.invalidar();
+        true
+    }
+
+    /// Botão solto. `false`: quem arrasta é o outro botão, e a captura continua.
+    fn soltar(&mut self, meio: bool, x: f32, y: f32, m: Mods) -> bool {
+        let Some(a) = self.arrasto else { return true };
+        if a.meio.is_some() != meio {
+            return false;
+        }
+        self.arrasto = None;
+        let e = self.d.no_desenho(|g, q, v, area, s| {
+            let e = g.soltar(q, v, (x, y), area, s, m);
+            if let Some(f) = a.meio {
+                v.ferramenta = f;
+            }
+            e
+        });
+        self.efeito(e);
+        if meio {
+            self.invalidar();
+        }
+        true
+    }
+
+    /// Perdeu o foco ou a captura: fecha o arrasto e o gesto.
+    fn cancelar(&mut self) {
+        let meio = self.arrasto.take().and_then(|a| a.meio);
+        self.d.no_desenho(|g, q, v, _, _| {
+            g.cancelar(q, v);
+            if let Some(f) = meio {
+                v.ferramenta = f;
+            }
+            Efeito::Nada
+        });
+        // o gesto pode ter deixado formas por gravar; sem mudança, `salvar` não faz nada
+        self.mudou(true);
+    }
+
+    fn mexer(&mut self, x: f32, y: f32, m: Mods) {
+        if let Some(a) = self.arrasto {
+            if a.px != (x, y) {
+                self.arrasto = Some(Arrasto { px: (x, y), ..a });
+                if let Aberta::Texto(ed) = &mut self.d.aberta {
+                    let p = pos_em(&mut self.d.r, ed, &mut self.d.v, x, y);
+                    ir(ed, &mut self.d.v, p, true);
+                    // shortcut: só rola enquanto o mouse mexe; timer de rolagem se fizer falta
+                    self.d.seguir();
+                    self.mudou(false);
+                } else {
+                    let e = self.d.no_desenho(|g, q, v, area, s| g.mexer(q, v, (x, y), area, s, m));
+                    self.efeito(e);
+                }
             }
             return;
         }
-        let a = self.acao_em(x, y);
-        if a != self.hover {
-            self.hover = a;
+        let (lado, quadro) = match self.alvo_em(x, y) {
+            Some(Alvo::Lado(a)) => (Some(a), None),
+            Some(Alvo::Quadro(a)) => (None, Some(a)),
+            Some(Alvo::Titulo) | None => (None, None),
+        };
+        let mut mudou = lado != self.hover;
+        self.hover = lado;
+        if let Aberta::Desenho { vista, .. } = &mut self.d.aberta {
+            mudou |= vista.hover != quadro;
+            vista.hover = quadro;
+        }
+        if mudou {
             self.invalidar();
         }
+        if x >= LATERAL * self.d.r.scale {
+            let e = self.d.no_desenho(|g, q, v, area, s| g.mexer(q, v, (x, y), area, s, m));
+            self.efeito(e);
+        }
+    }
+
+    /// O cursor do mouse em (x, y).
+    fn cursor(&self, x: f32, y: f32) -> PCWSTR {
+        match &self.d.aberta {
+            Aberta::Texto(_) => {
+                if self.arrasto.is_some() || x >= LATERAL * self.d.r.scale {
+                    IDC_IBEAM
+                } else {
+                    IDC_ARROW
+                }
+            }
+            Aberta::Desenho { vista, gesto, .. } => {
+                if self.arrasto.is_none() {
+                    match self.alvo_em(x, y) {
+                        Some(Alvo::Lado(_)) => return IDC_ARROW,
+                        Some(Alvo::Titulo) => return IDC_IBEAM,
+                        Some(Alvo::Quadro(_)) | None => {}
+                    }
+                }
+                match gesto.cursor(vista, vista.hover) {
+                    CursorQuadro::Seta => IDC_ARROW,
+                    CursorQuadro::Cruz => IDC_CROSS,
+                    CursorQuadro::Mao => IDC_HAND,
+                    // o Windows não tem mão fechada
+                    CursorQuadro::MaoFechada | CursorQuadro::Mover => IDC_SIZEALL,
+                    CursorQuadro::Ns => IDC_SIZENS,
+                    CursorQuadro::Lo => IDC_SIZEWE,
+                    CursorQuadro::NeSo => IDC_SIZENESW,
+                    CursorQuadro::NoSe => IDC_SIZENWSE,
+                }
+            }
+        }
+    }
+
+    /// WM_KEYDOWN/WM_KEYUP. `Some`: um comando de texto, para rodar fora do empréstimo.
+    /// Com cursor ativo o gesto não vê tecla: letra de atalho é só letra.
+    fn teclar(&mut self, vk: u16, m: Mods, solta: bool) -> Option<Comando> {
+        if self.d.tem_cursor() {
+            if solta {
+                return None;
+            }
+            if vk == VK_ESCAPE.0 && self.d.no_titulo {
+                self.d.no_titulo = false;
+                self.mudou(false);
+                return None;
+            }
+            return tecla(vk, m.ctrl, m.alt, m.shift);
+        }
+        let e = self.d.no_desenho(|g, q, v, _, _| g.tecla(q, v, vk, m, solta));
+        self.efeito(e);
+        None
     }
 }
 
@@ -451,6 +836,7 @@ fn criar(accent: Color) -> windows::core::Result<()> {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         let ico = crate::icon::hicon(GetSystemMetrics(SM_CXICON).max(32));
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             lpszClassName: w!("IlhotaPaginas"),
@@ -485,7 +871,7 @@ fn criar(accent: Color) -> windows::core::Result<()> {
         let _ = GetClientRect(hwnd, &mut rc);
         let r = Renderer::new((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1), s, "Segoe UI Variable Text")?;
         let d = Doc::novo(armazem::pasta(), r);
-        let e = Estado { hwnd, destaque: accent, d, hits: Vec::new(), hover: None, arrasto: None, foco: false };
+        let e = Estado { hwnd, destaque: accent, d, hits: Vec::new(), hits_quadro: Vec::new(), titulo: None, hover: None, arrasto: None, foco: false };
         JANELA.with(|j| *j.borrow_mut() = Some((hwnd.0 as isize, Rc::new(RefCell::new(e)))));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -501,13 +887,13 @@ fn comando(hwnd: HWND, c: Comando) {
         Comando::Colar => {
             if let Some(t) = crate::clipboard_text().filter(|t| !t.is_empty()) {
                 com(hwnd, |e| {
-                    e.d.colar(&t);
-                    e.mudou(true);
+                    let editou = e.d.inserir(&t);
+                    e.mudou(editou);
                 });
             }
         }
         Comando::Copiar | Comando::Recortar => {
-            let Some(t) = com(hwnd, |e| e.d.ed.texto_selecionado()).filter(|t| !t.is_empty()) else { return };
+            let Some(t) = com(hwnd, |e| e.d.texto_selecionado()).filter(|t| !t.is_empty()) else { return };
             // só apaga o recorte se ele foi mesmo para a área de transferência
             if crate::set_clipboard(&t.replace('\n', "\r\n")) && c == Comando::Recortar {
                 com(hwnd, |e| {
@@ -525,9 +911,38 @@ fn comando(hwnd: HWND, c: Comando) {
     }
 }
 
+fn mods() -> Mods {
+    let apertada = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    Mods { shift: apertada(VK_SHIFT), ctrl: apertada(VK_CONTROL), alt: apertada(VK_MENU) }
+}
+
+/// "+ Nova página": o menu roda um laço de mensagens próprio, fora do empréstimo.
+fn menu_nova(hwnd: HWND, x: f32, y: f32) {
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+        let menu = CreatePopupMenu().unwrap_or_default();
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Página de texto"));
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Desenho"));
+        let mut pt = POINT { x: x as i32, y: y as i32 };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_LEFTBUTTON).0, pt.x, pt.y, hwnd, None).0 as u32;
+        let _ = DestroyMenu(menu);
+        let tipo = match cmd {
+            1 => Tipo::Texto,
+            2 => Tipo::Desenho,
+            _ => return,
+        };
+        com(hwnd, |e| {
+            e.gravar();
+            e.d.nova_pagina(tipo);
+            e.trocou_de_pagina();
+            e.mudou(false);
+        });
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let xy = || ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
-    let apertada = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -574,12 +989,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KILLFOCUS => {
             com(hwnd, |e| {
                 e.foco = false;
-                e.arrasto = None;
                 let _ = DestroyCaret();
-                let _ = KillTimer(hwnd, T_PISCA);
-                e.d.v.cursor_visivel = false;
+                // apaga o cursor e para a piscada (sem foco)
+                e.cancelar();
                 e.gravar();
-                e.invalidar();
             });
         }
         WM_TIMER => {
@@ -599,42 +1012,66 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             let _ = ScreenToClient(hwnd, &mut p);
-            if let Some(texto) = com(hwnd, |e| e.arrasto.is_some() || p.x as f32 >= LATERAL * e.d.r.scale) {
-                if let Ok(c) = LoadCursorW(None, if texto { IDC_IBEAM } else { IDC_ARROW }) {
+            if let Some(id) = com(hwnd, |e| e.cursor(p.x as f32, p.y as f32)) {
+                if let Ok(c) = LoadCursorW(None, id) {
                     SetCursor(c);
                     return LRESULT(1);
                 }
             }
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = xy();
             let _ = SetFocus(hwnd);
-            let shift = apertada(VK_SHIFT);
-            if com(hwnd, |e| e.apertar(x, y, shift)) == Some(true) {
+            let m = mods();
+            match com(hwnd, |e| e.apertar(x, y, m, msg == WM_LBUTTONDBLCLK)) {
+                Some(Clique::Capturar) => {
+                    SetCapture(hwnd);
+                }
+                Some(Clique::Menu) => menu_nova(hwnd, x, y),
+                Some(Clique::Nada) | None => {}
+            }
+        }
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+            let (x, y) = xy();
+            let _ = SetFocus(hwnd);
+            let m = mods();
+            if com(hwnd, |e| e.apertar_meio(x, y, m)) == Some(true) {
                 SetCapture(hwnd);
             }
         }
-        WM_LBUTTONUP => {
-            com(hwnd, |e| e.arrasto = None);
+        WM_LBUTTONUP | WM_MBUTTONUP => {
+            let (x, y) = xy();
+            let m = mods();
+            let solta = com(hwnd, |e| e.soltar(msg == WM_MBUTTONUP, x, y, m)) != Some(false);
             // não depende de `arrasto` (o KILLFOCUS o zera no meio de um arrasto); fora do
             // empréstimo, porque soltar manda WM_CAPTURECHANGED na hora
-            if GetCapture() == hwnd {
+            if solta && GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
         }
         WM_CAPTURECHANGED => {
-            com(hwnd, |e| e.arrasto = None);
+            // depois de um soltar normal não há arrasto, e o espaço apertado continua valendo
+            com(hwnd, |e| {
+                if e.arrasto.is_some() {
+                    e.cancelar();
+                }
+            });
         }
         WM_MOUSEMOVE => {
             let (x, y) = xy();
-            com(hwnd, |e| e.mexer(x, y));
+            let m = mods();
+            com(hwnd, |e| e.mexer(x, y, m));
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             let _ = TrackMouseEvent(&mut tme);
         }
         // WM_MOUSELEAVE (fora do windows-rs)
         0x02A3 => {
             com(hwnd, |e| {
-                if e.hover.take().is_some() {
+                let mut mudou = e.hover.take().is_some();
+                if let Aberta::Desenho { vista, .. } = &mut e.d.aberta {
+                    mudou |= vista.hover.take().is_some();
+                }
+                if mudou {
                     e.invalidar();
                 }
             });
@@ -645,9 +1082,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (x, y) = xy();
             let mut p = POINT { x: x as i32, y: y as i32 };
             let _ = ScreenToClient(hwnd, &mut p);
+            let m = mods();
             com(hwnd, |e| {
-                e.d.rodar_roda(p.x as f32, passos);
-                e.invalidar();
+                let efeito = e.d.rodar_roda(p.x as f32, p.y as f32, passos, m);
+                e.efeito(efeito);
             });
         }
         WM_CHAR => {
@@ -659,8 +1097,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         // nunca chamar ToUnicode aqui: estraga as teclas mortas (´ ~ ^)
-        WM_KEYDOWN => {
-            if let Some(c) = tecla(wp.0 as u16, apertada(VK_CONTROL), apertada(VK_MENU), apertada(VK_SHIFT)) {
+        WM_KEYDOWN | WM_KEYUP => {
+            let m = mods();
+            if let Some(c) = com(hwnd, |e| e.teclar(wp.0 as u16, m, msg == WM_KEYUP)).flatten() {
                 comando(hwnd, c);
                 return LRESULT(0);
             }
@@ -695,6 +1134,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paginas::quadro::Forma;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     fn renderer() -> Renderer {
@@ -718,6 +1158,94 @@ mod tests {
     fn escrever(d: &mut Doc, s: &str) {
         for u in s.encode_utf16() {
             d.digitar(u);
+        }
+    }
+
+    impl Doc {
+        fn ed(&self) -> &Editor {
+            match &self.aberta {
+                Aberta::Texto(ed) => ed,
+                Aberta::Desenho { .. } => panic!("é um desenho"),
+            }
+        }
+    }
+
+    /// Como o gesto faria: uma forma nova no desenho aberto.
+    fn riscar(d: &mut Doc) {
+        let e = d.no_desenho(|_, q, _, _, _| {
+            q.criar(&Forma { pontos: vec![(0.0, 0.0), (10.0, 10.0)], ..Default::default() });
+            Efeito::Editou
+        });
+        assert_eq!(e, Efeito::Editou);
+    }
+
+    fn formas(d: &Doc) -> usize {
+        d.pagina_aberta().formas.len()
+    }
+
+    #[test]
+    fn desenho_grava_e_reabre() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        // a de texto, nova e vazia, vira desenho
+        let id = d.paginas[0].id.clone();
+        d.nova_pagina(Tipo::Desenho);
+        assert_eq!((d.paginas.len(), d.paginas[0].tipo, &d.paginas[0].id), (1, Tipo::Desenho, &id));
+        // vazio não vira arquivo; sem o título ativo, digitar não faz nada
+        assert!(!d.digitar(b'r' as u16) && !d.executar(Comando::ApagarAtras));
+        assert!(d.salvar() && !t.0.exists());
+        d.nova_pagina(Tipo::Desenho);
+        assert_eq!(d.paginas.len(), 1);
+
+        // sem título mas com formas é gravado, mesmo sem ninguém ter avisado da mudança
+        riscar(&mut d);
+        d.suja = false;
+        assert!(!d.vazia() && d.salvar());
+        let lida = armazem::listar(&t.0).remove(0);
+        assert_eq!((lida.tipo, lida.titulo.as_str(), lida.formas.len(), lida.blocos.len()), (Tipo::Desenho, "", 1, 0));
+
+        // Enter sai do título sem escrever nada nele
+        d.no_titulo = true;
+        escrever(&mut d, "Mapa");
+        d.executar(Comando::Enter);
+        assert!(!d.no_titulo && !d.digitar(b'x' as u16));
+        assert!(d.salvar());
+        let d2 = Doc::novo(t.0.clone(), renderer());
+        assert_eq!((d2.paginas[0].titulo.as_str(), formas(&d2)), ("Mapa", 1));
+    }
+
+    #[test]
+    fn troca_entre_texto_e_desenho() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        escrever(&mut d, "texto");
+        d.nova_pagina(Tipo::Desenho);
+        riscar(&mut d);
+        d.abrir_pagina(0);
+        assert_eq!((d.ed().texto(0), d.paginas.len()), ("texto", 2));
+        d.abrir_pagina(1);
+        assert_eq!(formas(&d), 1);
+        // a nova vazia muda de tipo nos dois sentidos e, abandonada, some
+        d.nova_pagina(Tipo::Desenho);
+        d.nova_pagina(Tipo::Texto);
+        assert_eq!((d.paginas.len(), d.paginas[2].tipo), (3, Tipo::Texto));
+        d.nova_pagina(Tipo::Desenho);
+        d.abrir_pagina(0);
+        assert_eq!(d.paginas.len(), 2);
+        let tipos: Vec<Tipo> = armazem::listar(&t.0).iter().map(|p| p.tipo).collect();
+        assert_eq!(tipos, [Tipo::Texto, Tipo::Desenho]);
+    }
+
+    #[test]
+    fn titulo_nao_cobre_a_barra_de_ferramentas() {
+        for s in [1.0, 1.5] {
+            for w in [400.0, 860.0, 1600.0] {
+                let area = Rect::new(240.0 * s, 0.0, w * s, 700.0 * s);
+                let barra = Rect::new(area.x + (area.w - 495.0 * s) / 2.0, 12.0 * s, 495.0 * s, 46.0 * s);
+                let r = rect_titulo(area, s, &[(barra, AcaoQuadro::Painel)]).unwrap();
+                assert!(r.w > 0.0 && r.x >= area.x && r.x + r.w <= area.x + area.w, "{r:?}");
+                assert!(r.x + r.w <= barra.x || r.y >= barra.y + barra.h, "{r:?}");
+            }
         }
     }
 
@@ -746,7 +1274,7 @@ mod tests {
         }
         d.executar(Comando::ApagarAtras);
         assert!(d.salvar() && !t.0.exists());
-        d.nova_pagina();
+        d.nova_pagina(Tipo::Texto);
         assert_eq!(d.paginas.len(), 1);
 
         // emoji em duas metades; a metade solta é ignorada
@@ -755,23 +1283,23 @@ mod tests {
         d.executar(Comando::Enter);
         escrever(&mut d, "corpo");
         assert!(d.salvar() && !d.suja);
-        assert_eq!(armazem::listar(&t.0), vec![d.ed.pagina.clone()]);
+        assert_eq!(armazem::listar(&t.0), vec![d.ed().pagina.clone()]);
 
         // outra nova, abandonada vazia, some da lista e não vira arquivo
-        d.nova_pagina();
+        d.nova_pagina(Tipo::Texto);
         assert_eq!((d.paginas.len(), d.v.atual), (2, 1));
         d.abrir_pagina(0);
-        assert_eq!((d.paginas.len(), d.v.atual, d.ed.texto(0)), (1, 0, "ação 😀"));
+        assert_eq!((d.paginas.len(), d.v.atual, d.ed().texto(0)), (1, 0, "ação 😀"));
         d.abrir_pagina(7);
 
         // com texto, entra no índice depois da primeira e reabre
-        d.nova_pagina();
+        d.nova_pagina(Tipo::Texto);
         escrever(&mut d, "dois");
         d.abrir_pagina(0);
         let d2 = Doc::novo(t.0.clone(), renderer());
         let titulos: Vec<&str> = d2.paginas.iter().map(|p| p.titulo.as_str()).collect();
         assert_eq!(titulos, ["ação 😀", "dois"]);
-        assert_eq!(d2.ed.texto(1), "corpo");
+        assert_eq!(d2.ed().texto(1), "corpo");
         assert!(!d2.nova);
     }
 
@@ -783,8 +1311,8 @@ mod tests {
         let mut d = Doc::novo(t.0.clone(), renderer());
         escrever(&mut d, "não perder");
         assert!(!d.salvar() && d.suja);
-        d.nova_pagina();
-        assert_eq!((d.paginas.len(), d.ed.texto(0)), (1, "não perder"));
+        d.nova_pagina(Tipo::Texto);
+        assert_eq!((d.paginas.len(), d.ed().texto(0)), (1, "não perder"));
         std::fs::remove_file(&t.0).unwrap();
         assert!(d.salvar() && !d.suja);
         assert_eq!(armazem::listar(&t.0)[0].titulo, "não perder");

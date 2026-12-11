@@ -320,6 +320,32 @@ fn proporcional(de: Caixa, para: Caixa) -> Caixa {
     (para.0, (para.0 .0 + lx.abs() * k * nx.signum(), para.0 .1 + ly.abs() * k * ny.signum()))
 }
 
+/// Arrasto da alça `alca` (0 NO, 1 N, 2 NE, 3 L, 4 SE, 5 S, 6 SO, 7 O) da `caixa` (mínimo,
+/// máximo) por `delta`: os `(de, para)` de `redimensionar_sel`, cada um (canto fixo, canto da alça).
+pub fn arrasto_alca(alca: u8, caixa: Caixa, delta: Ponto) -> (Caixa, Caixa) {
+    // o lado que a alça puxa em cada eixo: -1 o mínimo, 1 o máximo, 0 nenhum
+    const LADOS: [(i8, i8); 8] = [(-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)];
+    let (lx, ly) = LADOS[usize::from(alca % 8)];
+    // (fixo, alça antes, alça depois)
+    let eixo = |lado: i8, min: f32, max: f32, d: f32| match lado {
+        -1 => (max, min, min + d),
+        1 => (min, max, max + d),
+        _ => (min, max, max),
+    };
+    let x = eixo(lx, caixa.0 .0, caixa.1 .0, delta.0);
+    let y = eixo(ly, caixa.0 .1, caixa.1 .1, delta.1);
+    (((x.0, y.0), (x.1, y.1)), ((x.0, y.0), (x.2, y.2)))
+}
+
+/// Leva `b` para o múltiplo de 15 graus mais perto, visto de `a`, sem mudar o comprimento.
+fn travar_angulo(a: Ponto, b: Ponto) -> Ponto {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let passo = std::f32::consts::PI / 12.0;
+    let (s, c) = ((dy.atan2(dx) / passo).round() * passo).sin_cos();
+    let l = dx.hypot(dy);
+    (a.0 + l * c, a.1 + l * s)
+}
+
 pub struct Quadro {
     /// A última é a de cima.
     pub formas: Vec<Forma>,
@@ -376,18 +402,33 @@ impl Quadro {
             return;
         }
         if shift {
-            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
             b = if f.figura.e_linha() {
-                let passo = std::f32::consts::PI / 12.0;
-                let (s, c) = ((dy.atan2(dx) / passo).round() * passo).sin_cos();
-                let l = dx.hypot(dy);
-                (a.0 + l * c, a.1 + l * s)
+                travar_angulo(a, b)
             } else {
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
                 let l = dx.abs().max(dy.abs());
                 (a.0 + l * dx.signum(), a.1 + l * dy.signum())
             };
         }
         f.pontos = vec![a, b];
+        self.religar();
+    }
+
+    /// Arrasta uma ponta de linha ou seta (`qual`: 0 a primeira, 1 a última), soltando a ligação
+    /// dela. Shift: ângulo de 15 em 15 graus em relação à outra ponta.
+    pub fn mover_ponta(&mut self, id: u64, qual: u8, mut p: Ponto, shift: bool) {
+        let Some(f) = self.forma_mut(id).filter(|f| f.figura.e_linha() && f.pontos.len() > 1) else { return };
+        let ultimo = f.pontos.len() - 1;
+        let (esta, outra) = if qual == 0 { (0, ultimo) } else { (ultimo, 0) };
+        if shift {
+            p = travar_angulo(f.pontos[outra], p);
+        }
+        if qual == 0 {
+            f.liga_a = None;
+        } else {
+            f.liga_b = None;
+        }
+        f.pontos[esta] = p;
         self.religar();
     }
 
@@ -494,13 +535,20 @@ impl Quadro {
         }
     }
 
-    /// Prende as pontas da linha ou seta que caem sobre uma forma de caixa e solta as outras.
+    /// `ligar_tol` com o alcance padrão (em unidades do mundo).
     pub fn ligar(&mut self, id: u64) {
+        self.ligar_tol(id, ALCANCE);
+    }
+
+    /// Prende as pontas soltas da linha ou seta que caem a até `tol` de uma forma de caixa.
+    /// Ponta já presa fica como está (com zoom alto a folga da borda passa de `tol`).
+    pub fn ligar_tol(&mut self, id: u64, tol: f32) {
         let Some(f) = self.formas.iter().find(|f| f.id == id && f.figura.e_linha()) else { return };
         let (Some(&a), Some(&b)) = (f.pontos.first(), f.pontos.last()) else { return };
-        let la = self.sobre(a, ALCANCE);
+        let (presa_a, presa_b) = (f.liga_a, f.liga_b);
         // as duas pontas na mesma forma encolheriam a seta a nada
-        let lb = self.sobre(b, ALCANCE).filter(|id| Some(*id) != la);
+        let la = presa_a.or_else(|| self.sobre(a, tol).filter(|id| Some(*id) != presa_b));
+        let lb = presa_b.or_else(|| self.sobre(b, tol).filter(|id| Some(*id) != la));
         if let Some(f) = self.forma_mut(id) {
             (f.liga_a, f.liga_b) = (la, lb);
         }
@@ -909,6 +957,56 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 200);
+    }
+
+    #[test]
+    fn arrasto_das_oito_alcas() {
+        let inicial = ((10.0, 20.0), (50.0, 60.0));
+        let aplicar = |alca: u8, delta: Ponto| {
+            let mut q = Quadro::novo(vec![]);
+            let id = q.criar(&ret(inicial.0, inicial.1));
+            q.sel = vec![id];
+            q.comecar();
+            let (de, para) = arrasto_alca(alca, q.caixa_sel().unwrap(), delta);
+            q.redimensionar_sel(de, para, false);
+            q.caixa_sel().unwrap()
+        };
+        let esperado = [
+            ((0.0, 10.0), (50.0, 60.0)),
+            ((10.0, 10.0), (50.0, 60.0)),
+            ((10.0, 10.0), (40.0, 60.0)),
+            ((10.0, 20.0), (40.0, 60.0)),
+            ((10.0, 20.0), (40.0, 50.0)),
+            ((10.0, 20.0), (50.0, 50.0)),
+            ((0.0, 20.0), (50.0, 50.0)),
+            ((0.0, 20.0), (50.0, 60.0)),
+        ];
+        for (i, fica) in esperado.into_iter().enumerate() {
+            assert_eq!(aplicar(i as u8, (-10.0, -10.0)), fica, "alça {i}");
+            let (de, para) = arrasto_alca(i as u8, inicial, (0.0, 0.0));
+            assert_eq!(de, para, "alça {i}");
+        }
+        // passar do lado fixo espelha
+        assert_eq!(aplicar(4, (-60.0, 0.0)), ((-10.0, 20.0), (10.0, 60.0)));
+        assert_eq!(aplicar(0, (60.0, 0.0)), ((50.0, 20.0), (70.0, 60.0)));
+    }
+
+    #[test]
+    fn mover_ponta_solta_so_aquela_e_trava_o_angulo() {
+        let (mut q, a, b, s) = ligados();
+        q.mover_ponta(s, 1, (200.0, 300.0), false);
+        assert_eq!(seta(&q, s), (Some(a), None));
+        assert_eq!(pontos(&q, s)[1], (200.0, 300.0));
+        // a ponta presa continua presa mesmo com tolerância menor que a folga
+        q.mover_ponta(s, 1, (299.0, 50.0), false);
+        q.ligar_tol(s, 0.5);
+        assert_eq!(seta(&q, s), (Some(a), None));
+        q.ligar_tol(s, 2.0);
+        assert_eq!(seta(&q, s), (Some(a), Some(b)));
+        let l = q.criar(&forma(Figura::Linha, (0.0, 500.0), (10.0, 500.0)));
+        q.mover_ponta(l, 0, (-90.0, 503.0), true);
+        let p = pontos(&q, l)[0];
+        assert!((p.1 - 500.0).abs() < 0.01 && p.0 < -89.0, "{p:?}");
     }
 
     #[test]

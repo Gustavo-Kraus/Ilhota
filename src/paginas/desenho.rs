@@ -4,7 +4,8 @@
 //!
 //! Coordenadas em pixels da janela; os tamanhos são multiplicados por `r.scale`.
 
-use super::modelo::{Bloco, Editor, Pagina, Pos};
+use super::campo::Campo;
+use super::modelo::{Bloco, Editor, Pagina, Pos, Tipo};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer, TextoLayout};
 
 /// Tamanho da janela (antes da escala).
@@ -217,13 +218,14 @@ pub fn desenhar(r: &mut Renderer, destaque: Color, paginas: &[Pagina], ed: &Edit
     let mut hits = Vec::new();
     r.begin();
     r.round_rect(Rect::new(0.0, 0.0, w, h), 0.0, FUNDO);
-    barra(r, paginas, ed, v, hover, &mut hits);
+    barra(r, paginas, ed.texto(0), v, hover, &mut hits);
     pagina(r, destaque, ed, v);
     hits.push((Rect::new(LATERAL * s, 0.0, w - LATERAL * s, h), Acao::Texto));
     hits
 }
 
-fn barra(r: &mut Renderer, paginas: &[Pagina], ed: &Editor, v: &mut Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
+/// A barra lateral; `aberto` é o título da página aberta, como está sendo digitado.
+pub fn barra(r: &mut Renderer, paginas: &[Pagina], aberto: &str, v: &mut Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
     let s = r.scale;
     let (lado, h) = (LATERAL * s, r.height as f32);
     r.round_rect(Rect::new(0.0, 0.0, lado, h), 0.0, BARRA);
@@ -241,8 +243,9 @@ fn barra(r: &mut Renderer, paginas: &[Pagina], ed: &Editor, v: &mut Vista, hover
             r.round_rect(rc, 4.0 * s, if v.atual == i { SELECIONADO } else { SOBRE });
         }
         // a aberta mostra o título que está sendo digitado
-        let titulo = if v.atual == i { ed.texto(0) } else { &p.titulo };
-        let tx = Rect::new(rc.x + 10.0 * s, rc.y, rc.w - 18.0 * s, rc.h);
+        let titulo = if v.atual == i { aberto } else { &p.titulo };
+        icone(r, p.tipo, rc.x + 8.0 * s, rc.y + rc.h / 2.0 - 7.0 * s);
+        let tx = Rect::new(rc.x + 29.0 * s, rc.y, rc.w - 37.0 * s, rc.h);
         if titulo.is_empty() {
             r.text("Sem título", tx, 14.0 * s, APAGADO, Align::Left, false);
         } else if let Some(t) = garantir(&mut v.titulos, i, r, titulo, 100_000.0, 14.0, false) {
@@ -261,6 +264,68 @@ fn barra(r: &mut Renderer, paginas: &[Pagina], ed: &Editor, v: &mut Vista, hover
     }
     r.text("+  Nova página", Rect::new(nova.x + 10.0 * s, nova.y, nova.w - 10.0 * s, nova.h), 14.0 * s, APAGADO, Align::Left, false);
     hits.push((nova, Acao::Nova));
+}
+
+/// Ícone do tipo na barra lateral, numa grade de 14×14 a partir de (x, y).
+fn icone(r: &mut Renderer, tipo: Tipo, x: f32, y: f32) {
+    let s = r.scale;
+    let risco = |fechado: bool, pontos: &[(f32, f32)]| {
+        let p: Vec<(f32, f32)> = pontos.iter().map(|&(a, b)| (x + a * s, y + b * s)).collect();
+        r.stroke_poly(&p, fechado, 1.2 * s, APAGADO, 0);
+    };
+    match tipo {
+        Tipo::Texto => {
+            risco(true, &[(2.5, 1.0), (11.5, 1.0), (11.5, 13.0), (2.5, 13.0)]);
+            risco(false, &[(5.0, 5.0), (9.0, 5.0)]);
+            risco(false, &[(5.0, 8.5), (9.0, 8.5)]);
+        }
+        // lápis
+        Tipo::Desenho => {
+            risco(true, &[(1.5, 12.5), (2.5, 9.0), (9.5, 2.0), (12.0, 4.5), (5.0, 11.5)]);
+            risco(false, &[(8.0, 3.5), (10.5, 6.0)]);
+        }
+    }
+}
+
+/// Layout do título de um desenho e o x onde ele começa: ativo, rola para o cursor aparecer.
+fn layout_titulo(r: &mut Renderer, rc: Rect, titulo: &Campo, ativo: bool) -> Option<(TextoLayout, f32)> {
+    // shortcut: refaz o layout a cada chamada; guardar em cache se pesar no desenho
+    let t = r.layout_texto(titulo.texto(), 100_000.0, 15.0 * r.scale, true)?;
+    let rolado = if ativo { (t.cursor(titulo.cursor(), false).x - rc.w + 2.0 * r.scale).max(0.0) } else { 0.0 };
+    Some((t, rc.x - rolado))
+}
+
+/// Char do título sob o x de um clique.
+pub fn titulo_car_em(r: &mut Renderer, rc: Rect, titulo: &Campo, ativo: bool, x: f32) -> usize {
+    layout_titulo(r, rc, titulo, ativo).map_or(0, |(t, x0)| t.indice_em(x - x0, t.altura() / 2.0).0)
+}
+
+/// Título da página de desenho em `rc`; devolve onde fica o cursor.
+pub fn titulo_desenho(r: &mut Renderer, rc: Rect, titulo: &Campo, destaque: Color, ativo: bool, cursor_visivel: bool) -> Rect {
+    let s = r.scale;
+    let Some((t, x)) = layout_titulo(r, rc, titulo, ativo) else { return rc };
+    let y = rc.y + (rc.h - t.altura()) / 2.0;
+    if ativo {
+        r.round_rect(rc.inflate(4.0 * s), 6.0 * s, SOBRE);
+    }
+    r.push_clip(rc);
+    if let Some((de, ate)) = titulo.selecao().filter(|_| ativo) {
+        for q in t.selecao(de, ate) {
+            r.round_rect(Rect::new(x + q.x, y + q.y, q.w, q.h), 0.0, with_alpha(destaque, 0.3));
+        }
+    }
+    let c = t.cursor(titulo.cursor(), false);
+    let c = Rect::new(x + c.x, y + c.y, (1.5 * s).max(1.0), c.h);
+    if titulo.texto().is_empty() {
+        r.text("Sem título", rc, 15.0 * s, APAGADO, Align::Left, true);
+    } else {
+        r.desenhar_layout(&t, x, y, TEXTO);
+    }
+    if ativo && cursor_visivel {
+        r.round_rect(c, 0.0, TEXTO);
+    }
+    r.pop_clip();
+    c
 }
 
 fn pagina(r: &mut Renderer, destaque: Color, ed: &Editor, v: &mut Vista) {
