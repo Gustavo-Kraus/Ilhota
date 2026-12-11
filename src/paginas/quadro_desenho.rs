@@ -541,7 +541,8 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
     // mostra o estilo da primeira selecionada; sem seleção, o das próximas formas
     let marcada = quadro.formas.iter().find(|f| quadro.sel.contains(&f.id));
     let e = marcada.unwrap_or(&v.estilo);
-    let secoes = if marcada.is_some() { 8.0 } else { 7.0 };
+    let alinha = quadro.unidades().len() > 1;
+    let secoes = if marcada.is_some() { 9.0 + f32::from(u8::from(alinha)) } else { 7.0 };
     // shortcut: janela baixa corta o painel; rolar ou compactar se incomodar
     let q = Rect::new(area.x + 12.0 * s, area.y + 90.0 * s, PAINEL * s, (secoes * 52.0 + 14.0) * s);
     ilha(r, q);
@@ -649,6 +650,45 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
                 risco(r, c, TINTA, false, &[em(-6.0, 6.5), em(6.0, 6.5)]);
             }
         }
+        y += 34.0 * s;
+        titulo(r, &mut y, "Ações");
+        let quadrado = |x: f32, y: f32, l: f32| [(x, y), (x + l, y), (x + l, y + l), (x, y + l)];
+        let c = opcao(r, casa(0, y), AcaoQuadro::Duplicar, false, hits);
+        risco(r, c, TINTA, true, &quadrado(3.0, 3.0, 10.0));
+        risco(r, c, TINTA, true, &quadrado(7.0, 7.0, 10.0));
+        let mut i = 1;
+        if quadro.pode_agrupar() {
+            let c = opcao(r, casa(i, y), AcaoQuadro::Agrupar, false, hits);
+            // dois quadrados dentro de uma moldura
+            risco(r, c, TINTA, true, &quadrado(2.0, 2.0, 16.0));
+            risco(r, c, TINTA, true, &quadrado(5.0, 5.0, 5.0));
+            risco(r, c, TINTA, true, &quadrado(10.0, 10.0, 5.0));
+            i += 1;
+        }
+        if quadro.formas.iter().any(|f| f.grupo.is_some() && quadro.sel.contains(&f.id)) {
+            let c = opcao(r, casa(i, y), AcaoQuadro::Desagrupar, false, hits);
+            // os dois soltos
+            risco(r, c, TINTA, true, &quadrado(3.0, 3.0, 6.0));
+            risco(r, c, TINTA, true, &quadrado(11.0, 11.0, 6.0));
+        }
+        if alinha {
+            y += 34.0 * s;
+            titulo(r, &mut y, "Alinhar");
+            // seis botões na largura de cinco
+            for modo in 0..6u8 {
+                let b = Rect::new(x + f32::from(modo) * 28.0 * s, y, 24.0 * s, lado);
+                let c = opcao(r, b, AcaoQuadro::Alinhar(modo), false, hits);
+                // a guia e duas barras encostadas nela; do 3 em diante, deitado
+                let em = |a: f32, b: f32| if modo < 3 { (a, b) } else { (b, a) };
+                let p = f32::from(modo % 3);
+                let guia = 4.0 + 6.0 * p;
+                risco(r, c, TINTA, false, &[em(guia, 3.0), em(guia, 17.0)]);
+                for (altura, largo) in [(7.0, 10.0), (13.0, 6.0)] {
+                    let de = guia - largo * p / 2.0;
+                    risco(r, c, ROXO, false, &[em(de, altura), em(de + largo, altura)]);
+                }
+            }
+        }
     }
     hits.push((q, AcaoQuadro::Painel));
 }
@@ -747,7 +787,7 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paginas::desenho::{LARGURA_MIN, LATERAL};
+    use crate::paginas::desenho::{ALTURA, LARGURA_MIN, LATERAL};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     #[test]
@@ -787,6 +827,37 @@ mod tests {
         desenhar(&mut r, area, &vazio, &mut v);
         assert!(v.textos.is_empty() && r.end_pixels().is_some());
         assert!(alcas(area, s, v.camera, &vazio).is_empty());
+    }
+
+    #[test]
+    fn botoes_da_selecao_aparecem_e_cabem_na_janela() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut r = Renderer::new(1100, 720, 1.0, "Segoe UI").unwrap();
+        // 40 px de barra de título e bordas
+        let area = Rect::new(LATERAL, 0.0, 1100.0 - LATERAL, ALTURA - 40.0);
+        let mut q = dados_falsos();
+        let mut v = VistaQuadro::default();
+        let mut hits = |q: &Quadro| {
+            r.begin();
+            let h = desenhar(&mut r, area, q, &mut v);
+            assert!(r.end_pixels().is_some());
+            h
+        };
+        let tem = |h: &[(Rect, AcaoQuadro)], a| h.iter().any(|x| x.1 == a);
+        // uma forma: só duplicar
+        let h = hits(&q);
+        assert!(tem(&h, AcaoQuadro::Duplicar) && !tem(&h, AcaoQuadro::Agrupar) && !tem(&h, AcaoQuadro::Alinhar(0)));
+        q.sel = vec![q.formas[1].id, q.formas[2].id];
+        let h = hits(&q);
+        assert!(tem(&h, AcaoQuadro::Agrupar) && !tem(&h, AcaoQuadro::Desagrupar));
+        let topo = h.iter().find(|x| x.1 == AcaoQuadro::ZoomMenos).unwrap().0.y;
+        let (b, _) = h.iter().find(|x| x.1 == AcaoQuadro::Alinhar(5)).unwrap();
+        let painel = h.iter().filter(|x| x.1 == AcaoQuadro::Painel).map(|x| x.0).find(|p| p.contains(b.x, b.y)).unwrap();
+        assert!(painel.y + painel.h <= topo && b.x + b.w <= painel.x + painel.w, "{painel:?} {topo}");
+        // um grupo sozinho: desagrupar, sem alinhar
+        q.agrupar();
+        let h = hits(&q);
+        assert!(tem(&h, AcaoQuadro::Desagrupar) && !tem(&h, AcaoQuadro::Agrupar) && !tem(&h, AcaoQuadro::Alinhar(0)));
     }
 
     #[test]

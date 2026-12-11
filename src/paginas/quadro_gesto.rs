@@ -1,6 +1,6 @@
 //! Mouse e teclado da página de desenho, sem Win32.
 
-use super::quadro::{arrasto_alca, caixa, Caixa, Figura, Forma, Ponto, Quadro};
+use super::quadro::{arrasto_alca, caixa, de_texto, Caixa, Figura, Forma, Ponto, Quadro, MARCA};
 use super::quadro_desenho::{para_mundo, AcaoQuadro, Ferramenta, VistaQuadro, FERRAMENTAS};
 use crate::render::Rect;
 
@@ -198,7 +198,11 @@ impl Gesto {
                 Efeito::Redesenhar
             }
             AcaoQuadro::Painel => Efeito::Nada,
-            AcaoQuadro::Duplicar | AcaoQuadro::Agrupar | AcaoQuadro::Desagrupar | AcaoQuadro::Alinhar(_) | AcaoQuadro::Exportar | AcaoQuadro::Imagem => Efeito::Nada,
+            AcaoQuadro::Duplicar => passo(q, Quadro::duplicar_sel),
+            AcaoQuadro::Agrupar => passo(q, Quadro::agrupar),
+            AcaoQuadro::Desagrupar => passo(q, Quadro::desagrupar),
+            AcaoQuadro::Alinhar(modo) => passo(q, |q| q.alinhar(modo)),
+            AcaoQuadro::Exportar | AcaoQuadro::Imagem => Efeito::Nada,
             AcaoQuadro::Quadro => self.no_quadro(q, v, p, area, s, m, duplo),
         }
     }
@@ -261,12 +265,20 @@ impl Gesto {
         }
         match q.em(p, tol) {
             Some(id) if m.shift && q.sel.contains(&id) => {
-                q.sel.retain(|&x| x != id);
+                let grupo = q.membros(id);
+                q.sel.retain(|x| !grupo.contains(x));
                 return Efeito::Redesenhar;
             }
-            Some(id) if m.shift => q.sel.push(id),
-            Some(id) if !q.sel.contains(&id) => q.sel = vec![id],
-            Some(_) => {}
+            Some(id) if m.shift => {
+                q.sel.push(id);
+                q.completar_grupos();
+            }
+            Some(id) => {
+                if !q.sel.contains(&id) {
+                    q.sel = vec![id];
+                }
+                q.completar_grupos();
+            }
             None if !m.shift && na_selecao(q, p) => {}
             None => {
                 self.marcadas = if m.shift { q.sel.clone() } else { Vec::new() };
@@ -415,6 +427,30 @@ impl Gesto {
         }
     }
 
+    /// Ctrl+V: as formas copiadas, ou um Texto com `texto` (que mede `medida` no mundo), sob
+    /// o mouse se ele está no desenho, senão no meio da tela.
+    #[allow(clippy::too_many_arguments)]
+    pub fn colar(&mut self, q: &mut Quadro, v: &mut VistaQuadro, texto: &str, medida: Ponto, area: Rect, s: f32) -> Efeito {
+        if self.modo != Modo::Nada {
+            return Efeito::Nada;
+        }
+        let formas = if texto.trim_start().starts_with(MARCA) {
+            de_texto(texto)
+        } else {
+            (!texto.trim().is_empty()).then(|| vec![Forma { figura: Figura::Texto, pontos: vec![(0.0, 0.0), medida], texto: texto.into(), ..v.estilo.clone() }])
+        };
+        let Some(formas) = formas else { return Efeito::Nada };
+        let px = if v.hover == Some(AcaoQuadro::Quadro) { self.ultimo_px } else { (area.x + area.w / 2.0, area.y + area.h / 2.0) };
+        let alvo = para_mundo(v.camera, area, s, px);
+        v.ferramenta = Ferramenta::Selecionar;
+        passo(q, |q| {
+            let mut junto = Quadro::novo(formas);
+            junto.sel = junto.formas.iter().map(|f| f.id).collect();
+            let (a, b) = junto.caixa_sel().unwrap_or_default();
+            q.inserir(junto.formas, (alvo.0 - (a.0 + b.0) / 2.0, alvo.1 - (a.1 + b.1) / 2.0));
+        })
+    }
+
     /// `solta`: WM_KEYUP.
     pub fn tecla(&mut self, q: &mut Quadro, v: &mut VistaQuadro, vk: u16, m: Mods, solta: bool) -> Efeito {
         const VOLTAR: u16 = 0x08;
@@ -426,6 +462,8 @@ impl Gesto {
         const BAIXO: u16 = 0x28;
         const DELETE: u16 = 0x2E;
         const A: u16 = b'A' as u16;
+        const D: u16 = b'D' as u16;
+        const G: u16 = b'G' as u16;
         const Q: u16 = b'Q' as u16;
         const Y: u16 = b'Y' as u16;
         const Z: u16 = b'Z' as u16;
@@ -463,6 +501,9 @@ impl Gesto {
                     q.sel = q.formas.iter().map(|f| f.id).collect();
                     Efeito::Redesenhar
                 }
+                D => passo(q, Quadro::duplicar_sel),
+                G if m.shift => passo(q, Quadro::desagrupar),
+                G => passo(q, Quadro::agrupar),
                 _ => Efeito::Nada,
             };
         }
@@ -939,6 +980,75 @@ mod tests {
         assert_eq!(t.tecla(0x1B, NADA), Efeito::Redesenhar);
         assert!(t.q.sel.is_empty() && t.v.ferramenta == Ferramenta::Selecionar);
         assert_eq!(t.passos(), 4);
+    }
+
+    #[test]
+    fn atalhos_de_duplicar_e_agrupar_um_passo_cada() {
+        let mut t = T::com_duas();
+        let (a, b) = (t.q.formas[0].id, t.q.formas[1].id);
+        let g = Mods { shift: true, ..CTRL };
+        assert_eq!(t.tecla(b'D' as u16, CTRL), Efeito::Redesenhar, "sem seleção");
+        t.tecla(b'A' as u16, CTRL);
+        assert_eq!(t.tecla(b'G' as u16, CTRL), Efeito::Editou);
+        assert_eq!(t.tecla(b'G' as u16, CTRL), Efeito::Redesenhar, "já agrupadas");
+        // clicar num membro leva o grupo, e arrastar move os dois
+        t.q.sel.clear();
+        t.arrastar((0.0, 50.0), (0.0, 60.0), NADA);
+        assert_eq!(t.q.sel, [a, b]);
+        assert_eq!(t.pontos(1)[0], (200.0, 10.0));
+        t.arrastar((200.0, 60.0), (200.0, 60.0), SHIFT);
+        assert!(t.q.sel.is_empty(), "Shift tira o grupo todo");
+        t.arrastar((200.0, 60.0), (200.0, 60.0), SHIFT);
+        assert_eq!(t.q.sel, [b, a]);
+        assert_eq!(t.tecla(b'D' as u16, CTRL), Efeito::Editou);
+        assert_eq!((t.q.formas.len(), t.q.sel.len(), t.pontos(2)[0]), (4, 2, (10.0, 20.0)));
+        assert!(t.q.formas[2].grupo.is_some() && t.q.formas[2].grupo != t.q.formas[0].grupo);
+        assert_eq!(t.tecla(b'G' as u16, g), Efeito::Editou);
+        assert!(t.q.formas[2].grupo.is_none() && t.q.formas[0].grupo.is_some());
+        assert_eq!(t.passos(), 4);
+    }
+
+    #[test]
+    fn botoes_de_duplicar_agrupar_e_alinhar() {
+        let mut t = T::com_duas();
+        t.q.formas[1].pontos = vec![(200.0, 50.0), (300.0, 150.0)];
+        t.tecla(b'A' as u16, CTRL);
+        let clicar = |t: &mut T, a| t.acao(a, (0.0, 0.0), NADA, false);
+        assert_eq!(clicar(&mut t, AcaoQuadro::Alinhar(3)), Efeito::Editou);
+        assert_eq!(t.pontos(1), [(200.0, 0.0), (300.0, 100.0)]);
+        assert_eq!(clicar(&mut t, AcaoQuadro::Alinhar(3)), Efeito::Redesenhar);
+        assert_eq!(clicar(&mut t, AcaoQuadro::Agrupar), Efeito::Editou);
+        assert_eq!(clicar(&mut t, AcaoQuadro::Desagrupar), Efeito::Editou);
+        assert_eq!(clicar(&mut t, AcaoQuadro::Duplicar), Efeito::Editou);
+        assert_eq!(t.q.formas.len(), 4);
+        assert_eq!(t.passos(), 4);
+    }
+
+    #[test]
+    fn colar_formas_ou_texto_comum() {
+        let mut t = T::com_duas();
+        t.tecla(b'A' as u16, CTRL);
+        let copia = crate::paginas::quadro::para_texto(&t.q.copia_sel()).unwrap();
+        let colar = |t: &mut T, s: &str| t.g.colar(&mut t.q, &mut t.v, s, (40.0, 20.0), t.area, t.s);
+        // sem o mouse no desenho: no meio da tela (500, 400)
+        assert_eq!(colar(&mut t, &copia), Efeito::Editou);
+        assert_eq!((t.q.formas.len(), t.q.sel.len()), (4, 2));
+        assert_eq!(t.q.caixa_sel(), Some(((350.0, 350.0), (650.0, 450.0))));
+        // com o mouse no desenho: sob ele
+        t.v.hover = Some(AcaoQuadro::Quadro);
+        t.mexer((100.0, 700.0), NADA);
+        assert_eq!(colar(&mut t, "um texto"), Efeito::Editou);
+        let f = t.q.formas[4].clone();
+        assert_eq!((f.figura, f.texto.as_str(), f.pontos), (Figura::Texto, "um texto", vec![(80.0, 690.0), (120.0, 710.0)]));
+        assert_eq!(t.q.sel, [f.id]);
+        for nada in ["", "  \n ", "ilhota-formas:quebrado"] {
+            assert_eq!(colar(&mut t, nada), Efeito::Nada, "{nada:?}");
+        }
+        // no meio de um arrasto não se cola
+        t.apertar((900.0, 100.0), NADA);
+        assert_eq!(colar(&mut t, &copia), Efeito::Nada);
+        t.soltar((900.0, 100.0), NADA);
+        assert_eq!(t.passos(), 2);
     }
 
     #[test]

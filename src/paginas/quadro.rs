@@ -2,6 +2,7 @@
 //! Coordenadas das formas são do "mundo"; a tela só aparece na `Camera`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub type Ponto = (f32, f32);
 /// Dois cantos. Em `caixa` e `caixa_sel` vêm como (mínimo, máximo).
@@ -49,6 +50,8 @@ pub struct Forma {
     pub liga_a: Option<u64>,
     /// Forma presa na última ponta.
     pub liga_b: Option<u64>,
+    /// Formas com o mesmo número se selecionam e se movem juntas.
+    pub grupo: Option<u64>,
 }
 
 impl Default for Forma {
@@ -67,6 +70,7 @@ impl Default for Forma {
             opacidade: 1.0,
             liga_a: None,
             liga_b: None,
+            grupo: None,
         }
     }
 }
@@ -81,6 +85,11 @@ const ALCANCE: f32 = 10.0;
 const PASSO_CANETA: f32 = 1.5;
 /// Memória aproximada do desfazer (de 10 a 200 passos), como no editor de texto.
 const LIMITE_BYTES: usize = 16 * 1024 * 1024;
+/// Começo do texto de formas na área de transferência.
+pub const MARCA: &str = "ilhota-formas:";
+/// Teto do que se copia e se cola.
+const COLAR_BYTES: usize = 8 * 1024 * 1024;
+const COLAR_FORMAS: usize = 5000;
 
 impl Figura {
     fn e_linha(self) -> bool {
@@ -346,6 +355,29 @@ fn travar_angulo(a: Ponto, b: Ponto) -> Ponto {
     (a.0 + l * c, a.1 + l * s)
 }
 
+/// As formas como texto, para a área de transferência. `None`: nada, ou grande demais
+/// para colar de volta (aí não se pode recortar).
+pub fn para_texto(formas: &[Forma]) -> Option<String> {
+    if formas.is_empty() || formas.len() > COLAR_FORMAS {
+        return None;
+    }
+    let t = format!("{MARCA}{}", serde_json::to_string(formas).ok()?);
+    (t.len() <= COLAR_BYTES).then_some(t)
+}
+
+/// O contrário de `para_texto`. O texto vem de fora: o que não serve é recusado.
+pub fn de_texto(t: &str) -> Option<Vec<Forma>> {
+    let json = t.trim_start().strip_prefix(MARCA).filter(|j| j.len() <= COLAR_BYTES)?;
+    let mut v: Vec<Forma> = serde_json::from_str(json).ok()?;
+    // coordenada absurda (ou infinita) estraga a câmera e o desenho
+    v.retain(|f| !f.pontos.is_empty() && f.pontos.iter().all(|p| p.0.abs() <= 1e7 && p.1.abs() <= 1e7));
+    for f in &mut v {
+        f.espessura = f.espessura.clamp(0.5, 32.0);
+        f.opacidade = f.opacidade.clamp(0.0, 1.0);
+    }
+    (!v.is_empty() && v.len() <= COLAR_FORMAS).then_some(v)
+}
+
 pub struct Quadro {
     /// A última é a de cima.
     pub formas: Vec<Forma>,
@@ -468,6 +500,138 @@ impl Quadro {
             !f.pontos.is_empty() && de.0 >= min.0 && de.1 >= min.1 && ate.0 <= max.0 && ate.1 <= max.1
         };
         self.sel = self.formas.iter().filter(cabe).map(|f| f.id).collect();
+        self.completar_grupos();
+    }
+
+    /// As formas do grupo de `id` (sem grupo, só ela).
+    pub fn membros(&self, id: u64) -> Vec<u64> {
+        match self.formas.iter().find(|f| f.id == id).and_then(|f| f.grupo) {
+            Some(g) => self.formas.iter().filter(|f| f.grupo == Some(g)).map(|f| f.id).collect(),
+            None => vec![id],
+        }
+    }
+
+    /// Completa a seleção com o resto dos grupos dela.
+    pub fn completar_grupos(&mut self) {
+        let grupos: Vec<u64> = self.formas.iter().filter(|f| self.sel.contains(&f.id)).filter_map(|f| f.grupo).collect();
+        for f in &self.formas {
+            if f.grupo.is_some_and(|g| grupos.contains(&g)) && !self.sel.contains(&f.id) {
+                self.sel.push(f.id);
+            }
+        }
+    }
+
+    fn novo_grupo(&self) -> u64 {
+        self.formas.iter().filter_map(|f| f.grupo).max().unwrap_or(0).saturating_add(1)
+    }
+
+    /// Há duas ou mais selecionadas que ainda não são um grupo só.
+    pub fn pode_agrupar(&self) -> bool {
+        let mut grupos = self.formas.iter().filter(|f| self.sel.contains(&f.id)).map(|f| f.grupo);
+        let primeiro = grupos.next().flatten();
+        self.sel.len() > 1 && (primeiro.is_none() || grupos.any(|g| g != primeiro))
+    }
+
+    pub fn agrupar(&mut self) {
+        if !self.pode_agrupar() {
+            return;
+        }
+        let g = self.novo_grupo();
+        for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
+            f.grupo = Some(g);
+        }
+    }
+
+    pub fn desagrupar(&mut self) {
+        for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
+            f.grupo = None;
+        }
+    }
+
+    /// As selecionadas, na ordem das camadas.
+    pub fn copia_sel(&self) -> Vec<Forma> {
+        self.formas.iter().filter(|f| self.sel.contains(&f.id)).cloned().collect()
+    }
+
+    /// Põe `formas` por cima, deslocadas de `d`, e as seleciona. Ids e grupos são novos;
+    /// ligação de seta só vale entre as que vieram juntas.
+    pub fn inserir(&mut self, formas: Vec<Forma>, d: Ponto) {
+        if formas.is_empty() {
+            return;
+        }
+        let primeiro = self.formas.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        let ids: HashMap<u64, u64> = formas.iter().zip(primeiro..).filter(|(f, _)| f.figura.e_caixa()).map(|(f, id)| (f.id, id)).collect();
+        let mut proximo = self.novo_grupo();
+        let mut grupos = HashMap::new();
+        self.sel.clear();
+        for (mut f, id) in formas.into_iter().zip(primeiro..) {
+            f.id = id;
+            f.liga_a = f.liga_a.and_then(|a| ids.get(&a).copied());
+            f.liga_b = f.liga_b.and_then(|b| ids.get(&b).copied());
+            f.grupo = f.grupo.map(|g| {
+                *grupos.entry(g).or_insert_with(|| {
+                    proximo += 1;
+                    proximo - 1
+                })
+            });
+            for p in &mut f.pontos {
+                *p = (p.0 + d.0, p.1 + d.1);
+            }
+            self.sel.push(id);
+            self.formas.push(f);
+        }
+        self.religar();
+    }
+
+    pub fn duplicar_sel(&mut self) {
+        self.inserir(self.copia_sel(), (10.0, 10.0));
+    }
+
+    /// A seleção em blocos que andam juntos (índices em `formas`): cada grupo e cada forma
+    /// solta. Seta presa fora de grupo não conta: quem a leva é a ligação.
+    pub fn unidades(&self) -> Vec<Vec<usize>> {
+        let mut r: Vec<(Option<u64>, Vec<usize>)> = Vec::new();
+        for (i, f) in self.formas.iter().enumerate() {
+            let presa = f.grupo.is_none() && (f.liga_a.is_some() || f.liga_b.is_some());
+            if presa || f.pontos.is_empty() || !self.sel.contains(&f.id) {
+                continue;
+            }
+            match r.iter_mut().find(|u| f.grupo.is_some() && u.0 == f.grupo) {
+                Some(u) => u.1.push(i),
+                None => r.push((f.grupo, vec![i])),
+            }
+        }
+        r.into_iter().map(|u| u.1).collect()
+    }
+
+    /// `modo`: 0 esquerda, 1 centro, 2 direita, 3 topo, 4 meio, 5 base.
+    pub fn alinhar(&mut self, modo: u8) {
+        let unidades = self.unidades();
+        if unidades.len() < 2 || modo > 5 {
+            return;
+        }
+        let caixas: Vec<Caixa> = unidades
+            .iter()
+            .map(|u| envolver(u.iter().flat_map(|&i| self.formas[i].pontos.iter().copied())).unwrap_or_default())
+            .collect();
+        let total = envolver(caixas.iter().flat_map(|c| [c.0, c.1])).unwrap_or_default();
+        let vertical = modo >= 3;
+        // 0 o começo, 0.5 o meio, 1 o fim da caixa no eixo
+        let t = f32::from(modo % 3) / 2.0;
+        let linha = |c: Caixa| if vertical { c.0 .1 + (c.1 .1 - c.0 .1) * t } else { c.0 .0 + (c.1 .0 - c.0 .0) * t };
+        for (u, c) in unidades.iter().zip(caixas) {
+            let d = linha(total) - linha(c);
+            for &i in u {
+                for p in &mut self.formas[i].pontos {
+                    if vertical {
+                        p.1 += d;
+                    } else {
+                        p.0 += d;
+                    }
+                }
+            }
+        }
+        self.religar();
     }
 
     /// Linha selecionada que sai do lugar solta as pontas presas em quem ficou.
@@ -1025,6 +1189,127 @@ mod tests {
         }
         assert_eq!(rabisco(&[(1.0, 2.0)], 1), [(1.0, 2.0)]);
         assert!(rabisco(&[(0.0, 0.0), (1e30, 0.0)], 1).len() <= 1000);
+    }
+
+    #[test]
+    fn duplicar_religa_entre_as_copias_e_da_grupo_novo() {
+        let (mut q, a, b, s) = ligados();
+        q.sel = vec![a, b];
+        q.agrupar();
+        q.sel = vec![a, b, s];
+        q.duplicar_sel();
+        assert_eq!(q.formas.len(), 6);
+        let c = q.sel.clone();
+        assert!(c.len() == 3 && c.iter().all(|id| ![a, b, s].contains(id)));
+        assert_eq!(seta(&q, c[2]), (Some(c[0]), Some(c[1])));
+        assert_eq!(seta(&q, s), (Some(a), Some(b)), "a original fica como estava");
+        assert_eq!(pontos(&q, c[0]), [(10.0, 10.0), (110.0, 110.0)]);
+        assert_eq!(pontos(&q, c[2]), [(114.0, 60.0), (306.0, 60.0)]);
+        assert_eq!(q.membros(c[0]), c[..2]);
+        assert_eq!(q.membros(a), [a, b]);
+        // seta copiada sozinha não volta a se prender nas originais
+        q.sel = vec![s];
+        q.duplicar_sel();
+        assert_eq!(seta(&q, q.sel[0]), (None, None));
+        assert_eq!(pontos(&q, q.sel[0])[0], (114.0, 60.0));
+    }
+
+    #[test]
+    fn agrupar_e_desagrupar() {
+        let mut q = Quadro::novo(vec![]);
+        let id: Vec<u64> = (0..3).map(|_| q.criar(&ret((0.0, 0.0), (1.0, 1.0)))).collect();
+        q.sel = vec![id[0]];
+        assert!(!q.pode_agrupar());
+        q.sel = vec![id[0], id[1]];
+        assert!(q.pode_agrupar());
+        q.agrupar();
+        assert!(!q.pode_agrupar(), "já é um grupo só");
+        assert_eq!(q.membros(id[1]), [id[0], id[1]]);
+        assert_eq!(q.membros(id[2]), [id[2]]);
+        // o laço que pega um membro leva o grupo todo
+        q.formas[1].pontos = vec![(50.0, 50.0), (60.0, 60.0)];
+        q.marcar_area((-1.0, -1.0), (2.0, 2.0));
+        assert_eq!(q.sel.len(), 3);
+        // reagrupar junta tudo num grupo só
+        q.agrupar();
+        assert_eq!(q.membros(id[2]), id);
+        q.desagrupar();
+        assert!(q.formas.iter().all(|f| f.grupo.is_none()));
+    }
+
+    #[test]
+    fn alinhar_nos_seis_modos_com_grupos_juntos() {
+        let base = || {
+            let mut q = Quadro::novo(vec![]);
+            let a = q.criar(&ret((0.0, 0.0), (10.0, 10.0)));
+            let b = q.criar(&ret((20.0, 30.0), (60.0, 90.0)));
+            let c = q.criar(&ret((70.0, 40.0), (100.0, 50.0)));
+            q.sel = vec![b, c];
+            q.agrupar();
+            q.sel = vec![a, b, c];
+            q
+        };
+        // (canto de `a`, canto de `b`, canto de `c`): o grupo b+c anda junto
+        let esperado = [
+            ((0.0, 0.0), (0.0, 30.0), (50.0, 40.0)),
+            ((45.0, 0.0), (10.0, 30.0), (60.0, 40.0)),
+            ((90.0, 0.0), (20.0, 30.0), (70.0, 40.0)),
+            ((0.0, 0.0), (20.0, 0.0), (70.0, 10.0)),
+            ((0.0, 40.0), (20.0, 15.0), (70.0, 25.0)),
+            ((0.0, 80.0), (20.0, 30.0), (70.0, 40.0)),
+        ];
+        for (modo, e) in esperado.into_iter().enumerate() {
+            let mut q = base();
+            q.alinhar(modo as u8);
+            assert_eq!((q.formas[0].pontos[0], q.formas[1].pontos[0], q.formas[2].pontos[0]), e, "modo {modo}");
+        }
+        // um grupo sozinho não tem com que se alinhar
+        let mut q = base();
+        q.sel.remove(0);
+        q.alinhar(0);
+        assert_eq!(q.formas[1].pontos[0], (20.0, 30.0));
+        // a seta presa não conta como bloco: segue as formas e continua presa
+        let (mut q, a, b, s) = ligados();
+        q.formas[1].pontos = vec![(300.0, 200.0), (400.0, 300.0)];
+        q.sel = vec![a, b, s];
+        assert_eq!(q.unidades().len(), 2);
+        q.alinhar(3);
+        assert_eq!(seta(&q, s), (Some(a), Some(b)));
+        assert_eq!(pontos(&q, s), [(104.0, 50.0), (296.0, 50.0)]);
+    }
+
+    #[test]
+    fn formas_viram_texto_e_voltam() {
+        let (mut q, a, b, s) = ligados();
+        q.formas[0].texto = "linha 1\nação".into();
+        q.sel = vec![a, b, s];
+        q.agrupar();
+        let t = para_texto(&q.copia_sel()).unwrap();
+        assert!(t.starts_with(MARCA) && !t.contains('\n'));
+        assert_eq!(de_texto(&t).unwrap(), q.formas);
+        // colar num quadro que já usa os mesmos ids e grupo: tudo novo
+        let mut outro = Quadro::novo(q.formas.clone());
+        outro.inserir(de_texto(&t).unwrap(), (0.0, 0.0));
+        let c = outro.sel.clone();
+        assert!(outro.formas.len() == 6 && c.iter().all(|id| ![a, b, s].contains(id)));
+        assert_eq!(seta(&outro, c[2]), (Some(c[0]), Some(c[1])));
+        assert_eq!(outro.membros(c[0]), c);
+        assert_eq!(outro.membros(a), [a, b, s]);
+        assert_eq!(para_texto(&[]), None);
+    }
+
+    #[test]
+    fn texto_de_fora_invalido_ou_enorme_e_recusado() {
+        for ruim in ["", "oi", "ilhota-formas:", "ilhota-formas:{}", "ilhota-formas:[", "ilhota-formas:[]", "ilhota-formas:[{\"pontos\":[]}]", "ilhota-formas:[{\"pontos\":[[1e39,0]]}]"] {
+            assert_eq!(de_texto(ruim), None, "{ruim}");
+        }
+        assert_eq!(de_texto(&format!("{MARCA}{}", "[".repeat(100_000))), None, "aninhamento fundo não estoura a pilha");
+        assert_eq!(de_texto(&format!("{MARCA}[{{\"pontos\":[[0,0]]}}]{}", " ".repeat(COLAR_BYTES))), None);
+        let muitas = vec![ret((0.0, 0.0), (1.0, 1.0)); COLAR_FORMAS + 1];
+        assert_eq!(para_texto(&muitas), None);
+        assert_eq!(de_texto(&format!("{MARCA}{}", serde_json::to_string(&muitas).unwrap())), None);
+        let f = &de_texto("ilhota-formas:[{\"pontos\":[[0,0],[1,1]],\"espessura\":1e30,\"opacidade\":-2}]").unwrap()[0];
+        assert_eq!((f.espessura, f.opacidade, f.grupo), (32.0, 0.0, None));
     }
 
     #[test]

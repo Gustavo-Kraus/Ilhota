@@ -7,7 +7,7 @@ use super::armazem;
 use super::campo::Campo;
 use super::desenho::*;
 use super::modelo::{Editor, Mov, Pagina, Pos, Tipo};
-use super::quadro::{caixa, Figura, Forma, Quadro};
+use super::quadro::{caixa, para_texto, Figura, Forma, Quadro, MARCA};
 use super::quadro_desenho::{self, AcaoQuadro, Edicao, Ferramenta, VistaQuadro};
 use super::quadro_gesto::{Cursor as CursorQuadro, Efeito, Gesto, Mods};
 use crate::conexoes::modelo::novo_id;
@@ -30,6 +30,8 @@ const T_PISCA: usize = 2;
 const GRAVAR_MS: u32 = 800;
 /// Depois de uma falha: tenta de novo sem encher o log.
 const REPETIR_MS: u32 = 5000;
+/// Mais que isto, em caracteres, não vira um Texto no desenho.
+const TEXTO_COLADO: usize = 20_000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Comando {
@@ -184,6 +186,8 @@ impl Doc {
             quadro.sel = sel;
         }
         quadro.terminar();
+        // escrever num membro de um grupo não deixa só ele selecionado
+        quadro.completar_grupos();
         true
     }
 
@@ -461,8 +465,30 @@ impl Doc {
         match &self.aberta {
             Aberta::Texto(ed) => ed.texto_selecionado(),
             Aberta::Desenho { titulo, .. } if self.no_titulo => titulo.texto_selecionado(),
-            Aberta::Desenho { vista, .. } => vista.edicao.as_ref().map_or_else(String::new, |e| e.campo.texto_selecionado()),
+            Aberta::Desenho { quadro, vista, .. } => match &vista.edicao {
+                Some(e) => e.campo.texto_selecionado(),
+                None => para_texto(&quadro.copia_sel()).unwrap_or_default(),
+            },
         }
+    }
+
+    /// Ctrl+V. Escrevendo, o texto vai para o cursor; no desenho, vira formas. `true` se mudou.
+    fn colar(&mut self, t: &str) -> bool {
+        if self.tem_cursor() {
+            return self.inserir(t);
+        }
+        let mut t = t.replace('\r', "");
+        let mut medida = (0.0, 0.0);
+        if !t.trim_start().starts_with(MARCA) {
+            // shortcut: texto enorme é cortado (o layout dele travaria); página de texto se precisar
+            if let Some((i, _)) = t.char_indices().nth(TEXTO_COLADO) {
+                t.truncate(i);
+            }
+            t.truncate(t.trim_end().len());
+            let (w, h) = quadro_desenho::medir_texto(&mut self.r, &t);
+            medida = (w + 4.0, h);
+        }
+        self.no_desenho(|g, q, v, area, s| g.colar(q, v, &t, medida, area, s)) == Efeito::Editou
     }
 
     /// Teclas, menos a área de transferência (que é da janela). `true` se o texto mudou.
@@ -473,6 +499,10 @@ impl Doc {
                 self.editado();
             }
             return mudou;
+        }
+        // sem cursor, só chega aqui o recorte de formas: o mesmo passo do Delete
+        if !self.tem_cursor() {
+            return c == Comando::ApagarAtras && self.no_desenho(|g, q, v, _, _| g.tecla(q, v, VK_DELETE.0, Mods::default(), false)) == Efeito::Editou;
         }
         let editou = match &mut self.aberta {
             Aberta::Texto(ed) => {
@@ -988,6 +1018,10 @@ impl Estado {
             }
             return tecla(vk, m.ctrl, m.alt, m.shift);
         }
+        // as formas também passam pela área de transferência, que é de `comando`
+        if let Some(c @ (Comando::Copiar | Comando::Recortar | Comando::Colar)) = tecla(vk, m.ctrl, m.alt, m.shift).filter(|_| !solta) {
+            return Some(c);
+        }
         let e = self.d.no_desenho(|g, q, v, _, _| g.tecla(q, v, vk, m, solta));
         self.efeito(e);
         None
@@ -1102,7 +1136,7 @@ fn comando(hwnd: HWND, c: Comando) {
         Comando::Colar => {
             if let Some(t) = crate::clipboard_text().filter(|t| !t.is_empty()) {
                 com(hwnd, |e| {
-                    let editou = e.d.inserir(&t);
+                    let editou = e.d.colar(&t);
                     e.mudou(editou);
                 });
             }
@@ -1505,6 +1539,38 @@ mod tests {
         assert!(ponta.0 > b.0 && ponta.0 < b.0 + 8.0, "{ponta:?}");
         escrever(&mut d, " mais comprido");
         assert!(quadro(&mut d).formas.iter().find(|f| f.id == seta).unwrap().pontos[1].0 > ponta.0 + 20.0);
+    }
+
+    #[test]
+    fn copiar_recortar_e_colar_formas() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        d.nova_pagina(Tipo::Desenho);
+        assert!(d.texto_selecionado().is_empty());
+        riscar(&mut d);
+        let q = quadro(&mut d);
+        q.sel = vec![q.formas[0].id];
+        let copia = d.texto_selecionado();
+        assert!(copia.starts_with(MARCA));
+        // o recorte é a cópia seguida de apagar
+        assert!(d.executar(Comando::ApagarAtras) && quadro(&mut d).formas.is_empty());
+        assert!(d.colar(&copia) && d.suja);
+        assert_eq!(quadro(&mut d).formas.len(), 1);
+        assert!(d.colar("duas\r\nlinhas\r\n"));
+        let f = quadro(&mut d).formas[1].clone();
+        assert_eq!((f.figura, f.texto.as_str()), (Figura::Texto, "duas\nlinhas"));
+        assert!(f.pontos[1].1 - f.pontos[0].1 > 30.0);
+        assert!(!d.colar("ilhota-formas:lixo"));
+        assert!(d.colar(&"é".repeat(TEXTO_COLADO + 50)));
+        assert_eq!(quadro(&mut d).formas[2].texto.chars().count(), TEXTO_COLADO);
+        // escrevendo numa forma, colar e copiar são do texto
+        let id = quadro(&mut d).formas[0].id;
+        d.editar(id);
+        assert!(d.colar(&copia));
+        assert_eq!(quadro(&mut d).formas[0].texto, copia);
+        d.executar(Comando::SelecionarTudo);
+        assert_eq!(d.texto_selecionado(), copia);
+        assert_eq!(quadro(&mut d).formas.len(), 3);
     }
 
     #[test]
