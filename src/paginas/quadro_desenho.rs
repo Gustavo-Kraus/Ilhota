@@ -6,8 +6,9 @@
 //! px = canto de `area` + `camera.tela(p) * s`.
 
 use super::campo::Campo;
-use super::quadro::{caixa, contorno, rabisco, Camera, Figura, Forma, Ponto, Quadro, Traco};
+use super::quadro::{caixa, contorno, nome_de_imagem_ok, rabisco, Caixa, Camera, Figura, Forma, Ponto, Quadro, Traco};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer, Shape, TextoLayout};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Ferramenta {
@@ -128,6 +129,8 @@ pub struct VistaQuadro {
     pub estilo: Forma,
     /// Texto sendo digitado dentro de uma forma; o conteúdo vai ao vivo para `Forma::texto`.
     pub edicao: Option<Edicao>,
+    /// Pasta das imagens da página aberta (vazia: nenhuma é lida).
+    pub pasta: PathBuf,
     textos: Vec<Escrito>,
 }
 
@@ -152,6 +155,7 @@ impl Default for VistaQuadro {
             laco: None,
             estilo: Forma::default(),
             edicao: None,
+            pasta: PathBuf::new(),
             textos: Vec::new(),
         }
     }
@@ -221,7 +225,9 @@ pub fn alcas(area: Rect, s: f32, camera: Camera, quadro: &Quadro) -> Vec<(Rect, 
     let (x0, x1, x2) = (m.x, m.x + m.w / 2.0, m.x + m.w);
     let (y0, y1, y2) = (m.y, m.y + m.h / 2.0, m.y + m.h);
     let volta = [(x0, y0), (x1, y0), (x2, y0), (x2, y1), (x2, y2), (x1, y2), (x0, y2), (x0, y1)];
-    volta.iter().enumerate().map(|(i, &p)| (em(p), AcaoQuadro::Alca(i as u8))).collect()
+    // imagem não distorce: só os cantos (um lado, com a proporção presa, não encolheria)
+    let imagem = quadro.formas.iter().any(|f| f.figura == Figura::Imagem && quadro.sel.contains(&f.id));
+    volta.iter().enumerate().filter(|(i, _)| !imagem || i % 2 == 0).map(|(i, &p)| (em(p), AcaoQuadro::Alca(i as u8))).collect()
 }
 
 /// Desenha a tela de desenho em `area` (chame depois de `r.begin()`; não apresenta).
@@ -273,6 +279,10 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
             continue;
         }
         let alfa = f.opacidade.clamp(0.0, 1.0);
+        if f.figura == Figura::Imagem {
+            imagem(r, &v.pasta, &f.arquivo, Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1), alfa);
+            continue;
+        }
         let tinta = with_alpha(rgb(f.cor), alfa);
         let limpos = contorno(f, z);
         if f.figura == Figura::Nota {
@@ -327,6 +337,29 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
     }
 }
 
+/// Chave do bitmap no cache do `Renderer` (o prefixo `pagimg:` é limpo na troca de página).
+pub fn chave_imagem(path: &Path) -> String {
+    format!("pagimg:{}", path.display())
+}
+
+/// A imagem na caixa `q`; nome ruim, arquivo ausente ou corrompido viram um aviso.
+fn imagem(r: &mut Renderer, pasta: &Path, arquivo: &str, q: Rect, alfa: f32) {
+    if !pasta.as_os_str().is_empty() && nome_de_imagem_ok(arquivo) {
+        let path = pasta.join(arquivo);
+        let chave = chave_imagem(&path);
+        if !r.has_image(&chave) && r.add_arquivo(&chave, &path).is_none() {
+            r.add_marker(&chave);
+        }
+        if r.tem_bitmap(&chave) {
+            r.draw_image(&chave, q, alfa);
+            return;
+        }
+    }
+    r.round_rect(q, 0.0, with_alpha(BORDA, alfa));
+    r.stroke_poly(&cantos(q), true, r.scale, with_alpha(CINZA, alfa), 1);
+    r.text("Imagem indisponível", q, 12.0 * r.scale, with_alpha(TINTA, alfa), Align::Center, false);
+}
+
 /// Onde o texto de uma forma de caixa fica na tela: centrado nela, na largura que não vaza.
 pub struct Lugar {
     centro: Ponto,
@@ -342,7 +375,7 @@ pub fn lugar_texto(area: Rect, s: f32, camera: Camera, f: &Forma) -> Lugar {
         Figura::Elipse => 0.75,
         Figura::Losango => 0.65,
         Figura::Texto => 1.0,
-        Figura::Retangulo | Figura::Nota | Figura::Linha | Figura::Seta | Figura::Caneta => 0.9,
+        Figura::Retangulo | Figura::Nota | Figura::Linha | Figura::Seta | Figura::Caneta | Figura::Imagem => 0.9,
     };
     Lugar { centro: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), largura: ((b.0 - a.0) * parte).max(1.0), tamanho: LETRA * camera.zoom * s }
 }
@@ -492,8 +525,9 @@ fn icone(r: &Renderer, f: Ferramenta, c: Ponto, cor: Color) {
 
 fn barra(r: &mut Renderer, area: Rect, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
     let s = r.scale;
-    let (lado, vao, borda, risca) = (38.0 * s, 2.0 * s, 4.0 * s, 9.0 * s);
-    let n = FERRAMENTAS.len() as f32 + 1.0;
+    // 37: com o botão de imagem, a barra ainda cabe na janela mínima
+    let (lado, vao, borda, risca) = (37.0 * s, 2.0 * s, 4.0 * s, 9.0 * s);
+    let n = FERRAMENTAS.len() as f32 + 2.0;
     let largura = n * lado + (n - 1.0) * vao + risca + 2.0 * borda;
     let q = Rect::new((area.x + (area.w - largura) / 2.0).round(), area.y + 12.0 * s, largura, lado + 2.0 * borda);
     ilha(r, q);
@@ -529,6 +563,13 @@ fn barra(r: &mut Renderer, area: Rect, v: &VistaQuadro, hits: &mut Vec<(Rect, Ac
         rotulo(r, b, &t, marcado);
         x += lado + vao;
     }
+    // inserir imagem: uma ação, não uma ferramenta
+    let b = Rect::new(x, y, lado, lado);
+    botao(r, b, AcaoQuadro::Imagem, false, v, hits);
+    let c = (b.x + lado / 2.0, b.y + 19.0 * s);
+    risco(r, c, TINTA, true, &[(3.0, 4.0), (17.0, 4.0), (17.0, 16.0), (3.0, 16.0)]);
+    risco(r, c, TINTA, false, &[(3.0, 14.0), (8.0, 9.0), (12.0, 13.0), (14.0, 11.0), (17.0, 14.0)]);
+    risco(r, c, TINTA, true, &arco((13.0, 7.5), 1.3, 1.3, 0.0, 337.5));
     hits.push((q, AcaoQuadro::Painel));
     let dica = Rect::new(area.x, q.y + q.h + 6.0 * s, area.w, 18.0 * s);
     r.text(v.ferramenta.dica(), dica, 12.0 * s, CINZA, Align::Center, false);
@@ -726,6 +767,62 @@ fn rodape(r: &mut Renderer, area: Rect, v: &VistaQuadro, hits: &mut Vec<(Rect, A
     }
     hits.push((zoom, AcaoQuadro::Painel));
     hits.push((hist, AcaoQuadro::Painel));
+
+    let png = Rect::new(hist.x + hist.w + 10.0 * s, y, lado, lado);
+    ilha(r, png);
+    botao(r, png, AcaoQuadro::Exportar, false, v, hits);
+    risco(r, meio(png), TINTA, false, &[(10.0, 3.0), (10.0, 12.0)]);
+    risco(r, meio(png), TINTA, false, &[(6.0, 8.5), (10.0, 12.5), (14.0, 8.5)]);
+    risco(r, meio(png), TINTA, false, &[(4.0, 13.0), (4.0, 17.0), (16.0, 17.0), (16.0, 13.0)]);
+    hits.push((png, AcaoQuadro::Painel));
+}
+
+// ---------- exportar ----------
+
+const MARGEM: f32 = 24.0;
+const ESCALA_PNG: f32 = 2.0;
+const LADO_PNG: f32 = 8192.0;
+/// 4 bytes por pixel: uns 128 MB de bitmap.
+const PIXELS_PNG: f32 = 32_000_000.0;
+
+/// `(largura, altura, escala)` do PNG de uma caixa do mundo com `folga` em volta.
+fn medida_png((a, b): Caixa, folga: f32) -> Option<(i32, i32, f32)> {
+    let (w, h) = (b.0 - a.0 + 2.0 * folga, b.1 - a.1 + 2.0 * folga);
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let k = ESCALA_PNG.min(LADO_PNG / w.max(h)).min((PIXELS_PNG / w / h).sqrt());
+    Some((((w * k) as i32).max(1), ((h * k) as i32).max(1), k))
+}
+
+/// Salva `formas` num PNG de fundo branco. Grava num `.tmp` ao lado e renomeia: uma falha não
+/// estraga o arquivo que já existia.
+// shortcut: texto que transborda a forma além da margem sai cortado
+pub fn exportar(lista: Vec<Forma>, pasta: PathBuf, destino: &Path) -> Result<(), String> {
+    let folga = MARGEM + lista.iter().map(|f| f.espessura).fold(0.0, f32::max).min(100.0);
+    let mut q = Quadro::novo(lista);
+    q.sel = q.formas.iter().map(|f| f.id).collect();
+    let cx = q.caixa_sel().ok_or("Não há nada para exportar.")?;
+    let (w, h, k) = medida_png(cx, folga).ok_or("O desenho tem coordenadas inválidas.")?;
+    let erro = |e: windows::core::Error| format!("Não consegui gravar o PNG ({e}).");
+    let mut r = Renderer::new(w, h, k, "Segoe UI Variable Text").map_err(erro)?;
+    let area = Rect::new(0.0, 0.0, w as f32, h as f32);
+    let camera = Camera { origem: (cx.0 .0 - folga, cx.0 .1 - folga), zoom: 1.0 };
+    let mut v = VistaQuadro { camera, pasta, ..Default::default() };
+    let mut tmp = destino.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    r.begin();
+    r.round_rect(area, 0.0, BRANCO);
+    formas(&mut r, area, &q, &mut v);
+    let gravado = r
+        .save_png(&tmp.to_string_lossy())
+        .map_err(erro)
+        .and_then(|()| std::fs::rename(&tmp, destino).map_err(|e| format!("Não consegui gravar o PNG ({e}).")));
+    if gravado.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    gravado
 }
 
 // ---------- imagem de teste ----------
@@ -791,6 +888,20 @@ mod tests {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     #[test]
+    fn limites_do_png() {
+        // escala 2, com a folga
+        assert_eq!(medida_png(((0.0, 0.0), (100.0, 50.0)), 25.0), Some((300, 200, 2.0)));
+        // lado e área têm teto
+        let (w, h, k) = medida_png(((0.0, 0.0), (100_000.0, 10.0)), 25.0).unwrap();
+        assert!(w <= LADO_PNG as i32 && h >= 1 && k < 0.1, "{w}x{h} {k}");
+        let (w, h, _) = medida_png(((0.0, 0.0), (8000.0, 8000.0)), 25.0).unwrap();
+        assert!((w as f32) * (h as f32) <= PIXELS_PNG, "{w}x{h}");
+        assert_eq!(medida_png(((0.0, 0.0), (f32::INFINITY, 1.0)), 25.0), None);
+        assert_eq!(medida_png(((f32::NAN, 0.0), (1.0, 1.0)), 25.0), None);
+        assert!(exportar(Vec::new(), PathBuf::new(), Path::new("nada.png")).is_err());
+    }
+
+    #[test]
     fn conversoes_hits_e_alcas() {
         // a fábrica WIC precisa de COM na thread do teste
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -816,6 +927,12 @@ mod tests {
         let a = alcas(area, s, v.camera, &q);
         assert_eq!(a.len(), 8);
         assert!(a.iter().all(|h| hits.contains(h)));
+        // com imagem na seleção: só os cantos
+        let i = q.criar(&Forma { figura: Figura::Imagem, pontos: vec![(0.0, 0.0), (10.0, 10.0)], ..Default::default() });
+        q.sel = vec![i];
+        let cantos_: Vec<AcaoQuadro> = alcas(area, s, v.camera, &q).iter().map(|h| h.1).collect();
+        assert_eq!(cantos_, [0, 2, 4, 6].map(AcaoQuadro::Alca));
+        q.apagar_sel();
         // seta sozinha: só as pontas
         q.sel = vec![q.formas.iter().find(|f| f.figura == Figura::Seta).unwrap().id];
         let pontas: Vec<AcaoQuadro> = alcas(area, s, v.camera, &q).iter().map(|h| h.1).collect();
@@ -870,10 +987,10 @@ mod tests {
         r.begin();
         let hits = desenhar(&mut r, area, &Quadro::novo(Vec::new()), &mut v);
         for (rc, a) in &hits {
-            if matches!(a, AcaoQuadro::Travar | AcaoQuadro::Ferramenta(_)) {
+            if matches!(a, AcaoQuadro::Travar | AcaoQuadro::Ferramenta(_) | AcaoQuadro::Imagem) {
                 assert!(rc.x >= area.x && rc.x + rc.w <= area.x + area.w, "{a:?}");
             }
-            if matches!(a, AcaoQuadro::ZoomMenos | AcaoQuadro::ZoomZero | AcaoQuadro::ZoomMais | AcaoQuadro::Desfazer | AcaoQuadro::Refazer) {
+            if matches!(a, AcaoQuadro::ZoomMenos | AcaoQuadro::ZoomZero | AcaoQuadro::ZoomMais | AcaoQuadro::Desfazer | AcaoQuadro::Refazer | AcaoQuadro::Exportar) {
                 let (x, y) = (rc.x + rc.w / 2.0, rc.y + rc.h / 2.0);
                 assert_eq!(hits.iter().find(|h| h.0.contains(x, y)).map(|h| h.1), Some(*a));
             }

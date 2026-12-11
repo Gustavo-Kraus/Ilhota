@@ -7,19 +7,22 @@ use super::armazem;
 use super::campo::Campo;
 use super::desenho::*;
 use super::modelo::{Editor, Mov, Pagina, Pos, Tipo};
-use super::quadro::{caixa, para_texto, Figura, Forma, Quadro, MARCA};
+use super::quadro::{caixa, e_extensao_de_imagem, nome_de_imagem_ok, para_texto, Figura, Forma, Quadro, MARCA};
 use super::quadro_desenho::{self, AcaoQuadro, Edicao, Ferramenta, VistaQuadro};
 use super::quadro_gesto::{Cursor as CursorQuadro, Efeito, Gesto, Mods};
 use crate::conexoes::modelo::novo_id;
 use crate::render::{Color, Rect, Renderer};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{FileOpenDialog, FileSaveDialog, IFileDialog, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -82,12 +85,16 @@ enum Aberta {
     Desenho { quadro: Quadro, vista: VistaQuadro, gesto: Gesto, titulo: Campo },
 }
 
-fn conteudo(p: &Pagina) -> Aberta {
+fn conteudo(dir: &Path, p: &Pagina) -> Aberta {
     match p.tipo {
         Tipo::Texto => Aberta::Texto(Editor::novo(p.clone())),
         Tipo::Desenho => Aberta::Desenho {
             quadro: Quadro::novo(p.formas.clone()),
-            vista: VistaQuadro::default(),
+            vista: {
+                let mut vista = VistaQuadro::default();
+                vista.pasta = armazem::pasta_imagens(dir, &p.id);
+                vista
+            },
             gesto: Gesto::default(),
             titulo: Campo::novo(p.titulo.clone(), false),
         },
@@ -134,7 +141,7 @@ impl Doc {
         if nova {
             paginas.push(pagina_nova());
         }
-        let aberta = conteudo(&paginas[0]);
+        let aberta = conteudo(&dir, &paginas[0]);
         Doc { dir, r, paginas, aberta, v: Vista::default(), no_titulo: false, nova, suja: false, falhou: false, alta: None }
     }
 
@@ -163,7 +170,8 @@ impl Doc {
     fn editar(&mut self, id: u64) {
         self.terminar_edicao();
         let Aberta::Desenho { quadro, vista, gesto, .. } = &mut self.aberta else { return };
-        let Some(f) = quadro.formas.iter().find(|f| f.id == id) else { return };
+        // imagem não tem texto dentro
+        let Some(f) = quadro.formas.iter().find(|f| f.id == id && f.figura != Figura::Imagem) else { return };
         let mut campo = Campo::novo(f.texto.clone(), true);
         campo.ir_para(usize::MAX, false);
         // forma recém-criada: o passo já está aberto e inclui a criação
@@ -302,6 +310,54 @@ impl Doc {
         mudou
     }
 
+    /// Copia o arquivo para a pasta da página e põe a imagem no meio da tela (um passo de desfazer).
+    // shortcut: apagar a forma deixa a cópia na pasta (o desfazer precisa dela)
+    fn inserir_imagem(&mut self, origem: &Path) -> Result<(), String> {
+        self.terminar_edicao();
+        let (area, s) = (self.area(), self.r.scale);
+        let ext = origem.extension().and_then(|e| e.to_str()).filter(|e| e_extensao_de_imagem(e));
+        let ext = ext.ok_or("Use um arquivo png, jpg, bmp ou gif.")?.to_ascii_lowercase();
+        let Aberta::Desenho { quadro, vista, gesto, .. } = &mut self.aberta else { return Ok(()) };
+        let nome = format!("{}.{ext}", novo_id());
+        let destino = vista.pasta.join(&nome);
+        let chave = quadro_desenho::chave_imagem(&destino);
+        let (w, h) = self.r.add_arquivo(&chave, origem).ok_or("Não consegui abrir a imagem: arquivo corrompido, ou maior que 20 MB ou 40 megapixels.")?;
+        if let Err(e) = std::fs::create_dir_all(&vista.pasta).and_then(|()| std::fs::copy(origem, &destino)) {
+            self.r.remove_image(&chave);
+            return Err(format!("Não consegui copiar a imagem ({e})."));
+        }
+        gesto.cancelar(quadro, vista);
+        // no tamanho original, sem passar de 60% do que está à vista
+        let zoom = vista.camera.zoom;
+        let (w, h) = (w as f32, h as f32);
+        let k = (0.6 * area.w / s / zoom / w).min(0.6 * area.h / s / zoom / h).min(1.0);
+        let meio = quadro_desenho::para_mundo(vista.camera, area, s, (area.x + area.w / 2.0, area.y + area.h / 2.0));
+        let (dx, dy) = (w * k / 2.0, h * k / 2.0);
+        let pontos = vec![(meio.0 - dx, meio.1 - dy), (meio.0 + dx, meio.1 + dy)];
+        quadro.comecar();
+        let id = quadro.criar(&Forma { figura: Figura::Imagem, arquivo: nome, pontos, ..Default::default() });
+        quadro.terminar();
+        quadro.sel = vec![id];
+        vista.ferramenta = Ferramenta::Selecionar;
+        self.suja = true;
+        Ok(())
+    }
+
+    /// O que vai para o PNG: a seleção ou, sem seleção, tudo.
+    fn a_exportar(&self) -> Vec<Forma> {
+        let Aberta::Desenho { quadro, .. } = &self.aberta else { return Vec::new() };
+        let mut formas = gravaveis(quadro);
+        if formas.iter().any(|f| quadro.sel.contains(&f.id)) {
+            formas.retain(|f| quadro.sel.contains(&f.id));
+        }
+        formas
+    }
+
+    fn exportar(&self, destino: &Path) -> Result<(), String> {
+        let pasta = armazem::pasta_imagens(&self.dir, &self.paginas[self.v.atual].id);
+        quadro_desenho::exportar(self.a_exportar(), pasta, destino)
+    }
+
     /// A aberta como vai para o arquivo.
     fn pagina_aberta(&self) -> Pagina {
         match &self.aberta {
@@ -355,7 +411,9 @@ impl Doc {
     }
 
     fn mostrar(&mut self, i: usize) {
-        self.aberta = conteudo(&self.paginas[i]);
+        self.aberta = conteudo(&self.dir, &self.paginas[i]);
+        // as imagens da anterior saem da memória (e as que falharam são tentadas de novo)
+        self.r.remove_prefix("pagimg:");
         self.v.atual = i;
         self.v.rolagem = 0.0;
         self.v.fim_de_linha = false;
@@ -472,6 +530,23 @@ impl Doc {
         }
     }
 
+    /// Imagem colada de outra página: o arquivo vem junto para a pasta desta.
+    fn trazer_imagens(&mut self) {
+        let Aberta::Desenho { quadro, vista, .. } = &self.aberta else { return };
+        for f in &quadro.formas {
+            let destino = vista.pasta.join(&f.arquivo);
+            if f.figura != Figura::Imagem || !nome_de_imagem_ok(&f.arquivo) || destino.exists() {
+                continue;
+            }
+            // o nome é único: serve a primeira página que o tiver
+            let paginas = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|e| e.path());
+            let Some(origem) = paginas.filter(|p| p.extension().is_some_and(|e| e == "imagens")).map(|p| p.join(&f.arquivo)).find(|p| p.is_file()) else { continue };
+            if let Err(e) = std::fs::create_dir_all(&vista.pasta).and_then(|()| std::fs::copy(origem, destino)) {
+                crate::log(&format!("paginas: não consegui copiar a imagem colada ({e})"));
+            }
+        }
+    }
+
     /// Ctrl+V. Escrevendo, o texto vai para o cursor; no desenho, vira formas. `true` se mudou.
     fn colar(&mut self, t: &str) -> bool {
         if self.tem_cursor() {
@@ -488,7 +563,9 @@ impl Doc {
             let (w, h) = quadro_desenho::medir_texto(&mut self.r, &t);
             medida = (w + 4.0, h);
         }
-        self.no_desenho(|g, q, v, area, s| g.colar(q, v, &t, medida, area, s)) == Efeito::Editou
+        let mudou = self.no_desenho(|g, q, v, area, s| g.colar(q, v, &t, medida, area, s)) == Efeito::Editou;
+        self.trazer_imagens();
+        mudou
     }
 
     /// Teclas, menos a área de transferência (que é da janela). `true` se o texto mudou.
@@ -630,7 +707,7 @@ fn rect_titulo(area: Rect, s: f32, hits: &[(Rect, AcaoQuadro)]) -> Option<Rect> 
     if vao >= 100.0 * s {
         return Some(Rect::new(area.x + 16.0 * s, barra.y, vao, barra.h));
     }
-    let largura = (area.w - 250.0 * s).max(0.0);
+    let largura = (area.w - 300.0 * s).max(0.0);
     Some(Rect::new(area.x + area.w - largura - 12.0 * s, area.y + area.h - 46.0 * s, largura, 34.0 * s))
 }
 
@@ -658,6 +735,8 @@ enum Clique {
     Nada,
     Capturar,
     Menu,
+    Exportar,
+    Imagem,
 }
 
 struct Estado {
@@ -846,6 +925,9 @@ impl Estado {
                     self.d.no_titulo = true;
                 }
             }
+            // abrem diálogos do Windows: só fora do empréstimo
+            Alvo::Quadro(AcaoQuadro::Exportar) => return Clique::Exportar,
+            Alvo::Quadro(AcaoQuadro::Imagem) => return Clique::Imagem,
             Alvo::Quadro(a) => {
                 self.d.no_titulo = false;
                 let e = self.d.no_desenho(|g, q, v, area, s| g.apertar(q, v, a, (x, y), area, s, m, duplo));
@@ -1190,6 +1272,72 @@ fn menu_nova(hwnd: HWND, x: f32, y: f32) {
     }
 }
 
+/// "Abrir" (sem `salvar`) ou "Salvar como" (com o nome sugerido). Roda um laço de mensagens
+/// próprio: chamar fora do empréstimo.
+fn escolher_arquivo(dono: HWND, salvar: Option<&str>) -> Option<PathBuf> {
+    unsafe {
+        let classe = if salvar.is_some() { &FileSaveDialog } else { &FileOpenDialog };
+        let dlg: IFileDialog = CoCreateInstance(classe, None, CLSCTX_INPROC_SERVER).ok()?;
+        // o resto das opções fica o padrão (o "Salvar como" já pergunta antes de substituir)
+        let opcoes = dlg.GetOptions().unwrap_or_default();
+        let _ = dlg.SetOptions(opcoes | FOS_FORCEFILESYSTEM);
+        if let Some(nome) = salvar {
+            let _ = dlg.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Imagem PNG"), pszSpec: w!("*.png") }]);
+            let _ = dlg.SetDefaultExtension(w!("png"));
+            let _ = dlg.SetFileName(&HSTRING::from(nome));
+        } else {
+            let _ = dlg.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Imagens"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif") }]);
+        }
+        dlg.Show(dono).ok()?;
+        let p = dlg.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let texto = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        texto.map(PathBuf::from)
+    }
+}
+
+fn avisar(hwnd: HWND, texto: &str) {
+    unsafe {
+        MessageBoxW(hwnd, &HSTRING::from(texto), w!("Páginas"), MB_OK | MB_ICONWARNING);
+    }
+}
+
+/// O título como nome de arquivo.
+fn nome_png(titulo: &str) -> String {
+    let limpo: String = titulo.chars().filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c)).take(60).collect();
+    let limpo = limpo.trim().trim_end_matches('.');
+    format!("{}.png", if limpo.is_empty() { "desenho" } else { limpo })
+}
+
+fn dialogo_exportar(hwnd: HWND) {
+    let info = com(hwnd, |e| (e.d.paginas[e.d.v.atual].id.clone(), e.d.pagina_aberta().titulo, e.d.a_exportar().is_empty()));
+    let Some((id, titulo, vazio)) = info else { return };
+    if vazio {
+        return avisar(hwnd, "Não há nada para exportar.");
+    }
+    let Some(destino) = escolher_arquivo(hwnd, Some(&nome_png(&titulo))) else { return };
+    // a página pode ter sido trocada enquanto o diálogo estava aberto
+    let feito = com(hwnd, |e| (e.d.paginas[e.d.v.atual].id == id).then(|| e.d.exportar(&destino))).flatten();
+    if let Some(Err(m)) = feito {
+        avisar(hwnd, &m);
+    }
+}
+
+fn dialogo_imagem(hwnd: HWND) {
+    let Some(id) = com(hwnd, |e| e.d.paginas[e.d.v.atual].id.clone()) else { return };
+    let Some(origem) = escolher_arquivo(hwnd, None) else { return };
+    let feito = com(hwnd, |e| {
+        (e.d.paginas[e.d.v.atual].id == id).then(|| {
+            let r = e.d.inserir_imagem(&origem);
+            e.mudou(r.is_ok());
+            r
+        })
+    });
+    if let Some(Err(m)) = feito.flatten() {
+        avisar(hwnd, &m);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let xy = || ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
     match msg {
@@ -1277,6 +1425,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetCapture(hwnd);
                 }
                 Some(Clique::Menu) => menu_nova(hwnd, x, y),
+                Some(Clique::Exportar) => dialogo_exportar(hwnd),
+                Some(Clique::Imagem) => dialogo_imagem(hwnd),
                 Some(Clique::Nada) | None => {}
             }
         }
@@ -1571,6 +1721,82 @@ mod tests {
         d.executar(Comando::SelecionarTudo);
         assert_eq!(d.texto_selecionado(), copia);
         assert_eq!(quadro(&mut d).formas.len(), 3);
+    }
+
+    #[test]
+    fn imagem_e_copiada_gravada_so_pelo_nome_e_exportada() {
+        let t = tmp();
+        let fora = t.0.join("fora");
+        std::fs::create_dir_all(&fora).unwrap();
+        // um PNG 40x20 de verdade
+        let origem = fora.join("Foto Minha.PNG");
+        // o `renderer()` inicia o COM neste teste
+        drop(renderer());
+        let mut r = Renderer::new(40, 20, 1.0, "Segoe UI").unwrap();
+        r.begin();
+        r.round_rect(Rect::new(0.0, 0.0, 40.0, 20.0), 0.0, [1.0, 0.0, 0.0, 1.0]);
+        r.save_png(origem.to_str().unwrap()).unwrap();
+        let ruim = fora.join("ruim.jpg");
+        std::fs::write(&ruim, "não é imagem").unwrap();
+
+        let dir = t.0.join("paginas");
+        let mut d = Doc::novo(dir.clone(), renderer());
+        d.nova_pagina(Tipo::Desenho);
+        assert!(d.inserir_imagem(&ruim).is_err() && d.inserir_imagem(&fora.join("nao-existe.png")).is_err());
+        assert!(d.inserir_imagem(&fora.join("x.txt")).is_err());
+        assert_eq!((formas(&d), d.suja), (0, false));
+        d.inserir_imagem(&origem).unwrap();
+        assert!(d.salvar());
+
+        let id = d.paginas[d.v.atual].id.clone();
+        let f = d.paginas[d.v.atual].formas[0].clone();
+        assert!(crate::paginas::quadro::nome_de_imagem_ok(&f.arquivo) && f.arquivo.ends_with(".png"), "{}", f.arquivo);
+        let copia = armazem::pasta_imagens(&dir, &id).join(&f.arquivo);
+        assert_eq!(std::fs::read(&copia).unwrap(), std::fs::read(&origem).unwrap());
+        let json = std::fs::read_to_string(dir.join(format!("{id}.json"))).unwrap();
+        assert!(!json.contains("Foto") && !json.contains("fora") && json.len() < 1000, "{json}");
+        // tamanho original e proporção
+        let (a, b) = crate::paginas::quadro::caixa(&f);
+        assert_eq!((b.0 - a.0, b.1 - a.1), (40.0, 20.0));
+        // reabre; um passo de desfazer
+        assert_eq!(armazem::listar(&dir)[0].formas, [f]);
+        assert!(quadro(&mut d).desfazer());
+        assert_eq!(formas(&d), 0);
+        assert!(quadro(&mut d).refazer());
+
+        // exporta a seleção: 40x20 + margem de 24 + espessura 2, em 2x
+        let png = fora.join("saida.png");
+        d.exportar(&png).unwrap();
+        let bytes = std::fs::read(&png).unwrap();
+        let lado = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+        assert_eq!((lado(16), lado(20)), (184, 144));
+        assert!(!fora.join("saida.png.tmp").exists());
+        // com o arquivo sumido, exportar ainda funciona (sai o aviso no lugar)
+        std::fs::remove_file(&copia).unwrap();
+        d.exportar(&png).unwrap();
+        assert_eq!(nome_png(" a/b: c?. "), "ab c.png");
+        assert_eq!(nome_png("??"), "desenho.png");
+    }
+
+    #[test]
+    fn imagem_colada_em_outra_pagina_leva_o_arquivo() {
+        let t = tmp();
+        std::fs::create_dir_all(&t.0).unwrap();
+        let origem = t.0.join("a.png");
+        // o `renderer()` inicia o COM neste teste
+        drop(renderer());
+        let mut r = Renderer::new(8, 8, 1.0, "Segoe UI").unwrap();
+        r.begin();
+        r.save_png(origem.to_str().unwrap()).unwrap();
+        let mut d = Doc::novo(t.0.join("paginas"), renderer());
+        d.nova_pagina(Tipo::Desenho);
+        d.inserir_imagem(&origem).unwrap();
+        let copia = d.texto_selecionado();
+        assert!(d.salvar());
+        d.nova_pagina(Tipo::Desenho);
+        assert!(d.colar(&copia));
+        let nome = quadro(&mut d).formas[0].arquivo.clone();
+        assert!(armazem::pasta_imagens(&d.dir, &d.paginas[d.v.atual].id).join(nome).is_file());
     }
 
     #[test]

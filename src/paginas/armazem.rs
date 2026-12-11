@@ -100,6 +100,11 @@ pub fn salvar_indice(dir: &Path, ids: &[String]) -> io::Result<()> {
     gravar(&dir.join(INDICE), &ids.to_vec())
 }
 
+/// Onde ficam as imagens de uma página de desenho, ao lado do `<id>.json`.
+pub fn pasta_imagens(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.imagens"))
+}
+
 pub fn pasta() -> PathBuf {
     crate::config::dir().join("paginas")
 }

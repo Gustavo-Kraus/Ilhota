@@ -776,6 +776,49 @@ impl Renderer {
         self.markers.clear();
     }
 
+    /// A chave tem bitmap (e não só o marcador de "não deu").
+    pub fn tem_bitmap(&self, key: &str) -> bool {
+        self.images.contains_key(key)
+    }
+
+    /// Lê um arquivo de imagem (no GIF, o primeiro quadro), reduz o que passar de `LADO_CACHE`
+    /// e guarda em `key`. Devolve o tamanho original; `None`: grande demais, ilegível ou não é imagem.
+    pub fn add_arquivo(&mut self, key: &str, path: &std::path::Path) -> Option<(u32, u32)> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > BYTES_MAX_IMAGEM {
+            return None;
+        }
+        let ler = || -> Result<Option<(IWICBitmap, (u32, u32))>> {
+            unsafe {
+                // GENERIC_READ
+                let dec = self.wic.CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, windows::Win32::Foundation::GENERIC_ACCESS_RIGHTS(0x8000_0000), WICDecodeMetadataCacheOnDemand)?;
+                let frame = dec.GetFrame(0)?;
+                let (mut w, mut h) = (0u32, 0u32);
+                frame.GetSize(&mut w, &mut h)?;
+                // antes de decodificar: um cabeçalho absurdo não pode alocar gigabytes
+                if w == 0 || h == 0 || w > 16_384 || h > 16_384 || u64::from(w) * u64::from(h) > PIXELS_MAX_IMAGEM {
+                    return Ok(None);
+                }
+                // shortcut: a orientação EXIF é ignorada (foto de celular pode sair deitada)
+                let k = (LADO_CACHE as f32 / w.max(h) as f32).min(1.0);
+                let source: IWICBitmapSource = if k < 1.0 {
+                    let sc = self.wic.CreateBitmapScaler()?;
+                    sc.Initialize(&frame, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1), WICBitmapInterpolationModeFant)?;
+                    sc.cast()?
+                } else {
+                    frame.cast()?
+                };
+                let conv = self.wic.CreateFormatConverter()?;
+                conv.Initialize(&source, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
+                // copia para a memória: o arquivo fica solto
+                Ok(Some((self.wic.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad)?, (w, h))))
+            }
+        };
+        let (bmp, tamanho) = ler().ok().flatten()?;
+        self.images.insert(key.to_string(), (bmp, None));
+        Some(tamanho)
+    }
+
     /// Desenha a imagem inteira dentro de `r`, mantendo a proporção.
     pub fn draw_image(&mut self, key: &str, r: Rect, alpha: f32) {
         let Some((wb, bmp)) = self.images.get_mut(key) else { return };
@@ -1100,6 +1143,11 @@ mod testes_layout {
 /// com alfa "puro" (cor maior que o alfa): lidos como pré-multiplicados, a borda
 /// semitransparente clareia e vira um halo branco. Miniaturas de foto às vezes
 /// vêm com alfa todo zero (sem transparência nenhuma): aí ignora o alfa.
+/// Limites das imagens inseridas nas páginas.
+pub const BYTES_MAX_IMAGEM: u64 = 20 * 1024 * 1024;
+const PIXELS_MAX_IMAGEM: u64 = 40_000_000;
+const LADO_CACHE: u32 = 2048;
+
 unsafe fn hbitmap_alpha(bmp: HBITMAP) -> WICBitmapAlphaChannelOption {
     let mut bm = BITMAP::default();
     if GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 || bm.bmBitsPixel != 32 || bm.bmBits.is_null() {

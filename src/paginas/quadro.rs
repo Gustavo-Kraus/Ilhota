@@ -19,6 +19,8 @@ pub enum Figura {
     Caneta,
     Texto,
     Nota,
+    /// Arquivo de imagem em `Forma::arquivo`; `pontos` como nas figuras de caixa.
+    Imagem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -41,6 +43,9 @@ pub struct Forma {
     pub fundo: Option<u32>,
     pub espessura: f32,
     pub texto: String,
+    /// Só em `Imagem`: nome do arquivo (sem caminho) na pasta de imagens da página.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub arquivo: String,
     /// Traço "à mão".
     pub rabisco: bool,
     pub arredondado: bool,
@@ -64,6 +69,7 @@ impl Default for Forma {
             fundo: None,
             espessura: 2.0,
             texto: String::new(),
+            arquivo: String::new(),
             rabisco: true,
             arredondado: true,
             traco: Traco::Continuo,
@@ -73,6 +79,20 @@ impl Default for Forma {
             grupo: None,
         }
     }
+}
+
+/// O JSON pode vir de fora: só um nome simples (nada de caminho, `..` ou `:`) e de imagem.
+pub fn nome_de_imagem_ok(nome: &str) -> bool {
+    let simples = nome.len() <= 80 && nome.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let Some((base, ext)) = nome.rsplit_once('.') else { return false };
+    // `CON.png`, `COM1.png`... são aparelhos no Windows
+    let aparelho = ["con", "prn", "aux", "nul"].iter().any(|d| base.eq_ignore_ascii_case(d))
+        || (base.len() == 4 && base.is_char_boundary(3) && ["com", "lpt"].iter().any(|d| base[..3].eq_ignore_ascii_case(d)));
+    simples && !base.is_empty() && !nome.starts_with('.') && !nome.contains("..") && !aparelho && e_extensao_de_imagem(ext)
+}
+
+pub fn e_extensao_de_imagem(ext: &str) -> bool {
+    ["png", "jpg", "jpeg", "bmp", "gif"].iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 pub const ZOOM_MIN: f32 = 0.1;
@@ -278,6 +298,7 @@ pub fn contorno(f: &Forma, zoom: f32) -> Vec<(Vec<Ponto>, bool)> {
         }
         Figura::Caneta => vec![(f.pontos.clone(), false)],
         Figura::Texto => Vec::new(),
+        Figura::Imagem => vec![(vec![a, (b.0, a.1), b, (a.0, b.1)], true)],
     }
 }
 
@@ -479,7 +500,7 @@ impl Quadro {
             .iter()
             .rev()
             .find(|f| {
-                let cheia = f.fundo.is_some() || matches!(f.figura, Figura::Texto | Figura::Nota);
+                let cheia = f.fundo.is_some() || matches!(f.figura, Figura::Texto | Figura::Nota | Figura::Imagem);
                 (cheia && dentro(f, p)) || distancia_ao_contorno(f, p) <= tol + f.espessura / 2.0
             })
             .map(|f| f.id)
@@ -675,6 +696,8 @@ impl Quadro {
             }
         }
         if de != para {
+            // imagem não distorce
+            let shift = shift || self.formas.iter().any(|f| f.figura == Figura::Imagem && self.sel.contains(&f.id));
             let para = if shift { proporcional(de, para) } else { para };
             let eixo = |v: f32, d0: f32, d1: f32, p0: f32, p1: f32| {
                 // seleção sem largura (linha em pé): só desloca
@@ -918,6 +941,31 @@ mod tests {
         assert_eq!(q.em((250.0, 50.0), 4.0), Some(texto));
         let um_ponto = q.criar(&Forma { figura: Figura::Caneta, pontos: vec![(800.0, 0.0)], ..Default::default() });
         assert_eq!(q.em((802.0, 0.0), 4.0), Some(um_ponto));
+    }
+
+    #[test]
+    fn nome_de_imagem_so_simples() {
+        for ok in ["a.png", "18f-0.JPG", "foto_1.jpeg", "x.bmp", "x.gif", "console.png"] {
+            assert!(nome_de_imagem_ok(ok), "{ok}");
+        }
+        let longo = format!("{}.png", "a".repeat(80));
+        for ruim in ["", ".png", "a", "a.exe", "..\\a.png", "../a.png", "a/b.png", "a\\b.png", "C:x.png", "x:fluxo.png", "a..png", ".a.png", "CON.png", "com1.png", "a.png ", "ç.png", &longo] {
+            assert!(!nome_de_imagem_ok(ruim), "{ruim}");
+        }
+    }
+
+    #[test]
+    fn imagem_nao_distorce_ao_redimensionar_nem_pelo_json_antigo() {
+        let mut q = Quadro::novo(vec![]);
+        let i = q.criar(&forma(Figura::Imagem, (0.0, 0.0), (40.0, 20.0)));
+        assert_eq!(q.em((20.0, 10.0), 1.0), Some(i), "pega por dentro");
+        q.sel = vec![i];
+        let de = q.caixa_sel().unwrap();
+        q.redimensionar_sel(de, ((0.0, 0.0), (80.0, 30.0)), false);
+        assert_eq!(pontos(&q, i), [(0.0, 0.0), (80.0, 40.0)]);
+        // JSON sem o campo continua abrindo, e forma comum não o grava
+        let f: Forma = serde_json::from_str("{}").unwrap();
+        assert!(f.arquivo.is_empty() && !serde_json::to_string(&f).unwrap().contains("arquivo"));
     }
 
     #[test]
