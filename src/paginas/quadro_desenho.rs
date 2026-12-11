@@ -211,10 +211,13 @@ pub fn desenhar(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuad
     let alcas = alcas(area, s, v.camera, quadro);
     selecao(r, area, quadro, v, &alcas);
     barra(r, area, v, &mut hits);
+    let mut do_painel = Vec::new();
     if v.ferramenta.desenha() || !quadro.sel.is_empty() {
-        painel(r, area, quadro, v, &mut hits);
+        painel(r, area, quadro, v, &mut do_painel);
     }
     rodape(r, area, v, &mut hits);
+    // o rodapé é pintado por cima do painel (janela baixa): o clique é dele
+    hits.append(&mut do_painel);
     r.pop_clip();
     hits.extend(alcas);
     hits.push((area, AcaoQuadro::Quadro));
@@ -661,6 +664,7 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paginas::desenho::{LARGURA_MIN, LATERAL};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     #[test]
@@ -700,5 +704,26 @@ mod tests {
         desenhar(&mut r, area, &vazio, &mut v);
         assert!(v.textos.is_empty() && r.end_pixels().is_some());
         assert!(alcas(area, s, v.camera, &vazio).is_empty());
+    }
+
+    #[test]
+    fn janela_no_minimo_nao_corta_a_barra_nem_esconde_o_rodape() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut r = Renderer::new(1100, 720, 1.0, "Segoe UI").unwrap();
+        // 16 px de moldura da janela
+        let area = Rect::new(LATERAL, 0.0, LARGURA_MIN - 16.0 - LATERAL, 400.0);
+        let mut v = VistaQuadro { ferramenta: Ferramenta::Retangulo, ..Default::default() };
+        r.begin();
+        let hits = desenhar(&mut r, area, &Quadro::novo(Vec::new()), &mut v);
+        for (rc, a) in &hits {
+            if matches!(a, AcaoQuadro::Travar | AcaoQuadro::Ferramenta(_)) {
+                assert!(rc.x >= area.x && rc.x + rc.w <= area.x + area.w, "{a:?}");
+            }
+            if matches!(a, AcaoQuadro::ZoomMenos | AcaoQuadro::ZoomZero | AcaoQuadro::ZoomMais | AcaoQuadro::Desfazer | AcaoQuadro::Refazer) {
+                let (x, y) = (rc.x + rc.w / 2.0, rc.y + rc.h / 2.0);
+                assert_eq!(hits.iter().find(|h| h.0.contains(x, y)).map(|h| h.1), Some(*a));
+            }
+        }
+        assert!(r.end_pixels().is_some());
     }
 }

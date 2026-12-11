@@ -966,7 +966,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let s = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
             let mmi = &mut *(lp.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize = POINT { x: (640.0 * s) as i32, y: (400.0 * s) as i32 };
+            mmi.ptMinTrackSize = POINT { x: (LARGURA_MIN * s) as i32, y: (400.0 * s) as i32 };
             return LRESULT(0);
         }
         WM_DPICHANGED => {

@@ -11,6 +11,8 @@ use crate::render::{with_alpha, Align, Color, Rect, Renderer, TextoLayout};
 /// Tamanho da janela (antes da escala).
 pub const LARGURA: f32 = 1100.0;
 pub const ALTURA: f32 = 720.0;
+/// Menor largura da janela (antes da escala): cabem a lista e a barra de ferramentas do desenho.
+pub const LARGURA_MIN: f32 = 780.0;
 /// Largura da barra lateral: à direita dela a roda do mouse rola a página.
 pub const LATERAL: f32 = 240.0;
 
