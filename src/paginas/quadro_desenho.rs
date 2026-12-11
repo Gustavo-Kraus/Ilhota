@@ -95,6 +95,16 @@ pub enum AcaoQuadro {
     ZoomMais,
     Desfazer,
     Refazer,
+    /// Cópia da seleção, um pouco deslocada.
+    Duplicar,
+    Agrupar,
+    Desagrupar,
+    /// 0 esquerda, 1 centro, 2 direita, 3 topo, 4 meio, 5 base.
+    Alinhar(u8),
+    /// Salvar como PNG.
+    Exportar,
+    /// Inserir uma imagem de arquivo.
+    Imagem,
     /// Alça de redimensionar, em volta de `caixa_sel` no sentido do relógio:
     /// 0 NO, 1 N, 2 NE, 3 L, 4 SE, 5 S, 6 SO, 7 O.
     Alca(u8),

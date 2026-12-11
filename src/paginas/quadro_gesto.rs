@@ -198,6 +198,7 @@ impl Gesto {
                 Efeito::Redesenhar
             }
             AcaoQuadro::Painel => Efeito::Nada,
+            AcaoQuadro::Duplicar | AcaoQuadro::Agrupar | AcaoQuadro::Desagrupar | AcaoQuadro::Alinhar(_) | AcaoQuadro::Exportar | AcaoQuadro::Imagem => Efeito::Nada,
             AcaoQuadro::Quadro => self.no_quadro(q, v, p, area, s, m, duplo),
         }
     }
@@ -569,7 +570,13 @@ impl Gesto {
                         | AcaoQuadro::ZoomMais
                         | AcaoQuadro::Desfazer
                         | AcaoQuadro::Refazer
-                        | AcaoQuadro::Painel,
+                        | AcaoQuadro::Painel
+                        | AcaoQuadro::Duplicar
+                        | AcaoQuadro::Agrupar
+                        | AcaoQuadro::Desagrupar
+                        | AcaoQuadro::Alinhar(_)
+                        | AcaoQuadro::Exportar
+                        | AcaoQuadro::Imagem,
                     )
                     | None => Cursor::Seta,
                 }
