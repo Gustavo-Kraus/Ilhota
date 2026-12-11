@@ -132,7 +132,7 @@ mod tests {
     }
 
     fn pagina(id: &str, titulo: &str) -> Pagina {
-        Pagina { id: id.into(), titulo: titulo.into(), blocos: vec![Bloco { texto: "ação 👍🏽".into() }] }
+        Pagina { id: id.into(), titulo: titulo.into(), blocos: vec![Bloco { texto: "ação 👍🏽".into() }], ..Default::default() }
     }
 
     fn ids(dir: &Path) -> Vec<String> {

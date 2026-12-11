@@ -1,11 +1,19 @@
 //! Modelo puro da página e do editor. "Linha" 0 é o título, a linha n é `blocos[n-1]`;
 //! `car` conta chars.
 
+use super::quadro::Forma;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Bloco {
     pub texto: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Tipo {
+    #[default]
+    Texto,
+    Desenho,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -16,6 +24,11 @@ pub struct Pagina {
     pub titulo: String,
     #[serde(default)]
     pub blocos: Vec<Bloco>,
+    #[serde(default)]
+    pub tipo: Tipo,
+    /// Só nas páginas de desenho.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formas: Vec<Forma>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -381,6 +394,7 @@ mod tests {
             id: "p".into(),
             titulo: titulo.into(),
             blocos: blocos.iter().map(|t| Bloco { texto: (*t).into() }).collect(),
+            ..Default::default()
         })
     }
 
@@ -392,6 +406,18 @@ mod tests {
         for c in s.chars() {
             e.inserir(&c.to_string());
         }
+    }
+
+    #[test]
+    fn json_da_fase_1_abre_como_texto() {
+        let json = r#"{"id":"p","titulo":"T","blocos":[{"texto":"a"},{"texto":"b"}]}"#;
+        let p: Pagina = serde_json::from_str(json).unwrap();
+        assert_eq!((p.tipo, p.formas.len()), (Tipo::Texto, 0));
+        assert_eq!(p.blocos, [Bloco { texto: "a".into() }, Bloco { texto: "b".into() }]);
+        assert!(!serde_json::to_string(&p).unwrap().contains("formas"));
+        // desenho vai e volta com as formas
+        let d = Pagina { tipo: Tipo::Desenho, formas: vec![Forma::default()], ..p };
+        assert_eq!(serde_json::from_str::<Pagina>(&serde_json::to_string(&d).unwrap()).unwrap(), d);
     }
 
     #[test]

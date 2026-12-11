@@ -63,6 +63,8 @@ pub struct Renderer {
     falhou: Option<u64>,
     /// Larguras de texto já medidas: (texto, tamanho*10, negrito) → largura.
     larguras: std::collections::HashMap<(String, u32, bool), f32>,
+    /// Estilos de `stroke_poly` (contínuo, tracejado, pontilhado): são da fábrica, não do alvo.
+    tracos: std::cell::OnceCell<[ID2D1StrokeStyle; 3]>,
 }
 
 /// Alvo de desenho em memória (software) e o pincel que vive nele.
@@ -113,6 +115,7 @@ impl Renderer {
                 markers: std::collections::HashSet::new(),
                 falhou: None,
                 larguras: std::collections::HashMap::new(),
+                tracos: Default::default(),
             };
             r.resize(width, height)?;
             Ok(r)
@@ -385,6 +388,55 @@ impl Renderer {
             }
             self.target.FillGeometry(&g, self.color(col), None);
         }
+    }
+
+    /// Linha por vários pontos, com pontas e juntas redondas; `traco`: 0 contínuo,
+    /// 1 tracejado, 2 pontilhado. Onde ela se cruza, o alfa não soma.
+    #[allow(dead_code)]
+    pub fn stroke_poly(&self, pts: &[(f32, f32)], fechado: bool, largura: f32, cor: Color, traco: u8) {
+        if pts.len() < 2 {
+            // um toque da caneta ainda marca um ponto
+            if let Some(&(x, y)) = pts.first() {
+                self.circle(x, y, largura / 2.0, cor);
+            }
+            return;
+        }
+        unsafe {
+            let Ok(g) = self.factory.CreatePathGeometry() else { return };
+            let Ok(sink) = g.Open() else { return };
+            let p: Vec<D2D_POINT_2F> = pts.iter().map(|&(x, y)| D2D_POINT_2F { x, y }).collect();
+            sink.BeginFigure(p[0], D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLines(&p[1..]);
+            sink.EndFigure(if fechado { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+            if sink.Close().is_err() {
+                return;
+            }
+            self.target.DrawGeometry(&g, self.color(cor), largura, self.estilo_traco(traco));
+        }
+    }
+
+    fn estilo_traco(&self, traco: u8) -> Option<&ID2D1StrokeStyle> {
+        if self.tracos.get().is_none() {
+            let novo = |estilo: D2D1_DASH_STYLE, vaos: Option<&[f32]>| {
+                let props = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: estilo,
+                    dashOffset: 0.0,
+                };
+                unsafe { self.factory.CreateStrokeStyle(&props, vaos) }
+            };
+            // medidas em múltiplos da largura; a ponta redonda come uma largura de cada vão
+            let _ = self.tracos.set([
+                novo(D2D1_DASH_STYLE_SOLID, None).ok()?,
+                novo(D2D1_DASH_STYLE_CUSTOM, Some(&[3.0, 3.0])).ok()?,
+                novo(D2D1_DASH_STYLE_CUSTOM, Some(&[0.0, 2.0])).ok()?,
+            ]);
+        }
+        self.tracos.get().map(|t| &t[traco.min(2) as usize])
     }
 
     /// Traço com pontas redondas ao longo da curva (a, controle c, b).
@@ -826,6 +878,32 @@ impl Renderer {
         }
     }
 
+    /// Como `layout_texto`, mas com outra família (ex.: "Ink Free") e, se pedido,
+    /// cada linha centralizada em `largura`.
+    // shortcut: cria o formato a cada chamada; guardar em cache se pesar no desenho.
+    #[allow(dead_code)]
+    pub fn layout_texto_fonte(&mut self, s: &str, largura: f32, tamanho: f32, fonte: &str, centralizado: bool) -> Option<TextoLayout> {
+        let familia = HSTRING::from(if font_exists(&self.dwrite, fonte) { fonte } else { self.font.as_str() });
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let fins = s.chars().scan(0, |p, c| {
+            *p += c.len_utf16() as u32;
+            Some(*p)
+        });
+        let u16s = std::iter::once(0).chain(fins).collect();
+        unsafe {
+            let f = self
+                .dwrite
+                .CreateTextFormat(&familia, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, tamanho, &HSTRING::from("pt-br"))
+                .ok()?;
+            let layout = self.dwrite.CreateTextLayout(&w, &f, largura.max(1.0), 100_000.0).ok()?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).ok()?;
+            if centralizado {
+                layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER).ok()?;
+            }
+            Some(TextoLayout { layout, u16s })
+        }
+    }
+
     pub fn desenhar_layout(&self, t: &TextoLayout, x: f32, y: f32, cor: Color) {
         unsafe {
             self.target.DrawTextLayout(D2D_POINT_2F { x, y }, &t.layout, self.color(cor), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
@@ -934,6 +1012,69 @@ mod testes_layout {
         assert!(depois && i > 0);
         assert!(t.cursor(i, true).y < 1.0 && t.cursor(i, true).x > 0.0);
         assert!((t.cursor(i, false).y - h).abs() < 1.0);
+    }
+
+    fn alfa(px: &[u8], x: usize, y: usize) -> u8 {
+        px[(y * 64 + x) * 4 + 3]
+    }
+
+    fn pixels(r: &mut Renderer, desenho: impl FnOnce(&Renderer)) -> Vec<u8> {
+        r.begin();
+        desenho(r);
+        r.end_pixels().unwrap()
+    }
+
+    #[test]
+    fn polilinha_translucida_nao_soma_no_cruzamento() {
+        let pts = [(10.0, 10.0), (54.0, 54.0), (54.0, 10.0), (10.0, 54.0)];
+        let px = pixels(&mut renderer(), |r| r.stroke_poly(&pts, false, 8.0, [1.0, 0.0, 0.0, 0.5], 0));
+        let (cruz, fora) = (alfa(&px, 32, 32), alfa(&px, 20, 20));
+        assert!(fora > 110 && fora < 145 && cruz.abs_diff(fora) <= 2, "{cruz} {fora}");
+    }
+
+    #[test]
+    fn quadrado_fechado_sem_falha_no_ultimo_canto() {
+        let pts = [(16.0, 16.0), (48.0, 16.0), (48.0, 48.0), (16.0, 48.0)];
+        let mut r = renderer();
+        let px = pixels(&mut r, |r| r.stroke_poly(&pts, true, 6.0, [1.0; 4], 0));
+        // lado que fecha e o último canto (junta redonda)
+        assert!(alfa(&px, 16, 32) > 250 && alfa(&px, 16, 16) > 250 && alfa(&px, 14, 14) > 150);
+        let aberto = pixels(&mut r, |r| r.stroke_poly(&pts, false, 6.0, [1.0; 4], 0));
+        assert_eq!(alfa(&aberto, 16, 32), 0);
+    }
+
+    #[test]
+    fn tracejado_e_pontilhado_deixam_vaos() {
+        let mut r = renderer();
+        for traco in 1..=2 {
+            let px = pixels(&mut r, |r| r.stroke_poly(&[(4.0, 32.0), (60.0, 32.0)], false, 4.0, [1.0; 4], traco));
+            let linha: Vec<u8> = (8..56).map(|x| alfa(&px, x, 32)).collect();
+            assert!(linha.iter().any(|&a| a > 200) && linha.iter().any(|&a| a < 20), "{traco} {linha:?}");
+        }
+        let ponto = pixels(&mut r, |r| r.stroke_poly(&[(32.0, 32.0)], false, 6.0, [1.0; 4], 0));
+        assert!(alfa(&ponto, 32, 32) > 250);
+    }
+
+    #[test]
+    fn outra_fonte_e_centro() {
+        let mut r = renderer();
+        // o runner do release pode não ter a fonte
+        if !font_exists(&r.dwrite, "Ink Free") {
+            return;
+        }
+        let s = "texto manuscrito";
+        let n = s.chars().count();
+        let mut fim = |fonte| r.layout_texto_fonte(s, 500.0, 20.0, fonte, false).unwrap().cursor(n, false).x;
+        let (mao, segoe) = (fim("Ink Free"), fim("Segoe UI"));
+        assert!((mao - segoe).abs() > 1.0, "{mao} {segoe}");
+        let t = r.layout_texto_fonte("a😀", 200.0, 20.0, "Ink Free", true).unwrap();
+        let (a, b) = (t.cursor(0, false), t.cursor(2, false));
+        assert!(a.x > 50.0 && (a.x + b.x - 200.0).abs() < 1.0, "{a:?} {b:?}");
+        assert_eq!(t.indice_em(b.x, b.y + b.h / 2.0).0, 2);
+        let s = t.selecao(0, 2);
+        assert!((s[0].x - a.x).abs() < 0.5, "{s:?}");
+        let vazio = r.layout_texto_fonte("", 200.0, 20.0, "Ink Free", true).unwrap();
+        assert!((vazio.cursor(0, false).x - 100.0).abs() < 1.0);
     }
 
     #[test]

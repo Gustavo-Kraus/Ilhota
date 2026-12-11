@@ -1,0 +1,939 @@
+//! Modelo puro da página de desenho: formas, câmera, hit-test, ligações de seta e desfazer.
+//! Coordenadas das formas são do "mundo"; a tela só aparece na `Camera`.
+
+use serde::{Deserialize, Serialize};
+
+pub type Ponto = (f32, f32);
+/// Dois cantos. Em `caixa` e `caixa_sel` vêm como (mínimo, máximo).
+pub type Caixa = (Ponto, Ponto);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Figura {
+    #[default]
+    Retangulo,
+    Elipse,
+    Losango,
+    Linha,
+    Seta,
+    Caneta,
+    Texto,
+    Nota,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Traco {
+    #[default]
+    Continuo,
+    Tracejado,
+    Pontilhado,
+}
+
+/// `pontos`: figuras de caixa e Texto = [canto, canto oposto]; Linha/Seta = [a, b]; Caneta = todos.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)] // campo ausente vem do `Default` abaixo
+pub struct Forma {
+    pub id: u64,
+    pub figura: Figura,
+    pub pontos: Vec<Ponto>,
+    /// 0xRRGGBB
+    pub cor: u32,
+    pub fundo: Option<u32>,
+    pub espessura: f32,
+    pub texto: String,
+    /// Traço "à mão".
+    pub rabisco: bool,
+    pub arredondado: bool,
+    pub traco: Traco,
+    pub opacidade: f32,
+    /// Forma presa na primeira ponta (Linha/Seta).
+    pub liga_a: Option<u64>,
+    /// Forma presa na última ponta.
+    pub liga_b: Option<u64>,
+}
+
+impl Default for Forma {
+    fn default() -> Self {
+        Forma {
+            id: 0,
+            figura: Figura::Retangulo,
+            pontos: Vec::new(),
+            cor: 0x1E1E1E,
+            fundo: None,
+            espessura: 2.0,
+            texto: String::new(),
+            rabisco: true,
+            arredondado: true,
+            traco: Traco::Continuo,
+            opacidade: 1.0,
+            liga_a: None,
+            liga_b: None,
+        }
+    }
+}
+
+pub const ZOOM_MIN: f32 = 0.1;
+pub const ZOOM_MAX: f32 = 30.0;
+/// Distância entre a ponta presa e a borda da forma.
+const FOLGA: f32 = 4.0;
+/// A que distância da borda uma ponta solta ainda se prende.
+const ALCANCE: f32 = 10.0;
+/// A caneta ignora pontos mais perto que isto do anterior.
+const PASSO_CANETA: f32 = 1.5;
+/// Memória aproximada do desfazer (de 10 a 200 passos), como no editor de texto.
+const LIMITE_BYTES: usize = 16 * 1024 * 1024;
+
+impl Figura {
+    fn e_linha(self) -> bool {
+        matches!(self, Figura::Linha | Figura::Seta)
+    }
+
+    /// Forma de caixa: aceita texto dentro e ponta de seta presa.
+    fn e_caixa(self) -> bool {
+        !self.e_linha() && self != Figura::Caneta
+    }
+}
+
+/// `origem` é o ponto do mundo no canto da área de desenho. "Tela" são unidades lógicas
+/// a partir desse canto: quem desenha soma o canto e aplica a escala do monitor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub origem: Ponto,
+    pub zoom: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Camera { origem: (0.0, 0.0), zoom: 1.0 }
+    }
+}
+
+impl Camera {
+    pub fn tela(&self, p: Ponto) -> Ponto {
+        ((p.0 - self.origem.0) * self.zoom, (p.1 - self.origem.1) * self.zoom)
+    }
+
+    pub fn mundo(&self, p: Ponto) -> Ponto {
+        (p.0 / self.zoom + self.origem.0, p.1 / self.zoom + self.origem.1)
+    }
+
+    /// Multiplica o zoom mantendo parado o que está sob `p` (ponto de tela).
+    pub fn zoom_em(&mut self, p: Ponto, fator: f32) {
+        if !fator.is_finite() {
+            return;
+        }
+        let fixo = self.mundo(p);
+        self.zoom = (self.zoom * fator).clamp(ZOOM_MIN, ZOOM_MAX);
+        self.origem = (fixo.0 - p.0 / self.zoom, fixo.1 - p.1 / self.zoom);
+    }
+}
+
+/// Retângulo que envolve os pontos da forma, como (mínimo, máximo).
+pub fn caixa(f: &Forma) -> Caixa {
+    envolver(f.pontos.iter().copied()).unwrap_or_default()
+}
+
+fn envolver(pontos: impl Iterator<Item = Ponto>) -> Option<Caixa> {
+    pontos.fold(None, |c, p| {
+        let (a, b) = c.unwrap_or((p, p));
+        Some(((a.0.min(p.0), a.1.min(p.1)), (b.0.max(p.0), b.1.max(p.1))))
+    })
+}
+
+fn centro(f: &Forma) -> Ponto {
+    let (a, b) = caixa(f);
+    ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+}
+
+fn distancia(a: Ponto, b: Ponto) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn entre(a: Ponto, b: Ponto, t: f32) -> Ponto {
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+}
+
+fn distancia_ao_segmento(p: Ponto, a: Ponto, b: Ponto) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let c = dx * dx + dy * dy;
+    let t = if c > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / c).clamp(0.0, 1.0) } else { 0.0 };
+    distancia(p, entre(a, b, t))
+}
+
+fn distancia_ao_contorno(f: &Forma, p: Ponto) -> f32 {
+    let mut menor = f32::INFINITY;
+    for (v, fechado) in contorno(f, 1.0) {
+        if let [unico] = v[..] {
+            menor = menor.min(distancia(p, unico));
+        }
+        let volta = fechado.then(|| (v[v.len() - 1], v[0]));
+        for (a, b) in v.windows(2).map(|w| (w[0], w[1])).chain(volta) {
+            menor = menor.min(distancia_ao_segmento(p, a, b));
+        }
+    }
+    menor
+}
+
+/// `p` está na área de uma forma de caixa (cantos arredondados não contam).
+fn dentro(f: &Forma, p: Ponto) -> bool {
+    let (a, b) = caixa(f);
+    if !f.figura.e_caixa() || p.0 < a.0 || p.0 > b.0 || p.1 < a.1 || p.1 > b.1 {
+        return false;
+    }
+    let c = centro(f);
+    let x = (p.0 - c.0).abs() / ((b.0 - a.0) / 2.0).max(f32::EPSILON);
+    let y = (p.1 - c.1).abs() / ((b.1 - a.1) / 2.0).max(f32::EPSILON);
+    match f.figura {
+        Figura::Elipse => x * x + y * y <= 1.0,
+        Figura::Losango => x + y <= 1.0,
+        _ => true,
+    }
+}
+
+/// Ponto da borda de `f` (mais a folga) no rumo de `alvo`, partindo do centro.
+fn na_borda(f: &Forma, alvo: Ponto) -> Ponto {
+    let (a, b) = caixa(f);
+    let c = centro(f);
+    let (hx, hy) = ((b.0 - a.0) / 2.0, (b.1 - a.1) / 2.0);
+    let (dx, dy) = (alvo.0 - c.0, alvo.1 - c.1);
+    let d = dx.hypot(dy);
+    if hx <= 0.0 || hy <= 0.0 || d <= 0.0 {
+        return c;
+    }
+    let (x, y) = (dx.abs() / hx, dy.abs() / hy);
+    let t = 1.0
+        / match f.figura {
+            Figura::Elipse => x.hypot(y),
+            Figura::Losango => x + y,
+            _ => x.max(y),
+        };
+    let t = t + FOLGA / d;
+    (c.0 + dx * t, c.1 + dy * t)
+}
+
+/// Troca cada quina por uma curva.
+fn arredondar(v: &[Ponto], raio: f32) -> Vec<Ponto> {
+    let n = v.len();
+    let mut r = Vec::with_capacity(n * 7);
+    for i in 0..n {
+        let (antes, quina, depois) = (v[(i + n - 1) % n], v[i], v[(i + 1) % n]);
+        let recuo = |p: Ponto| {
+            let l = distancia(quina, p);
+            if l > 0.0 { entre(quina, p, raio.min(l / 2.0) / l) } else { quina }
+        };
+        let (de, ate) = (recuo(antes), recuo(depois));
+        for k in 0..=6 {
+            let t = k as f32 / 6.0;
+            r.push(entre(entre(de, quina, t), entre(quina, ate, t), t));
+        }
+    }
+    r
+}
+
+/// A forma como polilinhas limpas, em coordenadas do mundo: `(pontos, fechado)`. `zoom` só
+/// decide quantos pontos a elipse tem. Texto não tem contorno. O traço à mão é à parte
+/// (`rabisco`).
+pub fn contorno(f: &Forma, zoom: f32) -> Vec<(Vec<Ponto>, bool)> {
+    let (Some(&p0), Some(&pn)) = (f.pontos.first(), f.pontos.last()) else { return Vec::new() };
+    let (a, b) = caixa(f);
+    let (w, h) = (b.0 - a.0, b.1 - a.1);
+    let c = centro(f);
+    let poligono = |v: Vec<Ponto>| {
+        let v = if f.arredondado { arredondar(&v, (w.min(h) * 0.15).min(24.0)) } else { v };
+        vec![(v, true)]
+    };
+    match f.figura {
+        Figura::Retangulo | Figura::Nota => poligono(vec![a, (b.0, a.1), b, (a.0, b.1)]),
+        Figura::Losango => poligono(vec![(c.0, a.1), (b.0, c.1), (c.0, b.1), (a.0, c.1)]),
+        Figura::Elipse => {
+            let n = ((std::f32::consts::PI * (w + h) / 2.0 * zoom / 6.0) as usize).clamp(24, 256);
+            let ponto = |i| {
+                let (s, co) = (std::f32::consts::TAU * i as f32 / n as f32).sin_cos();
+                (c.0 + co * w / 2.0, c.1 + s * h / 2.0)
+            };
+            vec![((0..n).map(ponto).collect(), true)]
+        }
+        Figura::Linha => vec![(vec![p0, pn], false)],
+        Figura::Seta => {
+            let mut v = vec![(vec![p0, pn], false)];
+            let l = distancia(p0, pn);
+            if l > 0.0 {
+                let cabeca = (16.0 + f.espessura * 2.0).min(l / 2.0);
+                let rumo = (p0.1 - pn.1).atan2(p0.0 - pn.0);
+                let asa = |giro: f32| {
+                    let (s, co) = (rumo + giro).sin_cos();
+                    (pn.0 + co * cabeca, pn.1 + s * cabeca)
+                };
+                v.push((vec![asa(0.45), pn, asa(-0.45)], false));
+            }
+            v
+        }
+        Figura::Caneta => vec![(f.pontos.clone(), false)],
+        Figura::Texto => Vec::new(),
+    }
+}
+
+/// Traço "à mão": reamostra a polilinha e a entorta um pouco. A mesma `semente` (use o id)
+/// dá o mesmo traço, que acompanha a forma ao movê-la. Para um contorno fechado, repita o
+/// primeiro ponto no fim. A caneta já é à mão: não passa por aqui.
+pub fn rabisco(pontos: &[Ponto], semente: u64) -> Vec<Ponto> {
+    if pontos.len() < 2 {
+        return pontos.to_vec();
+    }
+    // quatro fases tiradas da semente (splitmix64)
+    let mut s = semente;
+    let fase: [f32; 4] = std::array::from_fn(|_| {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (s ^ (s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32 * std::f32::consts::TAU
+    });
+    // o desvio depende só do comprimento já andado, não de quantos pontos vieram
+    let torto = |p: Ponto, t: f32| {
+        let onda = |i: usize| (t * 0.083 + fase[i]).sin() + 0.5 * (t * 0.21 + fase[i + 1]).sin();
+        (p.0 + onda(0), p.1 + onda(2))
+    };
+    let mut r = Vec::new();
+    let mut t = 0.0;
+    for w in pontos.windows(2) {
+        let l = distancia(w[0], w[1]);
+        // teto por trecho: coordenada absurda num arquivo não trava o desenho
+        let n = ((l / 8.0).ceil() as usize).clamp(1, 512);
+        for i in 0..n {
+            let f = i as f32 / n as f32;
+            r.push(torto(entre(w[0], w[1], f), t + l * f));
+        }
+        t += l;
+    }
+    r.push(torto(pontos[pontos.len() - 1], t));
+    r
+}
+
+/// Fecha a proporção de `para` com a de `de` (Shift no redimensionar): vale a maior escala.
+fn proporcional(de: Caixa, para: Caixa) -> Caixa {
+    let (lx, ly) = (de.1 .0 - de.0 .0, de.1 .1 - de.0 .1);
+    let (nx, ny) = (para.1 .0 - para.0 .0, para.1 .1 - para.0 .1);
+    let escala = |antes: f32, depois: f32| if antes.abs() < 1e-3 { 0.0 } else { (depois / antes).abs() };
+    let k = escala(lx, nx).max(escala(ly, ny));
+    if k == 0.0 {
+        return para;
+    }
+    (para.0, (para.0 .0 + lx.abs() * k * nx.signum(), para.0 .1 + ly.abs() * k * ny.signum()))
+}
+
+pub struct Quadro {
+    /// A última é a de cima.
+    pub formas: Vec<Forma>,
+    pub sel: Vec<u64>,
+    passado: Vec<Vec<Forma>>,
+    futuro: Vec<Vec<Forma>>,
+    /// As formas como estavam no começo do gesto em andamento.
+    antes: Option<Vec<Forma>>,
+}
+
+impl Quadro {
+    pub fn novo(mut formas: Vec<Forma>) -> Quadro {
+        let ids: Vec<u64> = formas.iter().map(|f| f.id).collect();
+        for f in &mut formas {
+            f.liga_a = f.liga_a.filter(|id| ids.contains(id));
+            f.liga_b = f.liga_b.filter(|id| ids.contains(id));
+        }
+        Quadro { formas, sel: Vec::new(), passado: Vec::new(), futuro: Vec::new(), antes: None }
+    }
+
+    /// Começo de um gesto (botão ou tecla apertada): tudo até `terminar` é um passo só.
+    pub fn comecar(&mut self) {
+        if self.antes.is_none() {
+            self.antes = Some(self.formas.clone());
+        }
+    }
+
+    /// Fim do gesto; se nada mudou, não gasta o histórico.
+    pub fn terminar(&mut self) {
+        let Some(antes) = self.antes.take().filter(|a| *a != self.formas) else { return };
+        let tamanho: usize = antes.iter().map(|f| size_of::<Forma>() + f.pontos.len() * size_of::<Ponto>() + f.texto.len()).sum();
+        let teto = (LIMITE_BYTES / tamanho.max(1)).clamp(10, 200);
+        self.passado.drain(..(self.passado.len() + 1).saturating_sub(teto));
+        self.passado.push(antes);
+        self.futuro.clear();
+    }
+
+    /// Põe por cima uma cópia do modelo com um id novo.
+    pub fn criar(&mut self, modelo: &Forma) -> u64 {
+        let id = self.formas.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        self.formas.push(Forma { id, ..modelo.clone() });
+        id
+    }
+
+    fn forma_mut(&mut self, id: u64) -> Option<&mut Forma> {
+        self.formas.iter_mut().find(|f| f.id == id)
+    }
+
+    /// Arrasto de criação de `a` (onde apertou) até `b`. Shift: lados iguais nas formas de
+    /// caixa, ângulo de 15 em 15 graus em linha e seta.
+    pub fn esticar(&mut self, id: u64, a: Ponto, mut b: Ponto, shift: bool) {
+        let Some(f) = self.forma_mut(id) else { return };
+        if f.figura == Figura::Caneta {
+            return;
+        }
+        if shift {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            b = if f.figura.e_linha() {
+                let passo = std::f32::consts::PI / 12.0;
+                let (s, c) = ((dy.atan2(dx) / passo).round() * passo).sin_cos();
+                let l = dx.hypot(dy);
+                (a.0 + l * c, a.1 + l * s)
+            } else {
+                let l = dx.abs().max(dy.abs());
+                (a.0 + l * dx.signum(), a.1 + l * dy.signum())
+            };
+        }
+        f.pontos = vec![a, b];
+        self.religar();
+    }
+
+    /// Ponto novo no traço da caneta.
+    pub fn acrescentar_ponto(&mut self, id: u64, p: Ponto) {
+        let Some(f) = self.forma_mut(id) else { return };
+        if f.pontos.last().is_none_or(|&u| distancia(u, p) >= PASSO_CANETA) {
+            f.pontos.push(p);
+        }
+    }
+
+    /// A forma de cima sob `p`. `tol` em unidades do mundo (pixels divididos pelo zoom).
+    /// Sem fundo, só perto do traço; com fundo, texto e nota, também por dentro.
+    pub fn em(&self, p: Ponto, tol: f32) -> Option<u64> {
+        self.formas
+            .iter()
+            .rev()
+            .find(|f| {
+                let cheia = f.fundo.is_some() || matches!(f.figura, Figura::Texto | Figura::Nota);
+                (cheia && dentro(f, p)) || distancia_ao_contorno(f, p) <= tol + f.espessura / 2.0
+            })
+            .map(|f| f.id)
+    }
+
+    /// A forma de caixa de cima que contém `p` (ou passa a `tol` dele), com ou sem fundo:
+    /// para escrever dentro dela e para prender setas.
+    pub fn sobre(&self, p: Ponto, tol: f32) -> Option<u64> {
+        let serve = |f: &&Forma| f.figura.e_caixa() && (dentro(f, p) || distancia_ao_contorno(f, p) <= tol);
+        self.formas.iter().rev().find(serve).map(|f| f.id)
+    }
+
+    /// Laço: seleciona o que está inteiro dentro do retângulo de cantos `a` e `b`.
+    pub fn marcar_area(&mut self, a: Ponto, b: Ponto) {
+        let (min, max) = ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
+        let cabe = |f: &&Forma| {
+            let (de, ate) = caixa(f);
+            !f.pontos.is_empty() && de.0 >= min.0 && de.1 >= min.1 && ate.0 <= max.0 && ate.1 <= max.1
+        };
+        self.sel = self.formas.iter().filter(cabe).map(|f| f.id).collect();
+    }
+
+    /// Linha selecionada que sai do lugar solta as pontas presas em quem ficou.
+    fn soltar_da_selecao(&mut self) {
+        let sel = &self.sel;
+        for f in self.formas.iter_mut().filter(|f| f.figura.e_linha() && sel.contains(&f.id)) {
+            f.liga_a = f.liga_a.filter(|id| sel.contains(id));
+            f.liga_b = f.liga_b.filter(|id| sel.contains(id));
+        }
+    }
+
+    pub fn mover_sel(&mut self, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        self.soltar_da_selecao();
+        for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
+            for p in &mut f.pontos {
+                *p = (p.0 + dx, p.1 + dy);
+            }
+        }
+        self.religar();
+    }
+
+    /// Retângulo que envolve a seleção.
+    pub fn caixa_sel(&self) -> Option<Caixa> {
+        let marcadas = self.formas.iter().filter(|f| self.sel.contains(&f.id));
+        envolver(marcadas.flat_map(|f| f.pontos.iter().copied()))
+    }
+
+    /// Leva a seleção da caixa `de` para a caixa `para` (cada uma: canto fixo e canto da
+    /// alça; passar do canto fixo espelha). Dentro de um gesto, parte das formas como
+    /// estavam no `comecar`: passe sempre a caixa do começo em `de`.
+    pub fn redimensionar_sel(&mut self, de: Caixa, para: Caixa, shift: bool) {
+        // o gesto recomeça das formas originais: arrastar de volta desfaz o arrasto
+        if let Some(antes) = &self.antes {
+            for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
+                if let Some(original) = antes.iter().find(|o| o.id == f.id) {
+                    f.clone_from(original);
+                }
+            }
+        }
+        if de != para {
+            let para = if shift { proporcional(de, para) } else { para };
+            let eixo = |v: f32, d0: f32, d1: f32, p0: f32, p1: f32| {
+                // seleção sem largura (linha em pé): só desloca
+                if (d1 - d0).abs() < 1e-3 { v + p0 - d0 } else { p0 + (v - d0) * (p1 - p0) / (d1 - d0) }
+            };
+            self.soltar_da_selecao();
+            for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
+                for p in &mut f.pontos {
+                    *p = (eixo(p.0, de.0 .0, de.1 .0, para.0 .0, para.1 .0), eixo(p.1, de.0 .1, de.1 .1, para.0 .1, para.1 .1));
+                }
+            }
+        }
+        self.religar();
+    }
+
+    pub fn apagar_sel(&mut self) {
+        let sel = std::mem::take(&mut self.sel);
+        self.formas.retain(|f| !sel.contains(&f.id));
+        for f in &mut self.formas {
+            f.liga_a = f.liga_a.filter(|id| !sel.contains(id));
+            f.liga_b = f.liga_b.filter(|id| !sel.contains(id));
+        }
+    }
+
+    /// Prende as pontas da linha ou seta que caem sobre uma forma de caixa e solta as outras.
+    pub fn ligar(&mut self, id: u64) {
+        let Some(f) = self.formas.iter().find(|f| f.id == id && f.figura.e_linha()) else { return };
+        let (Some(&a), Some(&b)) = (f.pontos.first(), f.pontos.last()) else { return };
+        let la = self.sobre(a, ALCANCE);
+        // as duas pontas na mesma forma encolheriam a seta a nada
+        let lb = self.sobre(b, ALCANCE).filter(|id| Some(*id) != la);
+        if let Some(f) = self.forma_mut(id) {
+            (f.liga_a, f.liga_b) = (la, lb);
+        }
+        self.religar();
+    }
+
+    /// Recalcula as pontas presas na borda das formas.
+    fn religar(&mut self) {
+        for i in 0..self.formas.len() {
+            let f = &self.formas[i];
+            if f.liga_a.is_none() && f.liga_b.is_none() {
+                continue;
+            }
+            let (Some(&a), Some(&b)) = (f.pontos.first(), f.pontos.last()) else { continue };
+            let achar = |id: Option<u64>| id.and_then(|id| self.formas.iter().find(|g| g.id == id));
+            let (sa, sb) = (achar(f.liga_a), achar(f.liga_b));
+            let na = sa.map(|s| na_borda(s, sb.map_or(b, centro)));
+            let nb = sb.map(|s| na_borda(s, sa.map_or(a, centro)));
+            let pontos = &mut self.formas[i].pontos;
+            if let Some(p) = na {
+                pontos[0] = p;
+            }
+            if let (Some(p), Some(ultimo)) = (nb, pontos.last_mut()) {
+                *ultimo = p;
+            }
+        }
+    }
+
+    /// Ordem das camadas: um passo para cima, ou direto para a `frente`.
+    pub fn subir(&mut self, frente: bool) {
+        let sel = &self.sel;
+        if frente {
+            self.formas.sort_by_key(|f| sel.contains(&f.id));
+            return;
+        }
+        for i in (1..self.formas.len()).rev() {
+            if sel.contains(&self.formas[i - 1].id) && !sel.contains(&self.formas[i].id) {
+                self.formas.swap(i - 1, i);
+            }
+        }
+    }
+
+    /// Um passo para baixo, ou direto para o `fundo`.
+    pub fn descer(&mut self, fundo: bool) {
+        let sel = &self.sel;
+        if fundo {
+            self.formas.sort_by_key(|f| !sel.contains(&f.id));
+            return;
+        }
+        for i in 1..self.formas.len() {
+            if sel.contains(&self.formas[i].id) && !sel.contains(&self.formas[i - 1].id) {
+                self.formas.swap(i - 1, i);
+            }
+        }
+    }
+
+    fn limpar_sel(&mut self) {
+        let formas = &self.formas;
+        self.sel.retain(|id| formas.iter().any(|f| f.id == *id));
+    }
+
+    pub fn desfazer(&mut self) -> bool {
+        self.terminar();
+        let Some(v) = self.passado.pop() else { return false };
+        self.futuro.push(std::mem::replace(&mut self.formas, v));
+        self.limpar_sel();
+        true
+    }
+
+    pub fn refazer(&mut self) -> bool {
+        self.terminar();
+        let Some(v) = self.futuro.pop() else { return false };
+        self.passado.push(std::mem::replace(&mut self.formas, v));
+        self.limpar_sel();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn forma(figura: Figura, a: Ponto, b: Ponto) -> Forma {
+        Forma { figura, pontos: vec![a, b], ..Default::default() }
+    }
+
+    fn ret(a: Ponto, b: Ponto) -> Forma {
+        forma(Figura::Retangulo, a, b)
+    }
+
+    fn perto(a: Ponto, b: Ponto) {
+        assert!((a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05, "{a:?} != {b:?}");
+    }
+
+    fn pontos(q: &Quadro, id: u64) -> Vec<Ponto> {
+        q.formas.iter().find(|f| f.id == id).unwrap().pontos.clone()
+    }
+
+    fn finitos(v: &[Ponto]) -> bool {
+        v.iter().all(|p| p.0.is_finite() && p.1.is_finite())
+    }
+
+    #[test]
+    fn camera_ida_e_volta_e_zoom_em_torno_do_ponto() {
+        let mut c = Camera { origem: (10.0, -20.0), zoom: 2.0 };
+        perto(c.tela((15.0, -10.0)), (10.0, 20.0));
+        perto(c.mundo(c.tela((3.5, 7.25))), (3.5, 7.25));
+        let antes = c.mundo((300.0, 200.0));
+        c.zoom_em((300.0, 200.0), 1.5);
+        assert_eq!(c.zoom, 3.0);
+        perto(c.mundo((300.0, 200.0)), antes);
+        c.zoom_em((0.0, 0.0), 1e9);
+        assert_eq!(c.zoom, ZOOM_MAX);
+        c.zoom_em((0.0, 0.0), 0.0);
+        assert_eq!(c.zoom, ZOOM_MIN);
+        c.zoom_em((5.0, 5.0), f32::NAN);
+        assert_eq!(c.zoom, ZOOM_MIN);
+        assert!(finitos(&[c.origem]));
+        assert_eq!(Camera::default().zoom, 1.0);
+    }
+
+    #[test]
+    fn esticar_com_shift_faz_quadrado_e_trava_o_angulo() {
+        let mut q = Quadro::novo(vec![]);
+        let r = q.criar(&ret((0.0, 0.0), (0.0, 0.0)));
+        q.esticar(r, (10.0, 10.0), (40.0, 0.0), false);
+        assert_eq!(pontos(&q, r), [(10.0, 10.0), (40.0, 0.0)]);
+        q.esticar(r, (10.0, 10.0), (40.0, 0.0), true);
+        assert_eq!(pontos(&q, r), [(10.0, 10.0), (40.0, -20.0)]);
+        let l = q.criar(&forma(Figura::Linha, (0.0, 0.0), (0.0, 0.0)));
+        q.esticar(l, (0.0, 0.0), (100.0, 4.0), true);
+        perto(pontos(&q, l)[1], (100.08, 0.0));
+        // de 15 em 15 graus
+        q.esticar(l, (0.0, 0.0), (100.0, 28.0), true);
+        let b = pontos(&q, l)[1];
+        assert!((b.1.atan2(b.0).to_degrees() - 15.0).abs() < 0.01, "{b:?}");
+    }
+
+    #[test]
+    fn caneta_ignora_pontos_colados() {
+        let mut q = Quadro::novo(vec![]);
+        let c = q.criar(&Forma { figura: Figura::Caneta, ..Default::default() });
+        for p in [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.5, 0.5), (4.0, 0.0)] {
+            q.acrescentar_ponto(c, p);
+        }
+        assert_eq!(pontos(&q, c), [(0.0, 0.0), (2.0, 0.0), (4.0, 0.0)]);
+    }
+
+    #[test]
+    fn contorno_de_cada_figura() {
+        let mut r = ret((100.0, 50.0), (0.0, 0.0));
+        r.arredondado = false;
+        assert_eq!(caixa(&r), ((0.0, 0.0), (100.0, 50.0)));
+        let c = contorno(&r, 1.0);
+        assert_eq!(c, [(vec![(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)], true)]);
+        r.figura = Figura::Losango;
+        assert_eq!(contorno(&r, 1.0)[0].0, [(50.0, 0.0), (100.0, 25.0), (50.0, 50.0), (0.0, 25.0)]);
+        // cantos redondos: mais pontos, sem passar da caixa nem encostar no canto
+        r.arredondado = true;
+        for figura in [Figura::Retangulo, Figura::Losango] {
+            r.figura = figura;
+            let v = &contorno(&r, 1.0)[0].0;
+            assert!(v.len() > 8);
+            assert!(v.iter().all(|p| (-0.01..=100.01).contains(&p.0) && (-0.01..=50.01).contains(&p.1)));
+            assert!(!v.contains(&(0.0, 0.0)) && !v.contains(&(50.0, 0.0)), "quina viva");
+        }
+        r.figura = Figura::Elipse;
+        let (v, fechado) = contorno(&r, 1.0).remove(0);
+        assert!(fechado && v.len() >= 24);
+        assert!(v.iter().all(|p| (((p.0 - 50.0) / 50.0).powi(2) + ((p.1 - 25.0) / 25.0).powi(2) - 1.0).abs() < 0.001));
+        assert!(contorno(&r, 8.0)[0].0.len() > v.len(), "mais zoom, mais pontos");
+        let s = contorno(&forma(Figura::Seta, (0.0, 0.0), (100.0, 0.0)), 1.0);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0], (vec![(0.0, 0.0), (100.0, 0.0)], false));
+        assert_eq!((s[1].0.len(), s[1].0[1], s[1].1), (3, (100.0, 0.0), false));
+        assert!(s[1].0[0].0 < 100.0 && s[1].0[0].1 * s[1].0[2].1 < 0.0);
+        // seta sem tamanho, texto e forma sem pontos
+        assert!(contorno(&forma(Figura::Seta, (1.0, 1.0), (1.0, 1.0)), 1.0).iter().all(|(v, _)| finitos(v)));
+        assert!(contorno(&forma(Figura::Texto, (0.0, 0.0), (10.0, 10.0)), 1.0).is_empty());
+        assert!(contorno(&Forma::default(), 1.0).is_empty());
+    }
+
+    #[test]
+    fn hit_test_pelo_traco_ou_pelo_preenchimento() {
+        let mut cheia = ret((200.0, 0.0), (300.0, 100.0));
+        cheia.fundo = Some(0xFF0000);
+        let mut q = Quadro::novo(vec![]);
+        let vazia = q.criar(&ret((0.0, 0.0), (100.0, 100.0)));
+        let cheia = q.criar(&cheia);
+        assert_eq!(q.em((50.0, 50.0), 4.0), None);
+        assert_eq!(q.em((50.0, 3.0), 4.0), Some(vazia));
+        assert_eq!(q.em((250.0, 50.0), 4.0), Some(cheia));
+        let el = q.criar(&forma(Figura::Elipse, (400.0, 0.0), (500.0, 100.0)));
+        assert_eq!(q.em((400.0, 0.0), 4.0), None);
+        assert_eq!(q.em((400.0, 50.0), 4.0), Some(el));
+        let lo = q.criar(&Forma { fundo: Some(0), ..forma(Figura::Losango, (600.0, 0.0), (700.0, 100.0)) });
+        assert_eq!(q.em((610.0, 10.0), 4.0), None);
+        assert_eq!(q.em((650.0, 50.0), 4.0), Some(lo));
+        // texto e nota pegam por dentro; a de cima ganha
+        let nota = q.criar(&forma(Figura::Nota, (220.0, 20.0), (280.0, 80.0)));
+        assert_eq!(q.em((250.0, 50.0), 4.0), Some(nota));
+        let texto = q.criar(&forma(Figura::Texto, (240.0, 40.0), (260.0, 60.0)));
+        assert_eq!(q.em((250.0, 50.0), 4.0), Some(texto));
+        let um_ponto = q.criar(&Forma { figura: Figura::Caneta, pontos: vec![(800.0, 0.0)], ..Default::default() });
+        assert_eq!(q.em((802.0, 0.0), 4.0), Some(um_ponto));
+    }
+
+    #[test]
+    fn laco_pega_so_o_que_esta_inteiro_dentro() {
+        let mut q = Quadro::novo(vec![]);
+        let a = q.criar(&ret((10.0, 10.0), (20.0, 20.0)));
+        let _fora = q.criar(&ret((40.0, 10.0), (90.0, 20.0)));
+        let c = q.criar(&forma(Figura::Linha, (45.0, 45.0), (5.0, 30.0)));
+        // arrastado de baixo para cima
+        q.marcar_area((50.0, 50.0), (0.0, 0.0));
+        assert_eq!(q.sel, [a, c]);
+        assert_eq!(q.caixa_sel(), Some(((5.0, 10.0), (45.0, 45.0))));
+        q.marcar_area((0.0, 0.0), (1.0, 1.0));
+        assert!(q.sel.is_empty());
+        assert_eq!(q.caixa_sel(), None);
+    }
+
+    #[test]
+    fn mover_so_o_selecionado() {
+        let mut q = Quadro::novo(vec![]);
+        let a = q.criar(&ret((0.0, 0.0), (10.0, 10.0)));
+        let b = q.criar(&ret((20.0, 0.0), (30.0, 10.0)));
+        q.sel = vec![b];
+        q.mover_sel(5.0, -2.0);
+        assert_eq!(pontos(&q, a), [(0.0, 0.0), (10.0, 10.0)]);
+        assert_eq!(pontos(&q, b), [(25.0, -2.0), (35.0, 8.0)]);
+    }
+
+    #[test]
+    fn redimensionar_a_partir_do_comeco_do_gesto_com_e_sem_shift() {
+        let mut q = Quadro::novo(vec![]);
+        let a = q.criar(&ret((0.0, 0.0), (10.0, 10.0)));
+        let b = q.criar(&ret((20.0, 10.0), (40.0, 20.0)));
+        q.sel = vec![a, b];
+        let de = q.caixa_sel().unwrap();
+        assert_eq!(de, ((0.0, 0.0), (40.0, 20.0)));
+        q.comecar();
+        // passa por cima do canto oposto e volta: nada se perde
+        q.redimensionar_sel(de, ((0.0, 0.0), (0.0, 0.0)), false);
+        q.redimensionar_sel(de, ((0.0, 0.0), (-40.0, 20.0)), false);
+        q.redimensionar_sel(de, de, false);
+        assert_eq!(pontos(&q, b), [(20.0, 10.0), (40.0, 20.0)], "voltar ao começo desfaz o arrasto");
+        q.redimensionar_sel(de, ((0.0, 0.0), (-40.0, 20.0)), false);
+        assert_eq!(pontos(&q, b), [(-20.0, 10.0), (-40.0, 20.0)]);
+        q.redimensionar_sel(de, ((0.0, 0.0), (80.0, 20.0)), false);
+        assert_eq!(pontos(&q, b), [(40.0, 10.0), (80.0, 20.0)]);
+        // Shift: a maior escala vale para os dois eixos
+        q.redimensionar_sel(de, ((0.0, 0.0), (80.0, 20.0)), true);
+        assert_eq!(pontos(&q, b), [(40.0, 20.0), (80.0, 40.0)]);
+        q.redimensionar_sel(de, ((0.0, 0.0), (-80.0, 20.0)), true);
+        assert_eq!(pontos(&q, b), [(-40.0, 20.0), (-80.0, 40.0)]);
+        q.terminar();
+        assert!(q.desfazer());
+        assert_eq!(pontos(&q, b), [(20.0, 10.0), (40.0, 20.0)]);
+    }
+
+    #[test]
+    fn redimensionar_linha_sem_largura_nao_gera_nan() {
+        let mut q = Quadro::novo(vec![]);
+        let l = q.criar(&forma(Figura::Linha, (5.0, 0.0), (5.0, 10.0)));
+        q.sel = vec![l];
+        let de = q.caixa_sel().unwrap();
+        q.redimensionar_sel(de, ((8.0, 0.0), (20.0, 30.0)), false);
+        assert_eq!(pontos(&q, l), [(8.0, 0.0), (8.0, 30.0)]);
+        let de = q.caixa_sel().unwrap();
+        q.redimensionar_sel(de, ((8.0, 0.0), (8.0, 60.0)), true);
+        assert_eq!(pontos(&q, l), [(8.0, 0.0), (8.0, 60.0)]);
+    }
+
+    /// Dois quadrados e uma seta do centro de um ao centro do outro, já ligada.
+    fn ligados() -> (Quadro, u64, u64, u64) {
+        let mut q = Quadro::novo(vec![]);
+        let a = q.criar(&ret((0.0, 0.0), (100.0, 100.0)));
+        let b = q.criar(&ret((300.0, 0.0), (400.0, 100.0)));
+        let s = q.criar(&forma(Figura::Seta, (50.0, 50.0), (350.0, 50.0)));
+        q.ligar(s);
+        (q, a, b, s)
+    }
+
+    fn seta(q: &Quadro, id: u64) -> (Option<u64>, Option<u64>) {
+        let f = q.formas.iter().find(|f| f.id == id).unwrap();
+        (f.liga_a, f.liga_b)
+    }
+
+    #[test]
+    fn seta_prende_na_borda_e_acompanha() {
+        let (mut q, a, b, s) = ligados();
+        assert_eq!(seta(&q, s), (Some(a), Some(b)));
+        assert_eq!(pontos(&q, s), [(104.0, 50.0), (296.0, 50.0)]);
+        q.sel = vec![b];
+        q.mover_sel(0.0, 300.0);
+        perto(pontos(&q, s)[0], (102.83, 102.83));
+        perto(pontos(&q, s)[1], (297.17, 297.17));
+        let de = q.caixa_sel().unwrap();
+        q.redimensionar_sel(de, ((300.0, 300.0), (500.0, 500.0)), false);
+        perto(pontos(&q, s)[1], (297.17, 297.17));
+        // esticar (criação) também religa
+        q.esticar(b, (300.0, 0.0), (400.0, 100.0), false);
+        assert_eq!(pontos(&q, s), [(104.0, 50.0), (296.0, 50.0)]);
+    }
+
+    #[test]
+    fn ligar_perto_da_borda_e_nunca_nas_duas_pontas_da_mesma_forma() {
+        let mut q = Quadro::novo(vec![]);
+        let a = q.criar(&forma(Figura::Elipse, (0.0, 0.0), (100.0, 100.0)));
+        let s = q.criar(&forma(Figura::Linha, (108.0, 50.0), (300.0, 50.0)));
+        q.ligar(s);
+        assert_eq!(seta(&q, s), (Some(a), None));
+        assert_eq!(pontos(&q, s), [(104.0, 50.0), (300.0, 50.0)]);
+        let d = q.criar(&forma(Figura::Seta, (20.0, 50.0), (80.0, 50.0)));
+        q.ligar(d);
+        assert_eq!(seta(&q, d), (Some(a), None));
+        assert!(finitos(&pontos(&q, d)));
+        assert_eq!(q.sobre((50.0, 50.0), 0.0), Some(a));
+    }
+
+    #[test]
+    fn mover_a_seta_sozinha_solta_e_apagar_a_forma_tambem() {
+        let (mut q, a, b, s) = ligados();
+        q.sel = vec![s];
+        q.mover_sel(0.0, 0.0);
+        assert_eq!(seta(&q, s), (Some(a), Some(b)), "clique sem arrastar não solta");
+        q.sel = vec![s, a];
+        q.mover_sel(0.0, 10.0);
+        assert_eq!(seta(&q, s), (Some(a), None));
+        q.sel = vec![a];
+        q.apagar_sel();
+        assert_eq!(seta(&q, s), (None, None));
+        assert_eq!(q.formas.len(), 2);
+        assert!(q.sel.is_empty());
+        // ligação órfã vinda do arquivo é descartada
+        let mut orfa = forma(Figura::Seta, (0.0, 0.0), (1.0, 1.0));
+        orfa.liga_a = Some(99);
+        assert_eq!(Quadro::novo(vec![orfa]).formas[0].liga_a, None);
+    }
+
+    #[test]
+    fn subir_e_descer_mantendo_a_ordem_da_selecao() {
+        let mut q = Quadro::novo(vec![]);
+        let id: Vec<u64> = (0..4).map(|_| q.criar(&ret((0.0, 0.0), (1.0, 1.0)))).collect();
+        let ordem = |q: &Quadro| q.formas.iter().map(|f| id.iter().position(|&i| i == f.id).unwrap()).collect::<Vec<_>>();
+        q.sel = vec![id[0], id[1]];
+        q.subir(false);
+        assert_eq!(ordem(&q), [2, 0, 1, 3]);
+        q.subir(true);
+        assert_eq!(ordem(&q), [2, 3, 0, 1]);
+        q.subir(false);
+        assert_eq!(ordem(&q), [2, 3, 0, 1]);
+        q.descer(false);
+        assert_eq!(ordem(&q), [2, 0, 1, 3]);
+        q.descer(true);
+        assert_eq!(ordem(&q), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn desfazer_um_passo_por_gesto() {
+        let mut q = Quadro::novo(vec![Forma { id: 7, ..ret((0.0, 0.0), (1.0, 1.0)) }]);
+        assert!(!q.desfazer());
+        q.comecar();
+        let a = q.criar(&ret((0.0, 0.0), (0.0, 0.0)));
+        assert_eq!(a, 8, "id continua do maior já salvo");
+        q.esticar(a, (0.0, 0.0), (5.0, 5.0), false);
+        q.comecar(); // repetido não abre outro passo
+        q.esticar(a, (0.0, 0.0), (9.0, 9.0), false);
+        q.terminar();
+        q.sel = vec![a];
+        assert!(q.desfazer());
+        assert_eq!(q.formas.len(), 1);
+        assert!(q.sel.is_empty(), "seleção não aponta para o que sumiu");
+        assert!(!q.desfazer());
+        // gesto sem mudança não gasta o histórico nem o refazer
+        q.comecar();
+        q.sel = vec![7];
+        q.terminar();
+        assert!(q.refazer());
+        assert_eq!(pontos(&q, a), [(0.0, 0.0), (9.0, 9.0)]);
+        assert!(!q.refazer());
+        assert!(q.desfazer());
+        q.comecar();
+        q.mover_sel(1.0, 1.0);
+        q.terminar();
+        assert!(!q.refazer());
+        // desfazer no meio do gesto fecha o passo antes
+        q.comecar();
+        q.mover_sel(1.0, 1.0);
+        assert!(q.desfazer());
+        assert_eq!(pontos(&q, 7), [(1.0, 1.0), (2.0, 2.0)]);
+    }
+
+    #[test]
+    fn historico_tem_teto() {
+        let mut q = Quadro::novo(vec![ret((0.0, 0.0), (1.0, 1.0))]);
+        q.sel = vec![q.formas[0].id];
+        for _ in 0..205 {
+            q.comecar();
+            q.mover_sel(1.0, 0.0);
+            q.terminar();
+        }
+        let mut n = 0;
+        while q.desfazer() {
+            n += 1;
+        }
+        assert_eq!(n, 200);
+    }
+
+    #[test]
+    fn rabisco_estavel() {
+        let p = [(0.0, 0.0), (200.0, 0.0), (200.0, 100.0)];
+        let a = rabisco(&p, 5);
+        assert_eq!(a, rabisco(&p, 5));
+        assert_ne!(a, rabisco(&p, 6));
+        assert!(a.len() > 20 && finitos(&a));
+        // treme pouco: perto do traço original
+        assert!(a.iter().all(|q| q.1.abs() < 3.0 || (q.0 - 200.0).abs() < 3.0));
+        // mover a forma leva o mesmo tremido junto
+        let movido: Vec<Ponto> = p.iter().map(|q| (q.0 + 64.0, q.1 - 32.0)).collect();
+        for (x, y) in rabisco(&movido, 5).iter().zip(&a) {
+            perto(*x, (y.0 + 64.0, y.1 - 32.0));
+        }
+        assert_eq!(rabisco(&[(1.0, 2.0)], 1), [(1.0, 2.0)]);
+        assert!(rabisco(&[(0.0, 0.0), (1e30, 0.0)], 1).len() <= 1000);
+    }
+
+    #[test]
+    fn json_incompleto_ou_com_campo_a_mais_abre() {
+        let f: Forma = serde_json::from_str(r#"{"id":3,"figura":"Seta","pontos":[[0,1],[2,3]],"novidade":9}"#).unwrap();
+        assert_eq!((f.id, f.figura, f.opacidade, f.liga_a), (3, Figura::Seta, 1.0, None));
+        let volta: Forma = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert_eq!(f, volta);
+    }
+}
