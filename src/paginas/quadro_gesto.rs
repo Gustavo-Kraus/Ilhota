@@ -1,6 +1,6 @@
 //! Mouse e teclado da página de desenho, sem Win32.
 
-use super::quadro::{arrasto_alca, caixa, de_texto, Caixa, Figura, Forma, Ponto, Quadro, MARCA};
+use super::quadro::{caixa, de_texto, girar, Caixa, Figura, Forma, Ponto, Quadro, MARCA};
 use super::quadro_desenho::{para_mundo, AcaoQuadro, Ferramenta, VistaQuadro, FERRAMENTAS};
 use crate::render::Rect;
 
@@ -13,6 +13,8 @@ const ARRASTO: f32 = 3.0;
 /// Quanto um passo da roda desloca a tela.
 const RODA: f32 = 60.0;
 const PASSO_ZOOM: f32 = 1.2;
+/// Passo do giro com Shift.
+const PASSO_GIRO: f32 = std::f32::consts::PI / 12.0;
 const NOTA: Ponto = (160.0, 120.0);
 const TEXTO: Ponto = (200.0, 30.0);
 
@@ -53,6 +55,8 @@ enum Modo {
     Mover { ultimo: Ponto },
     Alca { n: u8, caixa: Caixa, ini: Ponto },
     Ponta { id: u64, qual: u8 },
+    /// `ini`: rumo do mouse no aperto; `base`: giro que a forma já tinha.
+    Girar { centro: Ponto, ini: f32, base: f32 },
     Laco { a: Ponto },
     Borracha,
     Pan,
@@ -86,7 +90,14 @@ fn na_selecao(q: &Quadro, p: Ponto) -> bool {
             return false;
         }
     }
-    q.caixa_sel().is_some_and(|(a, b)| p.0 >= a.0 && p.0 <= b.0 && p.1 >= a.1 && p.1 <= b.1)
+    q.caixa_sel().is_some_and(|(a, b)| {
+        let p = girar(p, ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), -q.angulo_sel());
+        p.0 >= a.0 && p.0 <= b.0 && p.1 >= a.1 && p.1 <= b.1
+    })
+}
+
+fn rumo(de: Ponto, ate: Ponto) -> f32 {
+    (ate.1 - de.1).atan2(ate.0 - de.0)
 }
 
 fn pontos_de(q: &Quadro, id: u64) -> usize {
@@ -156,7 +167,7 @@ impl Gesto {
         // um soltar perdido não deixa o gesto anterior aberto
         self.fechar(q, v);
         (self.px0, self.ultimo_px, self.andou, self.sujo) = (px, px, false, false);
-        let na_tela = matches!(a, AcaoQuadro::Alca(_) | AcaoQuadro::Ponta(_) | AcaoQuadro::Quadro);
+        let na_tela = matches!(a, AcaoQuadro::Alca(_) | AcaoQuadro::Girar | AcaoQuadro::Ponta(_) | AcaoQuadro::Quadro);
         if na_tela {
             v.hover = None;
             if self.espaco || v.ferramenta == Ferramenta::Mao {
@@ -189,6 +200,14 @@ impl Gesto {
                 let Some(caixa) = q.caixa_sel() else { return Efeito::Nada };
                 q.comecar();
                 self.modo = Modo::Alca { n, caixa, ini: p };
+                Efeito::Redesenhar
+            }
+            AcaoQuadro::Girar => {
+                let Some((a, b)) = q.caixa_sel() else { return Efeito::Nada };
+                let centro = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let base = q.angulo_sel();
+                q.comecar();
+                self.modo = Modo::Girar { centro, ini: rumo(centro, p), base };
                 Efeito::Redesenhar
             }
             AcaoQuadro::Ponta(qual) => {
@@ -345,9 +364,17 @@ impl Gesto {
                 Efeito::Editou
             }
             Modo::Alca { n, caixa, ini } if self.andou => {
-                let (de, para) = arrasto_alca(n, caixa, (p.0 - ini.0, p.1 - ini.1));
                 // Shift mantém a proporção só pelos cantos (as alças pares)
-                q.redimensionar_sel(de, para, m.shift && n % 2 == 0);
+                q.arrastar_alca(n, caixa, (p.0 - ini.0, p.1 - ini.1), m.shift && n % 2 == 0);
+                Efeito::Editou
+            }
+            Modo::Girar { centro, ini, base } if self.andou => {
+                let mut angulo = rumo(centro, p) - ini;
+                if m.shift {
+                    // forma sozinha: trava o giro final; várias (base 0): o do arrasto
+                    angulo = ((base + angulo) / PASSO_GIRO).round() * PASSO_GIRO - base;
+                }
+                q.girar_sel(centro, angulo);
                 Efeito::Editou
             }
             Modo::Ponta { id, qual } if self.andou => {
@@ -371,7 +398,7 @@ impl Gesto {
                 v.camera.origem.1 -= (px.1 - de_px.1) / k;
                 Efeito::Redesenhar
             }
-            Modo::Criar { .. } | Modo::Mover { .. } | Modo::Alca { .. } | Modo::Ponta { .. } => Efeito::Nada,
+            Modo::Criar { .. } | Modo::Mover { .. } | Modo::Alca { .. } | Modo::Ponta { .. } | Modo::Girar { .. } => Efeito::Nada,
         };
         self.sujo |= efeito == Efeito::Editou;
         efeito
@@ -392,7 +419,7 @@ impl Gesto {
             }
             Modo::Ponta { id, .. } if self.andou => q.ligar_tol(id, PRENDER / v.camera.zoom),
             Modo::Laco { .. } => v.laco = None,
-            Modo::Nada | Modo::Mover { .. } | Modo::Alca { .. } | Modo::Ponta { .. } | Modo::Borracha | Modo::Pan => {}
+            Modo::Nada | Modo::Mover { .. } | Modo::Alca { .. } | Modo::Ponta { .. } | Modo::Girar { .. } | Modo::Borracha | Modo::Pan => {}
         }
         // quem abre o texto deixa o passo aberto até o fim da digitação
         if !matches!(efeito, Efeito::EditarTexto(_)) {
@@ -580,7 +607,7 @@ impl Gesto {
 
     pub fn cursor(&self, v: &VistaQuadro, sob: Option<AcaoQuadro>) -> Cursor {
         match self.modo {
-            Modo::Pan => Cursor::MaoFechada,
+            Modo::Pan | Modo::Girar { .. } => Cursor::MaoFechada,
             Modo::Mover { .. } | Modo::Ponta { .. } => Cursor::Mover,
             Modo::Alca { n, .. } => cursor_da_alca(n),
             Modo::Criar { .. } | Modo::Caneta { .. } | Modo::Borracha => Cursor::Cruz,
@@ -589,6 +616,7 @@ impl Gesto {
                 let mao = self.espaco || v.ferramenta == Ferramenta::Mao;
                 match sob {
                     Some(AcaoQuadro::Alca(_) | AcaoQuadro::Ponta(_) | AcaoQuadro::Quadro) if mao => Cursor::Mao,
+                    Some(AcaoQuadro::Girar) => Cursor::Mao,
                     Some(AcaoQuadro::Alca(n)) => cursor_da_alca(n),
                     Some(AcaoQuadro::Ponta(_)) => Cursor::Mover,
                     Some(AcaoQuadro::Quadro) if v.ferramenta != Ferramenta::Selecionar => Cursor::Cruz,
@@ -835,6 +863,59 @@ mod tests {
         t.soltar((150.0, 400.0), NADA);
         assert_eq!((t.q.formas[2].liga_b, t.pontos(2)[1]), (None, (150.0, 400.0)));
         assert_eq!(t.passos(), 3);
+    }
+
+    #[test]
+    fn girar_pela_alca_com_shift_e_um_passo() {
+        let graus = |t: &T, i: usize| t.q.formas[i].angulo.to_degrees();
+        let mut t = T::com_duas();
+        t.q.sel = vec![t.q.formas[0].id];
+        // centro (50, 50); a alça em cima, arrastada para a direita: 90 graus
+        t.acao(AcaoQuadro::Girar, (50.0, -26.0), NADA, false);
+        assert_eq!(t.g.cursor(&t.v, None), Cursor::MaoFechada);
+        t.mexer((90.0, 10.0), NADA);
+        assert!((graus(&t, 0) - 45.0).abs() < 0.01);
+        assert_eq!(t.soltar((126.0, 50.0), NADA), Efeito::Editou);
+        assert!((graus(&t, 0) - 90.0).abs() < 0.01);
+        assert_eq!(t.g.cursor(&t.v, Some(AcaoQuadro::Girar)), Cursor::Mao);
+        // Shift trava o giro final em 15 graus
+        t.q.formas[0].angulo = 7f32.to_radians();
+        t.acao(AcaoQuadro::Girar, (50.0, -26.0), SHIFT, false);
+        t.soltar((60.0, -26.0), SHIFT);
+        assert!((graus(&t, 0) - 15.0).abs() < 0.01, "{}", graus(&t, 0));
+        // clicar sem arrastar não gira nem gasta histórico
+        t.acao(AcaoQuadro::Girar, (50.0, -26.0), NADA, false);
+        assert_eq!(t.soltar((50.0, -26.0), NADA), Efeito::Redesenhar);
+        assert_eq!(t.passos(), 2);
+
+        // várias: em torno do centro da seleção (150, 50)
+        let mut t = T::com_duas();
+        t.tecla(b'A' as u16, CTRL);
+        t.acao(AcaoQuadro::Girar, (150.0, -26.0), NADA, false);
+        t.soltar((226.0, 50.0), NADA);
+        let meio = |t: &T, i: usize| {
+            let (a, b) = caixa(&t.q.formas[i]);
+            ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+        };
+        assert!(distancia(meio(&t, 0), (150.0, -50.0)) < 0.01 && distancia(meio(&t, 1), (150.0, 150.0)) < 0.01);
+        assert!((graus(&t, 0) - 90.0).abs() < 0.01 && (graus(&t, 1) - 90.0).abs() < 0.01);
+        assert_eq!(t.passos(), 1);
+    }
+
+    #[test]
+    fn girada_pela_alca_e_pela_moldura() {
+        let mut t = T::novo();
+        let f = Forma { pontos: vec![(0.0, 0.0), (100.0, 20.0)], angulo: std::f32::consts::FRAC_PI_2, ..Default::default() };
+        t.q.sel = vec![t.q.criar(&f)];
+        // por dentro da moldura girada arrasta; onde ela estaria sem giro, não
+        assert!(na_selecao(&t.q, (50.0, 55.0)) && !na_selecao(&t.q, (5.0, 10.0)));
+        // a alça SE aparece em (40, 60); descer alarga e o canto NO (60, -40) fica
+        t.acao(AcaoQuadro::Alca(4), (40.0, 60.0), NADA, false);
+        t.soltar((40.0, 110.0), NADA);
+        let (a, b) = caixa(&t.q.formas[0]);
+        assert!((b.0 - a.0 - 150.0).abs() < 0.01 && (b.1 - a.1 - 20.0).abs() < 0.01, "{a:?} {b:?}");
+        let no = girar(a, ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), std::f32::consts::FRAC_PI_2);
+        assert!(distancia(no, (60.0, -40.0)) < 0.01, "{no:?}");
     }
 
     #[test]

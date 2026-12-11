@@ -56,7 +56,16 @@ pub struct Forma {
     /// Forma presa na última ponta.
     pub liga_b: Option<u64>,
     /// Formas com o mesmo número se selecionam e se movem juntas.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub grupo: Option<u64>,
+    /// Giro em radianos em torno do centro (positivo = horário na tela). Só nas formas de
+    /// caixa: Linha, Seta e Caneta giram os próprios pontos.
+    #[serde(skip_serializing_if = "sem_angulo")]
+    pub angulo: f32,
+}
+
+fn sem_angulo(a: &f32) -> bool {
+    *a == 0.0
 }
 
 impl Default for Forma {
@@ -77,6 +86,7 @@ impl Default for Forma {
             liga_a: None,
             liga_b: None,
             grupo: None,
+            angulo: 0.0,
         }
     }
 }
@@ -175,6 +185,46 @@ fn centro(f: &Forma) -> Ponto {
     ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
 }
 
+/// O giro que vale para a forma.
+fn angulo_de(f: &Forma) -> f32 {
+    if f.figura.e_caixa() && f.angulo.is_finite() { f.angulo } else { 0.0 }
+}
+
+/// `p` girado de `angulo` em torno de `c`.
+pub fn girar(p: Ponto, c: Ponto, angulo: f32) -> Ponto {
+    let (s, co) = angulo.sin_cos();
+    let (x, y) = (p.0 - c.0, p.1 - c.1);
+    (c.0 + x * co - y * s, c.1 + x * s + y * co)
+}
+
+/// Em [-PI, PI); o quase zero vira zero (e não vai para o JSON).
+fn normalizar(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let a = (a + PI).rem_euclid(TAU) - PI;
+    if a.abs() < 1e-4 { 0.0 } else { a }
+}
+
+/// Caixa alinhada aos eixos em volta da forma como ela aparece (girada).
+pub fn caixa_girada(f: &Forma) -> Caixa {
+    let (a, b) = caixa(f);
+    let angulo = angulo_de(f);
+    if angulo == 0.0 {
+        return (a, b);
+    }
+    let c = centro(f);
+    let (hx, hy) = ((b.0 - a.0) / 2.0, (b.1 - a.1) / 2.0);
+    let (s, co) = angulo.sin_cos();
+    let (s, co) = (s.abs(), co.abs());
+    let (x, y) = match f.figura {
+        Figura::Elipse => ((hx * co).hypot(hy * s), (hx * s).hypot(hy * co)),
+        Figura::Losango => ((hx * co).max(hy * s), (hx * s).max(hy * co)),
+        Figura::Retangulo | Figura::Linha | Figura::Seta | Figura::Caneta | Figura::Texto | Figura::Nota | Figura::Imagem => {
+            (hx * co + hy * s, hx * s + hy * co)
+        }
+    };
+    ((c.0 - x, c.1 - y), (c.0 + x, c.1 + y))
+}
+
 fn distancia(a: Ponto, b: Ponto) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
@@ -207,6 +257,8 @@ fn distancia_ao_contorno(f: &Forma, p: Ponto) -> f32 {
 /// `p` está na área de uma forma de caixa (cantos arredondados não contam).
 fn dentro(f: &Forma, p: Ponto) -> bool {
     let (a, b) = caixa(f);
+    // no referencial da forma, sem o giro
+    let p = girar(p, centro(f), -angulo_de(f));
     if !f.figura.e_caixa() || p.0 < a.0 || p.0 > b.0 || p.1 < a.1 || p.1 > b.1 {
         return false;
     }
@@ -225,6 +277,8 @@ fn na_borda(f: &Forma, alvo: Ponto) -> Ponto {
     let (a, b) = caixa(f);
     let c = centro(f);
     let (hx, hy) = ((b.0 - a.0) / 2.0, (b.1 - a.1) / 2.0);
+    let angulo = angulo_de(f);
+    let alvo = girar(alvo, c, -angulo);
     let (dx, dy) = (alvo.0 - c.0, alvo.1 - c.1);
     let d = dx.hypot(dy);
     if hx <= 0.0 || hy <= 0.0 || d <= 0.0 {
@@ -238,7 +292,7 @@ fn na_borda(f: &Forma, alvo: Ponto) -> Ponto {
             _ => x.max(y),
         };
     let t = t + FOLGA / d;
-    (c.0 + dx * t, c.1 + dy * t)
+    girar((c.0 + dx * t, c.1 + dy * t), c, angulo)
 }
 
 /// Troca cada quina por uma curva.
@@ -260,10 +314,22 @@ fn arredondar(v: &[Ponto], raio: f32) -> Vec<Ponto> {
     r
 }
 
-/// A forma como polilinhas limpas, em coordenadas do mundo: `(pontos, fechado)`. `zoom` só
+/// A forma como polilinhas limpas, em coordenadas do mundo e já girada: `(pontos, fechado)`. `zoom` só
 /// decide quantos pontos a elipse tem. Texto não tem contorno. O traço à mão é à parte
 /// (`rabisco`).
 pub fn contorno(f: &Forma, zoom: f32) -> Vec<(Vec<Ponto>, bool)> {
+    let mut v = contorno_sem_giro(f, zoom);
+    let angulo = angulo_de(f);
+    if angulo != 0.0 {
+        let c = centro(f);
+        for p in v.iter_mut().flat_map(|(pontos, _)| pontos) {
+            *p = girar(*p, c, angulo);
+        }
+    }
+    v
+}
+
+fn contorno_sem_giro(f: &Forma, zoom: f32) -> Vec<(Vec<Ponto>, bool)> {
     let (Some(&p0), Some(&pn)) = (f.pontos.first(), f.pontos.last()) else { return Vec::new() };
     let (a, b) = caixa(f);
     let (w, h) = (b.0 - a.0, b.1 - a.1);
@@ -397,6 +463,9 @@ pub fn de_texto(t: &str) -> Option<Vec<Forma>> {
     for f in &mut v {
         f.espessura = f.espessura.clamp(0.5, 32.0);
         f.opacidade = f.opacidade.clamp(0.0, 1.0);
+        if !f.angulo.is_finite() {
+            f.angulo = 0.0;
+        }
         if let Some((i, _)) = f.texto.char_indices().nth(TEXTO_COLADO) {
             f.texto.truncate(i);
         }
@@ -527,7 +596,7 @@ impl Quadro {
     pub fn marcar_area(&mut self, a: Ponto, b: Ponto) {
         let (min, max) = ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
         let cabe = |f: &&Forma| {
-            let (de, ate) = caixa(f);
+            let (de, ate) = caixa_girada(f);
             !f.pontos.is_empty() && de.0 >= min.0 && de.1 >= min.1 && ate.0 <= max.0 && ate.1 <= max.1
         };
         self.sel = self.formas.iter().filter(cabe).map(|f| f.id).collect();
@@ -643,7 +712,7 @@ impl Quadro {
         }
         let caixas: Vec<Caixa> = unidades
             .iter()
-            .map(|u| envolver(u.iter().flat_map(|&i| self.formas[i].pontos.iter().copied())).unwrap_or_default())
+            .map(|u| envolver(u.iter().flat_map(|&i| <[Ponto; 2]>::from(caixa_girada(&self.formas[i])))).unwrap_or_default())
             .collect();
         let total = envolver(caixas.iter().flat_map(|c| [c.0, c.1])).unwrap_or_default();
         let vertical = modo >= 3;
@@ -687,27 +756,93 @@ impl Quadro {
         self.religar();
     }
 
-    /// Retângulo que envolve a seleção.
+    fn marcadas(&self) -> impl Iterator<Item = &Forma> {
+        self.formas.iter().filter(|f| self.sel.contains(&f.id) && !f.pontos.is_empty())
+    }
+
+    /// A moldura da seleção. Uma forma sozinha: a caixa dela sem o giro (o referencial das
+    /// alças, ver `angulo_sel`); várias: `limites_sel`.
     pub fn caixa_sel(&self) -> Option<Caixa> {
-        let marcadas = self.formas.iter().filter(|f| self.sel.contains(&f.id));
-        envolver(marcadas.flat_map(|f| f.pontos.iter().copied()))
+        let mut m = self.marcadas();
+        match (m.next(), m.next()) {
+            (Some(f), None) => Some(caixa(f)),
+            _ => self.limites_sel(),
+        }
+    }
+
+    /// Caixa alinhada aos eixos em volta de tudo o que está selecionado, como aparece.
+    pub fn limites_sel(&self) -> Option<Caixa> {
+        envolver(self.marcadas().flat_map(|f| <[Ponto; 2]>::from(caixa_girada(f))))
+    }
+
+    /// O giro da moldura: o da forma selecionada sozinha; várias, zero.
+    pub fn angulo_sel(&self) -> f32 {
+        let mut m = self.marcadas();
+        match (m.next(), m.next()) {
+            (Some(f), None) => angulo_de(f),
+            _ => 0.0,
+        }
+    }
+
+    /// Redimensionar só mantendo a proporção: imagem não distorce, e escala desigual não
+    /// existe para uma forma girada no meio de várias.
+    pub fn so_proporcional(&self) -> bool {
+        let varias = self.marcadas().nth(1).is_some();
+        self.marcadas().any(|f| f.figura == Figura::Imagem || (varias && angulo_de(f) != 0.0))
+    }
+
+    /// Dentro de um gesto, a seleção volta a como estava no `comecar`.
+    fn voltar_ao_comeco(&mut self) {
+        let Some(antes) = &self.antes else { return };
+        for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
+            if let Some(original) = antes.iter().find(|o| o.id == f.id) {
+                f.clone_from(original);
+            }
+        }
+    }
+
+    /// Arrasto da alça `alca` por `delta` (do mundo), partindo de `caixa` = `caixa_sel` do
+    /// começo do gesto. Numa forma girada o arrasto vale no referencial dela.
+    pub fn arrastar_alca(&mut self, alca: u8, caixa: Caixa, delta: Ponto, shift: bool) {
+        let delta = girar(delta, (0.0, 0.0), -self.angulo_sel());
+        let (de, para) = arrasto_alca(alca, caixa, delta);
+        self.redimensionar_sel(de, para, shift);
+    }
+
+    /// Gira a seleção de `angulo` em torno de `c`. Dentro de um gesto parte das formas como
+    /// estavam no `comecar`: passe sempre o giro total.
+    pub fn girar_sel(&mut self, c: Ponto, angulo: f32) {
+        self.voltar_ao_comeco();
+        if angulo != 0.0 {
+            self.soltar_da_selecao();
+            for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
+                if f.figura.e_caixa() {
+                    let m = centro(f);
+                    let n = girar(m, c, angulo);
+                    for p in &mut f.pontos {
+                        *p = (p.0 + n.0 - m.0, p.1 + n.1 - m.1);
+                    }
+                    f.angulo = normalizar(f.angulo + angulo);
+                } else {
+                    for p in &mut f.pontos {
+                        *p = girar(*p, c, angulo);
+                    }
+                }
+            }
+        }
+        self.religar();
     }
 
     /// Leva a seleção da caixa `de` para a caixa `para` (cada uma: canto fixo e canto da
     /// alça; passar do canto fixo espelha). Dentro de um gesto, parte das formas como
-    /// estavam no `comecar`: passe sempre a caixa do começo em `de`.
+    /// estavam no `comecar`: passe sempre a caixa do começo em `de`. Com uma forma girada
+    /// sozinha, `de` e `para` são no referencial dela, e o canto fixo não sai do lugar.
     pub fn redimensionar_sel(&mut self, de: Caixa, para: Caixa, shift: bool) {
         // o gesto recomeça das formas originais: arrastar de volta desfaz o arrasto
-        if let Some(antes) = &self.antes {
-            for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
-                if let Some(original) = antes.iter().find(|o| o.id == f.id) {
-                    f.clone_from(original);
-                }
-            }
-        }
+        self.voltar_ao_comeco();
         if de != para {
-            // imagem não distorce
-            let shift = shift || self.formas.iter().any(|f| f.figura == Figura::Imagem && self.sel.contains(&f.id));
+            let shift = shift || self.so_proporcional();
+            let angulo = self.angulo_sel();
             let para = if shift { proporcional(de, para) } else { para };
             let eixo = |v: f32, d0: f32, d1: f32, p0: f32, p1: f32| {
                 // seleção sem largura (linha em pé): só desloca
@@ -715,8 +850,17 @@ impl Quadro {
             };
             self.soltar_da_selecao();
             for f in self.formas.iter_mut().filter(|f| self.sel.contains(&f.id)) {
+                // onde o canto fixo aparece antes
+                let fixo = girar(de.0, centro(f), angulo);
                 for p in &mut f.pontos {
                     *p = (eixo(p.0, de.0 .0, de.1 .0, para.0 .0, para.1 .0), eixo(p.1, de.0 .1, de.1 .1, para.0 .1, para.1 .1));
+                }
+                // o centro mudou, e com ele o eixo do giro: devolve o canto fixo ao lugar
+                if angulo != 0.0 {
+                    let agora = girar(para.0, centro(f), angulo);
+                    for p in &mut f.pontos {
+                        *p = (p.0 + fixo.0 - agora.0, p.1 + fixo.1 - agora.1);
+                    }
                 }
             }
         }
@@ -892,6 +1036,132 @@ mod tests {
             q.acrescentar_ponto(c, p);
         }
         assert_eq!(pontos(&q, c), [(0.0, 0.0), (2.0, 0.0), (4.0, 0.0)]);
+    }
+
+    fn girada(figura: Figura, a: Ponto, b: Ponto, graus: f32) -> Forma {
+        Forma { angulo: graus.to_radians(), arredondado: false, ..forma(figura, a, b) }
+    }
+
+    #[test]
+    fn forma_girada_no_contorno_no_clique_e_na_caixa() {
+        // 100x20 deitada, de pé a 90 graus em torno de (50, 10)
+        let r = Forma { fundo: Some(0), ..girada(Figura::Retangulo, (0.0, 0.0), (100.0, 20.0), 90.0) };
+        let c = contorno(&r, 1.0).remove(0).0;
+        perto(c[0], (60.0, -40.0));
+        perto(c[2], (40.0, 60.0));
+        let (a, b) = caixa_girada(&r);
+        perto(a, (40.0, -40.0));
+        perto(b, (60.0, 60.0));
+        assert!(dentro(&r, (50.0, 50.0)) && !dentro(&r, (90.0, 10.0)));
+        let borda = na_borda(&r, (50.0, 500.0));
+        perto(borda, (50.0, 60.0 + FOLGA));
+        let mut q = Quadro::novo(vec![]);
+        let id = q.criar(&r);
+        assert_eq!((q.em((50.0, -35.0), 1.0), q.em((5.0, 10.0), 1.0), q.sobre((50.0, 55.0), 1.0)), (Some(id), None, Some(id)));
+        // laço: vale a caixa girada
+        q.marcar_area((-1.0, -1.0), (101.0, 21.0));
+        assert!(q.sel.is_empty());
+        q.marcar_area((39.0, -41.0), (61.0, 61.0));
+        assert_eq!(q.sel, [id]);
+        // sozinha: moldura sem giro; os limites, com
+        assert_eq!(q.caixa_sel(), Some(((0.0, 0.0), (100.0, 20.0))));
+        perto(q.limites_sel().unwrap().0, (40.0, -40.0));
+        let outra = q.criar(&ret((70.0, 0.0), (80.0, 10.0)));
+        q.sel.push(outra);
+        perto(q.caixa_sel().unwrap().0, (40.0, -40.0));
+        assert_eq!(q.angulo_sel(), 0.0);
+        q.alinhar(0);
+        perto(caixa_girada(&q.formas[1]).0, (40.0, 0.0));
+        // elipse e losango têm caixa própria; linha ignora o campo
+        let e = caixa_girada(&girada(Figura::Elipse, (0.0, 0.0), (100.0, 100.0), 45.0));
+        perto(e.0, (0.0, 0.0));
+        perto(e.1, (100.0, 100.0));
+        let l = caixa_girada(&girada(Figura::Losango, (0.0, 0.0), (100.0, 100.0), 45.0));
+        perto(l.0, (14.645, 14.645));
+        assert_eq!(caixa_girada(&girada(Figura::Linha, (0.0, 0.0), (10.0, 0.0), 90.0)), ((0.0, 0.0), (10.0, 0.0)));
+    }
+
+    #[test]
+    fn girar_a_selecao_num_passo_so() {
+        let mut q = Quadro::novo(vec![]);
+        let r = q.criar(&ret((0.0, 0.0), (10.0, 10.0)));
+        let l = q.criar(&forma(Figura::Linha, (90.0, 5.0), (110.0, 5.0)));
+        q.sel = vec![r, l];
+        q.comecar();
+        q.girar_sel((55.0, 5.0), 1.0);
+        q.girar_sel((55.0, 5.0), std::f32::consts::FRAC_PI_2);
+        q.terminar();
+        // o total vale, não a soma; a caixa muda de lugar e guarda o ângulo, a linha gira os pontos
+        perto(pontos(&q, r)[0], (50.0, -50.0));
+        perto(pontos(&q, r)[1], (60.0, -40.0));
+        perto(pontos(&q, l)[0], (55.0, 40.0));
+        perto(pontos(&q, l)[1], (55.0, 60.0));
+        assert!((q.formas[0].angulo - std::f32::consts::FRAC_PI_2).abs() < 1e-6 && q.formas[1].angulo == 0.0);
+        assert!(q.desfazer() && !q.desfazer());
+        assert_eq!(pontos(&q, r), [(0.0, 0.0), (10.0, 10.0)]);
+        // a volta completa não deixa resto
+        q.sel = vec![r];
+        q.girar_sel((5.0, 5.0), std::f32::consts::TAU);
+        assert_eq!(q.formas[0].angulo, 0.0);
+    }
+
+    #[test]
+    fn redimensionar_girada_deixa_o_canto_oposto_parado() {
+        let canto = |q: &Quadro, qual: fn(Caixa) -> Ponto| {
+            let f = &q.formas[0];
+            girar(qual(caixa(f)), centro(f), f.angulo)
+        };
+        let no: fn(Caixa) -> Ponto = |c| c.0;
+        let se: fn(Caixa) -> Ponto = |c| c.1;
+        let so: fn(Caixa) -> Ponto = |c| (c.0 .0, c.1 .1);
+        for graus in [90.0, 30.0, -135.0] {
+            for figura in [Figura::Retangulo, Figura::Imagem] {
+                // alça, o canto que fica parado
+                for (alca, fixo) in [(4, no), (0, se), (2, so), (1, so), (3, no)] {
+                    // imagem não tem alça de lado
+                    if figura == Figura::Imagem && alca % 2 == 1 {
+                        continue;
+                    }
+                    let mut q = Quadro::novo(vec![]);
+                    let id = q.criar(&girada(figura, (0.0, 0.0), (100.0, 40.0), graus));
+                    q.sel = vec![id];
+                    let antes = canto(&q, fixo);
+                    let de = q.caixa_sel().unwrap();
+                    q.comecar();
+                    q.arrastar_alca(alca, de, (13.0, 7.0), false);
+                    q.arrastar_alca(alca, de, (30.0, 20.0), false);
+                    perto(canto(&q, fixo), antes);
+                    assert_ne!(caixa(&q.formas[0]), de, "{graus} {alca}");
+                }
+            }
+        }
+        // a 90 graus, descer o mouse alarga a forma
+        let mut q = Quadro::novo(vec![]);
+        let id = q.criar(&girada(Figura::Retangulo, (0.0, 0.0), (100.0, 40.0), 90.0));
+        q.sel = vec![id];
+        q.arrastar_alca(4, ((0.0, 0.0), (100.0, 40.0)), (0.0, 50.0), false);
+        let (a, b) = caixa(&q.formas[0]);
+        perto((b.0 - a.0, b.1 - a.1), (150.0, 40.0));
+        // várias com uma girada: só proporcional
+        let outra = q.criar(&ret((200.0, 0.0), (210.0, 10.0)));
+        assert!(!q.so_proporcional());
+        q.sel.push(outra);
+        assert!(q.so_proporcional());
+    }
+
+    #[test]
+    fn angulo_no_json_na_copia_e_no_colar() {
+        let r = girada(Figura::Nota, (0.0, 0.0), (10.0, 10.0), 30.0);
+        let t = para_texto(std::slice::from_ref(&r)).unwrap();
+        assert_eq!(de_texto(&t).unwrap()[0].angulo, r.angulo);
+        let reta = serde_json::to_string(&Forma::default()).unwrap();
+        assert!(!reta.contains("\"angulo\"") && !reta.contains("grupo"), "{reta}");
+        let ruim = format!("{MARCA}[{{\"pontos\":[[0,0],[1,1]],\"angulo\":1e300}}]");
+        assert_eq!(de_texto(&ruim).unwrap()[0].angulo, 0.0);
+        let mut q = Quadro::novo(vec![]);
+        q.sel = vec![q.criar(&r)];
+        q.duplicar_sel();
+        assert_eq!(q.formas[1].angulo, r.angulo);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! px = canto de `area` + `camera.tela(p) * s`.
 
 use super::campo::Campo;
-use super::quadro::{caixa, contorno, nome_de_imagem_ok, rabisco, Caixa, Camera, Figura, Forma, Ponto, Quadro, Traco};
+use super::quadro::{caixa, caixa_girada, contorno, girar, nome_de_imagem_ok, rabisco, Caixa, Camera, Figura, Forma, Ponto, Quadro, Traco};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer, Shape, TextoLayout};
 use std::path::{Path, PathBuf};
 
@@ -109,6 +109,8 @@ pub enum AcaoQuadro {
     /// Alça de redimensionar, em volta de `caixa_sel` no sentido do relógio:
     /// 0 NO, 1 N, 2 NE, 3 L, 4 SE, 5 S, 6 SO, 7 O.
     Alca(u8),
+    /// Alça redonda de girar, acima da moldura.
+    Girar,
     /// Ponta de uma linha ou seta selecionada sozinha: 0 a primeira, 1 a última.
     Ponta(u8),
     /// Fundo de barra ou painel: o clique não passa para o desenho.
@@ -181,6 +183,8 @@ pub fn para_mundo(camera: Camera, area: Rect, s: f32, px: Ponto) -> Ponto {
 
 const FOLGA_SEL: f32 = 6.0;
 const ALCA: f32 = 9.0;
+/// Quanto a alça de girar fica acima do meio do topo da moldura.
+const GIRO: f32 = 20.0;
 const FONTE: &str = "Ink Free";
 const LETRA: f32 = 20.0;
 
@@ -225,9 +229,12 @@ pub fn alcas(area: Rect, s: f32, camera: Camera, quadro: &Quadro) -> Vec<(Rect, 
     let (x0, x1, x2) = (m.x, m.x + m.w / 2.0, m.x + m.w);
     let (y0, y1, y2) = (m.y, m.y + m.h / 2.0, m.y + m.h);
     let volta = [(x0, y0), (x1, y0), (x2, y0), (x2, y1), (x2, y2), (x1, y2), (x0, y2), (x0, y1)];
-    // imagem não distorce: só os cantos (um lado, com a proporção presa, não encolheria)
-    let imagem = quadro.formas.iter().any(|f| f.figura == Figura::Imagem && quadro.sel.contains(&f.id));
-    volta.iter().enumerate().filter(|(i, _)| !imagem || i % 2 == 0).map(|(i, &p)| (em(p), AcaoQuadro::Alca(i as u8))).collect()
+    // proporção presa: só os cantos (um lado não encolheria)
+    let presa = quadro.so_proporcional();
+    // forma girada sozinha: as alças giram junto, em torno do mesmo centro
+    let girada = |p: Ponto| em(girar(p, (x1, y1), quadro.angulo_sel()));
+    let cantos = volta.iter().enumerate().filter(|(i, _)| !presa || i % 2 == 0).map(|(i, &p)| (girada(p), AcaoQuadro::Alca(i as u8)));
+    cantos.chain([(girada((x1, y0 - GIRO * s)), AcaoQuadro::Girar)]).collect()
 }
 
 /// Desenha a tela de desenho em `area` (chame depois de `r.begin()`; não apresenta).
@@ -271,13 +278,15 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
         if f.pontos.is_empty() {
             continue;
         }
-        let (a, b) = caixa(f);
+        let (a, b) = caixa_girada(f);
         let (a, b) = (tela(&a), tela(&b));
         // folga para a ponta da seta, o tremido e o traço grosso
         let folga = (24.0 + f.espessura) * z;
         if b.0 + folga < area.x || a.0 - folga > area.x + area.w || b.1 + folga < area.y || a.1 - folga > area.y + area.h {
             continue;
         }
+        let (a, b) = caixa(f);
+        let (a, b) = (tela(&a), tela(&b));
         let alfa = f.opacidade.clamp(0.0, 1.0);
         if f.figura == Figura::Imagem {
             imagem(r, &v.pasta, &f.arquivo, Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1), alfa);
@@ -431,12 +440,12 @@ fn selecao(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, alcas
     if let Some(m) = moldura(area, s, v.camera, quadro).filter(|_| !sozinha) {
         r.stroke_poly(&cantos(m), true, 1.0 * s, ROXO, 1);
     }
-    for &(q, _) in alcas {
+    for &(q, a) in alcas {
         let (borda, dentro) = (q.w / 2.0, q.inflate(-1.2 * s));
-        // quadradinho nas caixas, bolinha nas pontas
-        let raio = if sozinha { borda } else { 2.5 * s };
-        r.round_rect(q, raio, ROXO);
-        r.round_rect(dentro, if sozinha { dentro.w / 2.0 } else { 1.5 * s }, BRANCO);
+        // quadradinho nas caixas, bolinha nas pontas e no giro
+        let redonda = sozinha || a == AcaoQuadro::Girar;
+        r.round_rect(q, if redonda { borda } else { 2.5 * s }, ROXO);
+        r.round_rect(dentro, if redonda { dentro.w / 2.0 } else { 1.5 * s }, BRANCO);
     }
     if let Some((a, b)) = v.laco {
         let (a, b) = (para_tela(v.camera, area, s, a), para_tela(v.camera, area, s, b));
@@ -802,7 +811,7 @@ pub fn exportar(lista: Vec<Forma>, pasta: PathBuf, destino: &Path) -> Result<(),
     let folga = MARGEM + lista.iter().map(|f| f.espessura).fold(0.0, f32::max).min(100.0);
     let mut q = Quadro::novo(lista);
     q.sel = q.formas.iter().map(|f| f.id).collect();
-    let cx = q.caixa_sel().ok_or("Não há nada para exportar.")?;
+    let cx = q.limites_sel().ok_or("Não há nada para exportar.")?;
     let (w, h, k) = medida_png(cx, folga).ok_or("O desenho tem coordenadas inválidas.")?;
     let erro = |e: windows::core::Error| format!("Não consegui gravar o PNG ({e}).");
     let mut r = Renderer::new(w, h, k, "Segoe UI Variable Text").map_err(erro)?;
@@ -925,13 +934,13 @@ mod tests {
         }
         assert_eq!(em((area.x + area.w - 5.0, area.y + area.h - 5.0)), Some(AcaoQuadro::Quadro));
         let a = alcas(area, s, v.camera, &q);
-        assert_eq!(a.len(), 8);
+        assert_eq!(a.len(), 9);
         assert!(a.iter().all(|h| hits.contains(h)));
         // com imagem na seleção: só os cantos
         let i = q.criar(&Forma { figura: Figura::Imagem, pontos: vec![(0.0, 0.0), (10.0, 10.0)], ..Default::default() });
         q.sel = vec![i];
         let cantos_: Vec<AcaoQuadro> = alcas(area, s, v.camera, &q).iter().map(|h| h.1).collect();
-        assert_eq!(cantos_, [0, 2, 4, 6].map(AcaoQuadro::Alca));
+        assert_eq!(cantos_, [0, 2, 4, 6].map(AcaoQuadro::Alca).into_iter().chain([AcaoQuadro::Girar]).collect::<Vec<_>>());
         q.apagar_sel();
         // seta sozinha: só as pontas
         q.sel = vec![q.formas.iter().find(|f| f.figura == Figura::Seta).unwrap().id];
@@ -944,6 +953,25 @@ mod tests {
         desenhar(&mut r, area, &vazio, &mut v);
         assert!(v.textos.is_empty() && r.end_pixels().is_some());
         assert!(alcas(area, s, v.camera, &vazio).is_empty());
+    }
+
+    #[test]
+    fn alcas_giram_com_a_forma_sozinha() {
+        let mut q = Quadro::novo(Vec::new());
+        let f = Forma { pontos: vec![(0.0, 0.0), (100.0, 20.0)], angulo: std::f32::consts::FRAC_PI_2, ..Default::default() };
+        q.sel = vec![q.criar(&f)];
+        let area = Rect::new(0.0, 0.0, 500.0, 500.0);
+        let a = alcas(area, 1.0, Camera::default(), &q);
+        let meio = |acao| {
+            let r = a.iter().find(|h| h.1 == acao).unwrap().0;
+            (r.x + r.w / 2.0, r.y + r.h / 2.0)
+        };
+        let perto = |p: Ponto, x: f32, y: f32| assert!((p.0 - x).abs() < 0.01 && (p.1 - y).abs() < 0.01, "{p:?}");
+        assert_eq!(a.len(), 9);
+        // de pé em torno de (50, 10): o topo vai para a direita, e o giro além dele
+        perto(meio(AcaoQuadro::Alca(1)), 60.0 + FOLGA_SEL, 10.0);
+        perto(meio(AcaoQuadro::Girar), 60.0 + FOLGA_SEL + GIRO, 10.0);
+        perto(meio(AcaoQuadro::Alca(4)), 40.0 - FOLGA_SEL, 60.0 + FOLGA_SEL);
     }
 
     #[test]
