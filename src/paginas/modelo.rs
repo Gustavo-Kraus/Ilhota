@@ -160,6 +160,9 @@ impl Editor {
     /// Troca o tipo do bloco (um passo de desfazer). A divisória perde o texto.
     pub fn definir_tipo(&mut self, _linha: usize, _tipo: TipoBloco) {}
 
+    /// Escolha no menu `/`: apaga da `/` (char `barra`) até o cursor e troca o tipo, num passo só.
+    pub fn aplicar_menu(&mut self, _linha: usize, _barra: usize, _tipo: TipoBloco) {}
+
     /// Liga ou desliga a caixa de uma tarefa (um passo de desfazer).
     pub fn alternar_marcado(&mut self, _linha: usize) {}
 
