@@ -1,6 +1,7 @@
 //! Páginas: escrever e guardar texto numa janela própria (só Windows).
 
 pub mod armazem;
+pub mod blocos;
 #[allow(dead_code)]
 pub mod campo;
 pub mod desenho;

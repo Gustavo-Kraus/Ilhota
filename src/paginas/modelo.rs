@@ -1,12 +1,18 @@
 //! Modelo puro da página e do editor. "Linha" 0 é o título, a linha n é `blocos[n-1]`;
 //! `car` conta chars.
 
+use super::blocos::TipoBloco;
 use super::quadro::Forma;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Bloco {
     pub texto: String,
+    #[serde(default, skip_serializing_if = "TipoBloco::e_paragrafo")]
+    pub tipo: TipoBloco,
+    /// Só vale em `Tarefa`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marcado: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -137,6 +143,26 @@ impl Editor {
         }
     }
 
+    /// Tipo do bloco da linha (a 0, o título, é sempre parágrafo).
+    pub fn tipo(&self, linha: usize) -> TipoBloco {
+        linha.checked_sub(1).map_or(TipoBloco::Paragrafo, |n| self.pagina.blocos[n].tipo)
+    }
+
+    pub fn marcado(&self, linha: usize) -> bool {
+        linha.checked_sub(1).is_some_and(|n| self.pagina.blocos[n].marcado)
+    }
+
+    /// Posição numa lista numerada: 1 para o primeiro de uma sequência de blocos `Numerada`.
+    pub fn numero(&self, linha: usize) -> usize {
+        (1..linha).rev().take_while(|&l| self.tipo(l) == TipoBloco::Numerada).count() + 1
+    }
+
+    /// Troca o tipo do bloco (um passo de desfazer). A divisória perde o texto.
+    pub fn definir_tipo(&mut self, _linha: usize, _tipo: TipoBloco) {}
+
+    /// Liga ou desliga a caixa de uma tarefa (um passo de desfazer).
+    pub fn alternar_marcado(&mut self, _linha: usize) {}
+
     pub fn linhas(&self) -> usize {
         self.pagina.blocos.len() + 1
     }
@@ -248,7 +274,7 @@ impl Editor {
         primeira.push_str(partes.next().unwrap_or(""));
         let mut linha = de.linha;
         for parte in partes {
-            self.pagina.blocos.insert(linha, Bloco { texto: parte.into() });
+            self.pagina.blocos.insert(linha, Bloco { texto: parte.into(), ..Default::default() });
             linha += 1;
         }
         let car = self.tamanho(linha);
@@ -393,7 +419,7 @@ mod tests {
         Editor::novo(Pagina {
             id: "p".into(),
             titulo: titulo.into(),
-            blocos: blocos.iter().map(|t| Bloco { texto: (*t).into() }).collect(),
+            blocos: blocos.iter().map(|t| Bloco { texto: (*t).into(), ..Default::default() }).collect(),
             ..Default::default()
         })
     }
@@ -413,7 +439,7 @@ mod tests {
         let json = r#"{"id":"p","titulo":"T","blocos":[{"texto":"a"},{"texto":"b"}]}"#;
         let p: Pagina = serde_json::from_str(json).unwrap();
         assert_eq!((p.tipo, p.formas.len()), (Tipo::Texto, 0));
-        assert_eq!(p.blocos, [Bloco { texto: "a".into() }, Bloco { texto: "b".into() }]);
+        assert_eq!(p.blocos, [Bloco { texto: "a".into(), ..Default::default() }, Bloco { texto: "b".into(), ..Default::default() }]);
         assert!(!serde_json::to_string(&p).unwrap().contains("formas"));
         // desenho vai e volta com as formas
         let d = Pagina { tipo: Tipo::Desenho, formas: vec![Forma::default()], ..p };

@@ -378,7 +378,7 @@ fn dados_falsos() -> (Vec<Pagina>, Editor) {
     let pagina = |titulo: &str, blocos: &[&str]| Pagina {
         id: String::new(),
         titulo: titulo.into(),
-        blocos: blocos.iter().map(|t| Bloco { texto: (*t).into() }).collect(),
+        blocos: blocos.iter().map(|t| Bloco { texto: (*t).into(), ..Default::default() }).collect(),
         ..Default::default()
     };
     let aberta = pagina(
@@ -429,7 +429,7 @@ mod tests {
     }
 
     fn editor(titulo: &str, blocos: &[&str]) -> Editor {
-        let blocos = blocos.iter().map(|t| Bloco { texto: (*t).into() }).collect();
+        let blocos = blocos.iter().map(|t| Bloco { texto: (*t).into(), ..Default::default() }).collect();
         Editor::novo(Pagina { id: "p".into(), titulo: titulo.into(), blocos, ..Default::default() })
     }
 
