@@ -112,6 +112,58 @@ pub fn filtrar_menu(filtro: &str) -> Vec<TipoBloco> {
     MENU.into_iter().filter(|t| f.is_empty() || sem_acento(t.nome()).contains(&f) || t.apelidos().split(' ').any(|a| a.starts_with(&f))).collect()
 }
 
+/// Atalho de markdown: o que foi digitado antes do espaço (`#`, `1.`...) e o tipo que ele cria.
+pub fn tipo_do_atalho(antes: &str) -> Option<TipoBloco> {
+    Some(match antes {
+        "#" => TipoBloco::Titulo1,
+        "##" => TipoBloco::Titulo2,
+        "###" => TipoBloco::Titulo3,
+        "-" | "*" => TipoBloco::Marcador,
+        "[]" => TipoBloco::Tarefa,
+        ">" => TipoBloco::Citacao,
+        s if s.len() >= 2 && s.ends_with('.') && s[..s.len() - 1].bytes().all(|b| b.is_ascii_digit()) => TipoBloco::Numerada,
+        _ => return None,
+    })
+}
+
+/// Prefixo markdown de uma linha copiada (`numero` só vale na numerada).
+pub fn prefixo(tipo: TipoBloco, marcado: bool, numero: usize) -> String {
+    match tipo {
+        TipoBloco::Paragrafo => String::new(),
+        TipoBloco::Titulo1 => "# ".into(),
+        TipoBloco::Titulo2 => "## ".into(),
+        TipoBloco::Titulo3 => "### ".into(),
+        TipoBloco::Marcador => "- ".into(),
+        TipoBloco::Numerada => format!("{numero}. "),
+        TipoBloco::Tarefa => if marcado { "[x] " } else { "[ ] " }.into(),
+        TipoBloco::Citacao => "> ".into(),
+        TipoBloco::Divisoria => "---".into(),
+    }
+}
+
+/// Lê o prefixo markdown de uma linha colada: (tipo, marcado, resto). Sem prefixo, `None`.
+pub fn ler_prefixo(linha: &str) -> Option<(TipoBloco, bool, &str)> {
+    if linha == "---" {
+        return Some((TipoBloco::Divisoria, false, ""));
+    }
+    let simples = [
+        ("### ", TipoBloco::Titulo3, false),
+        ("## ", TipoBloco::Titulo2, false),
+        ("# ", TipoBloco::Titulo1, false),
+        ("- ", TipoBloco::Marcador, false),
+        ("* ", TipoBloco::Marcador, false),
+        ("> ", TipoBloco::Citacao, false),
+        ("[ ] ", TipoBloco::Tarefa, false),
+        ("[x] ", TipoBloco::Tarefa, true),
+        ("[X] ", TipoBloco::Tarefa, true),
+    ];
+    if let Some(r) = simples.iter().find_map(|(p, t, m)| linha.strip_prefix(p).map(|r| (*t, *m, r))) {
+        return Some(r);
+    }
+    let n = linha.bytes().take_while(u8::is_ascii_digit).count();
+    (n > 0 && n <= 9).then(|| linha[n..].strip_prefix(". ")).flatten().map(|r| (TipoBloco::Numerada, false, r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

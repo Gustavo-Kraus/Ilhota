@@ -419,6 +419,7 @@ impl Doc {
         // as imagens da anterior saem da memória (e as que falharam são tentadas de novo)
         self.r.remove_prefix("pagimg:");
         self.v.atual = i;
+        self.v.menu = None;
         self.v.rolagem = 0.0;
         self.v.fim_de_linha = false;
         self.v.x_desejado = None;
@@ -473,8 +474,22 @@ impl Doc {
     /// A rolagem acompanha o cursor.
     fn seguir(&mut self) {
         if let Aberta::Texto(ed) = &self.aberta {
+            // todo movimento e edição passam por aqui: o menu `/` fecha se o cursor saiu do trecho
+            self.v.atualizar_menu(ed);
             self.v.rolagem = rolar_para_cursor(&mut self.r, ed, &mut self.v);
         }
+    }
+
+    /// Escolhe um item do menu `/` (o marcado, sem `i`) e o fecha. `true` se o texto mudou.
+    fn escolher_menu(&mut self, i: Option<usize>) -> bool {
+        let (Aberta::Texto(ed), Some(m)) = (&mut self.aberta, self.v.menu) else { return false };
+        let itens = self.v.menu_itens(ed).unwrap_or_default();
+        self.v.menu = None;
+        let Some(&tipo) = itens.get(i.unwrap_or(m.sel)) else { return false };
+        ed.aplicar_menu(m.linha, m.barra, tipo);
+        self.editado();
+        self.seguir();
+        true
     }
 
     /// Passa um evento ao gesto do desenho; nas páginas de texto, nada acontece.
@@ -493,7 +508,12 @@ impl Doc {
     /// Texto no cursor. `true` se havia onde escrever.
     fn inserir(&mut self, s: &str) -> bool {
         match &mut self.aberta {
-            Aberta::Texto(ed) => ed.inserir(s),
+            Aberta::Texto(ed) => {
+                ed.inserir(s);
+                if s == "/" {
+                    self.v.abrir_menu(ed);
+                }
+            }
             Aberta::Desenho { titulo, .. } if self.no_titulo => titulo.inserir(s),
             Aberta::Desenho { vista, .. } => {
                 let Some(e) = &mut vista.edicao else { return false };
@@ -554,7 +574,14 @@ impl Doc {
     /// Ctrl+V. Escrevendo, o texto vai para o cursor; no desenho, vira formas. `true` se mudou.
     fn colar(&mut self, t: &str) -> bool {
         if self.tem_cursor() {
-            return self.inserir(t);
+            if let Aberta::Texto(ed) = &mut self.aberta {
+                ed.colando = true;
+            }
+            let r = self.inserir(t);
+            if let Aberta::Texto(ed) = &mut self.aberta {
+                ed.colando = false;
+            }
+            return r;
         }
         let mut t = t.replace('\r', "");
         let mut medida = (0.0, 0.0);
@@ -892,6 +919,10 @@ impl Estado {
             return Clique::Nada;
         }
         let alvo = self.alvo_em(x, y);
+        // clique fora do menu `/` o fecha
+        if !matches!(alvo, Some(Alvo::Lado(Acao::Menu(_)))) {
+            self.d.v.menu = None;
+        }
         let mut arrasto = Arrasto { px: (x, y), meio: None, texto: false };
         // dentro do texto o clique move o cursor; fora, encerra antes de chegar a qualquer outro
         if matches!(alvo, Some(Alvo::Quadro(AcaoQuadro::Quadro))) && self.d.na_edicao(x, y) {
@@ -917,6 +948,20 @@ impl Estado {
                 self.trocou_de_pagina();
             }
             Alvo::Lado(Acao::Nova) => return Clique::Menu,
+            // a caixa não move o cursor
+            Alvo::Lado(Acao::Marcar(l)) => {
+                if let Aberta::Texto(ed) = &mut self.d.aberta {
+                    ed.alternar_marcado(l);
+                }
+                self.d.editado();
+                self.mudou(true);
+                return Clique::Nada;
+            }
+            Alvo::Lado(Acao::Menu(k)) => {
+                let editou = self.d.escolher_menu(Some(k));
+                self.mudou(editou);
+                return Clique::Nada;
+            }
             Alvo::Titulo => {
                 // solta o que o gesto segurava (espaço): o KEYUP agora é do título
                 self.d.no_desenho(|g, q, v, _, _| {
@@ -996,6 +1041,7 @@ impl Estado {
 
     /// Perdeu o foco ou a captura: fecha o arrasto e o gesto.
     fn cancelar(&mut self) {
+        self.d.v.menu = None;
         self.d.terminar_edicao();
         let meio = self.arrasto.take().and_then(|a| a.meio);
         self.d.no_desenho(|g, q, v, _, _| {
@@ -1057,7 +1103,10 @@ impl Estado {
         }
         match &self.d.aberta {
             Aberta::Texto(_) => {
-                if self.arrasto.is_some() || x >= LATERAL * self.d.r.scale {
+                // sobre a caixa de tarefa e o menu `/`: seta
+                if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Marcar(_) | Acao::Menu(_)))) {
+                    IDC_ARROW
+                } else if self.arrasto.is_some() || x >= LATERAL * self.d.r.scale {
                     IDC_IBEAM
                 } else {
                     IDC_ARROW
@@ -1101,6 +1150,24 @@ impl Estado {
                 self.d.no_titulo = false;
                 self.mudou(false);
                 return None;
+            }
+            // com o menu `/` aberto, estas teclas são dele
+            if self.d.v.menu.is_some() && !m.ctrl && !m.alt {
+                let tecla = VIRTUAL_KEY(vk);
+                if let VK_UP | VK_DOWN | VK_RETURN | VK_ESCAPE = tecla {
+                    let mut editou = false;
+                    match tecla {
+                        VK_UP | VK_DOWN => {
+                            if let Aberta::Texto(ed) = &self.d.aberta {
+                                self.d.v.mover_menu(ed, tecla == VK_DOWN);
+                            }
+                        }
+                        VK_RETURN => editou = self.d.escolher_menu(None),
+                        _ => self.d.v.menu = None,
+                    }
+                    self.mudou(editou);
+                    return None;
+                }
             }
             return tecla(vk, m.ctrl, m.alt, m.shift);
         }
