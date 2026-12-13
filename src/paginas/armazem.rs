@@ -105,6 +105,98 @@ pub fn pasta_imagens(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.imagens"))
 }
 
+/// Onde ficam as apagadas: nunca se apaga de vez sem passar por aqui.
+pub fn pasta_lixeira(dir: &Path) -> PathBuf {
+    dir.join("lixeira")
+}
+
+/// `id`, ou `id-n` se já existe página ou pasta de imagens com esse nome em `dir`.
+fn livre(dir: &Path, id: &str) -> String {
+    let existe = |s: &str| dir.join(format!("{s}.json")).exists() || pasta_imagens(dir, s).exists();
+    let mut novo = id.to_string();
+    let mut n = 1;
+    while existe(&novo) {
+        novo = format!("{id}-{n}");
+        n += 1;
+    }
+    novo
+}
+
+/// Move `<de>/<id>.json` e `<id>.imagens/` para `<para>/<novo>.*`; falhando no meio, desfaz.
+fn mover(de: &Path, id: &str, para: &Path, novo: &str) -> io::Result<()> {
+    std::fs::create_dir_all(para)?;
+    let json = (de.join(format!("{id}.json")), para.join(format!("{novo}.json")));
+    std::fs::rename(&json.0, &json.1)?;
+    let (imgs, imgs_novo) = (pasta_imagens(de, id), pasta_imagens(para, novo));
+    if imgs.is_dir() {
+        if let Err(e) = std::fs::rename(&imgs, &imgs_novo) {
+            let _ = std::fs::rename(&json.1, &json.0);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn id_valido(id: &str) -> io::Result<()> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "id inválido"));
+    }
+    Ok(())
+}
+
+/// Manda a página (e as imagens) para a lixeira e a tira do índice. Nome repetido na
+/// lixeira ganha sufixo (`id-1`).
+pub fn apagar(dir: &Path, id: &str) -> io::Result<()> {
+    id_valido(id)?;
+    let lixeira = pasta_lixeira(dir);
+    mover(dir, id, &lixeira, &livre(&lixeira, id))?;
+    let ordem: Vec<String> = abrir(&dir.join(INDICE)).unwrap_or_default();
+    salvar_indice(dir, &ordem.into_iter().filter(|i| i != id).collect::<Vec<_>>())
+}
+
+pub fn listar_lixeira(dir: &Path) -> Vec<Pagina> {
+    listar(&pasta_lixeira(dir))
+}
+
+/// Tira da lixeira (com outro id se o seu já está em uso) e põe no fim do índice.
+/// Devolve o id final.
+pub fn restaurar(dir: &Path, id: &str) -> io::Result<String> {
+    id_valido(id)?;
+    let novo = livre(dir, id);
+    mover(&pasta_lixeira(dir), id, dir, &novo)?;
+    let mut ordem: Vec<String> = abrir(&dir.join(INDICE)).unwrap_or_default();
+    ordem.push(novo.clone());
+    salvar_indice(dir, &ordem)?;
+    Ok(novo)
+}
+
+/// A única função que apaga de vez (a tela pede confirmação antes).
+pub fn esvaziar_item(dir: &Path, id: &str) -> io::Result<()> {
+    id_valido(id)?;
+    let lixeira = pasta_lixeira(dir);
+    std::fs::remove_file(lixeira.join(format!("{id}.json")))?;
+    let imgs = pasta_imagens(&lixeira, id);
+    if imgs.is_dir() {
+        std::fs::remove_dir_all(imgs)?;
+    }
+    Ok(())
+}
+
+/// Grava uma cópia de `orig` com id novo (e as imagens copiadas). A ordem no índice é de quem chama.
+pub fn duplicar(dir: &Path, orig: &Pagina, titulo: String) -> io::Result<Pagina> {
+    let copia = Pagina { id: livre(dir, &crate::conexoes::novo_id()), titulo, ..orig.clone() };
+    let origem = pasta_imagens(dir, &orig.id);
+    if origem.is_dir() {
+        let destino = pasta_imagens(dir, &copia.id);
+        std::fs::create_dir_all(&destino)?;
+        for e in std::fs::read_dir(origem)?.flatten().filter(|e| e.path().is_file()) {
+            std::fs::copy(e.path(), destino.join(e.file_name()))?;
+        }
+    }
+    salvar(dir, &copia)?;
+    Ok(copia)
+}
+
 pub fn pasta() -> PathBuf {
     crate::config::dir().join("paginas")
 }
@@ -200,6 +292,78 @@ mod tests {
         let erro = salvar(&t.0, &pagina("", "T")).unwrap_err();
         assert_eq!(erro.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!t.0.exists());
+    }
+
+    #[test]
+    fn apagar_vai_para_a_lixeira_e_volta() {
+        let t = Tmp::novo();
+        for id in ["a", "b", "c"] {
+            salvar(&t.0, &pagina(id, id)).unwrap();
+        }
+        salvar_indice(&t.0, &["c".into(), "a".into(), "b".into()]).unwrap();
+        std::fs::create_dir_all(pasta_imagens(&t.0, "a")).unwrap();
+        std::fs::write(pasta_imagens(&t.0, "a").join("x.png"), "img").unwrap();
+        apagar(&t.0, "a").unwrap();
+        assert_eq!(ids(&t.0), ["c", "b"]);
+        assert!(!pasta_imagens(&t.0, "a").exists());
+        assert_eq!(listar_lixeira(&t.0), [pagina("a", "a")]);
+        assert_eq!(std::fs::read_to_string(pasta_imagens(&pasta_lixeira(&t.0), "a").join("x.png")).unwrap(), "img");
+        // a lixeira não aparece como página
+        assert_eq!(t.nomes(), ["b.json", "c.json", "indice.json", "lixeira"]);
+        assert_eq!(restaurar(&t.0, "a").unwrap(), "a");
+        assert_eq!(ids(&t.0), ["c", "b", "a"]);
+        assert!(listar_lixeira(&t.0).is_empty());
+        assert_eq!(std::fs::read_to_string(pasta_imagens(&t.0, "a").join("x.png")).unwrap(), "img");
+        // página que nunca foi gravada: erro, nada some
+        assert!(apagar(&t.0, "zzz").is_err());
+        assert_eq!(ids(&t.0), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn nome_repetido_na_lixeira_ganha_sufixo() {
+        let t = Tmp::novo();
+        for vez in ["um", "dois", "tres"] {
+            salvar(&t.0, &pagina("a", vez)).unwrap();
+            apagar(&t.0, "a").unwrap();
+        }
+        let l = listar_lixeira(&t.0);
+        assert_eq!(l.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["a", "a-1", "a-2"]);
+        assert_eq!(l.iter().map(|p| p.titulo.as_str()).collect::<Vec<_>>(), ["um", "dois", "tres"]);
+        // restaurar com o id já em uso também ganha sufixo
+        salvar(&t.0, &pagina("a", "viva")).unwrap();
+        assert_eq!(restaurar(&t.0, "a").unwrap(), "a-1");
+        assert_eq!(ids(&t.0), ["a-1", "a"]); // só a restaurada está no índice
+        assert_eq!(listar(&t.0)[0].titulo, "um");
+    }
+
+    #[test]
+    fn esvaziar_item_so_apaga_aquele() {
+        let t = Tmp::novo();
+        for id in ["a", "b"] {
+            salvar(&t.0, &pagina(id, id)).unwrap();
+            std::fs::create_dir_all(pasta_imagens(&t.0, id)).unwrap();
+            apagar(&t.0, id).unwrap();
+        }
+        esvaziar_item(&t.0, "a").unwrap();
+        let lix = pasta_lixeira(&t.0);
+        assert_eq!(listar_lixeira(&t.0), [pagina("b", "b")]);
+        assert!(!pasta_imagens(&lix, "a").exists() && pasta_imagens(&lix, "b").is_dir());
+        // id com caminho nunca sai da lixeira
+        assert!(esvaziar_item(&t.0, "..\\b").is_err());
+        assert!(restaurar(&t.0, "../x").is_err());
+    }
+
+    #[test]
+    fn duplicar_copia_imagens() {
+        let t = Tmp::novo();
+        salvar(&t.0, &pagina("a", "A")).unwrap();
+        std::fs::create_dir_all(pasta_imagens(&t.0, "a")).unwrap();
+        std::fs::write(pasta_imagens(&t.0, "a").join("x.png"), "img").unwrap();
+        let c = duplicar(&t.0, &pagina("a", "A"), "A (cópia)".into()).unwrap();
+        assert_ne!(c.id, "a");
+        assert_eq!(listar(&t.0).len(), 2);
+        assert_eq!(std::fs::read_to_string(pasta_imagens(&t.0, &c.id).join("x.png")).unwrap(), "img");
+        assert!(pasta_imagens(&t.0, "a").join("x.png").is_file());
     }
 
     #[test]

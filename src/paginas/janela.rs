@@ -442,6 +442,72 @@ impl Doc {
         self.mostrar(i);
     }
 
+    /// Grava a ordem da lista no `indice.json`.
+    fn salvar_ordem(&self) {
+        let ids: Vec<String> = self.paginas.iter().map(|p| p.id.clone()).collect();
+        if let Err(e) = armazem::salvar_indice(&self.dir, &ids) {
+            crate::log(&format!("paginas: não consegui gravar o índice ({e})"));
+        }
+    }
+
+    /// Abre a página `i` (gravando a atual) e devolve o índice dela; `None` se não deu.
+    fn ir_para_pagina(&mut self, i: usize) -> Option<usize> {
+        let id = self.paginas.get(i)?.id.clone();
+        self.abrir_pagina(i);
+        (self.paginas[self.v.atual].id == id).then_some(self.v.atual)
+    }
+
+    /// Duplica a página `i`: a cópia fica logo abaixo e é a que abre.
+    fn duplicar(&mut self, i: usize) {
+        let Some(i) = self.ir_para_pagina(i) else { return };
+        // ainda sem arquivo (vazia): não há o que copiar
+        if self.nova {
+            return;
+        }
+        let orig = self.pagina_aberta();
+        let titulo = if orig.titulo.is_empty() { String::new() } else { format!("{} (cópia)", orig.titulo) };
+        match armazem::duplicar(&self.dir, &orig, titulo) {
+            Ok(copia) => {
+                self.paginas.insert(i + 1, copia);
+                self.salvar_ordem();
+                self.mostrar(i + 1);
+            }
+            Err(e) => crate::log(&format!("paginas: não consegui duplicar ({e})")),
+        }
+    }
+
+    /// Manda a página `i` para a lixeira; abre a vizinha (ou uma vazia, se era a última).
+    fn excluir(&mut self, i: usize) {
+        let Some(i) = self.ir_para_pagina(i) else { return };
+        if !self.nova {
+            if let Err(e) = armazem::apagar(&self.dir, &self.paginas[i].id) {
+                crate::log(&format!("paginas: não consegui mandar para a lixeira ({e})"));
+                return;
+            }
+        }
+        self.paginas.remove(i);
+        // a apagada não pode ser regravada pelo timer
+        (self.nova, self.suja, self.falhou) = (false, false, false);
+        if self.paginas.is_empty() {
+            self.paginas.push(pagina_nova());
+            self.nova = true;
+        }
+        self.mostrar(i.min(self.paginas.len() - 1));
+    }
+
+    /// Tira da lixeira e abre a página (no fim da lista).
+    fn restaurar(&mut self, id: &str) {
+        match armazem::restaurar(&self.dir, id) {
+            Ok(novo) => {
+                if let Some(p) = armazem::listar(&self.dir).into_iter().find(|p| p.id == novo) {
+                    self.paginas.push(p);
+                    self.abrir_pagina(self.paginas.len() - 1);
+                }
+            }
+            Err(e) => crate::log(&format!("paginas: não consegui restaurar ({e})")),
+        }
+    }
+
     fn nova_pagina(&mut self, tipo: Tipo) {
         self.terminar_edicao();
         if self.nova && self.vazia() {
@@ -829,6 +895,7 @@ impl Estado {
                 self.hits_quadro = quadro_desenho::desenhar(&mut d.r, area, quadro, vista);
                 self.titulo = rect_titulo(area, d.r.scale, &self.hits_quadro);
                 let c = self.titulo.map(|rc| titulo_desenho(&mut d.r, rc, titulo, self.destaque, d.no_titulo, d.v.cursor_visivel));
+                sobrepor(&mut d.r, &d.v, self.hover, &mut self.hits);
                 c.filter(|_| d.no_titulo)
             }
         };
@@ -923,6 +990,11 @@ impl Estado {
         if !matches!(alvo, Some(Alvo::Lado(Acao::Menu(_)))) {
             self.d.v.menu = None;
         }
+        // o mesmo para o menu da página e a lixeira (o clique segue para o que estava embaixo)
+        let lixeira_aberta = self.d.v.lixeira.is_some();
+        if !matches!(alvo, Some(Alvo::Lado(Acao::Opcao(_) | Acao::Restaurar(_) | Acao::DeVez(_) | Acao::Nada))) {
+            (self.d.v.menu_pag, self.d.v.lixeira, self.d.v.confirmar) = (None, None, None);
+        }
         let mut arrasto = Arrasto { px: (x, y), meio: None, texto: false };
         // dentro do texto o clique move o cursor; fora, encerra antes de chegar a qualquer outro
         if matches!(alvo, Some(Alvo::Quadro(AcaoQuadro::Quadro))) && self.d.na_edicao(x, y) {
@@ -948,6 +1020,45 @@ impl Estado {
                 self.trocou_de_pagina();
             }
             Alvo::Lado(Acao::Nova) => return Clique::Menu,
+            Alvo::Lado(Acao::Mais(i)) => self.d.v.menu_pag = Some((i, x, y)),
+            Alvo::Lado(Acao::Lixeira) => {
+                self.d.v.lixeira = (!lixeira_aberta).then(|| armazem::listar_lixeira(&self.d.dir));
+            }
+            Alvo::Lado(Acao::Nada) => self.d.v.confirmar = None,
+            Alvo::Lado(Acao::Opcao(k)) => {
+                if let Some((i, ..)) = self.d.v.menu_pag.take() {
+                    self.gravar();
+                    if k == 0 {
+                        self.d.duplicar(i);
+                    } else {
+                        self.d.excluir(i);
+                    }
+                    self.trocou_de_pagina();
+                }
+            }
+            Alvo::Lado(Acao::Restaurar(k)) => {
+                let id = self.d.v.lixeira.as_ref().and_then(|l| l.get(k)).map(|p| p.id.clone());
+                (self.d.v.lixeira, self.d.v.confirmar) = (None, None);
+                if let Some(id) = id {
+                    self.gravar();
+                    self.d.restaurar(&id);
+                    self.trocou_de_pagina();
+                }
+            }
+            Alvo::Lado(Acao::DeVez(k)) => {
+                // o primeiro clique só pede confirmação
+                if self.d.v.confirmar == Some(k) {
+                    if let Some(p) = self.d.v.lixeira.as_ref().and_then(|l| l.get(k)) {
+                        if let Err(e) = armazem::esvaziar_item(&self.d.dir, &p.id) {
+                            crate::log(&format!("paginas: não consegui excluir de vez ({e})"));
+                        }
+                    }
+                    self.d.v.lixeira = Some(armazem::listar_lixeira(&self.d.dir));
+                    self.d.v.confirmar = None;
+                } else {
+                    self.d.v.confirmar = Some(k);
+                }
+            }
             // a caixa não move o cursor
             Alvo::Lado(Acao::Marcar(l)) => {
                 if let Aberta::Texto(ed) = &mut self.d.aberta {
@@ -993,6 +1104,19 @@ impl Estado {
         } else {
             Clique::Nada
         }
+    }
+
+    /// Botão direito: menu da página sobre um item da barra lateral.
+    fn menu_da_pagina(&mut self, x: f32, y: f32) {
+        if self.arrasto.is_some() {
+            return;
+        }
+        let i = match self.alvo_em(x, y) {
+            Some(Alvo::Lado(Acao::Pagina(i) | Acao::Mais(i))) => Some(i),
+            _ => None,
+        };
+        (self.d.v.menu_pag, self.d.v.lixeira, self.d.v.confirmar) = (i.map(|i| (i, x, y)), None, None);
+        self.mudou(false);
     }
 
     /// Botão do meio no desenho: arrasta a tela, com a mão emprestada. `true`: capturar.
@@ -1104,7 +1228,7 @@ impl Estado {
         match &self.d.aberta {
             Aberta::Texto(_) => {
                 // sobre a caixa de tarefa e o menu `/`: seta
-                if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Marcar(_) | Acao::Menu(_)))) {
+                if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Marcar(_) | Acao::Menu(_) | Acao::Opcao(_) | Acao::Restaurar(_) | Acao::DeVez(_) | Acao::Nada))) {
                     IDC_ARROW
                 } else if self.arrasto.is_some() || x >= LATERAL * self.d.r.scale {
                     IDC_IBEAM
@@ -1138,6 +1262,14 @@ impl Estado {
     /// WM_KEYDOWN/WM_KEYUP. `Some`: um comando de texto, para rodar fora do empréstimo.
     /// Com cursor ativo o gesto não vê tecla: letra de atalho é só letra.
     fn teclar(&mut self, vk: u16, m: Mods, solta: bool) -> Option<Comando> {
+        // Esc fecha o menu da página e a lixeira
+        if vk == VK_ESCAPE.0 && (self.d.v.menu_pag.is_some() || self.d.v.lixeira.is_some()) {
+            if !solta {
+                (self.d.v.menu_pag, self.d.v.lixeira, self.d.v.confirmar) = (None, None, None);
+                self.mudou(false);
+            }
+            return None;
+        }
         if self.d.tem_cursor() {
             if solta {
                 return None;
@@ -1500,6 +1632,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Clique::Imagem) => dialogo_imagem(hwnd),
                 Some(Clique::Nada) | None => {}
             }
+        }
+        WM_RBUTTONDOWN => {
+            let (x, y) = xy();
+            let _ = SetFocus(hwnd);
+            com(hwnd, |e| e.menu_da_pagina(x, y));
         }
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             let (x, y) = xy();
@@ -1890,6 +2027,44 @@ mod tests {
         assert_eq!(d.paginas.len(), 2);
         let tipos: Vec<Tipo> = armazem::listar(&t.0).iter().map(|p| p.tipo).collect();
         assert_eq!(tipos, [Tipo::Texto, Tipo::Desenho]);
+    }
+
+    #[test]
+    fn excluir_duplicar_e_restaurar() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        escrever(&mut d, "um");
+        d.nova_pagina(Tipo::Desenho);
+        riscar(&mut d);
+        d.nova_pagina(Tipo::Texto);
+        escrever(&mut d, "tres");
+        assert!(d.salvar());
+        // duplicar abre a cópia logo abaixo
+        d.duplicar(1);
+        assert_eq!((d.paginas.len(), d.v.atual, d.paginas[2].tipo), (4, 2, Tipo::Desenho));
+        assert_eq!(formas(&d), 1);
+        assert_eq!(armazem::listar(&t.0).len(), 4);
+        // excluir a aberta vai para a lixeira e abre a vizinha; não volta a ser gravada
+        let apagada = d.paginas[2].id.clone();
+        d.excluir(2);
+        assert_eq!((d.paginas.len(), d.v.atual), (3, 2));
+        assert!(d.salvar());
+        assert_eq!(armazem::listar(&t.0).len(), 3);
+        d.excluir(0);
+        assert_eq!((d.paginas.len(), d.v.atual, formas(&d)), (2, 0, 1));
+        assert_eq!(armazem::listar_lixeira(&t.0).len(), 2);
+        // restaurar abre a página de volta
+        d.restaurar(&apagada);
+        assert_eq!((d.paginas.len(), d.paginas[d.v.atual].id.as_str()), (3, apagada.as_str()));
+        assert_eq!(armazem::listar_lixeira(&t.0).len(), 1);
+        // apagar todas deixa uma nova vazia
+        while d.paginas.len() > 1 {
+            d.excluir(0);
+        }
+        d.excluir(0);
+        assert!(d.nova && d.vazia() && d.paginas.len() == 1);
+        assert!(armazem::listar(&t.0).is_empty());
+        assert_eq!(armazem::listar_lixeira(&t.0).len(), 4);
     }
 
     #[test]

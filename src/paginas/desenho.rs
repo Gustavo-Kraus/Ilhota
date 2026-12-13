@@ -26,6 +26,13 @@ const VAO: f32 = 6.0;
 const ITEM: f32 = 30.0;
 const LISTA_Y: f32 = 12.0;
 const NOVA_H: f32 = 44.0;
+const LIXEIRA_H: f32 = 30.0;
+/// Altura do rodapé da barra: "Lixeira" e "+ Nova página".
+const RODAPE: f32 = NOVA_H + LIXEIRA_H;
+const PAG_MENU_L: f32 = 170.0;
+const LIX_L: f32 = 440.0;
+const LIX_LINHA: f32 = 36.0;
+const VERMELHO: Color = rgb(0xD44C47);
 /// Recuo do texto dos itens de lista e da citação.
 const RECUO_ITEM: f32 = 28.0;
 const RECUO_CITACAO: f32 = 18.0;
@@ -53,6 +60,17 @@ pub enum Acao {
     /// Item da barra lateral.
     Pagina(usize),
     Nova,
+    /// Botão "⋯" do item `i` (aparece com o mouse sobre ele).
+    Mais(usize),
+    /// Rodapé "Lixeira".
+    Lixeira,
+    /// Item do menu da página: 0 Duplicar, 1 Excluir.
+    Opcao(usize),
+    /// Na lixeira, o item `k`: Restaurar e "Excluir de vez".
+    Restaurar(usize),
+    DeVez(usize),
+    /// Fundo de um menu ou painel: o clique não passa para o que está embaixo.
+    Nada,
     /// A área da página: o ponto vai para `pos_em`.
     Texto,
     /// Caixa de uma tarefa; o número é a linha do editor (1 = primeiro bloco).
@@ -86,6 +104,12 @@ pub struct Vista {
     /// Alternado pelo timer de piscar.
     pub cursor_visivel: bool,
     pub menu: Option<Menu>,
+    /// Menu da página `i` (botão direito ou "⋯"), aberto no ponto (x, y).
+    pub menu_pag: Option<(usize, f32, f32)>,
+    /// Lixeira aberta, com as páginas apagadas.
+    pub lixeira: Option<Vec<Pagina>>,
+    /// "Excluir de vez" do item `k` da lixeira espera o segundo clique.
+    pub confirmar: Option<usize>,
     blocos: Vec<Option<Pronto>>,
     titulos: Vec<Option<Pronto>>,
 }
@@ -335,7 +359,7 @@ pub fn rolar_para_cursor(r: &mut Renderer, ed: &Editor, v: &mut Vista) -> f32 {
 
 /// Quanto a lista da barra lateral pode rolar.
 pub fn rolagem_lista_max(r: &Renderer, paginas: usize) -> f32 {
-    (paginas as f32 * ITEM * r.scale - (r.height as f32 - (LISTA_Y + NOVA_H) * r.scale)).max(0.0)
+    (paginas as f32 * ITEM * r.scale - (r.height as f32 - (LISTA_Y + RODAPE) * r.scale)).max(0.0)
 }
 
 /// Desenha a janela inteira (sem apresentar) e devolve as áreas clicáveis; vale a última
@@ -351,6 +375,7 @@ pub fn desenhar(r: &mut Renderer, destaque: Color, paginas: &[Pagina], ed: &Edit
     hits.push((Rect::new(LATERAL * s, 0.0, w - LATERAL * s, h), Acao::Texto));
     hits.extend(caixas);
     menu(r, ed, v, hover, &mut hits);
+    sobrepor(r, v, hover, &mut hits);
     hits
 }
 
@@ -359,7 +384,7 @@ pub fn barra(r: &mut Renderer, paginas: &[Pagina], aberto: &str, v: &mut Vista, 
     let s = r.scale;
     let (lado, h) = (LATERAL * s, r.height as f32);
     r.round_rect(Rect::new(0.0, 0.0, lado, h), 0.0, BARRA);
-    let (topo, base) = (LISTA_Y * s, h - NOVA_H * s);
+    let (topo, base) = (LISTA_Y * s, h - RODAPE * s);
     v.rolagem_lista = v.rolagem_lista.clamp(0.0, rolagem_lista_max(r, paginas.len()));
     v.titulos.resize_with(paginas.len(), || None);
     r.push_clip(Rect::new(0.0, topo, lado, base - topo));
@@ -385,15 +410,98 @@ pub fn barra(r: &mut Renderer, paginas: &[Pagina], aberto: &str, v: &mut Vista, 
             r.desenhar_layout(t, tx.x, tx.y + (tx.h - t.altura()) / 2.0, TEXTO);
             r.pop_clip();
         }
-        hits.push((Rect::new(rc.x, rc.y.max(topo), rc.w, (rc.y + rc.h).min(base) - rc.y.max(topo)), a));
+        let visivel = Rect::new(rc.x, rc.y.max(topo), rc.w, (rc.y + rc.h).min(base) - rc.y.max(topo));
+        hits.push((visivel, a));
+        let mais = Acao::Mais(i);
+        if [Some(a), Some(mais)].contains(&hover) || v.menu_pag.is_some_and(|m| m.0 == i) {
+            let bt = Rect::new(rc.x + rc.w - 26.0 * s, rc.y + 3.0 * s, 22.0 * s, rc.h - 6.0 * s);
+            if hover == Some(mais) || v.menu_pag.is_some_and(|m| m.0 == i) {
+                r.round_rect(bt, 4.0 * s, BORDA);
+            }
+            for k in 0..3 {
+                r.circle(bt.x + bt.w / 2.0 + (k as f32 - 1.0) * 5.0 * s, bt.y + bt.h / 2.0, 1.4 * s, APAGADO);
+            }
+            let (y0, y1) = (bt.y.max(visivel.y), (bt.y + bt.h).min(visivel.y + visivel.h));
+            if y1 > y0 {
+                hits.push((Rect::new(bt.x, y0, bt.w, y1 - y0), mais));
+            }
+        }
     }
     r.pop_clip();
-    let nova = Rect::new(8.0 * s, base + 6.0 * s, lado - 16.0 * s, 32.0 * s);
+    let lix = Rect::new(8.0 * s, base + 2.0 * s, lado - 16.0 * s, (LIXEIRA_H - 2.0) * s);
+    if hover == Some(Acao::Lixeira) || v.lixeira.is_some() {
+        r.round_rect(lix, 4.0 * s, if v.lixeira.is_some() { SELECIONADO } else { SOBRE });
+    }
+    r.text("Lixeira", Rect::new(lix.x + 10.0 * s, lix.y, lix.w - 10.0 * s, lix.h), 14.0 * s, APAGADO, Align::Left, false);
+    hits.push((lix, Acao::Lixeira));
+    let nova = Rect::new(8.0 * s, base + (LIXEIRA_H + 6.0) * s, lado - 16.0 * s, 32.0 * s);
     if hover == Some(Acao::Nova) {
         r.round_rect(nova, 4.0 * s, SELECIONADO);
     }
     r.text("+  Nova página", Rect::new(nova.x + 10.0 * s, nova.y, nova.w - 10.0 * s, nova.h), 14.0 * s, APAGADO, Align::Left, false);
     hits.push((nova, Acao::Nova));
+}
+
+/// Menu da página e painel da lixeira, por cima de tudo.
+pub fn sobrepor(r: &mut Renderer, v: &Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
+    let s = r.scale;
+    let (w, h) = (r.width as f32, r.height as f32);
+    let (pad, margem) = (6.0 * s, 8.0 * s);
+    let caixa = |r: &mut Renderer, rc: Rect| {
+        r.round_rect(Rect::new(rc.x, rc.y + 3.0 * s, rc.w, rc.h), 8.0 * s, [0.0, 0.0, 0.0, 0.07]);
+        r.round_rect(rc.inflate(1.0 * s), 9.0 * s, BORDA);
+        r.round_rect(rc, 8.0 * s, FUNDO);
+    };
+    if let Some(itens) = &v.lixeira {
+        let cab = 40.0 * s;
+        let max = (((h - 2.0 * margem - cab - pad) / (LIX_LINHA * s)) as usize).max(1);
+        // shortcut: passando do que cabe na janela o resto não aparece; rolar se alguém tiver tantas apagadas
+        let n = itens.len().min(max);
+        let alt = cab + n.max(1) as f32 * LIX_LINHA * s + pad;
+        let larg = (LIX_L * s).min(w - LATERAL * s - 2.0 * margem);
+        let rc = Rect::new(LATERAL * s + margem, h - margem - alt, larg, alt);
+        caixa(r, rc);
+        hits.push((rc, Acao::Nada));
+        r.text("Lixeira", Rect::new(rc.x + 16.0 * s, rc.y, rc.w - 32.0 * s, cab), 14.0 * s, TEXTO, Align::Left, true);
+        if itens.is_empty() {
+            r.text("A lixeira está vazia", Rect::new(rc.x + 16.0 * s, rc.y + cab, rc.w - 32.0 * s, LIX_LINHA * s), 14.0 * s, APAGADO, Align::Left, false);
+        }
+        for (k, p) in itens.iter().take(n).enumerate() {
+            let y = rc.y + cab + k as f32 * LIX_LINHA * s;
+            let (de_vez, rest) = (Rect::new(rc.x + rc.w - 12.0 * s - 104.0 * s, y + 4.0 * s, 104.0 * s, 28.0 * s), Rect::new(rc.x + rc.w - 12.0 * s - 104.0 * s - 74.0 * s, y + 4.0 * s, 70.0 * s, 28.0 * s));
+            icone(r, p.tipo, rc.x + 16.0 * s, y + LIX_LINHA * s / 2.0 - 7.0 * s);
+            let tx = Rect::new(rc.x + 38.0 * s, y, rest.x - rc.x - 44.0 * s, LIX_LINHA * s);
+            let (titulo, cor) = if p.titulo.is_empty() { ("Sem título", APAGADO) } else { (p.titulo.as_str(), TEXTO) };
+            r.push_clip(tx);
+            r.text(titulo, tx, 14.0 * s, cor, Align::Left, false);
+            r.pop_clip();
+            let confirma = v.confirmar == Some(k);
+            for (bt, a, nome, cor) in [(rest, Acao::Restaurar(k), "Restaurar", TEXTO), (de_vez, Acao::DeVez(k), if confirma { "Confirmar" } else { "Excluir de vez" }, VERMELHO)] {
+                if confirma && a == Acao::DeVez(k) {
+                    r.round_rect(bt, 5.0 * s, with_alpha(VERMELHO, 0.14));
+                } else if hover == Some(a) {
+                    r.round_rect(bt, 5.0 * s, SOBRE);
+                }
+                r.text(nome, bt, 13.0 * s, cor, Align::Center, false);
+                hits.push((bt, a));
+            }
+        }
+    }
+    if let Some((_, x0, y0)) = v.menu_pag {
+        let (larg, alt) = (PAG_MENU_L * s, 2.0 * MENU_LINHA * s + 2.0 * pad);
+        let rc = Rect::new(x0.min(w - larg - margem).max(margem), y0.min(h - alt - margem).max(margem), larg, alt);
+        caixa(r, rc);
+        hits.push((rc, Acao::Nada));
+        for (k, (nome, cor)) in [("Duplicar", TEXTO), ("Excluir", VERMELHO)].into_iter().enumerate() {
+            let a = Acao::Opcao(k);
+            let linha = Rect::new(rc.x + pad, rc.y + pad + k as f32 * MENU_LINHA * s, rc.w - 2.0 * pad, MENU_LINHA * s);
+            if hover == Some(a) {
+                r.round_rect(linha, 5.0 * s, SOBRE);
+            }
+            r.text(nome, Rect::new(linha.x + 10.0 * s, linha.y, linha.w - 10.0 * s, linha.h), 14.0 * s, cor, Align::Left, false);
+            hits.push((linha, a));
+        }
+    }
 }
 
 /// Ícone do tipo na barra lateral, numa grade de 14×14 a partir de (x, y).
@@ -663,6 +771,24 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
         desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, None);
         r.save_png(&format!("{dir}/92-paginas-menu.png")).map_err(|e| format!("{e:?}"))?;
     }
+    // 93: menu da página (clicou no "⋯" da segunda); 94: lixeira com um "Excluir de vez" esperando confirmação
+    let (paginas, ed) = dados_falsos();
+    let mut v = Vista { cursor_visivel: true, menu_pag: Some((1, (LATERAL - 70.0) * s, 76.0 * s)), ..Default::default() };
+    for _ in 0..2 {
+        desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Opcao(0)));
+        r.save_png(&format!("{dir}/93-paginas-menu-pagina.png")).map_err(|e| format!("{e:?}"))?;
+    }
+    let apagadas = vec![
+        pagina_falsa("Receitas de domingo 🍝", &[]),
+        Pagina { tipo: Tipo::Desenho, ..pagina_falsa("Mapa da casa", &[]) },
+        pagina_falsa("", &[]),
+        pagina_falsa("Planejamento da viagem de férias para a Chapada Diamantina", &[]),
+    ];
+    let mut v = Vista { cursor_visivel: true, lixeira: Some(apagadas), confirmar: Some(1), ..Default::default() };
+    for _ in 0..2 {
+        desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Restaurar(0)));
+        r.save_png(&format!("{dir}/94-paginas-lixeira.png")).map_err(|e| format!("{e:?}"))?;
+    }
     Ok(())
 }
 
@@ -848,6 +974,48 @@ mod tests {
         assert_eq!(rolagem_max(&mut r, &ed, &mut v), altura_total(&mut r, &ed, &mut v) - h);
         ed.ir_para(pos(0, 0), false);
         assert_eq!(rolar_para_cursor(&mut r, &ed, &mut v), 0.0);
+    }
+
+    #[test]
+    fn rodape_mais_menu_e_lixeira() {
+        let mut r = renderer(1.0);
+        let (paginas, ed) = dados_falsos();
+        let mut v = Vista::default();
+        let cor = [0.0, 0.0, 1.0, 1.0];
+        let achar = |hits: &[(Rect, Acao)], a| hits.iter().find(|h| h.1 == a).map(|h| h.0);
+        let em = |hits: &[(Rect, Acao)], rc: Rect| hits.iter().rev().find(|(h, _)| h.contains(rc.x + rc.w / 2.0, rc.y + rc.h / 2.0)).map(|h| h.1);
+        let hits = { let h = desenhar(&mut r, cor, &paginas, &ed, &mut v, None); r.end_pixels(); h };
+        assert!(achar(&hits, Acao::Mais(1)).is_none());
+        let (lix, nova) = (achar(&hits, Acao::Lixeira).unwrap(), achar(&hits, Acao::Nova).unwrap());
+        assert!(lix.y + lix.h <= nova.y && em(&hits, lix) == Some(Acao::Lixeira));
+        // com o mouse sobre o item, o "⋯" vale mais que ele; o resto da linha continua sendo a página
+        let hits = { let h = desenhar(&mut r, cor, &paginas, &ed, &mut v, Some(Acao::Pagina(1))); r.end_pixels(); h };
+        let m = achar(&hits, Acao::Mais(1)).unwrap();
+        let pg = achar(&hits, Acao::Pagina(1)).unwrap();
+        assert_eq!(em(&hits, m), Some(Acao::Mais(1)));
+        assert_eq!(em(&hits, Rect::new(pg.x, pg.y, 2.0, pg.h)), Some(Acao::Pagina(1)));
+        // menu da página: dois itens e um fundo que segura o clique
+        v.menu_pag = Some((1, 100.0, 60.0));
+        let hits = { let h = desenhar(&mut r, cor, &paginas, &ed, &mut v, None); r.end_pixels(); h };
+        for k in 0..2 {
+            assert_eq!(em(&hits, achar(&hits, Acao::Opcao(k)).unwrap()), Some(Acao::Opcao(k)));
+        }
+        let o = achar(&hits, Acao::Opcao(0)).unwrap();
+        assert_eq!(em(&hits, Rect::new(o.x - 3.0, o.y - 3.0, 1.0, 1.0)), Some(Acao::Nada));
+        // lixeira: Restaurar e Excluir de vez por item; vazia só mostra o painel
+        v.menu_pag = None;
+        v.lixeira = Some(vec![pagina_falsa("a", &[]), pagina_falsa("", &[])]);
+        let hits = { let h = desenhar(&mut r, cor, &paginas, &ed, &mut v, None); r.end_pixels(); h };
+        for k in 0..2 {
+            for a in [Acao::Restaurar(k), Acao::DeVez(k)] {
+                assert_eq!(em(&hits, achar(&hits, a).unwrap()), Some(a));
+            }
+        }
+        assert!(achar(&hits, Acao::Restaurar(2)).is_none());
+        assert_eq!(em(&hits, Rect::new(600.0, 20.0, 1.0, 1.0)), Some(Acao::Texto));
+        v.lixeira = Some(Vec::new());
+        let hits = { let h = desenhar(&mut r, cor, &paginas, &ed, &mut v, None); r.end_pixels(); h };
+        assert!(!hits.iter().any(|h| matches!(h.1, Acao::Restaurar(_) | Acao::DeVez(_))) && hits.iter().any(|h| h.1 == Acao::Nada));
     }
 
     #[test]
