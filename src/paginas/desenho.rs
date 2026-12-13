@@ -5,9 +5,11 @@
 //! Coordenadas em pixels da janela; os tamanhos são multiplicados por `r.scale`.
 
 use super::blocos::{filtrar_menu, TipoBloco};
+use super::blocos_ui::{self as bu, medidas};
 use super::campo::Campo;
 use super::modelo::{Bloco, Editor, Pagina, Pos, Tipo};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer, TextoLayout};
+use std::collections::HashSet;
 
 /// Tamanho da janela (antes da escala).
 pub const LARGURA: f32 = 1100.0;
@@ -33,9 +35,6 @@ const PAG_MENU_L: f32 = 170.0;
 const LIX_L: f32 = 440.0;
 const LIX_LINHA: f32 = 36.0;
 const VERMELHO: Color = rgb(0xD44C47);
-/// Recuo do texto dos itens de lista e da citação.
-const RECUO_ITEM: f32 = 28.0;
-const RECUO_CITACAO: f32 = 18.0;
 const ALTURA_DIVISORIA: f32 = 20.0;
 const CAIXA: f32 = 16.0;
 const MENU_L: f32 = 340.0;
@@ -77,6 +76,12 @@ pub enum Acao {
     Marcar(usize),
     /// Item `k` do menu `/` (índice na lista já filtrada).
     Menu(usize),
+    /// Seta de um `Alternar`; o número é a linha do editor.
+    Alternar(usize),
+    /// Bloco `Página`: abre a subpágina de índice `i` na lista.
+    Subpagina(usize),
+    /// Seta do item `i` da barra lateral: recolhe ou abre as subpáginas dele.
+    Recolher(usize),
 }
 
 /// O menu `/` aberto: a `/` está no char `barra` do bloco da `linha`; o filtro é o que
@@ -110,6 +115,8 @@ pub struct Vista {
     pub lixeira: Option<Vec<Pagina>>,
     /// "Excluir de vez" do item `k` da lixeira espera o segundo clique.
     pub confirmar: Option<usize>,
+    /// Ids das páginas da barra lateral com as subpáginas recolhidas.
+    pub recolhidas: HashSet<String>,
     blocos: Vec<Option<Pronto>>,
     titulos: Vec<Option<Pronto>>,
 }
@@ -126,6 +133,11 @@ impl Vista {
     /// Itens do menu aberto (pode ser vazio: "Nenhum resultado"); `None` se fechado.
     pub fn menu_itens(&self, ed: &Editor) -> Option<Vec<TipoBloco>> {
         self.filtro(ed).map(|f| filtrar_menu(&f))
+    }
+
+    /// Quantas linhas a barra lateral mostra (subpáginas recolhidas não contam).
+    pub fn linhas_barra(&self, paginas: &[Pagina]) -> usize {
+        bu::arvore(paginas, &self.recolhidas).len()
     }
 
     /// Chamar depois de digitar `/`: abre se o bloco era vazio e agora é só a `/`.
@@ -163,40 +175,52 @@ struct Pronto {
     s: f32,
     tamanho: f32,
     negrito: bool,
+    mono: bool,
     t: TextoLayout,
 }
 
-/// Número de cada bloco, numa passada só: 1, 2, 3... dentro de uma sequência de `Numerada`, 0 nos outros.
-fn numeros(tipos: impl Iterator<Item = TipoBloco>) -> Vec<usize> {
-    let mut n = 0;
-    tipos
-        .map(|t| {
-            n = if t == TipoBloco::Numerada { n + 1 } else { 0 };
-            n
-        })
-        .collect()
-}
+/// Fonte do bloco `Código`.
+const MONO: &str = "Consolas";
 
-/// Refaz o layout `i` só se a chave (texto, largura, escala, tamanho, negrito) mudou.
-fn garantir<'a>(cache: &'a mut [Option<Pronto>], i: usize, r: &mut Renderer, texto: &str, largura: f32, tamanho: f32, negrito: bool) -> Option<&'a TextoLayout> {
+/// Refaz o layout `i` só se a chave (texto, largura, escala, tamanho, negrito, fonte) mudou.
+#[allow(clippy::too_many_arguments)]
+fn garantir<'a>(cache: &'a mut [Option<Pronto>], i: usize, r: &mut Renderer, texto: &str, largura: f32, tamanho: f32, negrito: bool, mono: bool) -> Option<&'a TextoLayout> {
     let s = r.scale;
-    let vale = cache[i].as_ref().is_some_and(|p| p.texto == texto && p.largura == largura && p.s == s && p.tamanho == tamanho && p.negrito == negrito);
+    let vale = cache[i].as_ref().is_some_and(|p| p.texto == texto && p.largura == largura && p.s == s && p.tamanho == tamanho && p.negrito == negrito && p.mono == mono);
     if !vale {
-        cache[i] = r.layout_texto(texto, largura, tamanho * s, negrito).map(|t| Pronto { texto: texto.into(), largura, s, tamanho, negrito, t });
+        let t = if mono { r.layout_texto_fonte(texto, largura, tamanho * s, MONO, false) } else { r.layout_texto(texto, largura, tamanho * s, negrito) };
+        cache[i] = t.map(|t| Pronto { texto: texto.into(), largura, s, tamanho, negrito, mono, t });
     }
     cache[i].as_ref().map(|p| &p.t)
 }
 
-/// Onde cada linha da página fica, sem a rolagem.
+/// Uma linha do editor já medida (sem a rolagem). Linha escondida (filho de `Alternar`
+/// fechado) tem altura 0 e não recebe nada.
+#[derive(Clone, Copy, Default)]
+struct L {
+    y: f32,
+    h: f32,
+    vis: bool,
+    /// Esquerda do bloco e do texto, a partir de `Folha::x`.
+    base: f32,
+    rec: f32,
+    /// Folga entre a borda do bloco e o texto, em cima e embaixo.
+    topo: f32,
+    baixo: f32,
+    /// Largura do texto.
+    larg: f32,
+    /// Número da linha numerada (0 nas outras).
+    num: usize,
+    /// `Código` com `Código` visível logo antes/depois: a caixa é uma só.
+    liga_antes: bool,
+    liga_depois: bool,
+}
+
+/// Onde cada linha da página fica.
 struct Folha {
     x: f32,
     largura: f32,
-    /// (topo, altura) de cada linha do editor.
-    linhas: Vec<(f32, f32)>,
-    /// Recuo do texto de cada linha (já com a escala).
-    recuos: Vec<f32>,
-    /// Número de cada linha numerada (0 nas outras).
-    numeros: Vec<usize>,
+    l: Vec<L>,
 }
 
 fn tamanho(linha: usize, t: TipoBloco) -> f32 {
@@ -205,20 +229,14 @@ fn tamanho(linha: usize, t: TipoBloco) -> f32 {
         (_, TipoBloco::Titulo1) => 30.0,
         (_, TipoBloco::Titulo2) => 24.0,
         (_, TipoBloco::Titulo3) => 20.0,
+        (_, TipoBloco::Titulo4) => 17.0,
+        (_, TipoBloco::Codigo) => 14.0,
         _ => 16.0,
     }
 }
 
 fn negrito(linha: usize, t: TipoBloco) -> bool {
     linha == 0 || t.e_titulo()
-}
-
-fn recuo(t: TipoBloco) -> f32 {
-    match t {
-        TipoBloco::Marcador | TipoBloco::Numerada | TipoBloco::Tarefa => RECUO_ITEM,
-        TipoBloco::Citacao => RECUO_CITACAO,
-        _ => 0.0,
-    }
 }
 
 /// Espaço extra acima de um título (menos logo depois do título da página).
@@ -228,6 +246,7 @@ fn folga_acima(linha: usize, t: TipoBloco) -> f32 {
         TipoBloco::Titulo1 => 14.0,
         TipoBloco::Titulo2 => 10.0,
         TipoBloco::Titulo3 => 6.0,
+        TipoBloco::Titulo4 => 4.0,
         _ => 0.0,
     }
 }
@@ -240,24 +259,43 @@ fn montar(r: &mut Renderer, ed: &Editor, v: &mut Vista) -> Folha {
     let n = ed.linhas();
     v.blocos.resize_with(n, || None);
     let tipos: Vec<TipoBloco> = (0..n).map(|i| ed.tipo(i)).collect();
+    let vis = bu::visiveis(ed);
+    let nums = bu::numeros((0..n).map(|i| (tipos[i], ed.nivel(i))));
+    // blocos Código vizinhos (visíveis, mesmo recuo) dividem a caixa
+    let mut liga = vec![(false, false); n];
+    let mut antes: Option<usize> = None;
+    for i in (0..n).filter(|&i| vis[i]) {
+        if let Some(j) = antes.filter(|&j| tipos[i] == TipoBloco::Codigo && tipos[j] == TipoBloco::Codigo && ed.nivel(i) == ed.nivel(j)) {
+            (liga[i].0, liga[j].1) = (true, true);
+        }
+        antes = Some(i);
+    }
     let mut y = TOPO * s;
     let mut linhas = Vec::with_capacity(n);
-    let mut recuos = Vec::with_capacity(n);
     for (i, &t) in tipos.iter().enumerate() {
-        let rec = recuo(t) * s;
-        y += folga_acima(i, t) * s;
-        let h = if t == TipoBloco::Divisoria {
+        if !vis[i] {
             v.blocos[i] = None;
-            ALTURA_DIVISORIA * s
+            linhas.push(L { y, ..Default::default() });
+            continue;
+        }
+        let base = f32::from(ed.nivel(i)) * bu::RECUO_NIVEL * s;
+        let m = medidas(t, liga[i].0, liga[i].1);
+        let (rec, topo, baixo) = (base + m.esq * s, m.topo * s, m.baixo * s);
+        let larg = (largura - rec - m.dir * s).max(1.0);
+        y += folga_acima(i, t) * s;
+        let th = if t.sem_texto() {
+            v.blocos[i] = None;
+            (if t == TipoBloco::Pagina { bu::ALTURA_PAGINA } else { ALTURA_DIVISORIA }) * s
         } else {
             let tam = tamanho(i, t);
-            garantir(&mut v.blocos, i, r, ed.texto(i), (largura - rec).max(1.0), tam, negrito(i, t)).map_or(tam * 1.33 * s, TextoLayout::altura)
+            garantir(&mut v.blocos, i, r, ed.texto(i), larg, tam, negrito(i, t), t == TipoBloco::Codigo).map_or(tam * 1.33 * s, TextoLayout::altura)
         };
-        linhas.push((y, h));
-        recuos.push(rec);
-        y += h + if i == 0 { VAO_TITULO } else { VAO } * s;
+        let h = th + topo + baixo;
+        linhas.push(L { y, h, vis: true, base, rec, topo, baixo, larg, num: nums[i], liga_antes: liga[i].0, liga_depois: liga[i].1 });
+        let vao = if i == 0 { VAO_TITULO } else if liga[i].1 { 0.0 } else { VAO };
+        y += h + vao * s;
     }
-    Folha { x, largura, linhas, recuos, numeros: numeros(tipos.into_iter()) }
+    Folha { x, largura, l: linhas }
 }
 
 fn layout(v: &Vista, i: usize) -> Option<&TextoLayout> {
@@ -270,10 +308,10 @@ fn no_bloco(v: &Vista, i: usize, x: f32, y: f32) -> (Pos, bool) {
     (Pos { linha: i, car }, depois)
 }
 
-/// Cursor em `p` relativo ao bloco dele (sem o recuo). A divisória não tem layout: o cursor
-/// dela é uma barra do tamanho do bloco.
+/// Cursor em `p` relativo ao texto do bloco dele (sem o recuo). A divisória e a página não têm
+/// layout: o cursor delas é uma barra do tamanho do bloco.
 fn no_cursor(v: &Vista, f: &Folha, p: Pos, depois: bool) -> Rect {
-    layout(v, p.linha).map_or_else(|| Rect::new(0.0, 0.0, 0.0, f.linhas[p.linha].1), |t| t.cursor(p.car, depois))
+    layout(v, p.linha).map_or_else(|| Rect::new(0.0, 0.0, 0.0, f.l[p.linha].h), |t| t.cursor(p.car, depois))
 }
 
 /// Clique ou arrasto: a posição mais próxima e o `fim_de_linha` que vem com ela.
@@ -282,39 +320,39 @@ pub fn pos_em(r: &mut Renderer, ed: &Editor, v: &mut Vista, x: f32, y: f32) -> (
     let f = montar(r, ed, v);
     v.x_desejado = None;
     let y = y + v.rolagem;
-    // cada linha leva metade do vão de baixo (o do título é maior)
+    // cada linha leva metade do vão de baixo (o do título é maior); as escondidas não existem
     let meio_vao = |i| if i == 0 { VAO_TITULO } else { VAO } * r.scale / 2.0;
-    let i = f.linhas.iter().enumerate().position(|(i, &(ly, h))| y < ly + h + meio_vao(i)).unwrap_or(f.linhas.len() - 1);
-    let (ly, h) = f.linhas[i];
-    no_bloco(v, i, x - f.x - f.recuos[i], (y - ly).min(h - 1.0).max(0.0))
+    let i = f.l.iter().enumerate().position(|(i, l)| l.vis && y < l.y + l.h + meio_vao(i)).unwrap_or_else(|| f.l.iter().rposition(|l| l.vis).unwrap_or(0));
+    let l = f.l[i];
+    no_bloco(v, i, x - f.x - l.rec, (y - l.y - l.topo).min(l.h - l.topo - l.baixo - 1.0).max(0.0))
 }
 
 /// Cursor (largura zero) na posição `p`, já com a rolagem.
 pub fn rect_cursor(r: &mut Renderer, ed: &Editor, v: &mut Vista, p: Pos, depois: bool) -> Rect {
     let f = montar(r, ed, v);
     let c = no_cursor(v, &f, p, depois);
-    Rect::new(f.x + f.recuos[p.linha] + c.x, f.linhas[p.linha].0 + c.y - v.rolagem, 0.0, c.h)
+    let l = f.l[p.linha];
+    Rect::new(f.x + l.rec + c.x, l.y + l.topo + c.y - v.rolagem, 0.0, c.h)
 }
 
-/// Seta para cima/baixo por linha visual, atravessando blocos. No topo vai para o
-/// começo do título; embaixo, para o fim da última linha.
+/// Seta para cima/baixo por linha visual, atravessando blocos (e pulando os escondidos). No
+/// topo vai para o começo do título; embaixo, para o fim da última linha.
 pub fn cima_baixo(r: &mut Renderer, ed: &Editor, v: &mut Vista, desce: bool) -> (Pos, bool) {
     let f = montar(r, ed, v);
     let p = ed.cursor;
     let c = no_cursor(v, &f, p, v.fim_de_linha);
     // a coluna guardada é a da página (com o recuo): vale entre blocos de recuos diferentes
-    let x = *v.x_desejado.get_or_insert(c.x + f.recuos[p.linha]);
-    let em = |v: &Vista, i: usize, y: f32| no_bloco(v, i, x - f.recuos[i], y);
+    let x = *v.x_desejado.get_or_insert(c.x + f.l[p.linha].rec);
+    let em = |v: &Vista, i: usize, y: f32| no_bloco(v, i, x - f.l[i].rec, y);
     let altura = |v: &Vista, i| layout(v, i).map_or(0.0, TextoLayout::altura);
     let y = if desce { c.y + c.h + 1.0 } else { c.y - 1.0 };
+    let vis: Vec<bool> = f.l.iter().map(|l| l.vis).collect();
     if y >= 0.0 && y < altura(v, p.linha) {
         em(v, p.linha, y)
-    } else if desce && p.linha + 1 < ed.linhas() {
-        em(v, p.linha + 1, 1.0)
+    } else if let Some(l) = bu::vizinha_visivel(&vis, p.linha, desce) {
+        em(v, l, if desce { 1.0 } else { altura(v, l) - 1.0 })
     } else if desce {
         (Pos { car: ed.texto(p.linha).chars().count(), ..p }, false)
-    } else if p.linha > 0 {
-        em(v, p.linha - 1, altura(v, p.linha - 1) - 1.0)
     } else {
         (Pos { linha: 0, car: 0 }, false)
     }
@@ -340,7 +378,7 @@ pub fn fim_linha(r: &mut Renderer, ed: &Editor, v: &mut Vista) -> (Pos, bool) {
 /// Altura da página inteira, com a folga de baixo.
 pub fn altura_total(r: &mut Renderer, ed: &Editor, v: &mut Vista) -> f32 {
     let f = montar(r, ed, v);
-    f.linhas.last().map_or(0.0, |&(y, h)| y + h) + FOLGA * r.scale
+    f.l.iter().rfind(|l| l.vis).map_or(0.0, |l| l.y + l.h) + FOLGA * r.scale
 }
 
 pub fn rolagem_max(r: &mut Renderer, ed: &Editor, v: &mut Vista) -> f32 {
@@ -371,7 +409,7 @@ pub fn desenhar(r: &mut Renderer, destaque: Color, paginas: &[Pagina], ed: &Edit
     r.begin();
     r.round_rect(Rect::new(0.0, 0.0, w, h), 0.0, FUNDO);
     barra(r, paginas, ed.texto(0), v, hover, &mut hits);
-    let caixas = pagina(r, destaque, ed, v);
+    let caixas = pagina(r, destaque, paginas, ed, v, hover);
     hits.push((Rect::new(LATERAL * s, 0.0, w - LATERAL * s, h), Acao::Texto));
     hits.extend(caixas);
     menu(r, ed, v, hover, &mut hits);
@@ -385,25 +423,31 @@ pub fn barra(r: &mut Renderer, paginas: &[Pagina], aberto: &str, v: &mut Vista, 
     let (lado, h) = (LATERAL * s, r.height as f32);
     r.round_rect(Rect::new(0.0, 0.0, lado, h), 0.0, BARRA);
     let (topo, base) = (LISTA_Y * s, h - RODAPE * s);
-    v.rolagem_lista = v.rolagem_lista.clamp(0.0, rolagem_lista_max(r, paginas.len()));
+    let linhas = bu::arvore(paginas, &v.recolhidas);
+    v.rolagem_lista = v.rolagem_lista.clamp(0.0, rolagem_lista_max(r, linhas.len()));
     v.titulos.resize_with(paginas.len(), || None);
     r.push_clip(Rect::new(0.0, topo, lado, base - topo));
-    for (i, p) in paginas.iter().enumerate() {
-        let rc = Rect::new(8.0 * s, topo + i as f32 * ITEM * s - v.rolagem_lista, lado - 16.0 * s, (ITEM - 2.0) * s);
+    for (k, &(i, prof, tem_filhos)) in linhas.iter().enumerate() {
+        let p = &paginas[i];
+        let rc = Rect::new(8.0 * s, topo + k as f32 * ITEM * s - v.rolagem_lista, lado - 16.0 * s, (ITEM - 2.0) * s);
         if rc.y + rc.h <= topo || rc.y >= base {
             continue;
         }
+        // subpáginas entram um degrau à direita do pai
+        let recuo = f32::from(prof) * bu::RECUO_BARRA * s;
         let a = Acao::Pagina(i);
-        if v.atual == i || hover == Some(a) {
+        // o mouse sobre a seta de recolher também é "sobre o item"
+        let sobre = [Some(a), Some(Acao::Recolher(i))].contains(&hover);
+        if v.atual == i || sobre {
             r.round_rect(rc, 4.0 * s, if v.atual == i { SELECIONADO } else { SOBRE });
         }
         // a aberta mostra o título que está sendo digitado
         let titulo = if v.atual == i { aberto } else { &p.titulo };
-        icone(r, p.tipo, rc.x + 8.0 * s, rc.y + rc.h / 2.0 - 7.0 * s);
-        let tx = Rect::new(rc.x + 29.0 * s, rc.y, rc.w - 37.0 * s, rc.h);
+        icone(r, p.tipo, rc.x + 8.0 * s + recuo, rc.y + rc.h / 2.0 - 7.0 * s);
+        let tx = Rect::new(rc.x + 29.0 * s + recuo, rc.y, rc.w - 37.0 * s - recuo, rc.h);
         if titulo.is_empty() {
             r.text("Sem título", tx, 14.0 * s, APAGADO, Align::Left, false);
-        } else if let Some(t) = garantir(&mut v.titulos, i, r, titulo, 100_000.0, 14.0, false) {
+        } else if let Some(t) = garantir(&mut v.titulos, i, r, titulo, 100_000.0, 14.0, false, false) {
             // layout (e não `text`) para o emoji sair colorido
             // shortcut: título comprido é cortado sem reticências
             r.push_clip(tx);
@@ -412,8 +456,18 @@ pub fn barra(r: &mut Renderer, paginas: &[Pagina], aberto: &str, v: &mut Vista, 
         }
         let visivel = Rect::new(rc.x, rc.y.max(topo), rc.w, (rc.y + rc.h).min(base) - rc.y.max(topo));
         hits.push((visivel, a));
+        if tem_filhos {
+            // seta no vão à esquerda do ícone: ▾ aberta, ▸ recolhida
+            let seta = Rect::new(rc.x + recuo, rc.y, 10.0 * s, rc.h);
+            let recolhida = v.recolhidas.contains(&p.id);
+            bu::seta(r, seta.x + 4.0 * s, rc.y + rc.h / 2.0, !recolhida, APAGADO);
+            let (y0, y1) = (seta.y.max(visivel.y), (seta.y + seta.h).min(visivel.y + visivel.h));
+            if y1 > y0 {
+                hits.push((Rect::new(seta.x, y0, seta.w, y1 - y0), Acao::Recolher(i)));
+            }
+        }
         let mais = Acao::Mais(i);
-        if [Some(a), Some(mais)].contains(&hover) || v.menu_pag.is_some_and(|m| m.0 == i) {
+        if sobre || hover == Some(mais) || v.menu_pag.is_some_and(|m| m.0 == i) {
             let bt = Rect::new(rc.x + rc.w - 26.0 * s, rc.y + 3.0 * s, 22.0 * s, rc.h - 6.0 * s);
             if hover == Some(mais) || v.menu_pag.is_some_and(|m| m.0 == i) {
                 r.round_rect(bt, 4.0 * s, BORDA);
@@ -573,6 +627,10 @@ fn dica(linha: usize, t: TipoBloco) -> &'static str {
         (_, TipoBloco::Titulo1) => "Título 1",
         (_, TipoBloco::Titulo2) => "Título 2",
         (_, TipoBloco::Titulo3) => "Título 3",
+        (_, TipoBloco::Titulo4) => "Título 4",
+        (_, TipoBloco::Alternar) => "Alternar",
+        (_, TipoBloco::Chamada) => "Digite algo",
+        (_, TipoBloco::Codigo) => "Código",
         (_, TipoBloco::Marcador | TipoBloco::Numerada) => "Item da lista",
         (_, TipoBloco::Tarefa) => "Tarefa",
         (_, TipoBloco::Citacao) => "Citação",
@@ -580,8 +638,9 @@ fn dica(linha: usize, t: TipoBloco) -> &'static str {
     }
 }
 
-/// A página de texto; devolve as caixas de marcar (áreas clicáveis, na ordem do desenho).
-fn pagina(r: &mut Renderer, destaque: Color, ed: &Editor, v: &mut Vista) -> Vec<(Rect, Acao)> {
+/// A página de texto; devolve as áreas clicáveis dos blocos (caixa de tarefa, seta do
+/// alternar, link de subpágina), na ordem do desenho.
+fn pagina(r: &mut Renderer, destaque: Color, paginas: &[Pagina], ed: &Editor, v: &mut Vista, hover: Option<Acao>) -> Vec<(Rect, Acao)> {
     let s = r.scale;
     let (w, h) = (r.width as f32, r.height as f32);
     let max = rolagem_max(r, ed, v);
@@ -590,45 +649,64 @@ fn pagina(r: &mut Renderer, destaque: Color, ed: &Editor, v: &mut Vista) -> Vec<
     let selecao = ed.selecao();
     let mut caixas = Vec::new();
     r.push_clip(Rect::new(LATERAL * s, 0.0, w - LATERAL * s, h));
-    for (i, &(y, alt)) in f.linhas.iter().enumerate() {
-        let y = y - v.rolagem;
+    // caixas de fundo (chamada; código, uma por sequência) antes da seleção e do texto
+    let mut topo_codigo = 0.0;
+    for (i, l) in f.l.iter().enumerate().filter(|(_, l)| l.vis) {
+        let y = l.y - v.rolagem;
+        let caixa = |topo: f32, base: f32| Rect::new(f.x + l.base, topo, f.largura - l.base, base - topo);
+        match ed.tipo(i) {
+            TipoBloco::Chamada => r.round_rect(caixa(y, y + l.h), 4.0 * s, bu::CHAMADA_FUNDO),
+            TipoBloco::Codigo => {
+                if !l.liga_antes {
+                    topo_codigo = y;
+                }
+                if !l.liga_depois {
+                    r.round_rect(caixa(topo_codigo, y + l.h), 4.0 * s, bu::CODIGO_FUNDO);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (i, l) in f.l.iter().enumerate().filter(|(_, l)| l.vis) {
+        let (y, alt) = (l.y - v.rolagem, l.h);
         if y + alt <= 0.0 || y >= h {
             continue;
         }
         let texto = ed.texto(i);
         let t = ed.tipo(i);
-        let (rec, tx) = (f.recuos[i], f.x + f.recuos[i]);
+        let (bx, tx, ty) = (f.x + l.base, f.x + l.rec, y + l.topo);
+        let ath = alt - l.topo - l.baixo;
         let (neg, tam) = (negrito(i, t), tamanho(i, t) * s);
         if let Some((de, ate)) = selecao.filter(|(de, ate)| (de.linha..=ate.linha).contains(&i)) {
             let cor = with_alpha(destaque, 0.3);
-            if t == TipoBloco::Divisoria {
-                r.round_rect(Rect::new(f.x, y, f.largura, alt), 0.0, cor);
+            if t.sem_texto() {
+                r.round_rect(Rect::new(bx, y, f.largura - l.base, alt), 0.0, cor);
             } else if texto.is_empty() {
                 let espaco = r.text_width(" ", tam, neg);
-                r.round_rect(Rect::new(tx, y, espaco, alt), 0.0, cor);
-            } else if let Some(l) = layout(v, i) {
+                r.round_rect(Rect::new(tx, ty, espaco, ath), 0.0, cor);
+            } else if let Some(lay) = layout(v, i) {
                 let ini = if i == de.linha { de.car } else { 0 };
                 let fim = if i == ate.linha { ate.car } else { usize::MAX };
-                for q in l.selecao(ini, fim) {
-                    r.round_rect(Rect::new(tx + q.x, y + q.y, q.w, q.h), 0.0, cor);
+                for q in lay.selecao(ini, fim) {
+                    r.round_rect(Rect::new(tx + q.x, ty + q.y, q.w, q.h), 0.0, cor);
                 }
             }
         }
         // a primeira linha do texto: onde o marcador e a caixa se alinham
-        let l1 = layout(v, i).map_or(Rect::new(0.0, 0.0, 0.0, alt), |l| l.cursor(0, false));
-        let (ly, lh) = (y + l1.y, l1.h);
-        let marca = Rect::new(f.x, ly, rec - 8.0 * s, lh);
+        let l1 = layout(v, i).map_or(Rect::new(0.0, 0.0, 0.0, ath), |lay| lay.cursor(0, false));
+        let (ly, lh) = (ty + l1.y, l1.h);
+        let marca = Rect::new(bx, ly, l.rec - l.base - 8.0 * s, lh);
         let feita = t == TipoBloco::Tarefa && ed.marcado(i);
         match t {
             TipoBloco::Divisoria => {
                 let (cor, esp) = if ed.cursor.linha == i { (destaque, 2.0) } else { (DIVISORIA, 1.0) };
-                r.round_rect(Rect::new(f.x, y + (alt - esp * s) / 2.0, f.largura, esp * s), 0.0, cor);
+                r.round_rect(Rect::new(bx, y + (alt - esp * s) / 2.0, f.largura - l.base, esp * s), 0.0, cor);
             }
-            TipoBloco::Marcador => r.text("•", marca, tam, TEXTO, Align::Right, false),
-            TipoBloco::Numerada => r.text(&format!("{}.", f.numeros[i]), marca, tam, TEXTO, Align::Right, false),
-            TipoBloco::Citacao => r.round_rect(Rect::new(f.x, y, 3.0 * s, alt), 1.5 * s, TEXTO),
+            TipoBloco::Marcador => r.text(bu::marcador(ed.nivel(i)), marca, tam, TEXTO, Align::Right, false),
+            TipoBloco::Numerada => r.text(&format!("{}.", l.num), marca, tam, TEXTO, Align::Right, false),
+            TipoBloco::Citacao => r.round_rect(Rect::new(bx, y, 3.0 * s, alt), 1.5 * s, TEXTO),
             TipoBloco::Tarefa => {
-                let c = Rect::new(f.x + 3.0 * s, ly + (lh - CAIXA * s) / 2.0, CAIXA * s, CAIXA * s);
+                let c = Rect::new(bx + 3.0 * s, ly + (lh - CAIXA * s) / 2.0, CAIXA * s, CAIXA * s);
                 if feita {
                     r.round_rect(c, 3.0 * s, destaque);
                     let p = |a: f32, b: f32| (c.x + a * c.w, c.y + b * c.h);
@@ -639,25 +717,67 @@ fn pagina(r: &mut Renderer, destaque: Color, ed: &Editor, v: &mut Vista) -> Vec<
                 }
                 caixas.push((c.inflate(4.0 * s), Acao::Marcar(i)));
             }
+            TipoBloco::Alternar => {
+                let cel = Rect::new(bx, ly, 28.0 * s, lh);
+                let a = Acao::Alternar(i);
+                if hover == Some(a) {
+                    r.round_rect(Rect::new(cel.x + 2.0 * s, cel.y + (lh - 22.0 * s) / 2.0, 22.0 * s, 22.0 * s), 4.0 * s, SELECIONADO);
+                }
+                bu::seta(r, cel.x + 13.0 * s, ly + lh / 2.0, ed.aberto(i), CAIXA_BORDA);
+                caixas.push((cel, a));
+            }
+            TipoBloco::Chamada => {
+                // layout (e não `text`) para o emoji sair colorido
+                if let Some(e) = r.layout_texto(ed.dado(i), 80.0 * s, 18.0 * s, false) {
+                    r.desenhar_layout(&e, bx + 12.0 * s, ly + (lh - e.altura()) / 2.0, TEXTO);
+                }
+            }
+            TipoBloco::Pagina => {
+                let linha = Rect::new(bx, y, f.largura - l.base, alt);
+                let achada = paginas.iter().position(|p| p.id == ed.dado(i));
+                let a = achada.map(Acao::Subpagina);
+                if ed.cursor.linha == i {
+                    r.round_rect(linha, 4.0 * s, SELECIONADO);
+                } else if a.is_some() && hover == a {
+                    r.round_rect(linha, 4.0 * s, SOBRE);
+                }
+                let (tipo, titulo, cor) = match achada.map(|k| &paginas[k]) {
+                    Some(p) if p.titulo.is_empty() => (p.tipo, "Sem título", APAGADO),
+                    Some(p) => (p.tipo, p.titulo.as_str(), TEXTO),
+                    None => (Tipo::Texto, "Página não encontrada", APAGADO),
+                };
+                icone(r, tipo, bx + 8.0 * s, y + alt / 2.0 - 7.0 * s);
+                // shortcut: refaz o layout a cada quadro; poucos links por página
+                if let Some(lay) = r.layout_texto(titulo, (linha.w - 36.0 * s).max(1.0), 16.0 * s, false) {
+                    r.push_clip(linha);
+                    let ty = y + (alt - lay.altura()) / 2.0;
+                    r.desenhar_layout(&lay, bx + 30.0 * s, ty, cor);
+                    r.round_rect(Rect::new(bx + 30.0 * s, ty + lay.altura() - 2.0 * s, lay.largura().min(linha.w - 36.0 * s), s.max(1.0)), 0.0, with_alpha(cor, 0.35));
+                    r.pop_clip();
+                }
+                if let Some(a) = a {
+                    caixas.push((linha, a));
+                }
+            }
             _ => {}
         }
-        if t != TipoBloco::Divisoria {
+        if !t.sem_texto() {
             if !texto.is_empty() {
-                if let Some(l) = layout(v, i) {
-                    r.desenhar_layout(l, tx, y, if feita { APAGADO } else { TEXTO });
+                if let Some(lay) = layout(v, i) {
+                    r.desenhar_layout(lay, tx, ty, if feita { APAGADO } else { TEXTO });
                     if feita {
                         // risca cada linha visual
-                        for q in l.selecao(0, usize::MAX) {
-                            r.round_rect(Rect::new(tx + q.x, y + q.y + q.h * 0.55, q.w, (1.2 * s).max(1.0)), 0.0, APAGADO);
+                        for q in lay.selecao(0, usize::MAX) {
+                            r.round_rect(Rect::new(tx + q.x, ty + q.y + q.h * 0.55, q.w, (1.2 * s).max(1.0)), 0.0, APAGADO);
                         }
                     }
                 }
             } else if i == 0 || ed.cursor.linha == i {
-                r.text(dica(i, t), Rect::new(tx, y, f.largura - rec, alt), tam, APAGADO, Align::Left, neg);
+                r.text(dica(i, t), Rect::new(tx, ty, l.larg, ath), tam, APAGADO, Align::Left, neg);
             }
             if v.cursor_visivel && ed.cursor.linha == i {
                 let c = no_cursor(v, &f, ed.cursor, v.fim_de_linha);
-                r.round_rect(Rect::new(tx + c.x, y + c.y, (1.5 * s).max(1.0), c.h), 0.0, TEXTO);
+                r.round_rect(Rect::new(tx + c.x, ty + c.y, (1.5 * s).max(1.0), c.h), 0.0, TEXTO);
             }
         }
     }
@@ -708,6 +828,18 @@ fn pagina_falsa(titulo: &str, blocos: &[(TipoBloco, bool, &str)]) -> Pagina {
     }
 }
 
+fn bloco(tipo: TipoBloco, nivel: u8, texto: &str) -> Bloco {
+    Bloco { tipo, nivel, texto: texto.into(), ..Default::default() }
+}
+
+fn pagina_com(id: &str, titulo: &str, pai: Option<&str>, blocos: Vec<Bloco>) -> Pagina {
+    Pagina { id: id.into(), titulo: titulo.into(), pai: pai.map(Into::into), blocos, ..Default::default() }
+}
+
+fn lista_falsa(aberta: Pagina) -> Vec<Pagina> {
+    vec![aberta, pagina_falsa("Receitas 🍲", &[]), pagina_falsa("", &[]), pagina_falsa("Planejamento da viagem de férias para a Chapada Diamantina", &[])]
+}
+
 fn dados_falsos() -> (Vec<Pagina>, Editor) {
     use TipoBloco::*;
     let aberta = pagina_falsa(
@@ -732,23 +864,59 @@ fn dados_falsos() -> (Vec<Pagina>, Editor) {
     let mut ed = Editor::novo(aberta.clone());
     ed.ir_para(Pos { linha: 4, car: 9 }, false);
     ed.ir_para(Pos { linha: 6, car: 6 }, true);
-    let lista = vec![
-        aberta,
-        pagina_falsa("Receitas 🍲", &[]),
-        pagina_falsa("", &[]),
-        pagina_falsa("Planejamento da viagem de férias para a Chapada Diamantina", &[]),
-    ];
+    (lista_falsa(aberta), ed)
+}
+
+/// A página do 90: todos os tipos de bloco, recuos e a subpágina (`lista[1]`, id "receitas").
+fn dados_tipos() -> (Vec<Pagina>, Editor) {
+    use TipoBloco::*;
+    let aberto = Bloco { aberto: true, ..bloco(Alternar, 0, "Ideias para o lançamento") };
+    let chamada = Bloco { dado: "💡".into(), ..bloco(Chamada, 0, "Confirmar a sala antes de mandar o convite.") };
+    let link = Bloco { dado: "receitas".into(), ..bloco(Pagina, 0, "") };
+    let aberta = pagina_com(
+        "aberta",
+        "🌱 Anotações da semana",
+        None,
+        vec![
+            bloco(Titulo1, 0, "Planejamento do trimestre"),
+            bloco(Paragrafo, 0, "Reunião às 14h: revisão do orçamento e próximos passos, com acentuação (ação, café) e emoji 🎉 👍🏽."),
+            bloco(Titulo2, 0, "Prioridades"),
+            bloco(Marcador, 0, "Fechar o orçamento com o financeiro"),
+            bloco(Marcador, 1, "Conferir os números de março"),
+            bloco(Marcador, 2, "Planilha de custos"),
+            bloco(Numerada, 0, "Enviar o convite da reunião"),
+            bloco(Numerada, 1, "Escolher o horário"),
+            bloco(Numerada, 0, "Preparar os slides"),
+            bloco(Titulo3, 0, "Para esta semana"),
+            bloco(Titulo4, 0, "Compras"),
+            Bloco { marcado: true, ..bloco(Tarefa, 0, "Comprar pão, maçã e açaí 🍓") },
+            bloco(Tarefa, 0, "Marcar o dentista"),
+            aberto,
+            bloco(Paragrafo, 1, "Uma festa surpresa com a equipe."),
+            chamada,
+            bloco(Codigo, 0, "fn main() {"),
+            bloco(Codigo, 0, "    println!(\"olá, ilhota\");"),
+            bloco(Codigo, 0, "}"),
+            bloco(Citacao, 0, "O segredo de ir em frente é começar."),
+            link,
+        ],
+    );
+    let mut ed = Editor::novo(aberta.clone());
+    ed.ir_para(Pos { linha: 5, car: 9 }, false);
+    ed.ir_para(Pos { linha: 7, car: 6 }, true);
+    let mut lista = lista_falsa(aberta);
+    lista[1].id = "receitas".into();
     (lista, ed)
 }
 
-/// Parte do `--snapshot`: `90-paginas.png` (todos os tipos de bloco) e `92-paginas-menu.png`
-/// (o menu `/` aberto).
+/// Parte do `--snapshot`: `90-paginas.png` (todos os tipos de bloco), `92-paginas-menu.png` (o menu
+/// `/` aberto), `98-paginas-blocos.png` (alternar, chamada, código, link) e `99-paginas-subpaginas.png`.
 pub fn snapshot(dir: &str) -> Result<(), String> {
-    use TipoBloco::{Citacao, Divisoria, Marcador, Numerada, Paragrafo, Tarefa, Titulo1, Titulo2, Titulo3};
+    use TipoBloco::{Marcador, Paragrafo, Titulo2};
     let _ = std::fs::create_dir_all(dir);
     let s = 1.25;
     let mut r = Renderer::new((LARGURA * s) as i32, (ALTURA * s) as i32, s, "Segoe UI Variable Text").map_err(|e| format!("{e:?}"))?;
-    let (paginas, ed) = dados_falsos();
+    let (paginas, ed) = dados_tipos();
     let mut v = Vista { cursor_visivel: true, ..Default::default() };
     // cada quadro termina no save_png; o primeiro aquece as fontes
     for _ in 0..2 {
@@ -788,6 +956,65 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
     for _ in 0..2 {
         desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Restaurar(0)));
         r.save_png(&format!("{dir}/94-paginas-lixeira.png")).map_err(|e| format!("{e:?}"))?;
+    }
+    // 98: alternar fechado (filho escondido) e aberto, chamadas, código, listas aninhadas e links
+    use TipoBloco::{Alternar, Chamada, Codigo, Marcador as Mar, Numerada, Pagina as Link, Paragrafo as Par};
+    let aberto = |nivel, texto| Bloco { aberto: true, ..bloco(Alternar, nivel, texto) };
+    let com_dado = |tipo, texto, dado: &str| Bloco { dado: dado.into(), ..bloco(tipo, 0, texto) };
+    let guia = pagina_com(
+        "guia",
+        "Guia do projeto",
+        None,
+        vec![
+            bloco(Alternar, 0, "Perguntas frequentes (fechado)"),
+            bloco(Par, 1, "Esta resposta está escondida."),
+            aberto(0, "Como começar (aberto)"),
+            bloco(Par, 1, "Crie uma página e escolha o tipo do bloco com a barra /."),
+            aberto(1, "Atalhos"),
+            bloco(Mar, 2, "Tab recua o bloco"),
+            bloco(Mar, 3, "Shift+Tab desrecua"),
+            com_dado(Chamada, "Salve antes de fechar a janela.", "⚠️"),
+            com_dado(Chamada, "Uma chamada com texto comprido quebra de linha junto do emoji, mantendo a caixa inteira.", "💡"),
+            bloco(Codigo, 0, "fn main() {"),
+            bloco(Codigo, 0, "    println!(\"olá\");"),
+            bloco(Codigo, 0, "}"),
+            bloco(Par, 0, "Listas aninhadas:"),
+            bloco(Numerada, 0, "Primeiro"),
+            bloco(Numerada, 1, "Um sub-item"),
+            bloco(Numerada, 1, "Outro sub-item"),
+            bloco(Numerada, 0, "Segundo"),
+            com_dado(Link, "", "sub1"),
+            com_dado(Link, "", "sub2"),
+        ],
+    );
+    let mut ed = Editor::novo(guia.clone());
+    ed.ir_para(Pos { linha: 11, car: 7 }, false);
+    let mut paginas = lista_falsa(guia);
+    paginas[1] = pagina_com("sub1", "Receitas 🍲", Some("guia"), Vec::new());
+    paginas[2] = Pagina { tipo: Tipo::Desenho, ..pagina_com("sub2", "Mapa da casa", Some("guia"), Vec::new()) };
+    let mut v = Vista { cursor_visivel: true, ..Default::default() };
+    for _ in 0..2 {
+        desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Alternar(3)));
+        r.save_png(&format!("{dir}/98-paginas-blocos.png")).map_err(|e| format!("{e:?}"))?;
+    }
+    // 99: barra com subpáginas aninhadas; "Receitas" recolhida esconde a "Bolos"
+    let txt = |id: &str, titulo: &str, pai: Option<&str>| pagina_com(id, titulo, pai, Vec::new());
+    let paginas = vec![
+        txt("p1", "Projetos", None),
+        txt("p2", "Site novo", Some("p1")),
+        Pagina { tipo: Tipo::Desenho, ..txt("p3", "Mapa do site", Some("p2")) },
+        pagina_com("p4", "Textos do site", Some("p2"), vec![bloco(Par, 0, "Subpágina aberta dentro de Site novo.")]),
+        txt("p5", "Aplicativo", Some("p1")),
+        txt("p6", "Receitas 🍲", None),
+        txt("p7", "Bolos", Some("p6")),
+        txt("p8", "Diário", None),
+    ];
+    let ed = Editor::novo(paginas[3].clone());
+    let mut v = Vista { cursor_visivel: true, atual: 3, ..Default::default() };
+    v.recolhidas.insert("p6".into());
+    for _ in 0..2 {
+        desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Pagina(4)));
+        r.save_png(&format!("{dir}/99-paginas-subpaginas.png")).map_err(|e| format!("{e:?}"))?;
     }
     Ok(())
 }
@@ -1069,8 +1296,7 @@ mod tests {
     fn numeracao_em_uma_passada_igual_a_do_editor() {
         use TipoBloco::*;
         let ed = editor_tipos(&[(Numerada, "a"), (Numerada, "b"), (Paragrafo, "x"), (Numerada, "c"), (Marcador, "m"), (Numerada, "d"), (Numerada, "e"), (Numerada, "f")]);
-        let tipos: Vec<_> = (0..ed.linhas()).map(|l| ed.tipo(l)).collect();
-        let n = numeros(tipos.into_iter());
+        let n = bu::numeros((0..ed.linhas()).map(|l| (ed.tipo(l), ed.nivel(l))));
         assert_eq!(n, [0, 1, 2, 0, 1, 0, 1, 2, 3]);
         for l in (1..ed.linhas()).filter(|&l| ed.tipo(l) == Numerada) {
             assert_eq!(n[l], ed.numero(l), "linha {l}");
@@ -1145,5 +1371,159 @@ mod tests {
         let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
         assert!(r.end_pixels().is_some());
         assert!(!hits.iter().any(|h| matches!(h.1, Acao::Menu(_))));
+    }
+
+    fn editor_b(blocos: Vec<Bloco>) -> Editor {
+        Editor::novo(Pagina { id: "p".into(), blocos, ..Default::default() })
+    }
+
+    fn em(hits: &[(Rect, Acao)], rc: Rect) -> Option<Acao> {
+        hits.iter().rev().find(|(h, _)| h.contains(rc.x + rc.w / 2.0, rc.y + rc.h / 2.0)).map(|h| h.1)
+    }
+
+    #[test]
+    fn recuo_por_nivel_vale_para_cursor_clique_e_listas() {
+        use TipoBloco::*;
+        for s in [1.0, 1.5] {
+            let mut r = renderer(s);
+            let ed = editor_b(vec![bloco(Paragrafo, 0, "zero"), bloco(Marcador, 0, "m0"), bloco(Marcador, 1, "m1"), bloco(Paragrafo, 1, "p1"), bloco(Marcador, 2, "m2"), bloco(Citacao, 1, "c1")]);
+            let mut v = Vista::default();
+            let x = |r: &mut Renderer, v: &mut Vista, l| rect_cursor(r, &ed, v, pos(l, 0), false).x;
+            let x0 = x(&mut r, &mut v, 1);
+            // 28 por nível, mais o recuo do tipo (lista 28, citação 18)
+            for (l, d) in [(2, 28.0), (3, 56.0), (4, 28.0), (5, 84.0), (6, 28.0 + 18.0)] {
+                assert!((x(&mut r, &mut v, l) - (x0 + d * s)).abs() <= 1.0, "linha {l}, s = {s}");
+            }
+            for p in [pos(3, 1), pos(4, 0), pos(5, 2), pos(6, 1)] {
+                let c = rect_cursor(&mut r, &ed, &mut v, p, false);
+                assert_eq!(pos_em(&mut r, &ed, &mut v, c.x, c.y + c.h / 2.0).0, p, "s = {s}");
+            }
+            // cima/baixo entre recuos diferentes mantém a coluna da página
+            let mut ed = ed;
+            ed.ir_para(pos(5, 2), false);
+            let c0 = rect_cursor(&mut r, &ed, &mut v, ed.cursor, false).x;
+            let p = cima_baixo(&mut r, &ed, &mut v, false);
+            ir(&mut ed, &mut v, p);
+            assert_eq!(ed.cursor.linha, 4);
+            assert!(rect_cursor(&mut r, &ed, &mut v, ed.cursor, false).x <= c0 + 1.0);
+        }
+    }
+
+    #[test]
+    fn alternar_fechado_nao_ocupa_altura_nem_clique_e_o_cursor_pula() {
+        use TipoBloco::*;
+        let mut r = renderer(1.0);
+        let fechado = editor_b(vec![bloco(Alternar, 0, "pai"), bloco(Paragrafo, 1, "escondido"), bloco(Tarefa, 1, "tarefa escondida"), bloco(Paragrafo, 0, "depois")]);
+        let mesmo_sem_filhos = editor_b(vec![bloco(Alternar, 0, "pai"), bloco(Paragrafo, 0, "depois")]);
+        let mut v = Vista::default();
+        // as linhas escondidas somem da altura: igual a uma página sem elas
+        let y = |r: &mut Renderer, v: &mut Vista, ed: &Editor, l| rect_cursor(r, ed, v, pos(l, 0), false).y;
+        assert!((y(&mut r, &mut v, &fechado, 4) - y(&mut r, &mut v, &mesmo_sem_filhos, 2)).abs() < 0.5);
+        assert!((altura_total(&mut r, &fechado, &mut v) - altura_total(&mut r, &mesmo_sem_filhos, &mut v)).abs() < 0.5);
+        // clicar onde o filho estaria cai no bloco de baixo, nunca no escondido
+        let c = rect_cursor(&mut r, &fechado, &mut v, pos(4, 0), false);
+        for dy in [1.0, c.h / 2.0] {
+            assert_eq!(pos_em(&mut r, &fechado, &mut v, c.x + 2.0, c.y + dy).0.linha, 4, "dy = {dy}");
+        }
+        assert_eq!(pos_em(&mut r, &fechado, &mut v, 600.0, 5000.0).0.linha, 4);
+        // cima/baixo pulam; fim e início de linha ficam no próprio bloco
+        let mut ed = fechado;
+        ed.ir_para(pos(1, 1), false);
+        let p = cima_baixo(&mut r, &ed, &mut v, true);
+        assert_eq!(p.0.linha, 4);
+        ir(&mut ed, &mut v, p);
+        assert_eq!(cima_baixo(&mut r, &ed, &mut v, false).0.linha, 1);
+        // aberto, todos aparecem
+        ed.alternar_aberto(1);
+        let y4 = y(&mut r, &mut v, &ed, 4);
+        assert!(y4 > y(&mut r, &mut v, &mesmo_sem_filhos, 2) + 20.0);
+        ed.ir_para(pos(1, 1), false);
+        assert_eq!(cima_baixo(&mut r, &ed, &mut v, true).0.linha, 2);
+    }
+
+    #[test]
+    fn hits_do_alternar_do_link_e_da_chamada() {
+        use TipoBloco::*;
+        let mut r = renderer(1.0);
+        let link = |id: &str| Bloco { dado: id.into(), ..bloco(TipoBloco::Pagina, 0, "") };
+        let ed = editor_b(vec![
+            bloco(Alternar, 0, "fechado"),
+            bloco(Tarefa, 1, "escondida"),
+            Bloco { aberto: true, ..bloco(Alternar, 0, "aberto") },
+            bloco(Paragrafo, 1, "filho"),
+            Bloco { dado: "💡".into(), ..bloco(Chamada, 0, "aviso") },
+            link("sub"),
+            link("sumiu"),
+        ]);
+        let paginas = vec![pagina_com("raiz", "Raiz", None, Vec::new()), pagina_com("sub", "Subpágina", Some("raiz"), Vec::new())];
+        let mut v = Vista::default();
+        let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
+        assert!(r.end_pixels().is_some());
+        let achar = |a| hits.iter().find(|h| h.1 == a).map(|h| h.0);
+        for l in [1, 3] {
+            let rc = achar(Acao::Alternar(l)).unwrap_or_else(|| panic!("sem seta em {l}"));
+            assert_eq!(em(&hits, rc), Some(Acao::Alternar(l)));
+            // a seta fica ao lado do texto, não em cima dele
+            let c = rect_cursor(&mut r, &ed, &mut v, pos(l, 0), false);
+            assert!(rc.x + rc.w <= c.x + 1.0);
+            assert_eq!(em(&hits, Rect::new(c.x + 3.0, c.y, 1.0, c.h)), Some(Acao::Texto));
+        }
+        // o link da subpágina vale o índice dela; o de id inexistente não clica
+        let rc = achar(Acao::Subpagina(1)).unwrap();
+        assert_eq!(em(&hits, rc), Some(Acao::Subpagina(1)));
+        assert_eq!(hits.iter().filter(|h| matches!(h.1, Acao::Subpagina(_))).count(), 1);
+        assert!(rc.w > 300.0 && rc.h > 20.0);
+        // nada de tarefa escondida
+        assert!(!hits.iter().any(|h| matches!(h.1, Acao::Marcar(_))));
+    }
+
+    #[test]
+    fn codigo_vizinho_e_uma_caixa_so_e_chamada_tem_folga() {
+        use TipoBloco::*;
+        let mut r = renderer(1.0);
+        let ed = editor_b(vec![bloco(Codigo, 0, "a"), bloco(Codigo, 0, "b"), bloco(Paragrafo, 0, "c"), bloco(Codigo, 0, "d"), bloco(Chamada, 0, "e"), bloco(Paragrafo, 0, "f")]);
+        let mut v = Vista::default();
+        let c = |r: &mut Renderer, v: &mut Vista, l| rect_cursor(r, &ed, v, pos(l, 0), false);
+        let (c1, c2, c3) = (c(&mut r, &mut v, 1), c(&mut r, &mut v, 2), c(&mut r, &mut v, 3));
+        // sem vão entre os dois códigos; com vão (e a folga de baixo da caixa) até o parágrafo
+        assert!((c2.y - c1.y - c1.h).abs() < 0.5, "{c1:?} {c2:?}");
+        assert!(c3.y - c2.y - c2.h > 10.0);
+        // o texto do código é monoespaçado e menor que o do parágrafo
+        assert!(c1.h < c3.h);
+        // a chamada deixa um espaço na esquerda para o emoji
+        let (p4, p5) = (c(&mut r, &mut v, 5), c(&mut r, &mut v, 4));
+        assert!(p4.x > p5.x + 30.0 || p5.x > p4.x + 30.0);
+        let x0 = c(&mut r, &mut v, 3).x;
+        assert!(c(&mut r, &mut v, 5).x > x0 + 30.0 && c(&mut r, &mut v, 1).x > x0 + 8.0);
+    }
+
+    #[test]
+    fn barra_aninha_subpaginas_com_seta_de_recolher() {
+        let mut r = renderer(1.0);
+        let p = |id: &str, pai: Option<&str>| pagina_com(id, id, pai, Vec::new());
+        let paginas = vec![p("a", None), p("b", Some("a")), p("c", Some("b")), p("d", None), p("e", Some("d"))];
+        let ed = editor("T", &["x"]);
+        let mut v = Vista::default();
+        let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
+        assert!(r.end_pixels().is_some());
+        let rc = |hits: &[(Rect, Acao)], i| hits.iter().find(|h| h.1 == Acao::Pagina(i)).map(|h| h.0);
+        // ordem de cima para baixo: a, b, c, d, e, cada filha um degrau (ITEM) abaixo do pai
+        let ys: Vec<f32> = (0..5).map(|i| rc(&hits, i).unwrap().y).collect();
+        assert!(ys.windows(2).all(|w| (w[1] - w[0] - ITEM).abs() < 0.5), "{ys:?}");
+        // só quem tem filhas ganha a seta; ela vence o clique do item
+        for (i, tem) in [true, true, false, true, false].into_iter().enumerate() {
+            let seta = hits.iter().find(|h| h.1 == Acao::Recolher(i)).map(|h| h.0);
+            assert_eq!(seta.is_some(), tem, "item {i}");
+            if let Some(seta) = seta {
+                assert_eq!(em(&hits, seta), Some(Acao::Recolher(i)));
+            }
+        }
+        // recolher "a" some com b e c; a lista (e a rolagem) acompanha
+        v.recolhidas.insert("a".into());
+        assert_eq!(v.linhas_barra(&paginas), 3);
+        let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
+        assert!(rc(&hits, 1).is_none() && rc(&hits, 2).is_none());
+        let (a, d) = (rc(&hits, 0).unwrap(), rc(&hits, 3).unwrap());
+        assert!((d.y - a.y - ITEM).abs() < 0.5);
     }
 }

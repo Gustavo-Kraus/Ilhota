@@ -50,6 +50,9 @@ pub struct Pagina {
     /// Só nas páginas de desenho.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formas: Vec<Forma>,
+    /// Id da página de que esta é subpágina (aparece aninhada na barra lateral).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pai: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

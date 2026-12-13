@@ -170,6 +170,30 @@ pub fn restaurar(dir: &Path, id: &str) -> io::Result<String> {
     Ok(novo)
 }
 
+/// Como `restaurar`, e também as subpáginas (filhas, netas...) que estão na lixeira. Devolve o id
+/// final da página. Id trocado (`livre`) leva o `pai` das filhas junto.
+pub fn restaurar_com_filhas(dir: &Path, id: &str) -> io::Result<String> {
+    let lixeira = listar_lixeira(dir);
+    let filhas = super::blocos_ui::descendentes(&lixeira, id);
+    let novo = restaurar(dir, id)?;
+    let mut ids = vec![(id.to_string(), novo.clone())];
+    for f in filhas {
+        match restaurar(dir, &f) {
+            Ok(n) => ids.push((f, n)),
+            Err(e) => crate::log(&format!("paginas: não consegui restaurar a subpágina {f} ({e})")),
+        }
+    }
+    for (_, nf) in &ids {
+        let caminho = dir.join(format!("{nf}.json"));
+        let Some(mut p) = abrir::<Pagina>(&caminho) else { continue };
+        if let Some((_, n)) = ids.iter().find(|(velho, n)| velho != n && p.pai.as_deref() == Some(velho.as_str())) {
+            p.pai = Some(n.clone());
+            gravar(&caminho, &p)?;
+        }
+    }
+    Ok(novo)
+}
+
 /// A única função que apaga de vez (a tela pede confirmação antes).
 pub fn esvaziar_item(dir: &Path, id: &str) -> io::Result<()> {
     id_valido(id)?;
@@ -369,5 +393,30 @@ mod tests {
     #[test]
     fn pasta_fica_na_config() {
         assert_eq!(pasta(), crate::config::dir().join("paginas"));
+    }
+
+    #[test]
+    fn restaurar_traz_as_subpaginas_e_acerta_o_pai_se_o_id_mudou() {
+        let t = Tmp::novo();
+        let filha = |id: &str, pai: &str| Pagina { pai: Some(pai.into()), ..pagina(id, id) };
+        for p in [pagina("a", "a"), filha("b", "a"), filha("c", "b"), pagina("z", "z")] {
+            salvar(&t.0, &p).unwrap();
+        }
+        for id in ["c", "b", "a"] {
+            apagar(&t.0, id).unwrap();
+        }
+        assert_eq!(ids(&t.0), ["z"]);
+        assert_eq!(listar_lixeira(&t.0).len(), 3);
+        // outra página tomou o id "a": a restaurada vira "a-1" e a filha direta acompanha
+        salvar(&t.0, &pagina("a", "nova")).unwrap();
+        assert_eq!(restaurar_com_filhas(&t.0, "a").unwrap(), "a-1");
+        let l = listar(&t.0);
+        let por = |id: &str| l.iter().find(|p| p.id == id).unwrap().pai.clone();
+        assert_eq!((por("b").as_deref(), por("c").as_deref()), (Some("a-1"), Some("b")));
+        assert!(listar_lixeira(&t.0).is_empty());
+        // só a filha na lixeira: restaurar não puxa o pai nem as irmãs
+        apagar(&t.0, "c").unwrap();
+        assert_eq!(restaurar_com_filhas(&t.0, "c").unwrap(), "c");
+        assert_eq!(ids(&t.0).len(), 5);
     }
 }

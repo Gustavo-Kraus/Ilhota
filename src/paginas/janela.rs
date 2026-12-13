@@ -4,6 +4,8 @@
 //! janela em volta dele.
 
 use super::armazem;
+use super::blocos::TipoBloco;
+use super::blocos_ui as bu;
 use super::campo::Campo;
 use super::desenho::*;
 use super::modelo::{Editor, Mov, Pagina, Pos, Tipo};
@@ -50,6 +52,8 @@ enum Comando {
     Colar,
     Desfazer,
     Refazer,
+    /// Tab (recua o bloco) e Shift+Tab (desrecua): `true` é o Shift.
+    Recuar(bool),
 }
 
 /// WM_KEYDOWN → o que fazer. AltGr chega como Ctrl+Alt e é de quem digita: atalho
@@ -66,6 +70,7 @@ fn tecla(vk: u16, ctrl: bool, alt: bool, shift: bool) -> Option<Comando> {
         VK_RETURN if !ctrl => Comando::Enter,
         VK_BACK => Comando::ApagarAtras,
         VK_DELETE => Comando::ApagarFrente,
+        VK_TAB if !ctrl && !alt => Comando::Recuar(shift),
         VIRTUAL_KEY(0x41) if atalho => Comando::SelecionarTudo, // A
         VIRTUAL_KEY(0x43) if atalho => Comando::Copiar,         // C
         VIRTUAL_KEY(0x58) if atalho => Comando::Recortar,       // X
@@ -120,6 +125,8 @@ struct Doc {
     falhou: bool,
     /// Metade alta de um par UTF-16 esperando a baixa.
     alta: Option<u16>,
+    /// `mostrar` abriu outra página: a janela limpa o que era da anterior (hover, áreas).
+    trocou: bool,
 }
 
 fn pagina_nova() -> Pagina {
@@ -140,7 +147,7 @@ impl Doc {
             paginas.push(pagina_nova());
         }
         let aberta = conteudo(&dir, &paginas[0]);
-        Doc { dir, r, paginas, aberta, v: Vista::default(), no_titulo: false, nova, suja: false, falhou: false, alta: None }
+        Doc { dir, r, paginas, aberta, v: Vista::default(), no_titulo: false, nova, suja: false, falhou: false, alta: None, trocou: false }
     }
 
     /// A tela do desenho: a janela menos a barra lateral.
@@ -304,7 +311,7 @@ impl Doc {
             Comando::Refazer => {
                 e.campo.refazer();
             }
-            Comando::Copiar | Comando::Recortar | Comando::Colar => return false,
+            Comando::Copiar | Comando::Recortar | Comando::Colar | Comando::Recuar(_) => return false,
         }
         (e.depois, e.x_desejado) = (depois, coluna);
         let mudou = antes != e.campo.texto();
@@ -372,13 +379,15 @@ impl Doc {
                 blocos: Vec::new(),
                 tipo: Tipo::Desenho,
                 formas: gravaveis(quadro),
+                pai: self.paginas[self.v.atual].pai.clone(),
             },
         }
     }
 
     fn vazia(&self) -> bool {
         match &self.aberta {
-            Aberta::Texto(ed) => (0..ed.linhas()).all(|l| ed.texto(l).is_empty()),
+            // um link de subpágina é conteúdo, mesmo sem texto
+            Aberta::Texto(ed) => (0..ed.linhas()).all(|l| ed.texto(l).is_empty() && ed.tipo(l) != TipoBloco::Pagina),
             Aberta::Desenho { quadro, titulo, .. } => titulo.texto().is_empty() && gravaveis(quadro).is_empty(),
         }
     }
@@ -419,6 +428,11 @@ impl Doc {
         // as imagens da anterior saem da memória (e as que falharam são tentadas de novo)
         self.r.remove_prefix("pagimg:");
         self.v.atual = i;
+        self.trocou = true;
+        // a aberta nunca fica escondida dentro de uma página recolhida da barra
+        for a in bu::ancestrais(&self.paginas, &self.paginas[i].id) {
+            self.v.recolhidas.remove(&a);
+        }
         self.v.menu = None;
         self.v.rolagem = 0.0;
         self.v.fim_de_linha = false;
@@ -476,36 +490,102 @@ impl Doc {
         }
     }
 
-    /// Manda a página `i` para a lixeira; abre a vizinha (ou uma vazia, se era a última).
+    /// Manda a página `i` e as subpáginas dela para a lixeira; abre a vizinha (ou uma vazia, se
+    /// era a última). Apagar só o bloco `Página` não passa por aqui: a subpágina continua.
     fn excluir(&mut self, i: usize) {
         let Some(i) = self.ir_para_pagina(i) else { return };
+        let id = self.paginas[i].id.clone();
+        let filhas = bu::descendentes(&self.paginas, &id);
         if !self.nova {
-            if let Err(e) = armazem::apagar(&self.dir, &self.paginas[i].id) {
+            if let Err(e) = armazem::apagar(&self.dir, &id) {
                 crate::log(&format!("paginas: não consegui mandar para a lixeira ({e})"));
                 return;
             }
         }
-        self.paginas.remove(i);
+        // a que não foi para a lixeira continua na lista (e no disco)
+        let mut fora: Vec<String> = vec![id];
+        for f in filhas {
+            match armazem::apagar(&self.dir, &f) {
+                Ok(()) => fora.push(f),
+                Err(e) => crate::log(&format!("paginas: não consegui mandar a subpágina para a lixeira ({e})")),
+            }
+        }
+        let vizinha = self.paginas[..i].iter().filter(|p| !fora.contains(&p.id)).count();
+        self.paginas.retain(|p| !fora.contains(&p.id));
         // a apagada não pode ser regravada pelo timer
         (self.nova, self.suja, self.falhou) = (false, false, false);
         if self.paginas.is_empty() {
             self.paginas.push(pagina_nova());
             self.nova = true;
         }
-        self.mostrar(i.min(self.paginas.len() - 1));
+        self.mostrar(vizinha.min(self.paginas.len() - 1));
     }
 
-    /// Tira da lixeira e abre a página (no fim da lista).
+    /// Tira da lixeira, com as subpáginas que foram junto, e abre a página (no fim da lista).
     fn restaurar(&mut self, id: &str) {
-        match armazem::restaurar(&self.dir, id) {
+        match armazem::restaurar_com_filhas(&self.dir, id) {
             Ok(novo) => {
-                if let Some(p) = armazem::listar(&self.dir).into_iter().find(|p| p.id == novo) {
-                    self.paginas.push(p);
-                    self.abrir_pagina(self.paginas.len() - 1);
+                // a restaurada e as filhas entram no fim da lista, na ordem do índice
+                let ja: Vec<String> = self.paginas.iter().map(|p| p.id.clone()).collect();
+                let todas = armazem::listar(&self.dir);
+                self.paginas.extend(todas.into_iter().filter(|p| !ja.contains(&p.id)));
+                if let Some(i) = self.paginas.iter().position(|p| p.id == novo) {
+                    self.abrir_pagina(i);
                 }
             }
             Err(e) => crate::log(&format!("paginas: não consegui restaurar ({e})")),
         }
+    }
+
+    /// Escolha de um tipo no menu de blocos (o `/` agora, o "+" da tarefa C depois): aplica o
+    /// tipo e, sendo `Página`, cria a subpágina. `true` se o texto mudou.
+    fn aplicar_bloco(&mut self, linha: usize, barra: usize, tipo: TipoBloco) -> bool {
+        let Aberta::Texto(ed) = &mut self.aberta else { return false };
+        ed.aplicar_menu(linha, barra, tipo);
+        if tipo == TipoBloco::Pagina {
+            self.criar_subpagina(linha);
+        }
+        true
+    }
+
+    /// Bloco `Página` recém-criado na `linha`: cria a subpágina (com `pai` = a aberta), grava as duas
+    /// e abre a subpágina. `false` se não deu (o bloco fica sem destino).
+    // shortcut: duplicar o bloco repete o id (as duas linhas abrem a mesma subpágina) e restaurar com
+    // outro id (`livre`) não corrige `pai` nem o link; mexer só se alguém reclamar
+    fn criar_subpagina(&mut self, linha: usize) -> bool {
+        self.terminar_edicao();
+        let Aberta::Texto(ed) = &mut self.aberta else { return false };
+        if ed.tipo(linha) != TipoBloco::Pagina || !ed.dado(linha).is_empty() {
+            return false;
+        }
+        let sub = Pagina { pai: Some(self.paginas[self.v.atual].id.clone()), ..pagina_nova() };
+        // a subpágina existe em disco desde já: sair dela vazia não apaga o destino do link
+        if let Err(e) = armazem::salvar(&self.dir, &sub) {
+            crate::log(&format!("paginas: não consegui criar a subpágina ({e})"));
+            return false;
+        }
+        ed.definir_dado(linha, &sub.id);
+        self.suja = true;
+        if !self.salvar() {
+            return false;
+        }
+        self.paginas.push(sub);
+        self.salvar_ordem();
+        self.abrir_pagina(self.paginas.len() - 1);
+        self.v.rolagem_lista = rolagem_lista_max(&self.r, self.v.linhas_barra(&self.paginas));
+        true
+    }
+
+    /// Clique na seta de um `Alternar`: abre ou fecha, e o cursor que ficou escondido sobe para ele.
+    fn alternar(&mut self, linha: usize) {
+        let Aberta::Texto(ed) = &mut self.aberta else { return };
+        ed.alternar_aberto(linha);
+        let p = bu::tirar_do_escondido(ed, ed.cursor, false);
+        if p != ed.cursor {
+            ed.ir_para(p, false);
+        }
+        self.editado();
+        self.seguir();
     }
 
     fn nova_pagina(&mut self, tipo: Tipo) {
@@ -514,7 +594,7 @@ impl Doc {
             let atual = &mut self.paginas[self.v.atual];
             if atual.tipo != tipo {
                 // a vazia muda de tipo em vez de ganhar companhia
-                *atual = Pagina { id: std::mem::take(&mut atual.id), tipo, ..Default::default() };
+                *atual = Pagina { id: std::mem::take(&mut atual.id), tipo, pai: atual.pai.take(), ..Default::default() };
                 self.suja = false;
                 self.mostrar(self.v.atual);
             } else if let Aberta::Texto(ed) = &mut self.aberta {
@@ -528,7 +608,7 @@ impl Doc {
         self.paginas.push(Pagina { tipo, ..pagina_nova() });
         self.nova = true;
         self.mostrar(self.paginas.len() - 1);
-        self.v.rolagem_lista = rolagem_lista_max(&self.r, self.paginas.len());
+        self.v.rolagem_lista = rolagem_lista_max(&self.r, self.v.linhas_barra(&self.paginas));
     }
 
     fn editado(&mut self) {
@@ -539,7 +619,12 @@ impl Doc {
 
     /// A rolagem acompanha o cursor.
     fn seguir(&mut self) {
-        if let Aberta::Texto(ed) = &self.aberta {
+        if let Aberta::Texto(ed) = &mut self.aberta {
+            // o cursor nunca fica numa linha escondida (apagar e desfazer podem levá-lo para lá)
+            let p = bu::tirar_do_escondido(ed, ed.cursor, false);
+            if p != ed.cursor {
+                ed.ir_para(p, ed.selecao().is_some());
+            }
             // todo movimento e edição passam por aqui: o menu `/` fecha se o cursor saiu do trecho
             self.v.atualizar_menu(ed);
             self.v.rolagem = rolar_para_cursor(&mut self.r, ed, &mut self.v);
@@ -548,11 +633,11 @@ impl Doc {
 
     /// Escolhe um item do menu `/` (o marcado, sem `i`) e o fecha. `true` se o texto mudou.
     fn escolher_menu(&mut self, i: Option<usize>) -> bool {
-        let (Aberta::Texto(ed), Some(m)) = (&mut self.aberta, self.v.menu) else { return false };
+        let (Aberta::Texto(ed), Some(m)) = (&self.aberta, self.v.menu) else { return false };
         let itens = self.v.menu_itens(ed).unwrap_or_default();
         self.v.menu = None;
         let Some(&tipo) = itens.get(i.unwrap_or(m.sel)) else { return false };
-        ed.aplicar_menu(m.linha, m.barra, tipo);
+        self.aplicar_bloco(m.linha, m.barra, tipo);
         self.editado();
         self.seguir();
         true
@@ -684,9 +769,18 @@ impl Doc {
                 match c {
                     Comando::Mover(m, shift) => {
                         ed.mover(m, shift);
+                        // de uma linha para a outra a seta pula os filhos de um alternar fechado
+                        let p = bu::tirar_do_escondido(ed, ed.cursor, matches!(m, Mov::Dir | Mov::PalavraDir));
+                        if p != ed.cursor {
+                            ed.ir_para(p, shift);
+                        }
                         v.x_desejado = None;
                         v.fim_de_linha = false;
                         false
+                    }
+                    Comando::Recuar(volta) => {
+                        let l = ed.cursor.linha;
+                        if volta { ed.desrecuar(l) } else { ed.recuar(l) }
                     }
                     Comando::Vertical { desce, shift } => {
                         let p = cima_baixo(r, ed, v, desce);
@@ -731,6 +825,7 @@ impl Doc {
                     return false;
                 }
                 match c {
+                    Comando::Recuar(_) => false,
                     Comando::Mover(m, shift) => {
                         titulo.mover(m, shift);
                         false
@@ -780,7 +875,7 @@ impl Doc {
         let s = self.r.scale;
         let d = passos * 90.0 * s;
         if x < LATERAL * s {
-            let max = rolagem_lista_max(&self.r, self.paginas.len());
+            let max = rolagem_lista_max(&self.r, self.v.linhas_barra(&self.paginas));
             self.v.rolagem_lista = (self.v.rolagem_lista - d).clamp(0.0, max);
             return Efeito::Redesenhar;
         }
@@ -941,6 +1036,10 @@ impl Estado {
 
     /// Depois de uma tecla ou clique.
     fn mudou(&mut self, editou: bool) {
+        // o menu de blocos pode ter aberto uma subpágina
+        if std::mem::take(&mut self.d.trocou) {
+            self.trocou_de_pagina();
+        }
         if editou {
             unsafe { SetTimer(self.hwnd, T_GRAVAR, GRAVAR_MS, None) };
         }
@@ -1014,10 +1113,17 @@ impl Estado {
                 ir(ed, &mut self.d.v, p, m.shift);
                 self.arrasto = Some(arrasto);
             }
-            Alvo::Lado(Acao::Pagina(i)) => {
+            Alvo::Lado(Acao::Pagina(i) | Acao::Subpagina(i)) => {
                 self.gravar();
                 self.d.abrir_pagina(i);
                 self.trocou_de_pagina();
+            }
+            Alvo::Lado(Acao::Recolher(i)) => {
+                if let Some(id) = self.d.paginas.get(i).map(|p| p.id.clone()) {
+                    if !self.d.v.recolhidas.remove(&id) {
+                        self.d.v.recolhidas.insert(id);
+                    }
+                }
             }
             Alvo::Lado(Acao::Nova) => return Clique::Menu,
             Alvo::Lado(Acao::Mais(i)) => self.d.v.menu_pag = Some((i, x, y)),
@@ -1058,6 +1164,12 @@ impl Estado {
                 } else {
                     self.d.v.confirmar = Some(k);
                 }
+            }
+            // a seta do alternar não move o cursor
+            Alvo::Lado(Acao::Alternar(l)) => {
+                self.d.alternar(l);
+                self.mudou(true);
+                return Clique::Nada;
             }
             // a caixa não move o cursor
             Alvo::Lado(Acao::Marcar(l)) => {
@@ -1227,8 +1339,11 @@ impl Estado {
         }
         match &self.d.aberta {
             Aberta::Texto(_) => {
+                // sobre a seta do alternar e o link de subpágina: mão
+                if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Alternar(_) | Acao::Subpagina(_)))) {
+                    IDC_HAND
                 // sobre a caixa de tarefa e o menu `/`: seta
-                if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Marcar(_) | Acao::Menu(_) | Acao::Opcao(_) | Acao::Restaurar(_) | Acao::DeVez(_) | Acao::Nada))) {
+                } else if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Marcar(_) | Acao::Menu(_) | Acao::Opcao(_) | Acao::Restaurar(_) | Acao::DeVez(_) | Acao::Nada))) {
                     IDC_ARROW
                 } else if self.arrasto.is_some() || x >= LATERAL * self.d.r.scale {
                     IDC_IBEAM
@@ -2147,5 +2262,121 @@ mod tests {
         std::fs::remove_file(&t.0).unwrap();
         assert!(d.salvar() && !d.suja);
         assert_eq!(armazem::listar(&t.0)[0].titulo, "não perder");
+    }
+
+    /// Cursor no começo do bloco `linha` da aberta.
+    fn ir_a(d: &mut Doc, linha: usize) {
+        let Aberta::Texto(ed) = &mut d.aberta else { panic!("é um desenho") };
+        ed.ir_para(Pos { linha, car: 0 }, false);
+    }
+
+    /// Digita `/pag` e escolhe o item, como no menu.
+    fn escolher_pagina(d: &mut Doc) {
+        escrever(d, "/pag");
+        assert_eq!(d.v.menu_itens(d.ed()), Some(vec![TipoBloco::Pagina]));
+        assert!(d.escolher_menu(None));
+    }
+
+    #[test]
+    fn subpagina_cria_aninha_exclui_junto_e_restaura() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        let raiz = d.paginas[0].id.clone();
+        ir_a(&mut d, 1);
+        // uma página só com o link não é "vazia": grava a raiz e abre a subpágina
+        escolher_pagina(&mut d);
+        assert!(d.trocou && d.paginas.len() == 2 && d.v.atual == 1 && !d.nova);
+        let sub = d.paginas[1].id.clone();
+        assert_eq!(d.paginas[1].pai.as_deref(), Some(raiz.as_str()));
+        assert_eq!(armazem::listar(&t.0).len(), 2);
+        // dentro dela, outra
+        escrever(&mut d, "filha");
+        ir_a(&mut d, 1);
+        escolher_pagina(&mut d);
+        assert_eq!((d.paginas.len(), d.v.atual), (3, 2));
+        assert_eq!(d.paginas[2].pai.as_deref(), Some(sub.as_str()));
+        d.abrir_pagina(0);
+        assert_eq!((d.ed().tipo(1), d.ed().dado(1)), (TipoBloco::Pagina, sub.as_str()));
+        // a barra mostra as três aninhadas, e a aberta nunca fica escondida
+        let linhas = bu::arvore(&d.paginas, &d.v.recolhidas);
+        assert_eq!(linhas, [(0, 0, true), (1, 1, true), (2, 2, false)]);
+        d.v.recolhidas.insert(raiz.clone());
+        d.abrir_pagina(2);
+        assert!(d.v.recolhidas.is_empty());
+        // apagar só o bloco não apaga a subpágina
+        d.abrir_pagina(0);
+        let Aberta::Texto(ed) = &mut d.aberta else { unreachable!() };
+        ed.apagar_bloco(1);
+        d.suja = true;
+        assert!(d.salvar());
+        assert_eq!(armazem::listar(&t.0).len(), 3);
+        // excluir a raiz leva as duas subpáginas para a lixeira
+        d.excluir(0);
+        assert!(d.nova && d.paginas.len() == 1);
+        assert!(armazem::listar(&t.0).is_empty());
+        assert_eq!(armazem::listar_lixeira(&t.0).len(), 3);
+        // restaurar traz tudo de volta, aninhado
+        d.restaurar(&raiz);
+        assert_eq!(d.paginas.len(), 3);
+        assert_eq!(armazem::listar(&t.0).len(), 3);
+        assert!(armazem::listar_lixeira(&t.0).is_empty());
+        let linhas = bu::arvore(&d.paginas, &d.v.recolhidas);
+        assert_eq!(linhas.iter().map(|l| l.1).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn tab_recua_shift_tab_desrecua_e_desfazer_volta_um_passo() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        ir_a(&mut d, 1);
+        escrever(&mut d, "a");
+        d.executar(Comando::Enter);
+        escrever(&mut d, "b");
+        assert_eq!(tecla(VK_TAB.0, false, false, false), Some(Comando::Recuar(false)));
+        assert_eq!(tecla(VK_TAB.0, false, false, true), Some(Comando::Recuar(true)));
+        assert!(d.executar(Comando::Recuar(false)));
+        assert_eq!(d.ed().nivel(2), 1);
+        // o primeiro bloco e o que já está no máximo não recuam
+        assert!(!d.executar(Comando::Recuar(false)));
+        assert!(d.executar(Comando::Recuar(true)));
+        assert_eq!(d.ed().nivel(2), 0);
+        assert!(!d.executar(Comando::Recuar(true)));
+        d.executar(Comando::Recuar(false));
+        d.executar(Comando::Desfazer);
+        assert_eq!((d.ed().nivel(2), d.ed().texto(2)), (0, "b"));
+    }
+
+    #[test]
+    fn alternar_fechado_esconde_filhos_do_cursor_e_das_setas() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        let Aberta::Texto(ed) = &mut d.aberta else { unreachable!() };
+        ed.ir_para(Pos { linha: 1, car: 0 }, false);
+        ed.inserir("pai\nfilho\nirmão");
+        ed.definir_tipo(1, TipoBloco::Alternar);
+        ed.ir_para(Pos { linha: 2, car: 0 }, false);
+        assert!(ed.recuar(2));
+        ed.alternar_aberto(1); // abre
+        ed.ir_para(Pos { linha: 2, car: 2 }, false);
+        // fechar com o cursor no filho leva o cursor para o alternar
+        d.alternar(1);
+        assert!(!d.ed().aberto(1));
+        assert_eq!(d.ed().cursor, Pos { linha: 1, car: 3 });
+        assert_eq!(bu::visiveis(d.ed()), [true, true, false, true]);
+        // seta para a direita no fim do alternar pula o filho; para a esquerda volta
+        d.executar(Comando::Mover(Mov::Dir, false));
+        assert_eq!(d.ed().cursor, Pos { linha: 3, car: 0 });
+        d.executar(Comando::Mover(Mov::Esq, false));
+        assert_eq!(d.ed().cursor, Pos { linha: 1, car: 3 });
+        // para baixo também (pela vista)
+        d.executar(Comando::Vertical { desce: true, shift: false });
+        assert_eq!(d.ed().cursor.linha, 3);
+        d.executar(Comando::Vertical { desce: false, shift: false });
+        assert_eq!(d.ed().cursor.linha, 1);
+        // clique na página não cai na linha escondida
+        let Aberta::Texto(ed) = &d.aberta else { unreachable!() };
+        let c = rect_cursor(&mut d.r, ed, &mut d.v, Pos { linha: 3, car: 0 }, false);
+        let (x, y) = (c.x + 4.0, c.y + c.h / 2.0);
+        assert_eq!(pos_em(&mut d.r, ed, &mut d.v, x, y).0.linha, 3);
     }
 }
