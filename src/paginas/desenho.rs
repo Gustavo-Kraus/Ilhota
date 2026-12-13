@@ -6,6 +6,7 @@
 
 use super::blocos::{filtrar_menu, TipoBloco};
 use super::campo::Campo;
+use super::menu_blocos::{self, Ui};
 use super::modelo::{Bloco, Editor, Pagina, Pos, Tipo};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer, TextoLayout};
 
@@ -32,26 +33,25 @@ const RODAPE: f32 = NOVA_H + LIXEIRA_H;
 const PAG_MENU_L: f32 = 170.0;
 const LIX_L: f32 = 440.0;
 const LIX_LINHA: f32 = 36.0;
-const VERMELHO: Color = rgb(0xD44C47);
+pub(super) const VERMELHO: Color = rgb(0xD44C47);
 /// Recuo do texto dos itens de lista e da citação.
 const RECUO_ITEM: f32 = 28.0;
 const RECUO_CITACAO: f32 = 18.0;
 const ALTURA_DIVISORIA: f32 = 20.0;
 const CAIXA: f32 = 16.0;
-const MENU_L: f32 = 340.0;
 const MENU_LINHA: f32 = 30.0;
 
-const FUNDO: Color = [1.0, 1.0, 1.0, 1.0];
+pub(super) const FUNDO: Color = [1.0, 1.0, 1.0, 1.0];
 const BARRA: Color = rgb(0xF7F6F3);
-const SELECIONADO: Color = rgb(0xEBEAE7);
-const SOBRE: Color = rgb(0xF0EFEC);
-const TEXTO: Color = rgb(0x37352F);
-const APAGADO: Color = rgb(0x9B9A97);
-const BORDA: Color = rgb(0xE3E2E0);
+pub(super) const SELECIONADO: Color = rgb(0xEBEAE7);
+pub(super) const SOBRE: Color = rgb(0xF0EFEC);
+pub(super) const TEXTO: Color = rgb(0x37352F);
+pub(super) const APAGADO: Color = rgb(0x9B9A97);
+pub(super) const BORDA: Color = rgb(0xE3E2E0);
 const CAIXA_BORDA: Color = rgb(0x6F6E69);
 const DIVISORIA: Color = rgb(0xD3D1CB);
 
-const fn rgb(c: u32) -> Color {
+pub(super) const fn rgb(c: u32) -> Color {
     [(c >> 16) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0]
 }
 
@@ -77,6 +77,14 @@ pub enum Acao {
     Marcar(usize),
     /// Item `k` do menu `/` (índice na lista já filtrada).
     Menu(usize),
+    /// "+" do bloco da linha: parágrafo abaixo e menu de blocos com filtro.
+    Inserir(usize),
+    /// Alça "⋮⋮" do bloco da linha: clique abre as ações, arrastar reordena.
+    Alca(usize),
+    /// Item do menu da alça: 0 Duplicar, 1 Excluir, 2 Virar em.
+    AcaoBloco(usize),
+    /// Tipo `k` de `blocos::MENU` na lista "Virar em".
+    Virar(usize),
 }
 
 /// O menu `/` aberto: a `/` está no char `barra` do bloco da `linha`; o filtro é o que
@@ -89,6 +97,8 @@ pub struct Menu {
     pub sel: usize,
     /// Tamanho do filtro na última checagem: mudou, a escolha volta ao primeiro.
     pub n: usize,
+    /// Aberto pelo "+": mostra o campo "Digite para filtrar…".
+    pub campo: bool,
 }
 
 #[derive(Default)]
@@ -110,12 +120,18 @@ pub struct Vista {
     pub lixeira: Option<Vec<Pagina>>,
     /// "Excluir de vez" do item `k` da lixeira espera o segundo clique.
     pub confirmar: Option<usize>,
+    /// "+", alça, menu de ações e arrasto dos blocos (`menu_blocos`).
+    pub ui: Ui,
     blocos: Vec<Option<Pronto>>,
     titulos: Vec<Option<Pronto>>,
 }
 
 impl Vista {
     /// O que foi digitado depois da `/`; `None` se o menu está fechado ou o cursor saiu do trecho.
+    pub(super) fn filtro_texto(&self, ed: &Editor) -> Option<String> {
+        self.filtro(ed)
+    }
+
     fn filtro(&self, ed: &Editor) -> Option<String> {
         let m = self.menu?;
         let c = ed.cursor;
@@ -133,6 +149,7 @@ impl Vista {
         let l = ed.cursor.linha;
         if l >= 1 && ed.cursor.car == 1 && ed.texto(l) == "/" && ed.tipo(l) != TipoBloco::Divisoria {
             self.menu = Some(Menu { linha: l, ..Default::default() });
+            self.ui.zerar_menu();
         }
     }
 
@@ -145,6 +162,7 @@ impl Vista {
         let n = f.chars().count();
         if let Some(m) = self.menu.as_mut().filter(|m| m.n != n) {
             (m.n, m.sel) = (n, 0);
+            self.ui.zerar_menu();
         }
     }
 
@@ -374,7 +392,9 @@ pub fn desenhar(r: &mut Renderer, destaque: Color, paginas: &[Pagina], ed: &Edit
     let caixas = pagina(r, destaque, ed, v);
     hits.push((Rect::new(LATERAL * s, 0.0, w - LATERAL * s, h), Acao::Texto));
     hits.extend(caixas);
-    menu(r, ed, v, hover, &mut hits);
+    menu_blocos::alcas(r, destaque, ed, v, hover, &mut hits);
+    menu_blocos::menu(r, ed, v, hover, &mut hits);
+    menu_blocos::acoes(r, ed, v, hover, &mut hits);
     sobrepor(r, v, hover, &mut hits);
     hits
 }
@@ -665,38 +685,11 @@ fn pagina(r: &mut Renderer, destaque: Color, ed: &Editor, v: &mut Vista) -> Vec<
     caixas
 }
 
-/// O menu `/` abaixo do cursor (acima, se não couber); só texto.
-fn menu(r: &mut Renderer, ed: &Editor, v: &mut Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
-    let Some(itens) = v.menu_itens(ed) else { return };
-    let s = r.scale;
-    let sel = v.menu.map_or(0, |m| m.sel);
-    let c = rect_cursor(r, ed, v, ed.cursor, v.fim_de_linha);
-    let (w, h) = (r.width as f32, r.height as f32);
-    let (larg, pad, margem) = (MENU_L * s, 6.0 * s, 8.0 * s);
-    let alt = itens.len().max(1) as f32 * MENU_LINHA * s + 2.0 * pad;
-    let minx = LATERAL * s + margem;
-    let x = c.x.min(w - larg - margem).max(minx);
-    let abaixo = c.y + c.h + 6.0 * s;
-    let y = if abaixo + alt <= h - margem { abaixo } else { (c.y - 6.0 * s - alt).max(margem) };
-    let rc = Rect::new(x, y, larg, alt);
-    r.round_rect(Rect::new(x, y + 3.0 * s, larg, alt), 8.0 * s, [0.0, 0.0, 0.0, 0.07]);
-    r.round_rect(rc.inflate(1.0 * s), 9.0 * s, BORDA);
-    r.round_rect(rc, 8.0 * s, FUNDO);
-    if itens.is_empty() {
-        r.text("Nenhum resultado", Rect::new(x + pad + 10.0 * s, y + pad, larg - 2.0 * pad, MENU_LINHA * s), 14.0 * s, APAGADO, Align::Left, false);
-    }
-    for (k, t) in itens.iter().enumerate() {
-        let a = Acao::Menu(k);
-        let linha = Rect::new(x + pad, y + pad + k as f32 * MENU_LINHA * s, larg - 2.0 * pad, MENU_LINHA * s);
-        if k == sel.min(itens.len() - 1) {
-            r.round_rect(linha, 5.0 * s, SELECIONADO);
-        } else if hover == Some(a) {
-            r.round_rect(linha, 5.0 * s, SOBRE);
-        }
-        r.text(t.nome(), Rect::new(linha.x + 10.0 * s, linha.y, 190.0 * s, linha.h), 14.0 * s, TEXTO, Align::Left, false);
-        r.text(t.dica(), Rect::new(linha.x + 170.0 * s, linha.y, linha.w - 180.0 * s, linha.h), 12.0 * s, APAGADO, Align::Right, false);
-        hits.push((linha, a));
-    }
+/// Onde fica cada linha na janela (já com a rolagem): x e largura da coluna e (topo, altura) de cada linha.
+pub fn faixas(r: &mut Renderer, ed: &Editor, v: &mut Vista) -> (f32, f32, Vec<(f32, f32)>) {
+    let f = montar(r, ed, v);
+    let rolagem = v.rolagem;
+    (f.x, f.largura, f.linhas.iter().map(|&(y, h)| (y - rolagem, h)).collect())
 }
 
 fn pagina_falsa(titulo: &str, blocos: &[(TipoBloco, bool, &str)]) -> Pagina {
@@ -744,7 +737,7 @@ fn dados_falsos() -> (Vec<Pagina>, Editor) {
 /// Parte do `--snapshot`: `90-paginas.png` (todos os tipos de bloco) e `92-paginas-menu.png`
 /// (o menu `/` aberto).
 pub fn snapshot(dir: &str) -> Result<(), String> {
-    use TipoBloco::{Citacao, Divisoria, Marcador, Numerada, Paragrafo, Tarefa, Titulo1, Titulo2, Titulo3};
+    use TipoBloco::{Marcador, Paragrafo, Titulo2};
     let _ = std::fs::create_dir_all(dir);
     let s = 1.25;
     let mut r = Renderer::new((LARGURA * s) as i32, (ALTURA * s) as i32, s, "Segoe UI Variable Text").map_err(|e| format!("{e:?}"))?;
@@ -788,6 +781,33 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
     for _ in 0..2 {
         desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Restaurar(0)));
         r.save_png(&format!("{dir}/94-paginas-lixeira.png")).map_err(|e| format!("{e:?}"))?;
+    }
+    // 95: "+" e alça do bloco sob o mouse (mouse na alça); 96: menu aberto pelo "+", com prévia;
+    // 97: menu de ações da alça com "Virar em" aberto
+    let (paginas, ed) = dados_falsos();
+    let mut v = Vista { cursor_visivel: true, ..Default::default() };
+    v.ui.sobre = Some(5);
+    for _ in 0..2 {
+        desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Alca(5)));
+        r.save_png(&format!("{dir}/95-paginas-alca.png")).map_err(|e| format!("{e:?}"))?;
+    }
+    let (paginas, mut ed) = dados_falsos();
+    let mut v = Vista { cursor_visivel: true, ..Default::default() };
+    menu_blocos::abrir_pelo_mais(&mut ed, &mut v, 3);
+    if let Some(m) = v.menu.as_mut() {
+        m.sel = 9;
+    }
+    for _ in 0..2 {
+        desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Menu(9)));
+        r.save_png(&format!("{dir}/96-paginas-menu-mais.png")).map_err(|e| format!("{e:?}"))?;
+    }
+    let (paginas, ed) = dados_falsos();
+    let mut v = Vista { cursor_visivel: true, ..Default::default() };
+    let (col_x, _, linhas) = faixas(&mut r, &ed, &mut v);
+    v.ui.acoes = Some(menu_blocos::Acoes { linha: 4, x: col_x - 18.0 * s, y: linhas[4].0 + 20.0 * s, virar: true });
+    for _ in 0..2 {
+        desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Virar(5)));
+        r.save_png(&format!("{dir}/97-paginas-acoes-bloco.png")).map_err(|e| format!("{e:?}"))?;
     }
     Ok(())
 }
@@ -1135,7 +1155,7 @@ mod tests {
         let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
         assert!(r.end_pixels().is_some());
         let itens: Vec<_> = hits.iter().filter_map(|&(rc, a)| matches!(a, Acao::Menu(_)).then_some((rc, a))).collect();
-        assert_eq!(itens.len(), crate::paginas::blocos::MENU.len());
+        assert_eq!(itens.len(), menu_blocos::VISIVEIS); // o resto rola
         let em = |x, y| hits.iter().rev().find(|(rc, _)| rc.contains(x, y)).map(|h| h.1);
         for (k, &(rc, _)) in itens.iter().enumerate() {
             assert_eq!(em(rc.x + rc.w / 2.0, rc.y + rc.h / 2.0), Some(Acao::Menu(k)));
@@ -1145,5 +1165,30 @@ mod tests {
         let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
         assert!(r.end_pixels().is_some());
         assert!(!hits.iter().any(|h| matches!(h.1, Acao::Menu(_))));
+    }
+
+    #[test]
+    fn mais_e_alca_aparecem_so_no_bloco_sob_o_mouse_e_ficam_fora_do_texto() {
+        let mut r = renderer(1.0);
+        let ed = editor("T", &["a", "b", "c"]);
+        let (paginas, _) = dados_falsos();
+        let mut v = Vista::default();
+        let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
+        assert!(r.end_pixels().is_some());
+        assert!(!hits.iter().any(|h| matches!(h.1, Acao::Inserir(_) | Acao::Alca(_))));
+        v.ui.sobre = Some(2);
+        let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
+        assert!(r.end_pixels().is_some());
+        let (col_x, _, linhas) = faixas(&mut r, &ed, &mut v);
+        let em = |x, y| hits.iter().rev().find(|(rc, _)| rc.contains(x, y)).map(|h| h.1);
+        let achar = |a| hits.iter().find(|h| h.1 == a).map(|h| h.0).unwrap();
+        let (mais, alca) = (achar(Acao::Inserir(2)), achar(Acao::Alca(2)));
+        assert!(mais.x >= LATERAL && mais.x + mais.w <= alca.x && alca.x + alca.w <= col_x);
+        for rc in [mais, alca] {
+            assert!(em(rc.x + rc.w / 2.0, rc.y + rc.h / 2.0).is_some_and(|a| matches!(a, Acao::Inserir(2) | Acao::Alca(2))));
+        }
+        // o texto do bloco continua sendo texto, e a vizinha não tem botões
+        assert_eq!(em(col_x + 10.0, linhas[2].0 + 4.0), Some(Acao::Texto));
+        assert!(!hits.iter().any(|h| matches!(h.1, Acao::Inserir(1 | 3) | Acao::Alca(1 | 3))));
     }
 }

@@ -374,6 +374,21 @@ impl Editor {
         self.agrupa = false;
     }
 
+    /// Insere um parágrafo com `texto` depois do bloco `linha` e dos filhos dele, com o recuo do bloco
+    /// (um passo), e leva o cursor ao fim dele. Devolve a linha nova (0 se `linha` não é bloco).
+    pub fn inserir_paragrafo_apos(&mut self, linha: usize, texto: &str) -> usize {
+        if linha == 0 || linha >= self.linhas() {
+            return 0;
+        }
+        self.guardar();
+        let (nivel, fim) = (self.nivel(linha), self.fim_do_bloco(linha));
+        self.paragrafo_depois(fim);
+        let b = &mut self.pagina.blocos[fim];
+        (b.nivel, b.texto) = (nivel, texto.into());
+        self.cursor.car = texto.chars().count();
+        fim + 1
+    }
+
     /// Apaga as linhas `de..=ate` (um passo). `cursor` diz onde o cursor fica.
     fn tirar(&mut self, de: usize, ate: usize, cursor: impl Fn(&Editor) -> Pos) {
         self.guardar();
