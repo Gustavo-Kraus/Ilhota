@@ -4,9 +4,10 @@
 //! janela em volta dele.
 
 use super::armazem;
-use super::blocos::TipoBloco;
 use super::blocos_ui as bu;
 use super::campo::Campo;
+use super::blocos::{TipoBloco, MENU};
+use super::menu_blocos::{self, Acoes, Arrastando};
 use super::desenho::*;
 use super::modelo::{Editor, Mov, Pagina, Pos, Tipo};
 use super::quadro::{caixa, e_extensao_de_imagem, nome_de_imagem_ok, para_texto, Figura, Forma, Quadro, MARCA, TEXTO_COLADO};
@@ -643,6 +644,27 @@ impl Doc {
         true
     }
 
+    /// Fecha o menu de blocos sem escolher nada. `true` se o texto mudou (o "+" deixa uma `/` no bloco).
+    fn fechar_menu(&mut self) -> bool {
+        let Aberta::Texto(ed) = &mut self.aberta else { return false };
+        let editou = menu_blocos::fechar(ed, &mut self.v);
+        if editou {
+            self.editado();
+        }
+        editou
+    }
+
+    /// "Virar em" do menu da alça: troca o tipo do bloco.
+    fn virar(&mut self, linha: usize, tipo: TipoBloco) {
+        let Aberta::Texto(ed) = &mut self.aberta else { return };
+        ed.definir_tipo(linha, tipo);
+        if tipo == TipoBloco::Pagina {
+            self.criar_subpagina(linha);
+        }
+        self.editado();
+        self.seguir();
+    }
+
     /// Passa um evento ao gesto do desenho; nas páginas de texto, nada acontece.
     fn no_desenho(&mut self, f: impl FnOnce(&mut Gesto, &mut Quadro, &mut VistaQuadro, Rect, f32) -> Efeito) -> Efeito {
         let (area, s) = (self.area(), self.r.scale);
@@ -879,8 +901,17 @@ impl Doc {
             self.v.rolagem_lista = (self.v.rolagem_lista - d).clamp(0.0, max);
             return Efeito::Redesenhar;
         }
+        // a roda sobre o menu de blocos rola a lista dele
+        if let (Some(rc), Aberta::Texto(ed), true) = (self.v.ui.area_menu, &self.aberta, self.v.menu.is_some()) {
+            if rc.contains(x, y) {
+                let n = self.v.menu_itens(ed).map_or(0, |i| i.len());
+                self.v.ui.rolar(passos, n);
+                return Efeito::Redesenhar;
+            }
+        }
         match &mut self.aberta {
             Aberta::Texto(ed) => {
+                self.v.ui.acoes = None;
                 let max = rolagem_max(&mut self.r, ed, &mut self.v);
                 self.v.rolagem = (self.v.rolagem - d).clamp(0.0, max);
                 Efeito::Redesenhar
@@ -919,6 +950,8 @@ struct Arrasto {
     meio: Option<Ferramenta>,
     /// Começou dentro do texto de uma forma: arrastar seleciona.
     texto: bool,
+    /// Apertou a alça do bloco (linha): arrastar reordena, soltar sem mexer abre as ações.
+    alca: Option<(usize, (f32, f32))>,
 }
 
 /// O que a janela faz depois de um clique, já fora do empréstimo.
@@ -1086,15 +1119,20 @@ impl Estado {
         }
         let alvo = self.alvo_em(x, y);
         // clique fora do menu `/` o fecha
-        if !matches!(alvo, Some(Alvo::Lado(Acao::Menu(_)))) {
-            self.d.v.menu = None;
+        if !matches!(alvo, Some(Alvo::Lado(Acao::Menu(_) | Acao::Nada))) && self.d.fechar_menu() {
+            self.mudou(true);
+        }
+        // o menu de ações da alça também fecha com um clique fora dele
+        let tinha_acoes = self.d.v.ui.acoes.is_some();
+        if !matches!(alvo, Some(Alvo::Lado(Acao::AcaoBloco(_) | Acao::Virar(_) | Acao::Nada))) {
+            self.d.v.ui.acoes = None;
         }
         // o mesmo para o menu da página e a lixeira (o clique segue para o que estava embaixo)
         let lixeira_aberta = self.d.v.lixeira.is_some();
         if !matches!(alvo, Some(Alvo::Lado(Acao::Opcao(_) | Acao::Restaurar(_) | Acao::DeVez(_) | Acao::Nada))) {
             (self.d.v.menu_pag, self.d.v.lixeira, self.d.v.confirmar) = (None, None, None);
         }
-        let mut arrasto = Arrasto { px: (x, y), meio: None, texto: false };
+        let mut arrasto = Arrasto { px: (x, y), meio: None, texto: false, alca: None };
         // dentro do texto o clique move o cursor; fora, encerra antes de chegar a qualquer outro
         if matches!(alvo, Some(Alvo::Quadro(AcaoQuadro::Quadro))) && self.d.na_edicao(x, y) {
             self.d.apontar_na_forma(x, y, m.shift);
@@ -1185,6 +1223,51 @@ impl Estado {
                 self.mudou(editou);
                 return Clique::Nada;
             }
+            Alvo::Lado(Acao::Inserir(l)) => {
+                let Aberta::Texto(ed) = &mut self.d.aberta else { return Clique::Nada };
+                let editou = menu_blocos::abrir_pelo_mais(ed, &mut self.d.v, l);
+                if editou {
+                    self.d.editado();
+                    self.d.seguir();
+                }
+                self.mudou(editou);
+                return Clique::Nada;
+            }
+            Alvo::Lado(Acao::Alca(l)) => {
+                // com o menu aberto, apertar a alça só o fecha
+                if tinha_acoes {
+                    self.mudou(false);
+                    return Clique::Nada;
+                }
+                self.arrasto = Some(Arrasto { alca: Some((l, (x, y))), ..arrasto });
+            }
+            Alvo::Lado(Acao::AcaoBloco(k)) => {
+                let Some(a) = self.d.v.ui.acoes else { return Clique::Nada };
+                if k == 2 {
+                    self.d.v.ui.acoes = Some(Acoes { virar: !a.virar, ..a });
+                    self.mudou(false);
+                    return Clique::Nada;
+                }
+                self.d.v.ui.acoes = None;
+                if let Aberta::Texto(ed) = &mut self.d.aberta {
+                    if k == 0 {
+                        ed.duplicar_bloco(a.linha);
+                    } else {
+                        ed.apagar_bloco(a.linha);
+                    }
+                }
+                self.d.editado();
+                self.d.seguir();
+                self.mudou(true);
+                return Clique::Nada;
+            }
+            Alvo::Lado(Acao::Virar(k)) => {
+                if let (Some(a), Some(&t)) = (self.d.v.ui.acoes.take(), MENU.get(k)) {
+                    self.d.virar(a.linha, t);
+                }
+                self.mudou(true);
+                return Clique::Nada;
+            }
             Alvo::Titulo => {
                 // solta o que o gesto segurava (espaço): o KEYUP agora é do título
                 self.d.no_desenho(|g, q, v, _, _| {
@@ -1248,7 +1331,7 @@ impl Estado {
         if antes.is_none() {
             return false;
         }
-        self.arrasto = Some(Arrasto { px: (x, y), meio: antes, texto: false });
+        self.arrasto = Some(Arrasto { px: (x, y), meio: antes, texto: false, alca: None });
         self.efeito(e);
         self.invalidar();
         true
@@ -1261,6 +1344,10 @@ impl Estado {
             return false;
         }
         self.arrasto = None;
+        if let Some((l, _)) = a.alca {
+            self.soltar_alca(l, x, y);
+            return true;
+        }
         let e = self.d.no_desenho(|g, q, v, area, s| {
             let e = g.soltar(q, v, (x, y), area, s, m);
             if let Some(f) = a.meio {
@@ -1275,9 +1362,28 @@ impl Estado {
         true
     }
 
+    /// Soltou a alça: sem ter arrastado abre o menu de ações; arrastando, move o bloco para o vão.
+    fn soltar_alca(&mut self, l: usize, x: f32, y: f32) {
+        let mut editou = false;
+        match self.d.v.ui.arrastando.take() {
+            None => self.d.v.ui.acoes = Some(Acoes { linha: l, x: x + 6.0, y, virar: false }),
+            Some(ar) => {
+                if let Aberta::Texto(ed) = &mut self.d.aberta {
+                    editou = menu_blocos::destino(ed, l, ar.vao).is_some_and(|d| ed.mover_bloco(l, d));
+                }
+            }
+        }
+        if editou {
+            // sem `seguir`: o cursor pode estar longe e a página não deve pular
+            self.d.editado();
+        }
+        self.mudou(editou);
+    }
+
     /// Perdeu o foco ou a captura: fecha o arrasto e o gesto.
     fn cancelar(&mut self) {
-        self.d.v.menu = None;
+        self.d.fechar_menu();
+        self.d.v.ui.arrastando = None;
         self.d.terminar_edicao();
         let meio = self.arrasto.take().and_then(|a| a.meio);
         self.d.no_desenho(|g, q, v, _, _| {
@@ -1295,7 +1401,15 @@ impl Estado {
         if let Some(a) = self.arrasto {
             if a.px != (x, y) {
                 self.arrasto = Some(Arrasto { px: (x, y), ..a });
-                if a.texto {
+                if let Some((l, (x0, y0))) = a.alca {
+                    // shortcut: sem rolagem automática perto da borda; adicionar se arrastar longe incomodar
+                    let longe = (x - x0).hypot(y - y0) > 5.0 * self.d.r.scale;
+                    if let (Aberta::Texto(ed), true) = (&self.d.aberta, longe || self.d.v.ui.arrastando.is_some()) {
+                        let vao = menu_blocos::vao_sob(&mut self.d.r, ed, &mut self.d.v, y);
+                        self.d.v.ui.arrastando = Some(Arrastando { linha: l, vao });
+                        self.invalidar();
+                    }
+                } else if a.texto {
                     self.d.apontar_na_forma(x, y, true);
                     self.mudou(false);
                 } else if let Aberta::Texto(ed) = &mut self.d.aberta {
@@ -1318,6 +1432,19 @@ impl Estado {
         };
         let mut mudou = lado != self.hover;
         self.hover = lado;
+        let s = self.d.r.scale;
+        let sobre = match &self.d.aberta {
+            Aberta::Texto(ed) if x >= LATERAL * s => menu_blocos::sobre(&mut self.d.r, ed, &mut self.d.v, x, y),
+            _ => None,
+        };
+        mudou |= std::mem::replace(&mut self.d.v.ui.sobre, sobre) != sobre;
+        // "Virar em" abre com o mouse em cima; os outros itens do menu o fecham
+        if let (Some(Acao::AcaoBloco(k)), Some(a)) = (lado, self.d.v.ui.acoes.as_mut()) {
+            if a.virar != (k == 2) {
+                a.virar = k == 2;
+                mudou = true;
+            }
+        }
         if let Aberta::Desenho { vista, .. } = &mut self.d.aberta {
             mudou |= vista.hover != quadro;
             vista.hover = quadro;
@@ -1339,11 +1466,12 @@ impl Estado {
         }
         match &self.d.aberta {
             Aberta::Texto(_) => {
-                // sobre a seta do alternar e o link de subpágina: mão
-                if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Alternar(_) | Acao::Subpagina(_)))) {
-                    IDC_HAND
+                // mão sobre o "+", a alça e o menu de ações
+                if self.arrasto.is_some_and(|a| a.alca.is_some()) || (self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Alternar(_) | Acao::Subpagina(_) | Acao::Inserir(_) | Acao::Alca(_) | Acao::AcaoBloco(_) | Acao::Virar(_))))) {
+                    return IDC_HAND;
+                }
                 // sobre a caixa de tarefa e o menu `/`: seta
-                } else if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Marcar(_) | Acao::Menu(_) | Acao::Opcao(_) | Acao::Restaurar(_) | Acao::DeVez(_) | Acao::Nada))) {
+                if self.arrasto.is_none() && matches!(self.alvo_em(x, y), Some(Alvo::Lado(Acao::Marcar(_) | Acao::Menu(_) | Acao::Opcao(_) | Acao::Restaurar(_) | Acao::DeVez(_) | Acao::Nada))) {
                     IDC_ARROW
                 } else if self.arrasto.is_some() || x >= LATERAL * self.d.r.scale {
                     IDC_IBEAM
@@ -1378,15 +1506,26 @@ impl Estado {
     /// Com cursor ativo o gesto não vê tecla: letra de atalho é só letra.
     fn teclar(&mut self, vk: u16, m: Mods, solta: bool) -> Option<Comando> {
         // Esc fecha o menu da página e a lixeira
-        if vk == VK_ESCAPE.0 && (self.d.v.menu_pag.is_some() || self.d.v.lixeira.is_some()) {
+        if vk == VK_ESCAPE.0 && (self.d.v.menu_pag.is_some() || self.d.v.lixeira.is_some() || self.d.v.ui.acoes.is_some()) {
             if !solta {
                 (self.d.v.menu_pag, self.d.v.lixeira, self.d.v.confirmar) = (None, None, None);
+                self.d.v.ui.acoes = None;
                 self.mudou(false);
             }
             return None;
         }
         if self.d.tem_cursor() {
             if solta {
+                return None;
+            }
+            // Ctrl+D duplica o bloco do cursor; Ctrl+Shift+Cima/Baixo o move
+            if let (Some(a), Aberta::Texto(ed)) = (menu_blocos::atalho(vk, m.ctrl, m.alt, m.shift), &mut self.d.aberta) {
+                let editou = menu_blocos::aplicar_atalho(ed, a);
+                if editou {
+                    self.d.editado();
+                    self.d.seguir();
+                }
+                self.mudou(editou);
                 return None;
             }
             if vk == VK_ESCAPE.0 && self.d.edicao().is_some() {
@@ -1410,7 +1549,7 @@ impl Estado {
                             }
                         }
                         VK_RETURN => editou = self.d.escolher_menu(None),
-                        _ => self.d.v.menu = None,
+                        _ => editou = self.d.fechar_menu(),
                     }
                     self.mudou(editou);
                     return None;
@@ -1789,7 +1928,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // WM_MOUSELEAVE (fora do windows-rs)
         0x02A3 => {
             com(hwnd, |e| {
-                let mut mudou = e.hover.take().is_some();
+                let mut mudou = e.hover.take().is_some() | e.d.v.ui.sobre.take().is_some();
                 if let Aberta::Desenho { vista, .. } = &mut e.d.aberta {
                     mudou |= vista.hover.take().is_some();
                 }

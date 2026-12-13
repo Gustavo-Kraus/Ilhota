@@ -7,6 +7,7 @@ pub mod blocos_ui;
 pub mod campo;
 pub mod desenho;
 pub mod janela;
+pub mod menu_blocos;
 pub mod modelo;
 #[allow(dead_code)] // a tela do desenho ainda vai usar
 pub mod quadro;
