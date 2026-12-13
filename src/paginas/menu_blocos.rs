@@ -172,6 +172,18 @@ pub fn abrir_pelo_mais(ed: &mut Editor, v: &mut Vista, linha: usize) -> bool {
     true
 }
 
+/// Fecha o menu de blocos. Aberto pelo "+", o bloco ficou só com a `/` e o filtro: volta a ser vazio
+/// (um passo). `true` se o texto mudou.
+// shortcut: a `/` aparece no bloco enquanto o menu está aberto (o campo de filtro a repete); esconder em `pagina()` se incomodar
+pub fn fechar(ed: &mut Editor, v: &mut Vista) -> bool {
+    let Some(m) = v.menu.take() else { return false };
+    if !m.campo || v.filtro_texto_de(&m, ed).is_none() {
+        return false;
+    }
+    ed.aplicar_menu(m.linha, m.barra, TipoBloco::Paragrafo);
+    true
+}
+
 /// Bloco sob o mouse em (x, y), para a janela guardar em `Ui::sobre`.
 pub fn sobre(r: &mut Renderer, ed: &Editor, v: &mut Vista, x: f32, y: f32) -> Option<usize> {
     let (col_x, largura, linhas) = faixas(r, ed, v);
@@ -666,6 +678,18 @@ mod tests {
         ed.inserir("toggle");
         v.atualizar_menu(&ed);
         assert_eq!(v.menu_itens(&ed), Some(vec![TipoBloco::Alternar]));
+        // fechar sem escolher deixa o bloco vazio
+        assert!(fechar(&mut ed, &mut v));
+        assert!(v.menu.is_none());
+        assert_eq!(textos(&ed), ["a", "", "b"]);
+        assert_eq!(ed.tipo(2), TipoBloco::Paragrafo);
+        // menu do "/" (sem campo) fecha sem mexer no texto
+        let mut ed = editor(&["a", "/x"]);
+        ed.ir_para(Pos { linha: 2, car: 2 }, false);
+        v.abrir_menu(&ed);
+        v.menu = Some(crate::paginas::desenho::Menu { linha: 2, ..Default::default() });
+        assert!(!fechar(&mut ed, &mut v));
+        assert_eq!(textos(&ed), ["a", "/x"]);
         assert!(!abrir_pelo_mais(&mut ed, &mut v, 0));
         assert!(!abrir_pelo_mais(&mut ed, &mut v, 99));
     }

@@ -132,8 +132,15 @@ impl Vista {
         self.filtro(ed)
     }
 
+    pub(super) fn filtro_texto_de(&self, m: &Menu, ed: &Editor) -> Option<String> {
+        Self::filtro_do(*m, ed)
+    }
+
     fn filtro(&self, ed: &Editor) -> Option<String> {
-        let m = self.menu?;
+        Self::filtro_do(self.menu?, ed)
+    }
+
+    fn filtro_do(m: Menu, ed: &Editor) -> Option<String> {
         let c = ed.cursor;
         let ok = c.linha == m.linha && m.linha >= 1 && m.linha < ed.linhas() && c.car > m.barra && ed.texto(m.linha).chars().nth(m.barra) == Some('/');
         ok.then(|| ed.texto(m.linha).chars().skip(m.barra + 1).take(c.car - m.barra - 1).collect())

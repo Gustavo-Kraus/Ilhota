@@ -563,6 +563,16 @@ impl Doc {
         true
     }
 
+    /// Fecha o menu de blocos sem escolher nada. `true` se o texto mudou (o "+" deixa uma `/` no bloco).
+    fn fechar_menu(&mut self) -> bool {
+        let Aberta::Texto(ed) = &mut self.aberta else { return false };
+        let editou = menu_blocos::fechar(ed, &mut self.v);
+        if editou {
+            self.editado();
+        }
+        editou
+    }
+
     /// "Virar em" do menu da alça: troca o tipo do bloco.
     fn virar(&mut self, linha: usize, tipo: TipoBloco) {
         let Aberta::Texto(ed) = &mut self.aberta else { return };
@@ -1018,8 +1028,8 @@ impl Estado {
         }
         let alvo = self.alvo_em(x, y);
         // clique fora do menu `/` o fecha
-        if !matches!(alvo, Some(Alvo::Lado(Acao::Menu(_) | Acao::Nada))) {
-            self.d.v.menu = None;
+        if !matches!(alvo, Some(Alvo::Lado(Acao::Menu(_) | Acao::Nada))) && self.d.fechar_menu() {
+            self.mudou(true);
         }
         // o menu de ações da alça também fecha com um clique fora dele
         let tinha_acoes = self.d.v.ui.acoes.is_some();
@@ -1268,7 +1278,7 @@ impl Estado {
 
     /// Perdeu o foco ou a captura: fecha o arrasto e o gesto.
     fn cancelar(&mut self) {
-        self.d.v.menu = None;
+        self.d.fechar_menu();
         self.d.v.ui.arrastando = None;
         self.d.terminar_edicao();
         let meio = self.arrasto.take().and_then(|a| a.meio);
@@ -1435,7 +1445,7 @@ impl Estado {
                             }
                         }
                         VK_RETURN => editou = self.d.escolher_menu(None),
-                        _ => self.d.v.menu = None,
+                        _ => editou = self.d.fechar_menu(),
                     }
                     self.mudou(editou);
                     return None;
