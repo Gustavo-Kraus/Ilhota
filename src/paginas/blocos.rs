@@ -8,11 +8,19 @@ pub enum TipoBloco {
     Titulo1,
     Titulo2,
     Titulo3,
+    Titulo4,
     Marcador,
     Numerada,
     Tarefa,
     Citacao,
     Divisoria,
+    /// Toggle: os blocos com recuo maior logo abaixo somem quando fechado.
+    Alternar,
+    /// Callout: `dado` guarda o emoji.
+    Chamada,
+    Codigo,
+    /// Link de subpágina: `dado` guarda o id; não tem texto.
+    Pagina,
     #[default]
     #[serde(other)]
     Paragrafo,
@@ -29,7 +37,17 @@ impl TipoBloco {
     }
 
     pub fn e_titulo(self) -> bool {
-        matches!(self, TipoBloco::Titulo1 | TipoBloco::Titulo2 | TipoBloco::Titulo3)
+        matches!(self, TipoBloco::Titulo1 | TipoBloco::Titulo2 | TipoBloco::Titulo3 | TipoBloco::Titulo4)
+    }
+
+    /// Bloco sem texto (o cursor só para no car 0).
+    pub fn sem_texto(self) -> bool {
+        matches!(self, TipoBloco::Divisoria | TipoBloco::Pagina)
+    }
+
+    /// Enter em bloco vazio deste tipo sai dele (ou desrecua).
+    pub fn sai_no_vazio(self) -> bool {
+        self.e_lista() || matches!(self, TipoBloco::Alternar | TipoBloco::Chamada | TipoBloco::Citacao | TipoBloco::Codigo)
     }
 
     /// Nome mostrado no menu `/`.
@@ -39,11 +57,16 @@ impl TipoBloco {
             TipoBloco::Titulo1 => "Título 1",
             TipoBloco::Titulo2 => "Título 2",
             TipoBloco::Titulo3 => "Título 3",
+            TipoBloco::Titulo4 => "Título 4",
             TipoBloco::Marcador => "Lista com marcadores",
             TipoBloco::Numerada => "Lista numerada",
             TipoBloco::Tarefa => "Lista de tarefas",
             TipoBloco::Citacao => "Citação",
             TipoBloco::Divisoria => "Divisória",
+            TipoBloco::Alternar => "Alternar",
+            TipoBloco::Chamada => "Chamada",
+            TipoBloco::Codigo => "Código",
+            TipoBloco::Pagina => "Página",
         }
     }
 
@@ -54,11 +77,16 @@ impl TipoBloco {
             TipoBloco::Titulo1 => "# + espaço",
             TipoBloco::Titulo2 => "## + espaço",
             TipoBloco::Titulo3 => "### + espaço",
+            TipoBloco::Titulo4 => "#### + espaço",
             TipoBloco::Marcador => "- + espaço",
             TipoBloco::Numerada => "1. + espaço",
             TipoBloco::Tarefa => "[] + espaço",
             TipoBloco::Citacao => "> + espaço",
             TipoBloco::Divisoria => "---",
+            TipoBloco::Alternar => ">> + espaço",
+            TipoBloco::Chamada => "Destaque o texto",
+            TipoBloco::Codigo => "``` + espaço",
+            TipoBloco::Pagina => "Link para uma subpágina",
         }
     }
 
@@ -69,25 +97,35 @@ impl TipoBloco {
             TipoBloco::Titulo1 => "h1 titulo grande heading",
             TipoBloco::Titulo2 => "h2 titulo medio heading",
             TipoBloco::Titulo3 => "h3 titulo pequeno heading",
+            TipoBloco::Titulo4 => "h4 titulo mini heading",
             TipoBloco::Marcador => "lista bullet marcador ul",
             TipoBloco::Numerada => "lista numero ol",
             TipoBloco::Tarefa => "todo tarefa checkbox marcar",
             TipoBloco::Citacao => "quote citar",
             TipoBloco::Divisoria => "divisor linha hr",
+            TipoBloco::Alternar => "toggle alternar recolher expandir",
+            TipoBloco::Chamada => "callout chamada destaque aviso",
+            TipoBloco::Codigo => "code codigo bloco",
+            TipoBloco::Pagina => "page pagina subpagina",
         }
     }
 }
 
 /// Ordem do menu `/`.
-pub const MENU: [TipoBloco; 9] = [
+pub const MENU: [TipoBloco; 14] = [
     TipoBloco::Paragrafo,
     TipoBloco::Titulo1,
     TipoBloco::Titulo2,
     TipoBloco::Titulo3,
+    TipoBloco::Titulo4,
     TipoBloco::Marcador,
     TipoBloco::Numerada,
     TipoBloco::Tarefa,
+    TipoBloco::Alternar,
+    TipoBloco::Pagina,
+    TipoBloco::Chamada,
     TipoBloco::Citacao,
+    TipoBloco::Codigo,
     TipoBloco::Divisoria,
 ];
 
@@ -118,6 +156,9 @@ pub fn tipo_do_atalho(antes: &str) -> Option<TipoBloco> {
         "#" => TipoBloco::Titulo1,
         "##" => TipoBloco::Titulo2,
         "###" => TipoBloco::Titulo3,
+        "####" => TipoBloco::Titulo4,
+        ">>" => TipoBloco::Alternar,
+        "```" => TipoBloco::Codigo,
         "-" | "*" => TipoBloco::Marcador,
         "[]" => TipoBloco::Tarefa,
         ">" => TipoBloco::Citacao,
@@ -133,6 +174,10 @@ pub fn prefixo(tipo: TipoBloco, marcado: bool, numero: usize) -> String {
         TipoBloco::Titulo1 => "# ".into(),
         TipoBloco::Titulo2 => "## ".into(),
         TipoBloco::Titulo3 => "### ".into(),
+        TipoBloco::Titulo4 => "#### ".into(),
+        TipoBloco::Alternar => ">> ".into(),
+        TipoBloco::Codigo => "``` ".into(),
+        TipoBloco::Chamada | TipoBloco::Pagina => String::new(),
         TipoBloco::Marcador => "- ".into(),
         TipoBloco::Numerada => format!("{numero}. "),
         TipoBloco::Tarefa => if marcado { "[x] " } else { "[ ] " }.into(),
@@ -147,11 +192,14 @@ pub fn ler_prefixo(linha: &str) -> Option<(TipoBloco, bool, &str)> {
         return Some((TipoBloco::Divisoria, false, ""));
     }
     let simples = [
+        ("#### ", TipoBloco::Titulo4, false),
         ("### ", TipoBloco::Titulo3, false),
         ("## ", TipoBloco::Titulo2, false),
         ("# ", TipoBloco::Titulo1, false),
         ("- ", TipoBloco::Marcador, false),
         ("* ", TipoBloco::Marcador, false),
+        (">> ", TipoBloco::Alternar, false),
+        ("``` ", TipoBloco::Codigo, false),
         ("> ", TipoBloco::Citacao, false),
         ("[ ] ", TipoBloco::Tarefa, false),
         ("[x] ", TipoBloco::Tarefa, true),
@@ -170,8 +218,15 @@ mod tests {
 
     #[test]
     fn filtro_acha_por_nome_apelido_e_sem_acento() {
-        assert_eq!(filtrar_menu("").len(), 9);
+        assert_eq!(filtrar_menu("").len(), MENU.len());
+        assert_eq!(MENU.len(), 14);
+        assert_eq!(filtrar_menu("toggle"), [TipoBloco::Alternar]);
+        assert_eq!(filtrar_menu("Página"), [TipoBloco::Pagina]);
+        assert_eq!(filtrar_menu("codigo"), [TipoBloco::Codigo]);
+        assert_eq!(filtrar_menu("callout"), [TipoBloco::Chamada]);
+        assert_eq!(filtrar_menu("h4"), [TipoBloco::Titulo4]);
         assert_eq!(filtrar_menu("titulo")[..3], [TipoBloco::Titulo1, TipoBloco::Titulo2, TipoBloco::Titulo3]);
+        assert_eq!(filtrar_menu("titulo")[3], TipoBloco::Titulo4);
         assert_eq!(filtrar_menu("h2"), [TipoBloco::Titulo2]);
         assert_eq!(filtrar_menu("Citação"), [TipoBloco::Citacao]);
         assert_eq!(filtrar_menu("todo"), [TipoBloco::Tarefa]);
@@ -183,5 +238,10 @@ mod tests {
         let t: TipoBloco = serde_json::from_str("\"Gaveta\"").unwrap();
         assert_eq!(t, TipoBloco::Paragrafo);
         assert_eq!(serde_json::to_string(&TipoBloco::Tarefa).unwrap(), "\"Tarefa\"");
+        assert_eq!(serde_json::to_string(&TipoBloco::Alternar).unwrap(), "\"Alternar\"");
+        assert_eq!(tipo_do_atalho("####"), Some(TipoBloco::Titulo4));
+        assert_eq!(ler_prefixo(">> x"), Some((TipoBloco::Alternar, false, "x")));
+        assert_eq!(ler_prefixo("``` x"), Some((TipoBloco::Codigo, false, "x")));
+        assert_eq!(ler_prefixo("#### x"), Some((TipoBloco::Titulo4, false, "x")));
     }
 }

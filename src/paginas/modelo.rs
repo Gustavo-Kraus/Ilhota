@@ -13,6 +13,21 @@ pub struct Bloco {
     /// Só vale em `Tarefa`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marcado: bool,
+    /// Recuo (0 a 6): sobe com Tab; os blocos seguintes de recuo maior são seus filhos.
+    #[serde(default, skip_serializing_if = "recuo_zero")]
+    pub nivel: u8,
+    /// Só vale em `Alternar`: filhos à mostra.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aberto: bool,
+    /// `Chamada`: o emoji. `Pagina`: o id da subpágina.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dado: String,
+}
+
+const NIVEL_MAX: u8 = 6;
+
+fn recuo_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -130,11 +145,22 @@ fn classe(s: &str, car: usize) -> u8 {
     }
 }
 
+/// Recuo válido: no máximo o do bloco de cima + 1 (0 no primeiro), nunca em título, até 6.
+fn normalizar(blocos: &mut [Bloco]) {
+    let mut acima: Option<u8> = None;
+    for b in blocos {
+        let teto = acima.map_or(0, |a| (a + 1).min(NIVEL_MAX));
+        b.nivel = if b.tipo.e_titulo() { 0 } else { b.nivel.min(teto) };
+        acima = Some(b.nivel);
+    }
+}
+
 impl Editor {
     pub fn novo(mut pagina: Pagina) -> Editor {
         if pagina.blocos.is_empty() {
             pagina.blocos.push(Bloco::default());
         }
+        normalizar(&mut pagina.blocos);
         Editor {
             pagina,
             cursor: Pos { linha: 0, car: 0 },
@@ -155,9 +181,122 @@ impl Editor {
         linha.checked_sub(1).is_some_and(|n| self.pagina.blocos[n].marcado)
     }
 
-    /// Posição numa lista numerada: 1 para o primeiro de uma sequência de blocos `Numerada`.
+    /// Recuo do bloco (0 no título).
+    pub fn nivel(&self, linha: usize) -> u8 {
+        linha.checked_sub(1).map_or(0, |n| self.pagina.blocos[n].nivel)
+    }
+
+    /// Toggle aberto (só em `Alternar`).
+    pub fn aberto(&self, linha: usize) -> bool {
+        linha.checked_sub(1).is_some_and(|n| self.pagina.blocos[n].aberto)
+    }
+
+    /// Emoji da `Chamada` ou id da `Pagina`; vazio nos outros.
+    pub fn dado(&self, linha: usize) -> &str {
+        linha.checked_sub(1).map_or("", |n| &self.pagina.blocos[n].dado)
+    }
+
+    /// Posição numa lista numerada: 1 para o primeiro de uma sequência de `Numerada` do mesmo recuo
+    /// (os filhos, de recuo maior, não interrompem a sequência).
     pub fn numero(&self, linha: usize) -> usize {
-        (1..linha).rev().take_while(|&l| self.tipo(l) == TipoBloco::Numerada).count() + 1
+        let nv = self.nivel(linha);
+        let mut n = 1;
+        for l in (1..linha).rev() {
+            match self.nivel(l).cmp(&nv) {
+                std::cmp::Ordering::Greater => {}
+                std::cmp::Ordering::Equal if self.tipo(l) == TipoBloco::Numerada => n += 1,
+                _ => break,
+            }
+        }
+        n
+    }
+
+    /// Última linha do bloco com seus filhos (os seguintes de recuo maior). Título e fora do intervalo: a própria linha.
+    pub fn fim_do_bloco(&self, linha: usize) -> usize {
+        if linha == 0 || linha >= self.linhas() {
+            return linha;
+        }
+        let nv = self.nivel(linha);
+        let mut fim = linha;
+        while fim + 1 < self.linhas() && self.nivel(fim + 1) > nv {
+            fim += 1;
+        }
+        fim
+    }
+
+    /// Falso se algum ancestral `Alternar` está fechado.
+    pub fn visivel(&self, linha: usize) -> bool {
+        let mut nv = self.nivel(linha);
+        for l in (1..linha).rev() {
+            if nv == 0 {
+                break;
+            }
+            if self.nivel(l) < nv {
+                if self.tipo(l) == TipoBloco::Alternar && !self.aberto(l) {
+                    return false;
+                }
+                nv = self.nivel(l);
+            }
+        }
+        true
+    }
+
+    /// Tab: recua o bloco e seus filhos um nível (um passo). `false`, sem passo, se não pode:
+    /// título, linha 0, primeiro bloco, já no máximo (o de cima + 1) ou algum filho passaria de 6.
+    pub fn recuar(&mut self, linha: usize) -> bool {
+        if linha < 2 || linha >= self.linhas() || self.tipo(linha).e_titulo() {
+            return false;
+        }
+        let fim = self.fim_do_bloco(linha);
+        let nv = self.nivel(linha);
+        let maior = (linha..=fim).map(|l| self.nivel(l)).max().unwrap_or(0);
+        if nv > self.nivel(linha - 1) || maior >= NIVEL_MAX {
+            return false;
+        }
+        self.deslocar(linha, fim, 1);
+        true
+    }
+
+    /// Shift+Tab: o inverso de `recuar`. `false` se o recuo já é 0.
+    pub fn desrecuar(&mut self, linha: usize) -> bool {
+        if linha == 0 || linha >= self.linhas() || self.nivel(linha) == 0 {
+            return false;
+        }
+        let fim = self.fim_do_bloco(linha);
+        self.deslocar(linha, fim, -1);
+        true
+    }
+
+    fn deslocar(&mut self, de: usize, ate: usize, d: i8) {
+        self.guardar();
+        for b in &mut self.pagina.blocos[de - 1..ate] {
+            b.nivel = b.nivel.saturating_add_signed(d);
+        }
+        self.agrupa = false;
+    }
+
+    /// Abre ou fecha um `Alternar` (um passo).
+    pub fn alternar_aberto(&mut self, linha: usize) {
+        if linha == 0 || linha >= self.linhas() || self.tipo(linha) != TipoBloco::Alternar {
+            return;
+        }
+        self.guardar();
+        let b = &mut self.pagina.blocos[linha - 1];
+        b.aberto = !b.aberto;
+        self.agrupa = false;
+    }
+
+    /// Emoji da chamada ou id da subpágina. Preencher um `dado` ainda vazio (a janela ao criar a
+    /// página) não gasta passo: fica no passo da criação.
+    pub fn definir_dado(&mut self, linha: usize, dado: &str) {
+        if linha == 0 || linha >= self.linhas() || !matches!(self.tipo(linha), TipoBloco::Chamada | TipoBloco::Pagina) || self.dado(linha) == dado {
+            return;
+        }
+        if !self.dado(linha).is_empty() {
+            self.guardar();
+        }
+        self.pagina.blocos[linha - 1].dado = dado.into();
+        self.agrupa = false;
     }
 
     /// Troca o tipo do bloco (um passo de desfazer). A divisória perde o texto.
@@ -187,7 +326,7 @@ impl Editor {
         self.ancora = None;
         self.agrupa = false;
         self.por_tipo(linha, tipo);
-        if tipo == TipoBloco::Divisoria {
+        if tipo.sem_texto() {
             self.paragrafo_depois(linha);
         }
     }
@@ -203,12 +342,19 @@ impl Editor {
         self.agrupa = false;
     }
 
-    /// Troca o tipo sem guardar passo. Só tarefa fica marcada; divisória não tem texto.
+    /// Troca o tipo sem guardar passo. Só tarefa fica marcada, só alternar aberto, `dado` some ao
+    /// mudar de tipo (chamada nasce com 💡); divisória e página não têm texto; título não recua.
     fn por_tipo(&mut self, linha: usize, tipo: TipoBloco) {
         let b = &mut self.pagina.blocos[linha - 1];
+        if b.tipo != tipo {
+            b.dado = if tipo == TipoBloco::Chamada { "💡".into() } else { String::new() };
+        }
         b.tipo = tipo;
         b.marcado &= tipo == TipoBloco::Tarefa;
-        if tipo == TipoBloco::Divisoria {
+        b.aberto &= tipo == TipoBloco::Alternar;
+        normalizar(&mut self.pagina.blocos);
+        if tipo.sem_texto() {
+            let b = &mut self.pagina.blocos[linha - 1];
             b.texto.clear();
             if self.cursor.linha == linha {
                 self.cursor.car = 0;
@@ -221,22 +367,97 @@ impl Editor {
 
     /// Insere um parágrafo vazio depois da linha e leva o cursor para ele.
     fn paragrafo_depois(&mut self, linha: usize) {
-        self.pagina.blocos.insert(linha, Bloco::default());
+        let nivel = self.nivel(linha);
+        self.pagina.blocos.insert(linha, Bloco { nivel, ..Default::default() });
         self.cursor = Pos { linha: linha + 1, car: 0 };
         self.ancora = None;
         self.agrupa = false;
     }
 
-    /// Apaga o bloco da divisória (um passo). `cursor` diz onde o cursor fica.
-    fn tirar_divisoria(&mut self, linha: usize, cursor: impl Fn(&Editor) -> Pos) {
+    /// Apaga as linhas `de..=ate` (um passo). `cursor` diz onde o cursor fica.
+    fn tirar(&mut self, de: usize, ate: usize, cursor: impl Fn(&Editor) -> Pos) {
         self.guardar();
-        self.pagina.blocos.remove(linha - 1);
+        self.pagina.blocos.drain(de - 1..ate);
         if self.pagina.blocos.is_empty() {
             self.pagina.blocos.push(Bloco::default());
         }
+        normalizar(&mut self.pagina.blocos);
         self.cursor = cursor(self);
         self.ancora = None;
         self.agrupa = false;
+    }
+
+    /// Apaga o bloco com seus filhos (um passo); se era o único, sobra um parágrafo vazio. Linha 0 e fora do intervalo: nada.
+    pub fn apagar_bloco(&mut self, linha: usize) {
+        if linha == 0 || linha >= self.linhas() {
+            return;
+        }
+        if self.linhas() == 2 && self.texto(1).is_empty() && self.tipo(1) == TipoBloco::Paragrafo {
+            return; // já é o parágrafo vazio de uma página vazia
+        }
+        self.tirar(linha, self.fim_do_bloco(linha), |e| {
+            if linha < e.linhas() { Pos { linha, car: 0 } } else { Pos { linha: linha - 1, car: e.tamanho(linha - 1) } }
+        });
+    }
+
+    /// Copia o bloco com seus filhos logo abaixo (um passo) e leva o cursor ao fim da cópia do bloco.
+    pub fn duplicar_bloco(&mut self, linha: usize) {
+        if linha == 0 || linha >= self.linhas() {
+            return;
+        }
+        self.guardar();
+        let fim = self.fim_do_bloco(linha);
+        let copia = self.pagina.blocos[linha - 1..fim].to_vec();
+        self.pagina.blocos.splice(fim..fim, copia);
+        self.cursor = Pos { linha: fim + 1, car: self.tamanho(fim + 1) };
+        self.ancora = None;
+        self.agrupa = false;
+    }
+
+    /// Leva o bloco com seus filhos para a linha `destino` (onde o bloco fica depois de mover).
+    /// Cursor e âncora acompanham; o recuo é ajustado se não couber no novo lugar.
+    /// `false` (sem passo) se alguma linha é 0 ou fora do intervalo, se o bloco não cabe ou se nada muda.
+    pub fn mover_bloco(&mut self, linha: usize, destino: usize) -> bool {
+        let n = self.linhas();
+        let fim = self.fim_do_bloco(linha);
+        if linha == 0 || destino == 0 || linha >= n || destino + (fim - linha) >= n || linha == destino {
+            return false;
+        }
+        self.guardar();
+        // ordem[i] = linha de origem do bloco que passa a ser a linha i + 1
+        let mut ordem: Vec<usize> = (1..n).collect();
+        let movidos: Vec<usize> = ordem.drain(linha - 1..fim).collect();
+        ordem.splice(destino - 1..destino - 1, movidos);
+        self.pagina.blocos = ordem.iter().map(|&o| self.pagina.blocos[o - 1].clone()).collect();
+        normalizar(&mut self.pagina.blocos);
+        let nova = |l: usize| ordem.iter().position(|&o| o == l).map_or(l, |i| i + 1);
+        self.cursor.linha = nova(self.cursor.linha);
+        if let Some(a) = &mut self.ancora {
+            a.linha = nova(a.linha);
+        }
+        self.agrupa = false;
+        true
+    }
+
+    /// Sobe o bloco para antes do irmão (com os filhos dele) ou do pai de cima.
+    pub fn mover_para_cima(&mut self, linha: usize) -> bool {
+        if linha < 2 || linha >= self.linhas() {
+            return false;
+        }
+        let mut p = linha - 1;
+        while p > 1 && self.nivel(p) > self.nivel(linha) {
+            p -= 1;
+        }
+        self.mover_bloco(linha, p)
+    }
+
+    /// Desce o bloco para depois do bloco seguinte (com os filhos dele).
+    pub fn mover_para_baixo(&mut self, linha: usize) -> bool {
+        let seguinte = self.fim_do_bloco(linha) + 1;
+        if linha == 0 || seguinte >= self.linhas() {
+            return false;
+        }
+        self.mover_bloco(linha, linha + self.fim_do_bloco(seguinte) - seguinte + 1)
     }
 
     pub fn linhas(&self) -> usize {
@@ -302,15 +523,16 @@ impl Editor {
         let letra = unico.is_some_and(|c| !c.is_whitespace());
         let selecao = self.selecao();
         let (mut de, mut ate) = selecao.unwrap_or((self.cursor, self.cursor));
-        let em_divisoria = de.linha >= 1 && self.tipo(de.linha) == TipoBloco::Divisoria;
+        let em_divisoria = de.linha >= 1 && self.tipo(de.linha).sem_texto();
+        let em_codigo = de.linha >= 1 && self.tipo(de.linha) == TipoBloco::Codigo;
         if em_divisoria || !(letra && self.agrupa && selecao.is_none()) {
             self.guardar();
         }
         if em_divisoria {
             // a divisória não tem texto: o que entra vai para um parágrafo depois dela
             if selecao.is_none() {
-                self.pagina.blocos.insert(de.linha, Bloco::default());
-                (de, ate) = (Pos { linha: de.linha + 1, car: 0 }, Pos { linha: de.linha + 1, car: 0 });
+                self.paragrafo_depois(de.linha);
+                (de, ate) = (self.cursor, self.cursor);
             } else {
                 self.por_tipo(de.linha, TipoBloco::Paragrafo);
             }
@@ -329,12 +551,13 @@ impl Editor {
             let resto = self.texto(ate.linha);
             let resto_vazio = byte(resto, ate.car) == resto.len();
             let primeira = de.linha >= 1 && de.car == 0 && self.tipo(de.linha) == TipoBloco::Paragrafo;
+            // dentro de código tudo entra literal
             let partes: Vec<&str> = limpo.split('\n').collect();
             let ultima = partes.len() - 1;
             texto.clear();
             for (i, p) in partes.iter().enumerate() {
                 // divisória no fim só se não sobra texto depois dela
-                let lido = (i > 0 || primeira)
+                let lido = ((i > 0 && !em_codigo) || primeira)
                     .then(|| ler_prefixo(p))
                     .flatten()
                     .filter(|(t, ..)| *t != TipoBloco::Divisoria || i < ultima || resto_vazio);
@@ -350,6 +573,12 @@ impl Editor {
             if let Some((t, m)) = *l {
                 self.por_tipo(de.linha + i, t);
                 self.pagina.blocos[de.linha + i - 1].marcado = m;
+            }
+        }
+        if em_codigo {
+            // as linhas novas de um código também são código
+            for b in &mut self.pagina.blocos[de.linha..self.cursor.linha] {
+                b.tipo = TipoBloco::Codigo;
             }
         }
         self.agrupa = letra || unico == Some(' ');
@@ -378,31 +607,44 @@ impl Editor {
         if selecao.is_none() && l >= 1 {
             let (tipo, n) = (self.tipo(l), self.tamanho(l));
             let divisoria = tipo == TipoBloco::Paragrafo && self.texto(l) == "---" && de.car == 3;
-            if tipo == TipoBloco::Divisoria || divisoria {
+            if tipo.sem_texto() || divisoria {
                 self.guardar();
-                self.por_tipo(l, TipoBloco::Divisoria);
+                if divisoria {
+                    self.por_tipo(l, TipoBloco::Divisoria);
+                }
                 self.paragrafo_depois(l);
                 return;
             }
-            if tipo.e_lista() && n == 0 {
+            let nivel = self.nivel(l);
+            if n == 0 && nivel > 0 && (tipo.sai_no_vazio() || tipo == TipoBloco::Paragrafo) {
+                self.desrecuar(l);
+                return;
+            }
+            if n == 0 && tipo.sai_no_vazio() {
                 return self.definir_tipo(l, TipoBloco::Paragrafo);
             }
             if de.car == 0 && n > 0 {
                 // bloco acima, o atual fica como está
                 self.guardar();
-                let acima = if tipo.e_lista() { tipo } else { TipoBloco::Paragrafo };
-                self.pagina.blocos.insert(l - 1, Bloco { tipo: acima, ..Default::default() });
+                let acima = if tipo.e_lista() || tipo == TipoBloco::Codigo { tipo } else { TipoBloco::Paragrafo };
+                self.pagina.blocos.insert(l - 1, Bloco { tipo: acima, nivel, ..Default::default() });
                 self.cursor = Pos { linha: l + 1, car: 0 };
                 self.ancora = None;
                 self.agrupa = false;
                 return;
             }
         }
-        let tipo = self.tipo(l);
+        let (tipo, nivel) = (self.tipo(l), self.nivel(l));
         self.inserir("\n");
-        // o bloco novo herda só o tipo de lista
-        if l >= 1 && tipo.e_lista() && self.cursor.linha > l {
-            self.pagina.blocos[self.cursor.linha - 1].tipo = tipo;
+        if l >= 1 && self.cursor.linha > l {
+            let novo = &mut self.pagina.blocos[self.cursor.linha - 1];
+            if tipo.e_lista() {
+                novo.tipo = tipo; // o bloco novo herda só o tipo de lista (código herda em `inserir`)
+            } else if tipo == TipoBloco::Alternar {
+                // vira filho do toggle, que abre
+                novo.nivel = (nivel + 1).min(NIVEL_MAX);
+                self.pagina.blocos[l - 1].aberto = true;
+            }
         }
     }
 
@@ -410,14 +652,14 @@ impl Editor {
         let l = self.cursor.linha;
         if self.selecao().is_none() && l >= 1 {
             let tipo = self.tipo(l);
-            if tipo == TipoBloco::Divisoria {
-                return self.tirar_divisoria(l, |e| Pos { linha: l - 1, car: e.tamanho(l - 1) });
+            if tipo.sem_texto() {
+                return self.tirar(l, l, |e| Pos { linha: l - 1, car: e.tamanho(l - 1) });
             }
             if self.cursor.car == 0 && !tipo.e_paragrafo() {
                 return self.definir_tipo(l, TipoBloco::Paragrafo);
             }
-            if self.cursor.car == 0 && l >= 2 && self.tipo(l - 1) == TipoBloco::Divisoria {
-                return self.tirar_divisoria(l - 1, |_| Pos { linha: l - 1, car: 0 });
+            if self.cursor.car == 0 && l >= 2 && self.tipo(l - 1).sem_texto() {
+                return self.tirar(l - 1, l - 1, |_| Pos { linha: l - 1, car: 0 });
             }
         }
         self.apagar(self.anterior(self.cursor), self.cursor);
@@ -425,8 +667,8 @@ impl Editor {
 
     pub fn apagar_frente(&mut self) {
         let l = self.cursor.linha;
-        if self.selecao().is_none() && l >= 1 && self.tipo(l) == TipoBloco::Divisoria {
-            return self.tirar_divisoria(l, |e| {
+        if self.selecao().is_none() && l >= 1 && self.tipo(l).sem_texto() {
+            return self.tirar(l, l, |e| {
                 if l < e.linhas() { Pos { linha: l, car: 0 } } else { Pos { linha: l - 1, car: e.tamanho(l - 1) } }
             });
         }
@@ -453,10 +695,11 @@ impl Editor {
     fn substituir(&mut self, de: Pos, ate: Pos, s: &str) {
         let resto = self.texto(ate.linha);
         let resto = resto[byte(resto, ate.car)..].to_string();
-        // a divisória não guarda texto: o que sobrar dela vira parágrafo
-        if de.linha >= 1 && self.tipo(de.linha) == TipoBloco::Divisoria {
-            self.pagina.blocos[de.linha - 1].tipo = TipoBloco::Paragrafo;
+        // divisória e página não guardam texto: o que sobrar delas vira parágrafo
+        if de.linha >= 1 && self.tipo(de.linha).sem_texto() {
+            self.por_tipo(de.linha, TipoBloco::Paragrafo);
         }
+        let nivel = self.nivel(de.linha);
         self.pagina.blocos.drain(de.linha..ate.linha);
         let primeira = self.texto_mut(de.linha);
         primeira.truncate(byte(primeira, de.car));
@@ -464,7 +707,7 @@ impl Editor {
         primeira.push_str(partes.next().unwrap_or(""));
         let mut linha = de.linha;
         for parte in partes {
-            self.pagina.blocos.insert(linha, Bloco { texto: parte.into(), ..Default::default() });
+            self.pagina.blocos.insert(linha, Bloco { texto: parte.into(), nivel, ..Default::default() });
             linha += 1;
         }
         let car = self.tamanho(linha);
@@ -472,6 +715,7 @@ impl Editor {
         if self.pagina.blocos.is_empty() {
             self.pagina.blocos.push(Bloco::default());
         }
+        normalizar(&mut self.pagina.blocos);
         self.cursor = Pos { linha, car };
         self.ancora = None;
         self.agrupa = false;
@@ -888,12 +1132,12 @@ mod tests {
         assert_eq!(e.texto(0).len(), 5);
     }
 
-    use TipoBloco::*;
+    use TipoBloco::{Alternar, Chamada, Citacao, Codigo, Divisoria, Marcador, Numerada, Paragrafo, Tarefa, Titulo1, Titulo2, Titulo3, Titulo4};
 
     fn editor_t(blocos: &[(&str, TipoBloco)]) -> Editor {
         Editor::novo(Pagina {
             titulo: "T".into(),
-            blocos: blocos.iter().map(|(t, tipo)| Bloco { texto: (*t).into(), tipo: *tipo, marcado: false }).collect(),
+            blocos: blocos.iter().map(|(t, tipo)| Bloco { texto: (*t).into(), tipo: *tipo, ..Default::default() }).collect(),
             ..Default::default()
         })
     }
@@ -930,7 +1174,7 @@ mod tests {
         assert_eq!(e.cursor, pos(1, 3));
         e.enter();
         assert_eq!((linhas(&e), tipos(&e)), (vec!["T".into(), "a👍🏽".into(), "é".into()], vec![Marcador, Marcador]));
-        for t in [Titulo1, Titulo3, Citacao] {
+        for t in [Titulo1, Titulo3, Titulo4, Citacao, Chamada] {
             let mut e = editor_t(&[("abçd", t)]);
             e.ir_para(pos(1, 2), false);
             e.enter();
@@ -954,11 +1198,11 @@ mod tests {
         assert_eq!((tipos(&e), e.cursor), (vec![Paragrafo, Titulo2, Marcador, Marcador], pos(4, 0)));
         assert!(e.desfazer());
         assert_eq!(tipos(&e), [Paragrafo, Titulo2, Marcador]);
-        // bloco vazio que não é lista: parágrafo novo abaixo
+        // citação vazia: Enter sai dela (vira parágrafo)
         let mut e = editor_t(&[("", Citacao)]);
         e.ir_para(pos(1, 0), false);
         e.enter();
-        assert_eq!((tipos(&e), e.cursor), (vec![Citacao, Paragrafo], pos(2, 0)));
+        assert_eq!((tipos(&e), e.cursor), (vec![Paragrafo], pos(1, 0)));
     }
 
     #[test]
@@ -1036,7 +1280,7 @@ mod tests {
 
     #[test]
     fn atalhos_de_markdown() {
-        for (prefixo, tipo) in [("#", Titulo1), ("##", Titulo2), ("###", Titulo3), ("-", Marcador), ("*", Marcador), ("1.", Numerada), ("27.", Numerada), ("[]", Tarefa), (">", Citacao)] {
+        for (prefixo, tipo) in [("#", Titulo1), ("##", Titulo2), ("###", Titulo3), ("-", Marcador), ("*", Marcador), ("1.", Numerada), ("27.", Numerada), ("[]", Tarefa), (">", Citacao), ("####", Titulo4), (">>", Alternar), ("```", Codigo)] {
             let mut e = editor_t(&[("", Paragrafo)]);
             e.ir_para(pos(1, 0), false);
             digitar(&mut e, prefixo);
@@ -1187,24 +1431,28 @@ mod tests {
             ("", Divisoria),
             ("fala é", Citacao),
             ("texto", Paragrafo),
+            ("sub4", Titulo4),
+            ("abre", Alternar),
+            ("x = 1", Codigo),
         ]);
         e.alternar_marcado(7);
         e.selecionar_tudo();
         let copiado = e.texto_selecionado();
-        assert_eq!(copiado, "T\n# Título\n### sub\n- um\n1. dois ❤️\n2. tres\n[ ] fazer\n[x] feito\n---\n> fala é\ntexto");
+        assert_eq!(copiado, "T\n# Título\n### sub\n- um\n1. dois ❤️\n2. tres\n[ ] fazer\n[x] feito\n---\n> fala é\ntexto\n#### sub4\n>> abre\n``` x = 1");
         // cola numa página vazia: o primeiro pedaço (o título) é literal
         let mut v = editor_t(&[]);
         v.selecionar_tudo();
         v.inserir(&copiado);
         assert_eq!(v.pagina.blocos, e.pagina.blocos);
+        assert_eq!(e.tipo(13), Codigo);
         assert_eq!(v.pagina.titulo, "T");
-        assert_eq!(v.cursor, pos(10, 5));
+        assert_eq!(v.cursor, pos(13, 5));
         // um passo só
         assert!(v.desfazer());
         assert_eq!((v.linhas(), v.texto(0)), (2, "T"));
         assert!(!v.desfazer());
         assert!(v.refazer());
-        assert_eq!(v.linhas(), 11);
+        assert_eq!(v.linhas(), 14);
     }
 
     #[test]
@@ -1275,5 +1523,316 @@ mod tests {
         e.ir_para(pos(1, 1), false);
         e.inserir(" ");
         assert_eq!((e.texto(1), e.tipo(1)), ("", Titulo1));
+    }
+
+    #[test]
+    fn apagar_bloco_cursor_limites_e_ultimo() {
+        let mut e = editor("T", &["aé", "b👨‍👩‍👧", "c"]);
+        e.apagar_bloco(0);
+        e.apagar_bloco(9);
+        assert_eq!(linhas(&e), ["T", "aé", "b👨‍👩‍👧", "c"]);
+        assert!(!e.desfazer());
+        e.apagar_bloco(2);
+        assert_eq!((linhas(&e), e.cursor), (vec!["T".into(), "aé".into(), "c".into()], pos(2, 0)));
+        e.apagar_bloco(2); // o último: cursor no fim do anterior
+        assert_eq!((linhas(&e), e.cursor), (vec!["T".into(), "aé".into()], pos(1, 2)));
+        e.apagar_bloco(1);
+        assert_eq!((linhas(&e), e.cursor, e.tipo(1)), (vec!["T".into(), "".into()], pos(1, 0), Paragrafo));
+        e.apagar_bloco(1); // único e já vazio: continua um parágrafo vazio
+        assert_eq!(linhas(&e), ["T", ""]);
+        assert!(e.desfazer() && e.desfazer() && e.desfazer() && !e.desfazer());
+        assert_eq!(linhas(&e), ["T", "aé", "b👨‍👩‍👧", "c"]);
+        assert!(e.refazer());
+        assert_eq!(linhas(&e), ["T", "aé", "c"]);
+    }
+
+    #[test]
+    fn apagar_divisoria_e_tarefa() {
+        let mut e = editor_t(&[("a", Paragrafo), ("", Divisoria), ("t", Tarefa)]);
+        e.apagar_bloco(2);
+        assert_eq!(tipos(&e), [Paragrafo, Tarefa]);
+        e.apagar_bloco(1);
+        e.apagar_bloco(1);
+        assert_eq!((tipos(&e), e.linhas()), (vec![Paragrafo], 2));
+    }
+
+    #[test]
+    fn duplicar_bloco_copia_tipo_e_marcado() {
+        let mut e = editor_t(&[("a😀", Tarefa), ("", Divisoria)]);
+        e.pagina.blocos[0].marcado = true;
+        e.duplicar_bloco(0);
+        e.duplicar_bloco(3);
+        assert_eq!(e.linhas(), 3);
+        e.duplicar_bloco(1);
+        assert_eq!((linhas(&e), e.cursor), (vec!["T".into(), "a😀".into(), "a😀".into(), "".into()], pos(2, 2)));
+        assert_eq!(tipos(&e), [Tarefa, Tarefa, Divisoria]);
+        assert!(e.marcado(1) && e.marcado(2));
+        e.duplicar_bloco(3);
+        assert_eq!((tipos(&e), e.cursor), (vec![Tarefa, Tarefa, Divisoria, Divisoria], pos(4, 0)));
+        assert!(e.desfazer() && e.desfazer());
+        assert_eq!(e.linhas(), 3);
+        assert!(e.refazer());
+        assert_eq!(e.linhas(), 4);
+    }
+
+    #[test]
+    fn mover_bloco_cursor_ancora_numeracao_e_limites() {
+        let mut e = editor_t(&[("a", Numerada), ("é", Numerada), ("😀", Numerada), ("", Divisoria), ("z", Paragrafo)]);
+        assert_eq!((e.numero(1), e.numero(3)), (1, 3));
+        e.ir_para(pos(3, 1), false);
+        e.ancora = Some(pos(2, 0));
+        assert!(e.mover_bloco(3, 1)); // 😀 sobe para o topo
+        assert_eq!(linhas(&e), ["T", "😀", "a", "é", "", "z"]);
+        assert_eq!((e.cursor, e.ancora), (pos(1, 1), Some(pos(3, 0))));
+        assert_eq!((e.numero(1), e.numero(3)), (1, 3));
+        assert!(e.mover_bloco(1, 5)); // para baixo, passando pela divisória
+        assert_eq!(linhas(&e), ["T", "a", "é", "", "z", "😀"]);
+        assert_eq!((e.cursor, e.ancora), (pos(5, 1), Some(pos(2, 0))));
+        assert_eq!((e.numero(1), e.numero(2), e.numero(3), e.numero(5)), (1, 2, 3, 1));
+        // limites: nada muda e nada vai para o histórico
+        let n = e.passado.len();
+        assert!(!e.mover_bloco(0, 2) && !e.mover_bloco(2, 0) && !e.mover_bloco(2, 2) && !e.mover_bloco(2, 6) && !e.mover_bloco(6, 2));
+        assert!(!e.mover_para_cima(1) && !e.mover_para_cima(0) && !e.mover_para_baixo(5) && !e.mover_para_baixo(0));
+        assert_eq!(e.passado.len(), n);
+        assert!(e.mover_para_cima(2) && e.mover_para_baixo(1));
+        assert_eq!(linhas(&e), ["T", "a", "é", "", "z", "😀"]);
+        // um passo cada
+        assert!(e.desfazer() && e.desfazer());
+        assert_eq!((linhas(&e), e.cursor), (vec!["T".into(), "a".into(), "é".into(), "".into(), "z".into(), "😀".into()], pos(5, 1)));
+        assert!(e.desfazer());
+        assert_eq!(linhas(&e), ["T", "😀", "a", "é", "", "z"]);
+        assert!(e.refazer());
+        assert_eq!((e.numero(2), e.cursor), (2, pos(5, 1)));
+    }
+
+    #[test]
+    fn mover_com_cursor_no_titulo_ou_em_outro_bloco() {
+        let mut e = editor("T", &["a", "b", "c"]);
+        assert!(e.mover_bloco(1, 3)); // b c a; cursor no título fica
+        assert_eq!((linhas(&e), e.cursor), (vec!["T".into(), "b".into(), "c".into(), "a".into()], pos(0, 0)));
+        e.ir_para(pos(2, 1), false); // em "c"
+        assert!(e.mover_para_cima(3)); // a sobe: c desce, cursor em c acompanha
+        assert_eq!((linhas(&e), e.cursor), (vec!["T".into(), "b".into(), "a".into(), "c".into()], pos(3, 1)));
+        assert!(e.mover_para_baixo(1)); // b desce sobre a; c não se mexe
+        assert_eq!(e.cursor, pos(3, 1));
+    }
+
+    fn niveis(e: &Editor) -> Vec<u8> {
+        (1..e.linhas()).map(|l| e.nivel(l)).collect()
+    }
+
+    #[test]
+    fn recuo_regras_filhos_e_desfazer() {
+        let mut e = editor_t(&[("a", Marcador), ("b", Marcador), ("c", Marcador), ("T", Titulo1), ("d", Paragrafo)]);
+        assert!(!e.recuar(0) && !e.recuar(1) && !e.recuar(4) && !e.recuar(9)); // título, primeiro, Título 1
+        assert!(!e.desrecuar(2));
+        assert!(e.recuar(2));
+        assert!(!e.recuar(2)); // já é o de cima + 1
+        assert!(e.recuar(3)); // c sob b
+        assert_eq!(niveis(&e), [0, 1, 1, 0, 0]);
+        assert!(e.recuar(3) && !e.recuar(3)); // c sob b: até 2
+        assert!(e.desfazer());
+        // b leva c ao mover o recuo
+        assert!(e.desrecuar(2));
+        assert_eq!(niveis(&e), [0, 0, 1, 0, 0]);
+        assert!(e.recuar(2)); // volta, com o filho
+        assert_eq!(niveis(&e), [0, 1, 2, 0, 0]);
+        assert_eq!(e.fim_do_bloco(2), 3);
+        assert_eq!((e.fim_do_bloco(1), e.fim_do_bloco(0), e.fim_do_bloco(9)), (3, 0, 9));
+        assert!(e.desfazer() && e.desfazer());
+        assert_eq!(niveis(&e), [0, 1, 1, 0, 0]);
+        assert!(e.refazer());
+        // título nunca recua mesmo depois de definir_tipo
+        e.definir_tipo(2, Titulo2);
+        assert_eq!(niveis(&e)[1], 0);
+        // JSON bagunçado é normalizado ao abrir
+        let p: Pagina = serde_json::from_str(r#"{"blocos":[{"texto":"a","nivel":5},{"texto":"b","nivel":9}]}"#).unwrap();
+        assert_eq!(niveis(&Editor::novo(p)), [0, 1]);
+    }
+
+    #[test]
+    fn recuo_maximo_e_seis() {
+        let mut e = editor_t(&[("", Marcador); 9]);
+        for l in 2..=8 {
+            for _ in 0..l {
+                e.recuar(l);
+            }
+        }
+        assert_eq!(niveis(&e), [0, 1, 2, 3, 4, 5, 6, 6, 0]);
+        assert!(!e.recuar(8));
+        assert!(!e.recuar(7));
+    }
+
+    #[test]
+    fn apagar_duplicar_e_mover_levam_os_filhos() {
+        let mk = || {
+            let mut e = editor_t(&[("a", Paragrafo), ("b", Paragrafo), ("c", Paragrafo), ("d", Paragrafo), ("e", Paragrafo)]);
+            e.recuar(3); // c sob b
+            e.recuar(4);
+            e.recuar(4); // d sob c (nivel 2)
+            e
+        };
+        assert_eq!(niveis(&mk()), [0, 0, 1, 2, 0]);
+        let mut e = mk();
+        e.apagar_bloco(2);
+        assert_eq!((linhas(&e), e.cursor), (vec!["T".into(), "a".into(), "e".into()], pos(2, 0)));
+        assert!(e.desfazer());
+        assert_eq!(e.linhas(), 6);
+        let mut e = mk();
+        e.duplicar_bloco(2);
+        assert_eq!((linhas(&e), niveis(&e), e.cursor), (vec!["T", "a", "b", "c", "d", "b", "c", "d", "e"].into_iter().map(String::from).collect(), vec![0, 0, 1, 2, 0, 1, 2, 0], pos(5, 1)));
+        // mover para baixo passa pelo bloco seguinte
+        let mut e = mk();
+        assert!(e.mover_para_baixo(2));
+        assert_eq!((linhas(&e), niveis(&e)), (vec!["T", "a", "e", "b", "c", "d"].into_iter().map(String::from).collect(), vec![0, 0, 0, 1, 2]));
+        assert!(!e.mover_para_baixo(3)); // b (com c, d) já é o último
+        assert!(e.mover_para_cima(3));
+        assert_eq!(linhas(&e)[2], "b");
+        // mover o bloco com filhos para o fim: não cabe além de n - tamanho
+        let mut e = mk();
+        assert!(!e.mover_bloco(2, 4));
+        assert!(e.mover_bloco(2, 3));
+        assert_eq!(linhas(&e), ["T", "a", "e", "b", "c", "d"]);
+        assert!(e.desfazer());
+        assert_eq!(niveis(&e), [0, 0, 1, 2, 0]);
+        // filho solto sob outro pai perde o excesso de recuo
+        let mut e = mk();
+        assert!(e.mover_bloco(4, 1)); // d (nivel 2) vai ao topo
+        assert_eq!(niveis(&e), [0, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn numero_conta_irmaos_do_mesmo_nivel() {
+        let mut e = editor_t(&[("a", Numerada), ("b", Numerada), ("c", Numerada), ("d", Numerada), ("e", Numerada)]);
+        e.recuar(3);
+        e.recuar(4);
+        e.recuar(4); // c nivel 1, d nivel 2
+        assert_eq!(niveis(&e), [0, 0, 1, 2, 0]);
+        assert_eq!([1, 2, 3, 4, 5].map(|l| e.numero(l)), [1, 2, 1, 1, 3]);
+        // um parágrafo no mesmo nivel quebra a sequência
+        let e = editor_t(&[("a", Numerada), ("x", Paragrafo), ("b", Numerada)]);
+        assert_eq!(e.numero(3), 1);
+    }
+
+    #[test]
+    fn toggle_visivel_abrir_e_enter() {
+        let mut e = editor_t(&[("pai", Alternar), ("fora", Paragrafo)]);
+        e.ir_para(pos(1, 3), false);
+        e.enter(); // cria filho e abre
+        assert_eq!((tipos(&e), niveis(&e), e.aberto(1), e.cursor), (vec![Alternar, Paragrafo, Paragrafo], vec![0, 1, 0], true, pos(2, 0)));
+        digitar(&mut e, "filho");
+        assert!(e.visivel(2));
+        e.alternar_aberto(1);
+        assert!(!e.visivel(2) && e.visivel(1) && e.visivel(3) && e.visivel(0));
+        e.alternar_aberto(2); // não é toggle: nada
+        assert!(e.desfazer());
+        assert!(e.visivel(2));
+        // neto: fechado em qualquer ancestral esconde
+        e.recuar(3);
+        assert_eq!(niveis(&e), [0, 1, 1]);
+        e.ir_para(pos(2, 5), false);
+        e.enter(); // parágrafo: mesmo nivel
+        assert_eq!(niveis(&e)[2], 1);
+        e.enter(); // vazio com nivel 1: desrecua
+        assert_eq!(niveis(&e), [0, 1, 0, 1]);
+        assert_eq!(e.tipo(3), Paragrafo);
+        // sair do tipo limpa os campos
+        e.alternar_aberto(1);
+        e.definir_tipo(1, Marcador);
+        assert!(!e.aberto(1));
+        // enter em toggle vazio sai para parágrafo
+        let mut e = editor_t(&[("", Alternar)]);
+        e.ir_para(pos(1, 0), false);
+        e.enter();
+        assert_eq!(tipos(&e), [Paragrafo]);
+    }
+
+    #[test]
+    fn enter_chamada_citacao_codigo_e_listas_com_nivel() {
+        for t in [Chamada, Citacao] {
+            let mut e = editor_t(&[("a", Marcador), ("ção", t)]);
+            e.recuar(2);
+            e.ir_para(pos(2, 3), false);
+            e.enter();
+            assert_eq!((tipos(&e), niveis(&e)), (vec![Marcador, t, Paragrafo], vec![0, 1, 1]));
+            e.enter(); // parágrafo vazio nivel 1: desrecua
+            assert_eq!(niveis(&e), [0, 1, 0]);
+        }
+        // lista mantém nivel; item vazio desrecua e depois vira parágrafo
+        let mut e = editor_t(&[("a", Marcador), ("b", Marcador)]);
+        e.recuar(2);
+        e.ir_para(pos(2, 1), false);
+        e.enter();
+        assert_eq!((tipos(&e), niveis(&e)), (vec![Marcador; 3], vec![0, 1, 1]));
+        e.enter();
+        assert_eq!((tipos(&e), niveis(&e)), (vec![Marcador; 3], vec![0, 1, 0]));
+        e.enter();
+        assert_eq!(tipos(&e), [Marcador, Marcador, Paragrafo]);
+        // código: Enter cria outro código; em vazio vira parágrafo; sem atalho nem prefixo
+        let mut e = editor_t(&[("fn é", Codigo)]);
+        e.ir_para(pos(1, 4), false);
+        e.enter();
+        assert_eq!(tipos(&e), [Codigo, Codigo]);
+        digitar(&mut e, "# ");
+        assert_eq!((e.tipo(2), e.texto(2)), (Codigo, "# "));
+        e.inserir("- a\n> b\n### c");
+        assert_eq!((tipos(&e), e.texto(3), e.texto(4)), (vec![Codigo; 4], "> b", "### c"));
+        assert_eq!(e.texto(2), "# - a");
+        let mut e = editor_t(&[("x", Codigo), ("", Codigo)]);
+        e.ir_para(pos(2, 0), false);
+        e.enter();
+        assert_eq!(tipos(&e), [Codigo, Paragrafo]);
+        // Enter no começo de código com texto: código vazio acima
+        let mut e = editor_t(&[("x", Codigo)]);
+        e.ir_para(pos(1, 0), false);
+        e.enter();
+        assert_eq!((tipos(&e), e.cursor), (vec![Codigo, Codigo], pos(2, 0)));
+    }
+
+    #[test]
+    fn pagina_sem_texto_dado_e_menu() {
+        let mut e = editor_t(&[("a", Paragrafo)]);
+        e.ir_para(pos(1, 1), false);
+        digitar(&mut e, "/pá");
+        e.aplicar_menu(1, 1, TipoBloco::Pagina);
+        assert_eq!((tipos(&e), e.texto(1), e.cursor), (vec![TipoBloco::Pagina, Paragrafo], "", pos(2, 0)));
+        e.definir_dado(1, "id1");
+        assert_eq!(e.dado(1), "id1");
+        // mesmo passo da criação
+        assert!(e.desfazer());
+        assert_eq!((tipos(&e), e.texto(1)), (vec![Paragrafo], "a/pá"));
+        // página: backspace no bloco depois apaga; digitar nela cria parágrafo; sair limpa o dado
+        let mut e = editor_t(&[("", TipoBloco::Pagina), ("b", Paragrafo)]);
+        e.definir_dado(1, "p9");
+        e.ir_para(pos(1, 0), false);
+        e.inserir("é");
+        assert_eq!((tipos(&e), e.texto(2)), (vec![TipoBloco::Pagina, Paragrafo, Paragrafo], "é"));
+        e.ir_para(pos(2, 0), false);
+        e.apagar_atras();
+        assert_eq!(tipos(&e), [Paragrafo, Paragrafo]);
+        let mut e = editor_t(&[("x", Paragrafo)]);
+        e.definir_tipo(1, Chamada);
+        assert_eq!(e.dado(1), "💡");
+        e.definir_dado(1, "🔥");
+        assert!(e.desfazer());
+        assert_eq!(e.dado(1), "💡");
+        e.definir_tipo(1, Citacao);
+        assert_eq!(e.dado(1), "");
+        e.definir_dado(1, "zz"); // só chamada e página
+        assert_eq!(e.dado(1), "");
+        e.definir_tipo(1, TipoBloco::Pagina);
+        assert_eq!((e.texto(1), e.dado(1)), ("", ""));
+    }
+
+    #[test]
+    fn json_dos_campos_novos_so_quando_fogem_do_padrao() {
+        let p: Pagina = serde_json::from_str(r#"{"titulo":"T","blocos":[{"texto":"a","tipo":"Alternar","aberto":true,"nivel":0},{"texto":"b","tipo":"Futuro","nivel":1,"dado":"x"}]}"#).unwrap();
+        assert_eq!((p.blocos[0].aberto, p.blocos[1].tipo, p.blocos[1].nivel, p.blocos[1].dado.as_str()), (true, Paragrafo, 1, "x"));
+        let antigo: Pagina = serde_json::from_str(r#"{"titulo":"T","blocos":[{"texto":"a","tipo":"Tarefa"}]}"#).unwrap();
+        let saida = serde_json::to_string(&antigo).unwrap();
+        assert!(!saida.contains("nivel") && !saida.contains("aberto") && !saida.contains("dado"), "{saida}");
+        let mut e = editor_t(&[("a", Paragrafo), ("b", Paragrafo)]);
+        e.recuar(2);
+        assert!(serde_json::to_string(&e.pagina).unwrap().contains("\"nivel\":1"));
     }
 }

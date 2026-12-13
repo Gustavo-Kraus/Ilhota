@@ -703,7 +703,7 @@ fn pagina_falsa(titulo: &str, blocos: &[(TipoBloco, bool, &str)]) -> Pagina {
     Pagina {
         id: String::new(),
         titulo: titulo.into(),
-        blocos: blocos.iter().map(|&(tipo, marcado, texto)| Bloco { tipo, marcado, texto: texto.into() }).collect(),
+        blocos: blocos.iter().map(|&(tipo, marcado, texto)| Bloco { tipo, marcado, texto: texto.into(), ..Default::default() }).collect(),
         ..Default::default()
     }
 }
@@ -744,7 +744,7 @@ fn dados_falsos() -> (Vec<Pagina>, Editor) {
 /// Parte do `--snapshot`: `90-paginas.png` (todos os tipos de bloco) e `92-paginas-menu.png`
 /// (o menu `/` aberto).
 pub fn snapshot(dir: &str) -> Result<(), String> {
-    use TipoBloco::*;
+    use TipoBloco::{Citacao, Divisoria, Marcador, Numerada, Paragrafo, Tarefa, Titulo1, Titulo2, Titulo3};
     let _ = std::fs::create_dir_all(dir);
     let s = 1.25;
     let mut r = Renderer::new((LARGURA * s) as i32, (ALTURA * s) as i32, s, "Segoe UI Variable Text").map_err(|e| format!("{e:?}"))?;
@@ -1085,7 +1085,7 @@ mod tests {
         // "/" em bloco vazio abre; em bloco com texto, não
         ed.inserir("/");
         v.abrir_menu(&ed);
-        assert_eq!(v.menu_itens(&ed).map(|i| i.len()), Some(9));
+        assert_eq!(v.menu_itens(&ed).map(|i| i.len()), Some(crate::paginas::blocos::MENU.len()));
         ed.ir_para(pos(1, 2), false);
         v.menu = None;
         ed.inserir("/");
@@ -1135,7 +1135,7 @@ mod tests {
         let hits = desenhar(&mut r, [0.0, 0.0, 1.0, 1.0], &paginas, &ed, &mut v, None);
         assert!(r.end_pixels().is_some());
         let itens: Vec<_> = hits.iter().filter_map(|&(rc, a)| matches!(a, Acao::Menu(_)).then_some((rc, a))).collect();
-        assert_eq!(itens.len(), 9);
+        assert_eq!(itens.len(), crate::paginas::blocos::MENU.len());
         let em = |x, y| hits.iter().rev().find(|(rc, _)| rc.contains(x, y)).map(|h| h.1);
         for (k, &(rc, _)) in itens.iter().enumerate() {
             assert_eq!(em(rc.x + rc.w / 2.0, rc.y + rc.h / 2.0), Some(Acao::Menu(k)));
