@@ -228,8 +228,7 @@ impl Editor {
     }
 
     /// Falso se algum ancestral `Alternar` está fechado.
-    // só os testes comparam com `blocos_ui::visiveis` (a versão em lote que o desenho usa)
-    #[cfg(test)]
+    // o desenho usa a versão em lote, `blocos_ui::visiveis`
     pub fn visivel(&self, linha: usize) -> bool {
         let mut nv = self.nivel(linha);
         for l in (1..linha).rev() {
@@ -243,6 +242,25 @@ impl Editor {
                 nv = self.nivel(l);
             }
         }
+        true
+    }
+
+    /// Se `linha` está escondida, abre os `Alternar` acima dela (um passo) e devolve `true`.
+    fn revelar(&mut self, linha: usize) -> bool {
+        if self.visivel(linha) {
+            return false;
+        }
+        self.guardar();
+        let mut nv = self.nivel(linha);
+        for l in (1..linha).rev() {
+            if self.nivel(l) < nv {
+                if self.tipo(l) == TipoBloco::Alternar {
+                    self.pagina.blocos[l - 1].aberto = true;
+                }
+                nv = self.nivel(l);
+            }
+        }
+        self.agrupa = false;
         true
     }
 
@@ -673,10 +691,17 @@ impl Editor {
         if self.selecao().is_none() && l >= 1 {
             let tipo = self.tipo(l);
             if tipo.sem_texto() {
+                if self.revelar(l - 1) {
+                    return;
+                }
                 return self.tirar(l, l, |e| Pos { linha: l - 1, car: e.tamanho(l - 1) });
             }
             if self.cursor.car == 0 && !tipo.e_paragrafo() {
                 return self.definir_tipo(l, TipoBloco::Paragrafo);
+            }
+            // não funde (nem apaga) o que está escondido: abre o alternar e para aí
+            if self.cursor.car == 0 && tipo.e_paragrafo() && self.revelar(l - 1) {
+                return;
             }
             if self.cursor.car == 0 && l >= 2 && self.tipo(l - 1).sem_texto() {
                 return self.tirar(l - 1, l - 1, |_| Pos { linha: l - 1, car: 0 });
@@ -691,6 +716,10 @@ impl Editor {
             return self.tirar(l, l, |e| {
                 if l < e.linhas() { Pos { linha: l, car: 0 } } else { Pos { linha: l - 1, car: e.tamanho(l - 1) } }
             });
+        }
+        let fim = self.selecao().is_none() && self.cursor.car == self.tamanho(l);
+        if fim && l + 1 < self.linhas() && self.revelar(l + 1) {
+            return;
         }
         self.apagar(self.cursor, self.proximo(self.cursor));
     }
@@ -1854,5 +1883,28 @@ mod tests {
         let mut e = editor_t(&[("a", Paragrafo), ("b", Paragrafo)]);
         e.recuar(2);
         assert!(serde_json::to_string(&e.pagina).unwrap().contains("\"nivel\":1"));
+    }
+
+    #[test]
+    fn apagar_na_beira_do_escondido_so_abre_o_alternar() {
+        use TipoBloco::{Alternar, Divisoria, Paragrafo};
+        let blocos = |t| {
+            let b = |texto: &str, tipo, nivel| Bloco { texto: texto.into(), tipo, nivel, ..Default::default() };
+            Editor::novo(Pagina { id: "p".into(), blocos: vec![b("pai", Alternar, 0), b("filho", Paragrafo, 1), b("", t, 0)], ..Default::default() })
+        };
+        // Backspace no começo do bloco depois do alternar fechado (inclusive numa divisória)
+        for t in [Paragrafo, Divisoria] {
+            let mut e = blocos(t);
+            e.ir_para(Pos { linha: 3, car: 0 }, false);
+            let antes = e.pagina.clone();
+            e.apagar_atras();
+            assert!(e.aberto(1) && e.linhas() == 4 && e.cursor == Pos { linha: 3, car: 0 });
+            assert!(e.desfazer() && e.pagina == antes);
+        }
+        // Delete no fim do título do alternar fechado
+        let mut e = blocos(Paragrafo);
+        e.ir_para(Pos { linha: 1, car: 3 }, false);
+        e.apagar_frente();
+        assert!(e.aberto(1) && (e.texto(1), e.texto(2)) == ("pai", "filho"));
     }
 }

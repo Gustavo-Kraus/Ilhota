@@ -149,9 +149,15 @@ fn id_valido(id: &str) -> io::Result<()> {
 pub fn apagar(dir: &Path, id: &str) -> io::Result<()> {
     id_valido(id)?;
     let lixeira = pasta_lixeira(dir);
-    mover(dir, id, &lixeira, &livre(&lixeira, id))?;
+    let novo = livre(&lixeira, id);
+    mover(dir, id, &lixeira, &novo)?;
     let ordem: Vec<String> = abrir(&dir.join(INDICE)).unwrap_or_default();
-    salvar_indice(dir, &ordem.into_iter().filter(|i| i != id).collect::<Vec<_>>())
+    salvar_indice(dir, &ordem.into_iter().filter(|i| i != id).collect::<Vec<_>>()).inspect_err(|_| {
+        // sem o índice a página voltaria na lista e também estaria na lixeira: desfaz
+        if let Err(e) = mover(&lixeira, &novo, dir, id) {
+            crate::log(&format!("paginas: não consegui tirar da lixeira de volta ({e})"));
+        }
+    })
 }
 
 pub fn listar_lixeira(dir: &Path) -> Vec<Pagina> {
@@ -418,5 +424,18 @@ mod tests {
         apagar(&t.0, "c").unwrap();
         assert_eq!(restaurar_com_filhas(&t.0, "c").unwrap(), "c");
         assert_eq!(ids(&t.0).len(), 5);
+    }
+
+    #[test]
+    fn apagar_volta_tudo_se_o_indice_falhar() {
+        let dir = std::env::temp_dir().join(format!("ilhota-paginas-indice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        salvar(&dir, &Pagina { id: "a".into(), ..Default::default() }).unwrap();
+        std::fs::create_dir_all(pasta_imagens(&dir, "a")).unwrap();
+        std::fs::create_dir(dir.join("indice.json.tmp")).unwrap();
+        assert!(apagar(&dir, "a").is_err());
+        assert!(dir.join("a.json").is_file() && pasta_imagens(&dir, "a").is_dir());
+        assert!(listar_lixeira(&dir).is_empty() && !pasta_imagens(&pasta_lixeira(&dir), "a").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

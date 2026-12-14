@@ -18,6 +18,7 @@ use crate::render::{Color, Rect, Renderer};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -132,6 +133,11 @@ struct Doc {
 
 fn pagina_nova() -> Pagina {
     Pagina { id: novo_id(), ..Default::default() }
+}
+
+/// O segundo clique em "Excluir de vez" só vale no mesmo item e em até 3 s do primeiro.
+fn confirmado(pedido: Option<(usize, Instant)>, k: usize, agora: Instant) -> bool {
+    pedido.is_some_and(|(i, t)| i == k && agora.duration_since(t) <= Duration::from_secs(3))
 }
 
 /// Aplica o destino que o desenho calculou.
@@ -435,6 +441,7 @@ impl Doc {
             self.v.recolhidas.remove(&a);
         }
         self.v.menu = None;
+        self.v.ui.acoes = None;
         self.v.rolagem = 0.0;
         self.v.fim_de_linha = false;
         self.v.x_desejado = None;
@@ -465,11 +472,17 @@ impl Doc {
         }
     }
 
-    /// Abre a página `i` (gravando a atual) e devolve o índice dela; `None` se não deu.
+    /// Abre a página `i` e grava a que estiver aberta; devolve o índice dela. `None` se não deu:
+    /// quem exclui ou duplica não pode seguir com o disco desatualizado.
     fn ir_para_pagina(&mut self, i: usize) -> Option<usize> {
         let id = self.paginas.get(i)?.id.clone();
         self.abrir_pagina(i);
-        (self.paginas[self.v.atual].id == id).then_some(self.v.atual)
+        // `abrir_pagina` não grava quando `i` já é a aberta
+        let ok = self.paginas[self.v.atual].id == id && self.salvar();
+        if !ok {
+            crate::log("paginas: a página não foi gravada; nada foi excluído nem duplicado");
+        }
+        ok.then_some(self.v.atual)
     }
 
     /// Duplica a página `i`: a cópia fica logo abaixo e é a que abre.
@@ -573,7 +586,11 @@ impl Doc {
         self.paginas.push(sub);
         self.salvar_ordem();
         self.abrir_pagina(self.paginas.len() - 1);
-        self.v.rolagem_lista = rolagem_lista_max(&self.r, self.v.linhas_barra(&self.paginas));
+        // na barra ela aparece sob o pai, não no fim
+        let linhas = bu::arvore(&self.paginas, &self.v.recolhidas);
+        if let Some(k) = linhas.iter().position(|l| l.0 == self.v.atual) {
+            self.v.rolagem_lista = rolagem_lista_ate(&self.r, self.v.rolagem_lista, k, linhas.len());
+        }
         true
     }
 
@@ -680,6 +697,8 @@ impl Doc {
 
     /// Texto no cursor. `true` se havia onde escrever.
     fn inserir(&mut self, s: &str) -> bool {
+        // o menu da alça guarda o número da linha: digitar ou colar muda os índices
+        self.v.ui.acoes = None;
         match &mut self.aberta {
             Aberta::Texto(ed) => {
                 ed.inserir(s);
@@ -1191,7 +1210,7 @@ impl Estado {
             }
             Alvo::Lado(Acao::DeVez(k)) => {
                 // o primeiro clique só pede confirmação
-                if self.d.v.confirmar == Some(k) {
+                if confirmado(self.d.v.confirmar, k, Instant::now()) {
                     if let Some(p) = self.d.v.lixeira.as_ref().and_then(|l| l.get(k)) {
                         if let Err(e) = armazem::esvaziar_item(&self.d.dir, &p.id) {
                             crate::log(&format!("paginas: não consegui excluir de vez ({e})"));
@@ -1200,7 +1219,7 @@ impl Estado {
                     self.d.v.lixeira = Some(armazem::listar_lixeira(&self.d.dir));
                     self.d.v.confirmar = None;
                 } else {
-                    self.d.v.confirmar = Some(k);
+                    self.d.v.confirmar = Some((k, Instant::now()));
                 }
             }
             // a seta do alternar não move o cursor
@@ -1502,9 +1521,22 @@ impl Estado {
         }
     }
 
+    fn arrastando_alca(&self) -> bool {
+        self.arrasto.is_some_and(|a| a.alca.is_some())
+    }
+
     /// WM_KEYDOWN/WM_KEYUP. `Some`: um comando de texto, para rodar fora do empréstimo.
     /// Com cursor ativo o gesto não vê tecla: letra de atalho é só letra.
     fn teclar(&mut self, vk: u16, m: Mods, solta: bool) -> Option<Comando> {
+        // com a alça na mão o teclado não edita (a soltura moveria outro bloco); Esc desiste
+        if self.arrastando_alca() {
+            if vk == VK_ESCAPE.0 && !solta {
+                // a captura sai no botão solto (aqui dentro o WM_CAPTURECHANGED se perderia)
+                (self.arrasto, self.d.v.ui.arrastando) = (None, None);
+                self.mudou(false);
+            }
+            return None;
+        }
         // Esc fecha o menu da página e a lixeira
         if vk == VK_ESCAPE.0 && (self.d.v.menu_pag.is_some() || self.d.v.lixeira.is_some() || self.d.v.ui.acoes.is_some()) {
             if !solta {
@@ -1513,6 +1545,11 @@ impl Estado {
                 self.mudou(false);
             }
             return None;
+        }
+        // qualquer outra tecla também fecha o menu da alça (a linha dele pode mudar)
+        // Shift, Ctrl e Alt sozinhos não mudam nada
+        if !solta && !matches!(vk, 0x10..=0x12) && self.d.v.ui.acoes.take().is_some() {
+            self.invalidar();
         }
         if self.d.tem_cursor() {
             if solta {
@@ -1951,7 +1988,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CHAR => {
             com(hwnd, |e| {
-                if e.d.digitar(wp.0 as u16) {
+                if !e.arrastando_alca() && e.d.digitar(wp.0 as u16) {
                     e.mudou(true);
                 }
             });
@@ -2517,5 +2554,46 @@ mod tests {
         let c = rect_cursor(&mut d.r, ed, &mut d.v, Pos { linha: 3, car: 0 }, false);
         let (x, y) = (c.x + 4.0, c.y + c.h / 2.0);
         assert_eq!(pos_em(&mut d.r, ed, &mut d.v, x, y).0.linha, 3);
+    }
+
+    #[test]
+    fn menu_da_alca_fecha_ao_digitar_e_ao_trocar_de_pagina() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        let menu = Some(Acoes { linha: 1, x: 0.0, y: 0.0, virar: false });
+        d.v.ui.acoes = menu;
+        escrever(&mut d, "x");
+        assert!(d.v.ui.acoes.is_none());
+        d.v.ui.acoes = menu;
+        d.mostrar(0);
+        assert!(d.v.ui.acoes.is_none());
+    }
+
+    #[test]
+    fn excluir_e_duplicar_param_se_a_gravacao_falhar() {
+        let t = tmp();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        escrever(&mut d, "um");
+        assert!(d.salvar());
+        escrever(&mut d, " dois");
+        // uma pasta no lugar do `.tmp`: a gravação falha, mas o json ainda poderia ser movido
+        let tmp_json = t.0.join(format!("{}.json.tmp", d.paginas[0].id));
+        std::fs::create_dir(&tmp_json).unwrap();
+        d.excluir(0);
+        d.duplicar(0);
+        assert!(d.suja && d.paginas.len() == 1 && armazem::listar_lixeira(&t.0).is_empty());
+        std::fs::remove_dir(&tmp_json).unwrap();
+        d.excluir(0);
+        assert_eq!(armazem::listar_lixeira(&t.0)[0].titulo, "um dois");
+    }
+
+    #[test]
+    fn excluir_de_vez_so_confirma_em_ate_3s() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        assert!(confirmado(Some((1, t0)), 1, t0 + s(3)));
+        assert!(!confirmado(Some((1, t0)), 1, t0 + s(4)));
+        assert!(!confirmado(Some((1, t0)), 2, t0));
+        assert!(!confirmado(None, 1, t0));
     }
 }

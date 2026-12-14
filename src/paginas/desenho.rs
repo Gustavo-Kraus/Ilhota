@@ -124,7 +124,7 @@ pub struct Vista {
     /// Lixeira aberta, com as páginas apagadas.
     pub lixeira: Option<Vec<Pagina>>,
     /// "Excluir de vez" do item `k` da lixeira espera o segundo clique.
-    pub confirmar: Option<usize>,
+    pub confirmar: Option<(usize, std::time::Instant)>,
     /// Ids das páginas da barra lateral com as subpáginas recolhidas.
     pub recolhidas: HashSet<String>,
     /// "+", alça, menu de ações e arrasto dos blocos (`menu_blocos`).
@@ -425,6 +425,13 @@ pub fn rolagem_lista_max(r: &Renderer, paginas: usize) -> f32 {
     (paginas as f32 * ITEM * r.scale - (r.height as f32 - (LISTA_Y + RODAPE) * r.scale)).max(0.0)
 }
 
+/// A menor rolagem a partir de `atual` que deixa a linha `k` da barra à vista.
+pub fn rolagem_lista_ate(r: &Renderer, atual: f32, k: usize, paginas: usize) -> f32 {
+    let item = ITEM * r.scale;
+    let alto = r.height as f32 - (LISTA_Y + RODAPE) * r.scale;
+    atual.min(k as f32 * item).max((k + 1) as f32 * item - alto).clamp(0.0, rolagem_lista_max(r, paginas))
+}
+
 /// Desenha a janela inteira (sem apresentar) e devolve as áreas clicáveis; vale a última
 /// que contém o ponto (o menu `/` fica por cima da caixa de marcar, que fica por cima do texto).
 pub fn desenhar(r: &mut Renderer, destaque: Color, paginas: &[Pagina], ed: &Editor, v: &mut Vista, hover: Option<Acao>) -> Vec<(Rect, Acao)> {
@@ -556,7 +563,7 @@ pub fn sobrepor(r: &mut Renderer, v: &Vista, hover: Option<Acao>, hits: &mut Vec
             r.push_clip(tx);
             r.text(titulo, tx, 14.0 * s, cor, Align::Left, false);
             r.pop_clip();
-            let confirma = v.confirmar == Some(k);
+            let confirma = v.confirmar.is_some_and(|c| c.0 == k && c.1.elapsed().as_secs() < 3);
             for (bt, a, nome, cor) in [(rest, Acao::Restaurar(k), "Restaurar", TEXTO), (de_vez, Acao::DeVez(k), if confirma { "Confirmar" } else { "Excluir de vez" }, VERMELHO)] {
                 if confirma && a == Acao::DeVez(k) {
                     r.round_rect(bt, 5.0 * s, with_alpha(VERMELHO, 0.14));
@@ -952,7 +959,7 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
         pagina_falsa("", &[]),
         pagina_falsa("Planejamento da viagem de férias para a Chapada Diamantina", &[]),
     ];
-    let mut v = Vista { cursor_visivel: true, lixeira: Some(apagadas), confirmar: Some(1), ..Default::default() };
+    let mut v = Vista { cursor_visivel: true, lixeira: Some(apagadas), confirmar: Some((1, std::time::Instant::now())), ..Default::default() };
     for _ in 0..2 {
         desenhar(&mut r, crate::ui::COR_DESTAQUE_PADRAO, &paginas, &ed, &mut v, Some(Acao::Restaurar(0)));
         r.save_png(&format!("{dir}/94-paginas-lixeira.png")).map_err(|e| format!("{e:?}"))?;
@@ -1577,5 +1584,13 @@ mod tests {
         // o texto do bloco continua sendo texto, e a vizinha não tem botões
         assert_eq!(em(col_x + 10.0, linhas[2].0 + 4.0), Some(Acao::Texto));
         assert!(!hits.iter().any(|h| matches!(h.1, Acao::Inserir(1 | 3) | Acao::Alca(1 | 3))));
+    }
+
+    #[test]
+    fn rolagem_da_barra_vai_so_ate_a_linha() {
+        let r = renderer(1.0);
+        assert_eq!(rolagem_lista_ate(&r, 0.0, 1, 40), 0.0);
+        assert_eq!(rolagem_lista_ate(&r, 0.0, 39, 40), rolagem_lista_max(&r, 40));
+        assert_eq!(rolagem_lista_ate(&r, rolagem_lista_max(&r, 40), 1, 40), ITEM);
     }
 }
