@@ -108,6 +108,89 @@ pub fn steam_job(m: &HashMap<String, String>) -> Option<SteamJob> {
     Some(SteamJob { name: m.get("name").cloned().unwrap_or_else(|| "Jogo da Steam".into()), done: done.min(total.max(done)), total, update: num("SizeOnDisk") > 0, paused })
 }
 
+/// Campos de uma mensagem protobuf: (número, varint, bytes). Para no primeiro que não entende.
+fn pb(mut b: &[u8]) -> impl Iterator<Item = (u64, u64, &[u8])> {
+    fn varint(b: &mut &[u8]) -> Option<u64> {
+        let mut r = 0;
+        for s in (0..64).step_by(7) {
+            let (&c, resto) = b.split_first()?;
+            *b = resto;
+            r |= u64::from(c & 127) << s;
+            if c < 128 {
+                return Some(r);
+            }
+        }
+        None
+    }
+    std::iter::from_fn(move || {
+        let k = varint(&mut b)?;
+        let (v, n) = match k & 7 {
+            0 => (varint(&mut b)?, 0),
+            2 => (0, usize::try_from(varint(&mut b)?).ok()?),
+            1 => (0, 8),
+            5 => (0, 4),
+            _ => return None,
+        };
+        let (dados, resto) = (b.get(..n)?, b.get(n..)?);
+        b = resto;
+        Some((k >> 3, v, dados))
+    })
+}
+
+type Chunks = HashMap<[u8; 20], u64>;
+
+/// Manifesto do depot (`depotcache`): SHA-1 de cada pedaço do jogo → bytes comprimidos (os baixados).
+fn depot_chunks(m: &[u8]) -> Chunks {
+    let mut v = Chunks::new();
+    // a primeira seção é a lista de arquivos: u32 0x71F617D0, u32 tamanho, protobuf
+    let Some(n) = m.strip_prefix(&0x71F6_17D0u32.to_le_bytes()).and_then(|r| r.get(..4)) else { return v };
+    let Some(lista) = m.get(8..8 + u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize) else { return v };
+    for (_, _, arquivo) in pb(lista).filter(|c| c.0 == 1) {
+        for (_, _, pedaco) in pb(arquivo).filter(|c| c.0 == 6) {
+            let (mut sha, mut tamanho) = (None, 0);
+            for (campo, n, dados) in pb(pedaco) {
+                match campo {
+                    1 => sha = <[u8; 20]>::try_from(dados).ok(),
+                    5 => tamanho = n,
+                    _ => {}
+                }
+            }
+            if let Some(s) = sha {
+                v.insert(s, tamanho);
+            }
+        }
+    }
+    v
+}
+
+/// Bytes já baixados, pelos arquivos `downloading/state_<app>_<depot>.patch`, que a Steam atualiza ao
+/// vivo: cabeçalho de 24 bytes (o id do manifesto em 8..16) e um registro de 24 por pedaço pronto.
+/// Formato não documentado: se mudar, dá `None` e a ilha fica sem porcentagem.
+fn live_done(app: &str, lib: &Path, root: &Path, cache: &mut HashMap<String, Chunks>) -> Option<u64> {
+    let mut total = 0;
+    let prefixo = format!("state_{app}_");
+    for e in std::fs::read_dir(lib.join("steamapps").join("downloading")).ok()?.flatten() {
+        let nome = e.file_name().to_string_lossy().to_string();
+        let Some(depot) = nome.strip_prefix(&prefixo).and_then(|r| r.strip_suffix(".patch")) else { continue };
+        let patch = std::fs::read(e.path()).ok()?;
+        if !patch.starts_with(b"MO42") || patch.len() <= 24 {
+            continue;
+        }
+        let gid = u64::from_le_bytes(patch.get(8..16)?.try_into().ok()?);
+        let manifesto = format!("{depot}_{gid}.manifest");
+        if !cache.contains_key(&manifesto) {
+            let c = depot_chunks(&std::fs::read(root.join("depotcache").join(&manifesto)).ok()?);
+            cache.insert(manifesto.clone(), c);
+        }
+        total += patch_done(&patch, &cache[&manifesto]);
+    }
+    (total > 0).then_some(total)
+}
+
+fn patch_done(patch: &[u8], chunks: &Chunks) -> u64 {
+    patch.get(24..).unwrap_or_default().chunks_exact(24).filter_map(|r| chunks.get(&r[..20])).sum()
+}
+
 /// "1,2 GB" / "830 MB".
 pub fn size(b: u64) -> String {
     let gb = b as f64 / 1e9;
@@ -153,7 +236,11 @@ pub fn start(hwnd: isize, acts: Shared) {
         // Option: Instant::now() - 3600 s estoura se o PC ligou há menos de 1 h
         let mut libs: (Option<Instant>, Vec<PathBuf>) = (None, Vec::new());
         let mut epic_bytes: HashMap<String, (Instant, u64)> = HashMap::new();
+        let mut depots: HashMap<String, Chunks> = HashMap::new();
+        let root = steam_root();
+        let mut vivos: std::collections::HashSet<String> = Default::default();
         loop {
+            vivos.clear();
             let on = ENABLED.load(std::sync::atomic::Ordering::Relaxed);
             if on && libs.0.map_or(true, |t| t.elapsed() > Duration::from_secs(300)) {
                 libs = (Some(Instant::now()), steam_libraries());
@@ -178,9 +265,18 @@ pub fn start(hwnd: isize, acts: Shared) {
                     };
                     if let Some(j) = job.filter(|j| !j.paused) {
                         let id = format!("steam-{}", n.trim_start_matches("appmanifest_").trim_end_matches(".acf"));
-                        now_jobs.push((id, j.name, j.done, j.total, j.update));
+                        let app = id.trim_start_matches("steam-");
+                        let vivo = root.as_ref().and_then(|r| live_done(app, lib, r, &mut depots)).filter(|v| *v <= j.total);
+                        if vivo.is_some() {
+                            vivos.insert(id.clone());
+                        }
+                        let done = vivo.map_or(j.done, |v| v.max(j.done));
+                        now_jobs.push((id, j.name, done, j.total, j.update));
                     }
                 }
+            }
+            if vivos.is_empty() {
+                depots.clear();
             }
             for (id, name, done, total) in if on { epic_jobs(&mut epic_bytes) } else { Vec::new() } {
                 now_jobs.push((id, name, done, total, false));
@@ -200,7 +296,7 @@ pub fn start(hwnd: isize, acts: Shared) {
                     } else if dt > 30.0 {
                         tr.speed = 0.0;
                     }
-                    let shown = shown(id, tr.moved);
+                    let shown = vivos.contains(id) || shown(id, tr.moved);
                     let pct = (shown && *total > 0).then(|| (*done as f32 / *total as f32).clamp(0.0, 1.0));
                     let verb = if *update { "Atualizando" } else { "Baixando" };
                     changed |= st.apply(Update {
@@ -365,7 +461,13 @@ pub fn debug() {
             let n = e.file_name().to_string_lossy().to_string();
             if n.starts_with("appmanifest_") {
                 let m = std::fs::read_to_string(e.path()).map(|t| vdf_pairs(&t)).unwrap_or_default();
-                let job = steam_job(&m);
+                let mut job = steam_job(&m);
+                let app = n.trim_start_matches("appmanifest_").trim_end_matches(".acf");
+                if let (Some(j), Some(r)) = (job.as_mut(), steam_root()) {
+                    if let Some(v) = live_done(app, lib, &r, &mut HashMap::new()) {
+                        j.done = v.min(j.total);
+                    }
+                }
                 println!("  {} · flags {} · {}", m.get("name").cloned().unwrap_or(n), m.get("StateFlags").cloned().unwrap_or_default(), job.map(|j| format!("{} {}", if j.paused { "pausado" } else { "baixando" }, detail(j.done, j.total, 0.0))).unwrap_or_else(|| "instalado".into()));
             }
         }
@@ -383,6 +485,21 @@ mod tests {
         assert!(!shown("steam-2694490", false));
         assert!(shown("steam-2694490", true));
         assert!(shown("epic-abc", false));
+    }
+
+    #[test]
+    fn pedacos_do_manifesto_e_do_patch() {
+        // pedaço: campo 1 = sha (20 bytes), campo 5 = bytes comprimidos (300 = AC 02)
+        let pedaco = |s: u8| [&[0x0A, 20][..], &[s; 20], &[0x28, 0xAC, 0x02]].concat();
+        let arquivo = [pedaco(1), pedaco(2)].iter().flat_map(|p| [&[0x32, p.len() as u8][..], p].concat()).collect::<Vec<u8>>();
+        let lista = [&[0x0A, arquivo.len() as u8][..], &arquivo].concat();
+        let m = [&0x71F6_17D0u32.to_le_bytes()[..], &(lista.len() as u32).to_le_bytes(), &lista].concat();
+        let c = depot_chunks(&m);
+        assert_eq!((c.len(), c[&[1; 20]]), (2, 300));
+        // cabeçalho + o pedaço 2 pronto + um desconhecido + um registro pela metade
+        let patch = [&[0u8; 24][..], &[2; 20], &[4, 1, 0, 0], &[9; 20], &[4, 1, 0, 0], &[1; 7]].concat();
+        assert_eq!(patch_done(&patch, &c), 300);
+        assert!(depot_chunks(&m[..20]).is_empty() && depot_chunks(b"lixo").is_empty());
     }
 
     #[test]
