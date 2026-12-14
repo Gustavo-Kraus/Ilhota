@@ -132,6 +132,14 @@ struct Track {
     last: u64,
     at: Instant,
     speed: f64,
+    /// O número de baixados já mudou desde que começamos a olhar.
+    moved: bool,
+}
+
+/// A Steam só grava `BytesDownloaded` de vez em quando (fica em 0 por horas, baixando): porcentagem
+/// só quando o número é vivo (Epic mede a pasta) ou já o vimos mudar.
+fn shown(id: &str, moved: bool) -> bool {
+    moved || !id.starts_with("steam-")
 }
 
 /// Liga/desliga pela config (`game_downloads`).
@@ -181,22 +189,24 @@ pub fn start(hwnd: isize, acts: Shared) {
             let mut changed = false;
             if let Ok(mut st) = acts.lock() {
                 for (id, name, done, total, update) in &now_jobs {
-                    let tr = seen.entry(id.clone()).or_insert(Track { title: name.clone(), last: *done, at: Instant::now(), speed: 0.0 });
+                    let tr = seen.entry(id.clone()).or_insert(Track { title: name.clone(), last: *done, at: Instant::now(), speed: 0.0, moved: false });
                     let dt = tr.at.elapsed().as_secs_f64();
                     if *done != tr.last && dt > 0.5 {
                         let inst = done.saturating_sub(tr.last) as f64 / dt;
                         tr.speed = if tr.speed == 0.0 { inst } else { tr.speed * 0.6 + inst * 0.4 };
+                        tr.moved = true;
                         tr.last = *done;
                         tr.at = Instant::now();
                     } else if dt > 30.0 {
                         tr.speed = 0.0;
                     }
-                    let pct = (*total > 0).then(|| (*done as f32 / *total as f32).clamp(0.0, 1.0));
+                    let shown = shown(id, tr.moved);
+                    let pct = (shown && *total > 0).then(|| (*done as f32 / *total as f32).clamp(0.0, 1.0));
                     let verb = if *update { "Atualizando" } else { "Baixando" };
                     changed |= st.apply(Update {
                         id: id.clone(),
                         title: Some(format!("{verb} {name}")),
-                        detail: Some(detail(*done, *total, tr.speed)),
+                        detail: Some(if shown { detail(*done, *total, tr.speed) } else { format!("{} · progresso na Steam", size(*total)) }),
                         progress: Some(pct),
                         icon: Some("game".into()),
                         ttl: Some(120),
@@ -367,6 +377,13 @@ pub fn debug() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_sem_numero_vivo_nao_mostra_porcentagem() {
+        assert!(!shown("steam-2694490", false));
+        assert!(shown("steam-2694490", true));
+        assert!(shown("epic-abc", false));
+    }
 
     #[test]
     fn steam_manifests() {
