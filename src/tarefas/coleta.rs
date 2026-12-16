@@ -3,9 +3,16 @@
 //! protegidos) com a mesma "memória particular" do Gerenciador de Tarefas.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod dispositivos;
+mod processo;
+
+pub use dispositivos::{principal as gpu_principal, Bateria, Composicao, Disco, Ficha, Gpu, Rede, MOTORES};
+pub use processo::{agir, atualizar, detalhes, empresa, trazer_a_frente, Acao, Detalhes, PRIORIDADES, TEMPO_REAL};
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, TRUE, WPARAM};
@@ -26,10 +33,20 @@ pub struct Proc {
     /// 0..1 de todos os núcleos.
     pub cpu: f32,
     pub mem: u64,
-    /// Bytes/s lidos + gravados.
-    pub disco: f64,
     /// Tem janela aberta: vai em "Aplicativos".
     pub janela: bool,
+    pub pai: u32,
+    /// FILETIME da criação; distingue um PID reaproveitado.
+    pub criado: i64,
+    /// Tempo de CPU acumulado, em 100 ns.
+    pub tempo_cpu: u64,
+    pub ler: f64,
+    pub gravar: f64,
+    /// 0..1 no motor de vídeo mais ocupado.
+    pub gpu: f32,
+    pub suspenso: bool,
+    pub eficiencia: bool,
+    pub threads: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -37,10 +54,15 @@ pub struct Totais {
     pub cpu: f32,
     pub cpu_nome: String,
     pub nucleos: usize,
+    /// Uso (0..1) de cada processador lógico.
+    pub por_nucleo: Vec<f32>,
     pub mem_usada: u64,
     pub mem_total: u64,
     pub confirmada: u64,
     pub limite: u64,
+    /// Cache do sistema e pool paginado do kernel.
+    pub em_cache: u64,
+    pub pool_paginado: u64,
     /// 0..1 do tempo em que o disco esteve ocupado.
     pub disco_ativo: f32,
     pub disco_ler: f64,
@@ -54,6 +76,15 @@ pub struct Totais {
     pub threads: u32,
     pub identificadores: u32,
     pub ligado_ha: u64,
+    /// Parte da CPU gasta no modo kernel (0..1).
+    pub kernel: f32,
+    pub cpu_ghz: f64,
+    pub discos: Vec<Disco>,
+    pub redes: Vec<Rede>,
+    pub gpus: Vec<Gpu>,
+    pub bateria: Option<Bateria>,
+    pub composicao: Composicao,
+    pub ficha: Arc<Ficha>,
 }
 
 #[derive(Default)]
@@ -80,17 +111,17 @@ struct NtNome {
 #[repr(C)]
 struct NtProc {
     proximo: u32,
-    _threads: u32,
+    threads: u32,
     ws_particular: i64,
     _falhas: [u32; 2],
     _ciclos: u64,
-    _criado: i64,
+    criado: i64,
     usuario: i64,
     nucleo: i64,
     nome: NtNome,
     _prioridade: i32,
     pid: usize,
-    _pai: usize,
+    pai: usize,
     _handles: u32,
     _sessao: u32,
     _chave: usize,
@@ -100,10 +131,43 @@ struct NtProc {
     _operacoes: [i64; 3],
     lidos: i64,
     gravados: i64,
+    _outros: i64,
 }
 
-/// (pid, exe, tempo de CPU em 100 ns, memória, bytes de E/S)
-type Bruto = (u32, String, u64, u64, u64);
+/// `SYSTEM_THREAD_INFORMATION` (80 bytes em x64), logo depois do processo.
+#[repr(C)]
+struct NtThread {
+    _tempos: [i64; 3],
+    _espera: u32,
+    _inicio: usize,
+    _cliente: [usize; 2],
+    _prioridades: [i32; 2],
+    _trocas: u32,
+    estado: u32,
+    motivo: u32,
+}
+
+#[cfg(test)]
+fn tempos_nucleos() -> Vec<(i64, i64)> {
+    tempos_detalhados().into_iter().map(|t| (t.0, t.1)).collect()
+}
+
+/// (ocioso, total, kernel sem o ocioso) de cada processador lógico, em 100 ns.
+/// shortcut: só o grupo de processadores atual (até 64); para mais, `NtQuerySystemInformationEx` por grupo.
+fn tempos_detalhados() -> Vec<(i64, i64, i64)> {
+    // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: ocioso, núcleo (inclui o ocioso), usuário, 3 campos sem uso
+    let mut buf = [[0i64; 6]; 64];
+    let mut usado = 0u32;
+    let st = unsafe { NtQuerySystemInformation(8, buf.as_mut_ptr() as *mut u8, std::mem::size_of_val(&buf) as u32, &mut usado) };
+    if st < 0 {
+        return Vec::new();
+    }
+    buf[..usado as usize / 48].iter().map(|n| (n[0], n[1] + n[2], n[1] - n[0])).collect()
+}
+
+/// (pid, exe, tempo de CPU em 100 ns, memória, bytes lidos, bytes gravados, pai,
+/// criação, threads, suspenso)
+type Bruto = (u32, String, u64, u64, u64, u64, u32, i64, u32, bool);
 
 fn listar() -> Vec<Bruto> {
     let mut buf: Vec<u64> = vec![0; 64 * 1024];
@@ -134,7 +198,17 @@ fn listar() -> Vec<Bruto> {
         if p.pid != 0 {
             // SAFETY: o nome aponta para dentro do mesmo buffer
             let nome = if p.nome.buf.is_null() { String::new() } else { String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p.nome.buf, p.nome.len as usize / 2) }) };
-            out.push((p.pid as u32, nome, (p.usuario + p.nucleo) as u64, p.ws_particular as u64, (p.lidos + p.gravados) as u64));
+            // suspenso = todas as threads esperando (5) por suspensão (5)
+            let ini = desloc + std::mem::size_of::<NtProc>();
+            let n = p.threads as usize;
+            let suspenso = n > 0
+                && ini + n * std::mem::size_of::<NtThread>() <= usado as usize
+                && (0..n).all(|i| {
+                    // SAFETY: dentro dos `usado` bytes escritos pelo kernel
+                    let t = unsafe { std::ptr::read_unaligned(base.add(ini + i * std::mem::size_of::<NtThread>()) as *const NtThread) };
+                    t.estado == 5 && t.motivo == 5
+                });
+            out.push((p.pid as u32, nome, (p.usuario + p.nucleo) as u64, p.ws_particular as u64, p.lidos as u64, p.gravados as u64, p.pai as u32, p.criado, p.threads, suspenso));
         }
         if p.proximo == 0 {
             break;
@@ -142,6 +216,12 @@ fn listar() -> Vec<Bruto> {
         desloc += p.proximo as usize;
     }
     out
+}
+
+/// Só para os testes: o estado que a coleta vê.
+#[cfg(test)]
+fn suspenso(pid: u32) -> Option<bool> {
+    listar().into_iter().find(|p| p.0 == pid).map(|p| p.9)
 }
 
 /// Fecha os processos (pid, exe). O nome é conferido antes (o PID pode ter sido
@@ -260,8 +340,11 @@ impl Drop for Contador {
 
 /// Estado entre uma amostra e outra.
 struct Coletor {
-    antes: HashMap<u32, (u64, u64)>,
+    antes: HashMap<u32, (u64, u64, u64)>,
     quando: Option<Instant>,
+    nucleos_antes: Vec<(i64, i64, i64)>,
+    aparelhos: dispositivos::Amostrador,
+    ficha: Option<Arc<Ficha>>,
     caminhos: HashMap<(u32, String), String>,
     titulos: HashMap<String, String>,
     stats: crate::stats::Sampler,
@@ -276,6 +359,9 @@ impl Coletor {
         Coletor {
             antes: HashMap::new(),
             quando: None,
+            nucleos_antes: Vec::new(),
+            aparelhos: dispositivos::Amostrador::novo(),
+            ficha: None,
             caminhos: HashMap::new(),
             titulos: HashMap::new(),
             stats: Default::default(),
@@ -297,9 +383,9 @@ impl Coletor {
         let janelas = com_janela();
         let mut agora = HashMap::new();
         let mut a = Amostra::default();
-        for (pid, exe, tempo, mem, es) in listar() {
-            let (t0, e0) = self.antes.get(&pid).copied().unwrap_or((tempo, es));
-            agora.insert(pid, (tempo, es));
+        for (pid, exe, tempo, mem, lidos, gravados, pai, criado, threads, suspenso) in listar() {
+            let (t0, l0, g0) = self.antes.get(&pid).copied().unwrap_or((tempo, lidos, gravados));
+            agora.insert(pid, (tempo, lidos, gravados));
             let cam = self.caminhos.entry((pid, exe.clone())).or_insert_with(|| caminho(pid)).clone();
             let titulo = if cam.is_empty() {
                 exe.trim_end_matches(".exe").to_string()
@@ -314,12 +400,22 @@ impl Coletor {
                 self.titulos.insert(cam.clone(), t.clone());
                 t
             };
+            let taxa = |agora: u64, antes: u64| if dt > 0.0 { agora.saturating_sub(antes) as f64 / dt } else { 0.0 };
+            let (ler, gravar) = (taxa(lidos, l0), taxa(gravados, g0));
             a.procs.push(Proc {
                 pid,
                 janela: janelas.contains(&pid),
                 cpu: if dt > 0.0 { (tempo.saturating_sub(t0) as f64 / 1e7 / dt / nucleos as f64).min(1.0) as f32 } else { 0.0 },
                 mem,
-                disco: if dt > 0.0 { es.saturating_sub(e0) as f64 / dt } else { 0.0 },
+                ler,
+                gravar,
+                pai,
+                criado,
+                tempo_cpu: tempo,
+                threads,
+                suspenso,
+                eficiencia: processo::em_eficiencia(pid),
+                gpu: 0.0,
                 exe,
                 titulo,
                 caminho: cam,
@@ -336,6 +432,12 @@ impl Coletor {
         t.cpu = st.cpu;
         t.cpu_nome = self.cpu_nome.clone();
         t.nucleos = nucleos;
+        let tempos = tempos_detalhados();
+        // na 1ª amostra não há base: fica vazio
+        t.por_nucleo = tempos.iter().zip(&self.nucleos_antes).map(|(a, b)| (1.0 - (a.0 - b.0) as f32 / (a.1 - b.1).max(1) as f32).clamp(0.0, 1.0)).collect();
+        let (kernel, total) = tempos.iter().zip(&self.nucleos_antes).fold((0, 0), |s, (a, b)| (s.0 + a.2 - b.2, s.1 + a.1 - b.1));
+        t.kernel = (kernel as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+        self.nucleos_antes = tempos;
         t.disco_ativo = ocioso.as_ref().and_then(|c| c.ler()).map(|v| (1.0 - v / 100.0).clamp(0.0, 1.0) as f32).unwrap_or(0.0);
         t.disco_ler = ler.as_ref().and_then(|c| c.ler()).unwrap_or(0.0);
         t.disco_gravar = gravar.as_ref().and_then(|c| c.ler()).unwrap_or(0.0);
@@ -350,9 +452,23 @@ impl Coletor {
             t.mem_usada = p.PhysicalTotal.saturating_sub(p.PhysicalAvailable) as u64 * pag;
             t.confirmada = p.CommitTotal as u64 * pag;
             t.limite = p.CommitLimit as u64 * pag;
+            t.em_cache = p.SystemCache as u64 * pag;
+            t.pool_paginado = p.KernelPaged as u64 * pag;
             (t.processos, t.threads, t.identificadores) = (p.ProcessCount, p.ThreadCount, p.HandleCount);
         }
         t.ligado_ha = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } / 1000;
+        let ficha = self.ficha.get_or_insert_with(|| Arc::new(dispositivos::ficha(t.mem_total))).clone();
+        let ap = self.aparelhos.amostra(dt, ficha.cpu_base_ghz, t.gpu_temp);
+        for p in &mut a.procs {
+            p.gpu = ap.gpu_por_pid.get(&p.pid).copied().unwrap_or(0.0);
+        }
+        // a placa principal vale para o cartão de cima (serve para qualquer marca)
+        if let Some(g) = gpu_principal(&ap.gpus) {
+            t.gpu = Some(g.uso);
+        }
+        t.composicao = ap.composicao;
+        t.composicao.comprimida = a.procs.iter().find(|p| p.exe == "Memory Compression" || p.exe == "MemCompression").map_or(0, |p| p.mem);
+        (t.discos, t.redes, t.gpus, t.bateria, t.cpu_ghz, t.ficha) = (ap.discos, ap.redes, ap.gpus, ap.bateria, ap.cpu_ghz, ficha);
         a
     }
 }
@@ -371,15 +487,19 @@ fn nome_da_cpu() -> String {
 /// A thread de coleta. Soltar o `Coleta` a encerra.
 pub struct Coleta {
     pub ultima: Arc<Mutex<Option<Amostra>>>,
+    /// Quanto esperar entre amostras (vale a partir da próxima).
+    pub intervalo_ms: Arc<AtomicU64>,
     _parar: Sender<()>,
 }
 
 impl Coleta {
-    /// Coleta a cada segundo e avisa `hwnd` com `msg`.
+    /// Coleta a cada `intervalo_ms` (começa em 1 s) e avisa `hwnd` com `msg`.
     pub fn iniciar(hwnd: isize, msg: u32) -> Coleta {
         let (tx, rx) = channel::<()>();
         let ultima = Arc::new(Mutex::new(None::<Amostra>));
         let saida = ultima.clone();
+        let intervalo_ms = Arc::new(AtomicU64::new(1000));
+        let intervalo = intervalo_ms.clone();
         let _ = std::thread::Builder::new().name("tarefas".into()).spawn(move || {
             let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
             let mut c = Coletor::novo();
@@ -397,12 +517,12 @@ impl Coleta {
                     let _ = PostMessageW(HWND(hwnd as _), msg, WPARAM(0), LPARAM(0));
                 }
                 match rx.recv_timeout(espera) {
-                    Err(RecvTimeoutError::Timeout) => espera = Duration::from_secs(1),
+                    Err(RecvTimeoutError::Timeout) => espera = Duration::from_millis(intervalo.load(Ordering::Relaxed)),
                     _ => return,
                 }
             }
         });
-        Coleta { ultima, _parar: tx }
+        Coleta { ultima, intervalo_ms, _parar: tx }
     }
 }
 
@@ -441,6 +561,13 @@ mod tests {
         assert!(filho.try_wait().unwrap().is_none());
         assert_eq!(super::encerrar(&[(pid, exe)]), None);
         assert!(!filho.wait().unwrap().success());
+    }
+
+    #[test]
+    fn le_os_tempos_de_cada_nucleo() {
+        let t = super::tempos_nucleos();
+        assert_eq!(t.len(), std::thread::available_parallelism().unwrap().get().min(64));
+        assert!(t.iter().all(|(ocioso, total)| *ocioso >= 0 && total >= ocioso));
     }
 
     #[test]

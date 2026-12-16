@@ -278,6 +278,10 @@ pub(super) fn main() -> Result<()> {
         crate::paginas::janela::rodar();
         return Ok(());
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--tarefas") {
+        crate::tarefas::janela::rodar();
+        return Ok(());
+    }
     // aberta com dois cliques de fora da instalação (ex.: baixada do GitHub)
     if args.len() == 1 && install::offer_install() {
         return Ok(());
@@ -564,6 +568,8 @@ pub(super) fn main() -> Result<()> {
         let _ = windows::Win32::System::Ole::RegisterDragDrop(hwnd, &shelf::Target::new(hwnd));
         // download que já estava rodando quando a ilha abriu
         let _ = PostMessageW(hwnd, transfer::WM_TRANSFER, WPARAM(0), LPARAM(0));
+        // monitor do gerenciador de tarefas, se ficou ligado
+        crate::tarefas::monitor::restaurar();
 
         let mut msg = MSG::default();
         loop {

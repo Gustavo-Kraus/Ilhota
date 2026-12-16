@@ -38,6 +38,10 @@ struct Art {
     color: Option<Color>,
 }
 
+const TEXTO: u8 = 0;
+const ICONE: u8 = 1;
+const FIXA: u8 = 2;
+
 pub struct Renderer {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -53,7 +57,8 @@ pub struct Renderer {
     pub scale: f32,
     font: String,
     icon_font: String,
-    formats: Vec<(u32, bool, u8, IDWriteTextFormat)>, // (tamanho*20+negrito, ícone?, alinhamento)
+    mono_font: String,
+    formats: Vec<(u32, u8, u8, IDWriteTextFormat)>, // (tamanho*20+negrito, fonte: texto/ícone/fixa, alinhamento)
     art: Option<Art>,
     /// Ícones e miniaturas do Windows já convertidos (explorador).
     images: std::collections::HashMap<String, (IWICBitmap, Option<ID2D1Bitmap>)>,
@@ -94,6 +99,7 @@ impl Renderer {
             let (target, brush) = novo_alvo(&factory)?;
             let icon_font = if font_exists(&dwrite, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
             let font = if font_exists(&dwrite, font) { font.to_string() } else { "Segoe UI".to_string() };
+            let mono_font = if font_exists(&dwrite, "Cascadia Mono") { "Cascadia Mono" } else { "Consolas" }.to_string();
             let mut r = Renderer {
                 factory,
                 dwrite,
@@ -109,6 +115,7 @@ impl Renderer {
                 scale,
                 font,
                 icon_font: icon_font.to_string(),
+                mono_font,
                 formats: Vec::new(),
                 art: None,
                 images: std::collections::HashMap::new(),
@@ -510,14 +517,19 @@ impl Renderer {
         unsafe { self.target.SetTransform(&Matrix3x2::identity()) };
     }
 
-    fn format(&mut self, size: f32, icon: bool, align: Align, bold: bool) -> Option<IDWriteTextFormat> {
+    /// `fonte`: `TEXTO`, `ICONE` ou `FIXA`.
+    fn format(&mut self, size: f32, fonte: u8, align: Align, bold: bool) -> Option<IDWriteTextFormat> {
         let key = (size * 10.0) as u32 * 2 + bold as u32;
         let al = align as u8;
-        if let Some((_, _, _, f)) = self.formats.iter().find(|(k, i, a, _)| *k == key && *i == icon && *a == al) {
+        if let Some((_, _, _, f)) = self.formats.iter().find(|(k, i, a, _)| *k == key && *i == fonte && *a == al) {
             return Some(f.clone());
         }
         unsafe {
-            let family = HSTRING::from(if icon { self.icon_font.as_str() } else { self.font.as_str() });
+            let family = HSTRING::from(match fonte {
+                ICONE => self.icon_font.as_str(),
+                FIXA => self.mono_font.as_str(),
+                _ => self.font.as_str(),
+            });
             let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
             let f = self
                 .dwrite
@@ -530,13 +542,13 @@ impl Renderer {
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
-            if !icon {
+            if fonte != ICONE {
                 let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
                 if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&f) {
                     let _ = f.SetTrimming(&trimming, &sign);
                 }
             }
-            self.formats.push((key, icon, al, f.clone()));
+            self.formats.push((key, fonte, al, f.clone()));
             Some(f)
         }
     }
@@ -545,7 +557,19 @@ impl Renderer {
         if s.is_empty() || col[3] <= 0.0 {
             return;
         }
-        let Some(f) = self.format(size, false, align, bold) else { return };
+        let Some(f) = self.format(size, TEXTO, align, bold) else { return };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            self.target.DrawText(&w, &f, &r.d2d(), self.color(col), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    /// Texto em fonte de largura fixa (Cascadia Mono ou Consolas).
+    pub fn text_mono(&mut self, s: &str, r: Rect, size: f32, col: Color, align: Align) {
+        if s.is_empty() || col[3] <= 0.0 {
+            return;
+        }
+        let Some(f) = self.format(size, FIXA, align, false) else { return };
         let w: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             self.target.DrawText(&w, &f, &r.d2d(), self.color(col), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -554,7 +578,7 @@ impl Renderer {
 
     /// Texto sem corte por reticências (para o letreiro rolando, que usa clip).
     pub fn text_raw(&mut self, s: &str, x: f32, y: f32, h: f32, size: f32, col: Color, bold: bool) {
-        let Some(f) = self.format(size, false, Align::Left, bold) else { return };
+        let Some(f) = self.format(size, TEXTO, Align::Left, bold) else { return };
         let w: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             if let Ok(layout) = self.dwrite.CreateTextLayout(&w, &f, 100_000.0, h) {
@@ -579,7 +603,7 @@ impl Renderer {
         if s.is_empty() {
             return;
         }
-        let Some(f) = self.format(size, false, align, bold) else { return };
+        let Some(f) = self.format(size, TEXTO, align, bold) else { return };
         let w: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             if let Ok(layout) = self.dwrite.CreateTextLayout(&w, &f, r.w, r.h) {
@@ -601,7 +625,7 @@ impl Renderer {
         if let Some(w) = self.larguras.get(&chave) {
             return *w;
         }
-        let Some(f) = self.format(size, false, Align::Left, bold) else { return 0.0 };
+        let Some(f) = self.format(size, TEXTO, Align::Left, bold) else { return 0.0 };
         let w: Vec<u16> = s.encode_utf16().collect();
         let largura = unsafe {
             match self.dwrite.CreateTextLayout(&w, &f, 100_000.0, 100.0) {
@@ -659,7 +683,7 @@ impl Renderer {
             self.spark(r.x + r.w / 2.0, r.y + r.h / 2.0, size * 0.62, 0.0, col);
             return;
         }
-        let Some(f) = self.format(size, true, Align::Center, false) else { return };
+        let Some(f) = self.format(size, ICONE, Align::Center, false) else { return };
         let mut buf = [0u16; 2];
         let w = glyph.encode_utf16(&mut buf);
         unsafe {
@@ -918,7 +942,7 @@ pub struct TextoLayout {
 
 impl Renderer {
     pub fn layout_texto(&mut self, s: &str, largura: f32, tamanho: f32, negrito: bool) -> Option<TextoLayout> {
-        let f = self.format(tamanho, false, Align::Left, negrito)?;
+        let f = self.format(tamanho, TEXTO, Align::Left, negrito)?;
         let w: Vec<u16> = s.encode_utf16().collect();
         let mut u16s = vec![0];
         let mut p = 0;

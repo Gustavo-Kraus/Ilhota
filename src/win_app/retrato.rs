@@ -472,7 +472,7 @@ BTC 275,5 mil  ▼7,9%"),
     }
     // janela "Conexões" (dados falsos): 70-conexoes.png e 71-conexao-editar.png
     conexoes::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
-    // gerenciador de tarefas (dados falsos): 80 e 81
+    // gerenciador de tarefas (dados falsos): 80 a 89
     tarefas::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
     // Páginas (dados falsos): 90 e 91
     paginas::desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;

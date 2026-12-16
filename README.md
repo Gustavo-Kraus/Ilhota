@@ -227,12 +227,16 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
     bandeja, Gerenciador de Tarefas) e relógio com bateria — clique abre um calendário com
     os próximos eventos da agenda.
   - Gerenciador de tarefas próprio, no botão ao lado da bandeja (`dock_tasks`): processos
-    agrupados por programa, como no do Windows, com busca, ordem por coluna e "Finalizar
-    tarefa" (botão, Delete ou botão direito), e a aba Desempenho com CPU, memória, disco,
-    rede e GPU. Processos de administrador só fecham com a Ilhota como administrador.
+    (apps, árvore ou lista, com painel de detalhes; finalizar, suspender, prioridade), desempenho
+    (CPU geral ou por núcleo, memória, discos, rede, GPU, bateria), serviços, inicialização,
+    conexões, histórico e um monitor para a área de trabalho. O histórico vem ligado, guarda
+    30 dias em `%APPDATA%\Ilhota\tarefas` (pode chegar a uns 350 MB) e só grava com o
+    gerenciador aberto; dá para desligar em Ajustes. Processos e serviços de administrador
+    só mudam com a Ilhota como administrador.
   - Páginas, no botão logo depois da Lixeira (`dock_paginas`): uma janela para escrever,
     com a lista de páginas ao lado, título e texto. Grava sozinha enquanto você digita, em
-    `%APPDATA%\Ilhota\paginas` (um arquivo por página), e tem desfazer (Ctrl+Z), refazer
+    `%APPDATA%\Ilhota\paginas` (um arquivo por página), e tem blocos (títulos, listas, tarefas, citação, subpáginas; menu pelo "/" ou "+"), lixeira com
+    restauração, desfazer (Ctrl+Z), refazer
     (Ctrl+Y ou Ctrl+Shift+Z) e copiar/colar. Só no Windows.
   - Ações rápidas no botão direito (janela anônima nos navegadores, pastas no Explorer,
     tocar/pular na música, abrir local do arquivo) e grupos de apps (`dock_groups`:
