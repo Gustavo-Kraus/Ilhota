@@ -59,6 +59,8 @@ const JUNTA_MS: u128 = 350;
 /// Existe uma ilha ouvindo os `WM_DOCK` (senão a dock foi aberta sozinha, com `--dock`).
 static ILHA: AtomicBool = AtomicBool::new(false);
 static LIGADA: AtomicBool = AtomicBool::new(false);
+/// O último `set_timer` mandado (vazio de novo a cada dock aberta).
+static ULTIMO_TIMER: Mutex<Option<(String, String, Option<f32>)>> = Mutex::new(None);
 static CAIXA: Mutex<Vec<Recado>> = Mutex::new(Vec::new());
 
 /// O que a dock pode fazer a partir de um clique, menu ou painel.
@@ -149,6 +151,7 @@ pub fn configure(main: HWND, cfg: &Config) {
         return recado(Recado::Config(Box::new(cfg.clone())));
     }
     sistema::escutar_anuncios();
+    *ULTIMO_TIMER.lock().unwrap() = None;
     let cfg = cfg.clone();
     let tipo = Tipo::Camada { camada: Layer::Top, ancora: Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, reserva: 0, margem: (0, 0, 0, 0), teclado: KeyboardInteractivity::None };
     let o = Opcoes { chave: CHAVE.into(), titulo: "Dock".into(), largura: 0, altura: 120, min: (1, 1), tipo, fonte: cfg.font_family.clone() };
@@ -184,7 +187,12 @@ pub fn set_media(app: &str, title: &str, art: Option<Arc<Vec<u8>>>, art_id: u64,
 
 /// Timer/foco/cronômetro da ilha no relógio: (tempo, o quê, fração feita).
 pub fn set_timer(t: Option<(String, String, Option<f32>)>) {
-    recado(Recado::Timer(t));
+    // a ilha chama a cada quadro dela: o repetido nem acorda a dock
+    let mut u = ULTIMO_TIMER.lock().unwrap();
+    if *u != t {
+        u.clone_from(&t);
+        recado(Recado::Timer(t));
+    }
 }
 
 /// Próximos eventos da agenda (para o calendário do relógio).
@@ -358,6 +366,11 @@ struct Dock {
     anuncios: HashMap<String, Anuncio>,
     media: Option<Media>,
     capa_nova: bool,
+    /// Disco girando com o resto parado: o item, o lugar dele e o fundo sem ele. Assim cada
+    /// passo repinta só o disco, e não a dock inteira.
+    disco: Option<(ViewItem, Rect, (i32, i32, tiny_skia::Pixmap))>,
+    /// Algo além do giro mudou: o próximo quadro é inteiro.
+    tudo: bool,
     music_col: Option<Color>,
     spin: f32,
     spin_last: Instant,
@@ -420,6 +433,8 @@ impl Dock {
             anuncios: HashMap::new(),
             media: None,
             capa_nova: false,
+            disco: None,
+            tudo: true,
             music_col: None,
             spin: 0.0,
             spin_last: agora,
@@ -636,7 +651,17 @@ impl Dock {
         v
     }
 
-    fn pintar(&mut self, r: &mut Renderer, cx: &mut Cx) {
+    /// Só o disco, em cima do quadro anterior.
+    fn girar(&mut self, r: &mut Renderer) {
+        let Some((it, ir, fundo)) = &mut self.disco else { return };
+        it.cover = Some(self.spin);
+        r.repoe(fundo);
+        let art = self.media.as_ref().and_then(|m| m.art.as_ref().map(|a| (m.art_id, a.as_slice())));
+        let t = crate::ui::Theme::from(&self.cfg);
+        dock::draw_icon(r, &dock::Paint { items: &[], scales: &[], hover: None, pressed: None, bg: t.bg, fg: t.fg, accent: t.accent, opacity: 1.0, highlight: 0.0, labels: false, drop: 0.0, art, drag: None, file_over: None, phase: 0.0, reflect: false, player: None }, it, *ir, 1.0);
+    }
+
+    fn pintar(&mut self, r: &mut Renderer, cx: &mut Cx, parada: bool) {
         let m = self.metrics(cx.s);
         self.carregar(r, &m);
         if std::mem::take(&mut self.capa_nova) {
@@ -657,7 +682,11 @@ impl Dock {
             // o desfoque já dá o fundo: a cor por cima fica mais leve
             opacity *= 0.62;
         }
-        let itens = self.itens(r);
+        let mut itens = self.itens(r);
+        let disco = itens.iter().position(|i| i.cover.is_some()).filter(|_| parada && self.spinning && self.mouse.is_none() && !itens.iter().any(|i| i.progress == Some(None)));
+        if let Some(i) = disco {
+            itens[i].oculto = true;
+        }
         let art = self.media.as_ref().and_then(|m| m.art.clone().map(|a| (m.art_id, a)));
         let drag = self.drag.as_ref().filter(|d| d.active).and_then(|d| {
             let (x, y) = self.mouse?;
@@ -687,8 +716,10 @@ impl Dock {
         let meia = dock::layout_a(&kinds, p.scales, &appear, &m, 0.0, 0.0).1.w / 2.0 + 4.0 * cx.s;
         let centro = self.centro(cx).min(cx.w - meia).max(meia);
         let (rects, bar) = dock::draw(r, &m, &p, cx.w, cx.h, centro);
+        self.disco = disco.and_then(|i| Some((itens.swap_remove(i), rects[i], r.recorte(rects[i].inflate(10.0 * cx.s))?)));
         self.rects = rects;
         self.bar = bar;
+        self.girar(r);
         self.contar_ao_compositor(blur, cx);
     }
 
@@ -749,7 +780,11 @@ impl Dock {
         let m = self.metrics(cx.s);
         let slots = self.slots();
         let mx = self.mouse.map(|(x, _)| x).filter(|_| self.drop < 1.0);
-        let alvo = dock::targets(&self.kinds(), &m, self.centro(cx), mx);
+        let kinds = self.kinds();
+        // com o mini player aberto a lupa fica presa no disco: seguindo o mouse, a pílula
+        // andaria e o botão fugiria do clique
+        let preso = self.player_slot.and_then(|i| dock::layout(&kinds, &vec![1.0; kinds.len()], &m, self.centro(cx), 0.0).0.get(i).map(|r| r.x + r.w / 2.0));
+        let alvo = dock::targets(&kinds, &m, self.centro(cx), mx.map(|x| preso.unwrap_or(x)));
         let k = (dt * 16.0).min(1.0);
         let mut moving = false;
         let mut ease = |c: &mut f32, t: f32, k: f32, eps: f32| {
@@ -1234,6 +1269,11 @@ impl Dock {
 
     fn ler_recado(&mut self, r: Recado, cx: &mut Cx) {
         match r {
+            // a ilha repete o mesmo a cada segundo: igual não repinta
+            Recado::Status(s) if s == self.status => return,
+            Recado::Midia(m) if m == self.media => return,
+            Recado::Timer(t) if t == self.timer => return,
+            Recado::Agenda(l) if l == self.agenda => return,
             Recado::Config(c) => {
                 self.reorder |= self.cfg.dock_apps != c.dock_apps;
                 self.fonte_nova |= self.cfg.font_family != c.font_family;
@@ -1246,7 +1286,6 @@ impl Dock {
                 self.place(cx);
             }
             Recado::Status(s) => self.status = s,
-            Recado::Midia(m) if m == self.media => return,
             Recado::Midia(m) => {
                 if self.media.is_none() || m.is_none() {
                     self.player_slot = None;
@@ -1309,6 +1348,7 @@ impl Dock {
                 }
             }
         }
+        self.tudo = true;
         self.update_spin(cx);
         cx.redesenhar();
     }
@@ -1326,15 +1366,23 @@ impl Dock {
 }
 
 impl Janela for Dock {
+    fn antes(&mut self, cx: &mut Cx) {
+        cx.so = self.disco.as_ref().filter(|_| !self.tudo && !self.fullscreen).map(|d| Rect::new(d.2 .0 as f32, d.2 .1 as f32, d.2 .2.width() as f32, d.2 .2.height() as f32));
+    }
+
     fn desenhar(&mut self, r: &mut Renderer, cx: &mut Cx) {
         if self.fullscreen {
             return; // ninguém vê: nem anima
+        }
+        if cx.so.is_some() {
+            return self.girar(r);
         }
         if std::mem::take(&mut self.fonte_nova) {
             r.set_font(&self.cfg.font_family);
         }
         let anda = self.step(cx);
-        self.pintar(r, cx);
+        self.pintar(r, cx, !anda);
+        self.tudo = anda;
         if anda {
             cx.redesenhar();
         } else if let Some((x, y)) = self.mouse.filter(|(x, y)| self.em(*x, *y) != self.hover_slot) {
@@ -1344,6 +1392,8 @@ impl Janela for Dock {
     }
 
     fn evento(&mut self, e: Evento, cx: &mut Cx) {
+        // recado repetido não conta (`ler_recado` marca os que mudam algo)
+        self.tudo |= !matches!(e, Evento::Timer(T_GIRA) | Evento::Aviso(RECADO, ..));
         match e {
             Evento::Aviso(RECADO, ..) => {
                 let v = std::mem::take(&mut *CAIXA.lock().unwrap());

@@ -254,6 +254,18 @@ impl Renderer {
         self.rot = Transform::identity();
     }
 
+    /// Cópia dos pixels de `a`, para repor depois com `repoe`.
+    pub fn recorte(&self, a: Rect) -> Option<(i32, i32, Pixmap)> {
+        let (x, y) = (a.x.max(0.0) as i32, a.y.max(0.0) as i32);
+        let (w, h) = (((a.x + a.w).ceil() as i32).min(self.width) - x, ((a.y + a.h).ceil() as i32).min(self.height) - y);
+        Some((x, y, self.pix.clone_rect(tiny_skia::IntRect::from_xywh(x, y, u32::try_from(w).ok()?, u32::try_from(h).ok()?)?)?))
+    }
+
+    pub fn repoe(&mut self, (x, y, p): &(i32, i32, Pixmap)) {
+        let paint = tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
+        self.pix.draw_pixmap(*x, *y, p.as_ref(), &paint, Transform::identity(), None);
+    }
+
     /// Pixels em BGRA pré-multiplicado (o formato ARGB8888 do Wayland).
     pub fn copy_bgra(&self, out: &mut [u8]) {
         // em u32 o compilador vetoriza: troca vermelho e azul, mantém verde e alfa

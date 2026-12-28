@@ -215,6 +215,8 @@ pub struct Cx {
     pub alfa: f32,
     /// O compositor sabe desfocar o que está atrás (`desfoque`).
     pub sabe_desfocar: bool,
+    /// Posto no `antes`: o próximo desenho parte do quadro anterior e só mexe nesta área.
+    pub so: Option<Rect>,
     cmds: Vec<Cmd>,
 }
 
@@ -780,7 +782,7 @@ impl Host {
             crate::log("janelas: sem memória para abrir");
             return;
         };
-        let mut cx = Cx { w: w as f32, h: h as f32, s: 1.0, mods: self.mods, maximizada: false, ativa: false, chave: o.chave.clone(), tela: self.tela(saida.as_ref()), alfa: 1.0, sabe_desfocar: self.sabe_desfocar, cmds: Vec::new() };
+        let mut cx = Cx { w: w as f32, h: h as f32, s: 1.0, mods: self.mods, maximizada: false, ativa: false, chave: o.chave.clone(), tela: self.tela(saida.as_ref()), alfa: 1.0, sabe_desfocar: self.sabe_desfocar, so: None, cmds: Vec::new() };
         let corpo = criar(&mut cx);
         self.itens.push(Item {
             id,
@@ -1072,7 +1074,9 @@ impl Host {
             let Some(p) = self.pos(id) else { break };
             let i = &mut self.itens[p];
             i.suja = false;
-            i.r.begin();
+            if i.cx.so.is_none() {
+                i.r.begin();
+            }
             i.cx.mods = self.mods;
             i.corpo.desenhar(&mut i.r, &mut i.cx);
             if i.sem_borda && !i.cx.maximizada {
@@ -1104,7 +1108,10 @@ impl Host {
                 }
                 w.xdg_surface().set_window_geometry(0, 0, i.lw as i32, i.lh as i32);
             }
-            s.damage_buffer(0, 0, bw, bh);
+            match i.cx.so.take() {
+                Some(a) => s.damage_buffer(a.x as i32, a.y as i32, a.w.ceil() as i32 + 1, a.h.ceil() as i32 + 1),
+                None => s.damage_buffer(0, 0, bw, bh),
+            }
             s.frame(&self.qh, s.clone());
             i.quadro = Some(Instant::now());
             let _ = buffer.attach_to(s);

@@ -65,11 +65,13 @@ pub struct ViewItem {
     pub privacy: u8,
     /// Pilha: miniatura do arquivo mais novo.
     pub overlay: Option<String>,
+    /// Deixa o lugar do ícone vazio (quem chama desenha depois).
+    pub oculto: bool,
 }
 
 impl ViewItem {
     pub fn new(kind: Kind, name: &str, icon: Option<String>) -> ViewItem {
-        ViewItem { kind, name: name.to_string(), icon, open: 0, hop: 0.0, appear: 1.0, focused: false, badge: 0, progress: None, cover: None, minis: Vec::new(), text: String::new(), load: 0.0, hung: false, privacy: 0, overlay: None }
+        ViewItem { kind, name: name.to_string(), icon, open: 0, hop: 0.0, appear: 1.0, focused: false, badge: 0, progress: None, cover: None, minis: Vec::new(), text: String::new(), load: 0.0, hung: false, privacy: 0, overlay: None, oculto: false }
     }
 }
 
@@ -261,7 +263,7 @@ pub fn player_rects(rc: Rect, s: f32, win_w: f32) -> (Rect, [Rect; 3]) {
 const RED: Color = [0.93, 0.26, 0.24, 1.0];
 
 /// Um ícone (botão, app, capa) dentro de `ir`.
-fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f32) {
+pub fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f32) {
     let sz = ir.w;
     if sz < 1.0 || alpha <= 0.01 {
         return;
@@ -531,7 +533,7 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
                     let g = 4.0 * s;
                     r.round_rect(Rect::new(ir.x - g, ir.y - g, ir.w + g * 2.0, ir.h + g * 2.0), sz * 0.28, with_alpha(p.accent, 0.38));
                 }
-                if dragging != Some(i) {
+                if dragging != Some(i) && !it.oculto {
                     draw_icon(r, p, it, ir, a);
                     // reflexo apagado na base, embaixo do ícone
                     if p.reflect && it.cover.is_none() && it.minis.is_empty() && hop < 0.5 {
