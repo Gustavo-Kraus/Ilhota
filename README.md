@@ -382,6 +382,8 @@ layouts dependem do KWin.
 O que muda no Linux:
 
 - Alt+Espaço costuma ser do KRunner: nesse caso o lançador fica com Win+Alt+Espaço, e a ilha avisa
+- A dock não esconde o painel do Plasma: se ele fica embaixo, mude-o de lugar ou deixe-o ocultar
+  sozinho nas configurações do Plasma (ou desligue a dock nas da Ilhota)
 - Captura de tela usa o Spectacle; copiar texto da tela, o Tesseract (`tesseract-data-por`)
 - Não existem por lá: FPS nos jogos, fones Corsair pelo iCUE, contas do OneDrive e os menus que
   programas do Windows põem no explorador
