@@ -1,10 +1,12 @@
 //! Renderer do Linux: tiny-skia (desenho), cosmic-text (texto, com as fontes do
-//! sistema) e os ícones SVG do tema (Breeze no KDE), pintados na cor pedida.
+//! sistema) e os ícones SVG de `icones.rs`, pintados na cor pedida.
 //! Mesma interface do `render_d2d.rs`: `ui.rs` desenha nos dois igual.
 
 use super::{Align, Color, Fill, Rect, Shape, SPARK, SPARK_RAYS};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use tiny_skia::{FillRule, GradientStop, Mask, Paint, Path, PathBuilder, Pattern, Pixmap, Point, RadialGradient, Shader, SpreadMode, Transform};
 
 const K: f32 = 0.552_284_8; // quarto de círculo com cúbica
@@ -21,12 +23,15 @@ pub struct Renderer {
     pub scale: f32,
     pix: Pixmap,
     clips: Vec<Rect>,
+    /// Máscara do recorte atual; só é montada quando uma forma cruza a borda dele.
     mask: Option<Mask>,
-    fonts: FontSystem,
-    glyphs: SwashCache,
+    mask_ok: bool,
+    /// Rotação em vigor (`push_rotacao`).
+    rot: Transform,
+    fonts: Rc<RefCell<Fontes>>,
     family: Option<String>,
-    /// Texto já diagramado: (texto, tamanho*10, negrito, largura de quebra) → buffer.
-    layouts: HashMap<(String, u32, bool, u32), Buffer>,
+    /// Texto já diagramado: (texto, tamanho*10, estilo, largura de quebra) → buffer.
+    layouts: HashMap<Chave, Buffer>,
     art: Option<Art>,
     /// Capa que já falhou ao decodificar: não tenta de novo a cada quadro.
     falhou: Option<u64>,
@@ -35,6 +40,46 @@ pub struct Renderer {
     icons: Icons,
     /// Ícones já tingidos: (glifo, tamanho, cor em bits) → pixmap.
     tintados: HashMap<(char, u32, [u32; 4]), Pixmap>,
+}
+
+/// (texto, tamanho*10, estilo, largura de quebra)
+type Chave = (String, u32, u8, u32);
+const NORMAL: u8 = 0;
+const NEGRITO: u8 = 1;
+const FIXA: u8 = 2;
+
+/// Fontes do sistema e glifos prontos: um conjunto por thread, dividido entre as janelas.
+struct Fontes {
+    sis: FontSystem,
+    glifos: SwashCache,
+}
+
+thread_local! {
+    static FONTES: RefCell<std::rc::Weak<RefCell<Fontes>>> = const { RefCell::new(std::rc::Weak::new()) };
+}
+
+fn fontes() -> Rc<RefCell<Fontes>> {
+    FONTES.with(|f| {
+        if let Some(v) = f.borrow().upgrade() {
+            return v;
+        }
+        let v = Rc::new(RefCell::new(Fontes { sis: FontSystem::new(), glifos: SwashCache::new() }));
+        *f.borrow_mut() = Rc::downgrade(&v);
+        v
+    })
+}
+
+fn cruza(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect::new(x, y, ((a.x + a.w).min(b.x + b.w) - x).max(0.0), ((a.y + a.h).min(b.y + b.h) - y).max(0.0))
+}
+
+/// Como uma forma fica em relação ao recorte.
+#[derive(PartialEq)]
+enum Corte {
+    Fora,
+    Dentro,
+    Borda,
 }
 
 fn col(c: Color) -> tiny_skia::Color {
@@ -132,8 +177,9 @@ impl Renderer {
             pix,
             clips: Vec::new(),
             mask: None,
-            fonts: FontSystem::new(),
-            glyphs: SwashCache::new(),
+            mask_ok: false,
+            rot: Transform::identity(),
+            fonts: fontes(),
             family: None,
             layouts: HashMap::new(),
             art: None,
@@ -150,13 +196,15 @@ impl Renderer {
     /// Fonte pedida, se existir; senão a sans-serif do sistema (Noto Sans no KDE).
     pub fn set_font(&mut self, font: &str) {
         // a pedida; senão a do Plasma (Noto Sans) e outras comuns; nunca a monoespaçada
-        let db = self.fonts.db();
+        let fontes = self.fonts.borrow();
+        let db = fontes.sis.db();
         // fonte variável (um arquivo só) não tem negrito de verdade aqui: prefere quem tem
         let is = |f: &cosmic_text::fontdb::FaceInfo, name: &str| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
         let name_of = |name: &str| db.faces().find(|f| is(f, name)).and_then(|f| f.families.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(n, _)| n.clone()));
         let has_bold = |name: &str| db.faces().any(|f| is(f, name) && f.weight.0 == 700);
         let list = [font, "Noto Sans", "Inter", "Cantarell", "DejaVu Sans", "Liberation Sans", "Arial", "Ubuntu"];
         self.family = list.iter().find(|n| has_bold(n)).or_else(|| list.iter().find(|n| name_of(n).is_some())).and_then(|n| name_of(n));
+        drop(fontes);
         self.layouts.clear();
     }
 
@@ -173,6 +221,8 @@ impl Renderer {
         self.height = height;
         self.clips.clear();
         self.mask = None;
+        self.mask_ok = false;
+        self.rot = Transform::identity();
         Ok(())
     }
 
@@ -180,15 +230,40 @@ impl Renderer {
         self.pix.fill(tiny_skia::Color::TRANSPARENT);
         self.clips.clear();
         self.mask = None;
+        self.mask_ok = false;
+        self.rot = Transform::identity();
     }
 
     /// Pixels em BGRA pré-multiplicado (o formato ARGB8888 do Wayland).
     pub fn copy_bgra(&self, out: &mut [u8]) {
+        // em u32 o compilador vetoriza: troca vermelho e azul, mantém verde e alfa
         for (o, p) in out.chunks_exact_mut(4).zip(self.pix.data().chunks_exact(4)) {
-            o[0] = p[2];
-            o[1] = p[1];
-            o[2] = p[0];
-            o[3] = p[3];
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            o.copy_from_slice(&((v & 0xff00_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)).to_le_bytes());
+        }
+    }
+
+    /// Apaga o que passa dos cantos redondos (janela sem barra do sistema).
+    pub fn arredonda_cantos(&mut self, raio: f32) {
+        let (w, h, n) = (self.pix.width() as usize, self.pix.height() as usize, raio.ceil() as usize);
+        if w < 2 * n || h < 2 * n {
+            return;
+        }
+        let data = self.pix.data_mut();
+        for y in 0..n {
+            for x in 0..n {
+                let d = (raio - x as f32 - 0.5).hypot(raio - y as f32 - 0.5);
+                let k = (raio - d + 0.5).clamp(0.0, 1.0);
+                if k >= 1.0 {
+                    continue;
+                }
+                for (px, py) in [(x, y), (w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)] {
+                    let i = (py * w + px) * 4;
+                    for c in &mut data[i..i + 4] {
+                        *c = (*c as f32 * k) as u8;
+                    }
+                }
+            }
         }
     }
 
@@ -205,37 +280,83 @@ impl Renderer {
     // ---------- recorte ----------
 
     fn clip_rect(&self) -> Option<Rect> {
-        let mut it = self.clips.iter();
-        let first = *it.next()?;
-        Some(it.fold(first, |a, b| {
-            let x = a.x.max(b.x);
-            let y = a.y.max(b.y);
-            Rect::new(x, y, ((a.x + a.w).min(b.x + b.w) - x).max(0.0), ((a.y + a.h).min(b.y + b.h) - y).max(0.0))
-        }))
-    }
-
-    fn rebuild_mask(&mut self) {
-        self.mask = self.clip_rect().and_then(|c| {
-            let mut m = Mask::new(self.pix.width(), self.pix.height())?;
-            if let Some(p) = tiny_skia::Rect::from_xywh(c.x, c.y, c.w.max(0.01), c.h.max(0.01)).map(PathBuilder::from_rect) {
-                m.fill_path(&p, FillRule::Winding, false, Transform::identity());
-            }
-            Some(m)
-        });
+        self.clips.iter().copied().reduce(cruza)
     }
 
     pub fn push_clip(&mut self, r: Rect) {
         self.clips.push(r);
-        self.rebuild_mask();
+        self.mask_ok = false;
     }
 
     pub fn pop_clip(&mut self) {
         self.clips.pop();
-        self.rebuild_mask();
+        self.mask_ok = false;
     }
 
-    fn fill(&mut self, path: &Path, paint: &Paint) {
-        self.pix.fill_path(path, paint, FillRule::Winding, Transform::identity(), self.mask.as_ref());
+    /// Prepara o recorte para uma forma que ocupa `b`. Só a que cruza a borda paga a
+    /// máscara (um byte por pixel da janela); a de fora nem é desenhada.
+    fn corte(&mut self, b: Option<tiny_skia::Rect>) -> Corte {
+        let Some(c) = self.clip_rect() else { return Corte::Dentro };
+        if let Some(b) = b {
+            // 1 px de folga: a borda suavizada passa um pouco dos limites da forma
+            if b.right() + 1.0 < c.x || b.left() - 1.0 > c.x + c.w || b.bottom() + 1.0 < c.y || b.top() - 1.0 > c.y + c.h || c.w <= 0.0 || c.h <= 0.0 {
+                return Corte::Fora;
+            }
+            if b.left() - 1.0 >= c.x && b.top() - 1.0 >= c.y && b.right() + 1.0 <= c.x + c.w && b.bottom() + 1.0 <= c.y + c.h {
+                return Corte::Dentro;
+            }
+        }
+        if !self.mask_ok {
+            let (w, h) = (self.pix.width(), self.pix.height());
+            let mut m = self.mask.take().or_else(|| Mask::new(w, h));
+            if let Some(m) = m.as_mut() {
+                m.clear();
+                // direto nos bytes: retângulo alinhado não precisa do preenchedor de formas
+                let (x0, x1) = ((c.x.round().max(0.0) as usize).min(w as usize), ((c.x + c.w).round().max(0.0) as usize).min(w as usize));
+                let (y0, y1) = ((c.y.round().max(0.0) as usize).min(h as usize), ((c.y + c.h).round().max(0.0) as usize).min(h as usize));
+                let data = m.data_mut();
+                for y in y0..y1 {
+                    data[y * w as usize + x0..y * w as usize + x1.max(x0)].fill(255);
+                }
+            }
+            self.mask = m;
+            self.mask_ok = true;
+        }
+        Corte::Borda
+    }
+
+    fn pinta(&mut self, path: &Path, paint: &Paint) {
+        let corte = self.corte(path.bounds().transform(self.rot));
+        if corte != Corte::Fora {
+            let m = if corte == Corte::Borda { self.mask.as_ref() } else { None };
+            self.pix.fill_path(path, paint, FillRule::Winding, self.rot, m);
+        }
+    }
+
+    fn carimba(&mut self, img: &Pixmap, x: i32, y: i32, paint: &tiny_skia::PixmapPaint, tr: Transform) {
+        let tr = tr.post_concat(self.rot);
+        let b = tiny_skia::Rect::from_xywh(x as f32, y as f32, img.width() as f32, img.height() as f32).and_then(|r| r.transform(tr));
+        let corte = self.corte(b);
+        if corte != Corte::Fora {
+            let m = if corte == Corte::Borda { self.mask.as_ref() } else { None };
+            self.pix.draw_pixmap(x, y, img.as_ref(), paint, tr, m);
+        }
+    }
+
+    /// Fundo opaco (janela comum).
+    pub fn fill(&mut self, c: Color) {
+        self.pix.fill(col(c));
+    }
+
+    /// Gira o que for pintado de `angulo` rad (horário) em torno de `centro`, até `pop_rotacao`.
+    pub fn push_rotacao(&mut self, centro: (f32, f32), angulo: f32) {
+        if angulo != 0.0 {
+            self.rot = Transform::from_rotate_at(angulo.to_degrees(), centro.0, centro.1);
+        }
+    }
+
+    pub fn pop_rotacao(&mut self) {
+        self.rot = Transform::identity();
     }
 
     // ---------- formas ----------
@@ -243,13 +364,13 @@ impl Renderer {
     pub fn fill_shape(&mut self, sh: &Shape, fill: &Fill) {
         let Some(path) = shape_path(sh) else { return };
         match fill {
-            Fill::Solid(c) => self.fill(&path, &solid(*c)),
+            Fill::Solid(c) => self.pinta(&path, &solid(*c)),
             Fill::Radial { cx, cy, rx, ry, inner, outer } => {
                 let stops = vec![GradientStop::new(0.0, col(*inner)), GradientStop::new(1.0, col(*outer))];
                 let tr = Transform::from_translate(*cx, *cy).pre_scale(1.0, ry / rx.max(0.01));
                 if let Some(shader) = RadialGradient::new(Point::from_xy(0.0, 0.0), Point::from_xy(0.0, 0.0), rx.max(0.01), stops, SpreadMode::Pad, tr) {
                     let p = Paint { shader, anti_alias: true, ..Default::default() };
-                    self.fill(&path, &p);
+                    self.pinta(&path, &p);
                 }
             }
         }
@@ -266,7 +387,7 @@ impl Renderer {
         }
         pb.close();
         if let Some(path) = pb.finish() {
-            self.fill(&path, &solid(c));
+            self.pinta(&path, &solid(c));
         }
     }
 
@@ -277,7 +398,44 @@ impl Renderer {
         pb.quad_to(c.0, c.1, b.0, b.1);
         let Some(path) = pb.finish() else { return };
         let stroke = tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
-        self.pix.stroke_path(&path, &solid(colr), &stroke, Transform::identity(), self.mask.as_ref());
+        self.risca(&path, &solid(colr), &stroke);
+    }
+
+    fn risca(&mut self, path: &Path, paint: &Paint, stroke: &tiny_skia::Stroke) {
+        let b = path.bounds().outset(stroke.width, stroke.width).and_then(|b| b.transform(self.rot));
+        let corte = self.corte(b);
+        if corte != Corte::Fora {
+            let m = if corte == Corte::Borda { self.mask.as_ref() } else { None };
+            self.pix.stroke_path(path, paint, stroke, self.rot, m);
+        }
+    }
+
+    /// Linha por vários pontos, com pontas e juntas redondas; `traco`: 0 contínuo,
+    /// 1 tracejado, 2 pontilhado. Onde ela se cruza, o alfa não soma.
+    pub fn stroke_poly(&mut self, pts: &[(f32, f32)], fechado: bool, largura: f32, cor: Color, traco: u8) {
+        if pts.len() < 2 {
+            // um toque da caneta ainda marca um ponto
+            if let Some(&(x, y)) = pts.first() {
+                self.circle(x, y, largura / 2.0, cor);
+            }
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] {
+            pb.line_to(p.0, p.1);
+        }
+        if fechado {
+            pb.close();
+        }
+        let Some(path) = pb.finish() else { return };
+        let dash = match traco {
+            1 => tiny_skia::StrokeDash::new(vec![largura * 3.0, largura * 2.5], 0.0),
+            2 => tiny_skia::StrokeDash::new(vec![0.01, largura * 2.0], 0.0),
+            _ => None,
+        };
+        let stroke = tiny_skia::Stroke { width: largura, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, dash, ..Default::default() };
+        self.risca(&path, &solid(cor), &stroke);
     }
 
     /// Sombra suave: camadas sobrepostas, cada uma um pouco maior e mais fraca.
@@ -291,8 +449,17 @@ impl Renderer {
         if c[3] <= 0.0 {
             return;
         }
+        // retângulo reto (linhas, fundos): recorta na conta, sem máscara
+        let r = match self.clip_rect() {
+            Some(cl) if radius <= 0.01 && self.rot.is_identity() => cruza(r, cl),
+            _ => r,
+        };
         if let Some(p) = round_rect_path(r, radius) {
-            self.fill(&p, &solid(c));
+            if radius <= 0.01 && self.rot.is_identity() {
+                self.pix.fill_path(&p, &solid(c), FillRule::Winding, Transform::identity(), None);
+                return;
+            }
+            self.pinta(&p, &solid(c));
         }
     }
 
@@ -301,7 +468,7 @@ impl Renderer {
             return;
         }
         if let Some(p) = PathBuilder::from_circle(cx, cy, rad) {
-            self.fill(&p, &solid(c));
+            self.pinta(&p, &solid(c));
         }
     }
 
@@ -336,30 +503,26 @@ impl Renderer {
     // ---------- texto ----------
 
     /// Diagrama (com cache) e devolve a chave.
-    fn layout(&mut self, s: &str, size: f32, bold: bool, wrap_w: Option<f32>) -> (String, u32, bool, u32) {
-        let key = (s.to_string(), (size * 10.0) as u32, bold, wrap_w.map(|w| w as u32).unwrap_or(0));
+    fn layout(&mut self, s: &str, size: f32, estilo: u8, wrap_w: Option<f32>) -> Chave {
+        let key = (s.to_string(), (size * 10.0) as u32, estilo, wrap_w.map(|w| w as u32).unwrap_or(0));
         if !self.layouts.contains_key(&key) {
-            if self.layouts.len() > 400 {
+            if self.layouts.len() > 800 {
                 self.layouts.clear();
             }
-            let mut buf = Buffer::new(&mut self.fonts, Metrics::new(size, size * 1.3));
-            buf.set_wrap(&mut self.fonts, if wrap_w.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
-            buf.set_size(&mut self.fonts, wrap_w, None);
             let fam = self.family.clone();
-            let attrs = Attrs::new().family(match &fam {
+            let familia = match &fam {
+                _ if estilo == FIXA => Family::Monospace,
                 Some(f) => Family::Name(f.as_str()),
                 None => Family::SansSerif,
-            });
-            let attrs = attrs.weight(if bold { Weight::BOLD } else { Weight::NORMAL });
-            buf.set_text(&mut self.fonts, s, attrs, Shaping::Advanced);
-            buf.shape_until_scroll(&mut self.fonts, false);
+            };
+            let buf = diagrama(&mut self.fonts.borrow_mut().sis, s, size, estilo == NEGRITO, familia, wrap_w, false);
             self.layouts.insert(key.clone(), buf);
         }
         key
     }
 
     fn width_of(&mut self, s: &str, size: f32, bold: bool) -> f32 {
-        let key = self.layout(s, size, bold, None);
+        let key = self.layout(s, size, bold as u8, None);
         self.layouts[&key].layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
     }
 
@@ -371,55 +534,22 @@ impl Renderer {
     }
 
     /// Desenha um buffer: cada linha alinhada dentro de `w` (se houver).
-    fn draw_layout(&mut self, key: &(String, u32, bool, u32), x: f32, y: f32, w: Option<(f32, Align)>, c: Color, clip: Option<Rect>) {
+    fn draw_layout(&mut self, key: &Chave, x: f32, y: f32, w: Option<(f32, Align)>, c: Color, clip: Option<Rect>) {
         let clip = match (clip, self.clip_rect()) {
-            (Some(a), Some(b)) => {
-                let x0 = a.x.max(b.x);
-                let y0 = a.y.max(b.y);
-                Some(Rect::new(x0, y0, ((a.x + a.w).min(b.x + b.w) - x0).max(0.0), ((a.y + a.h).min(b.y + b.h) - y0).max(0.0)))
-            }
+            (Some(a), Some(b)) => Some(cruza(a, b)),
             (a, b) => a.or(b),
         };
         let Some(buf) = self.layouts.get(key) else { return };
-        let (pw, ph) = (self.pix.width() as i32, self.pix.height() as i32);
-        let (cr, cg, cb) = ((c[0].clamp(0.0, 1.0) * 255.0) as u32, (c[1].clamp(0.0, 1.0) * 255.0) as u32, (c[2].clamp(0.0, 1.0) * 255.0) as u32);
-        let ca = c[3].clamp(0.0, 1.0);
-        let data = self.pix.data_mut();
-        let fonts = &mut self.fonts;
-        let cache = &mut self.glyphs;
-        for run in buf.layout_runs() {
-            let ox = match w {
-                Some((w, Align::Center)) => x + (w - run.line_w) / 2.0,
-                Some((w, Align::Right)) => x + w - run.line_w,
-                _ => x,
-            };
-            for g in run.glyphs.iter() {
-                let phys = g.physical((ox, y), 1.0);
-                let base_y = run.line_y as i32;
-                cache.with_pixels(fonts, phys.cache_key, cosmic_text::Color::rgb(255, 255, 255), |gx, gy, gc| {
-                    let px = phys.x + gx;
-                    let py = phys.y + base_y + gy;
-                    if px < 0 || py < 0 || px >= pw || py >= ph {
-                        return;
-                    }
-                    if let Some(cl) = clip {
-                        if (px as f32) < cl.x || (py as f32) < cl.y || (px as f32) >= cl.x + cl.w || (py as f32) >= cl.y + cl.h {
-                            return;
-                        }
-                    }
-                    let a = (gc.a() as f32 * ca) as u32;
-                    if a == 0 {
-                        return;
-                    }
-                    let i = ((py * pw + px) * 4) as usize;
-                    let inv = 255 - a;
-                    data[i] = ((cr * a + data[i] as u32 * inv) / 255) as u8;
-                    data[i + 1] = ((cg * a + data[i + 1] as u32 * inv) / 255) as u8;
-                    data[i + 2] = ((cb * a + data[i + 2] as u32 * inv) / 255) as u8;
-                    data[i + 3] = (a + data[i + 3] as u32 * inv / 255) as u8;
-                });
-            }
+        letras(&mut self.pix, &mut self.fonts.borrow_mut(), self.rot, buf, x, y, w, c, clip);
+    }
+
+    /// Texto em fonte de largura fixa.
+    pub fn text_mono(&mut self, s: &str, r: Rect, size: f32, c: Color, align: Align) {
+        if s.is_empty() || c[3] <= 0.0 {
+            return;
         }
+        let key = self.layout(s, size, FIXA, None);
+        self.draw_layout(&key, r.x, r.y + (r.h - size * 1.3) / 2.0, Some((r.w, align)), c, Some(r));
     }
 
     /// Uma linha dentro de `r`, centrada na vertical; o que não cabe vira "…".
@@ -443,7 +573,7 @@ impl Renderer {
             }
             shown = chars[..lo].iter().collect::<String>().trim_end().to_string() + "…";
         }
-        let key = self.layout(&shown, size, bold, None);
+        let key = self.layout(&shown, size, bold as u8, None);
         let lh = size * 1.3;
         self.draw_layout(&key, r.x, r.y + (r.h - lh) / 2.0, Some((r.w, align)), c, Some(r));
     }
@@ -453,7 +583,7 @@ impl Renderer {
         if s.is_empty() || c[3] <= 0.0 {
             return;
         }
-        let key = self.layout(s, size, bold, None);
+        let key = self.layout(s, size, bold as u8, None);
         let lh = size * 1.3;
         self.draw_layout(&key, x, y + (h - lh) / 2.0, None, c, None);
     }
@@ -464,7 +594,7 @@ impl Renderer {
         if s.is_empty() || r.w <= 0.0 {
             return;
         }
-        let key = self.layout(s, size, bold, Some(r.w));
+        let key = self.layout(s, size, bold as u8, Some(r.w));
         self.draw_layout(&key, r.x, r.y, Some((r.w, Align::Center)), c, Some(r));
     }
 
@@ -472,7 +602,7 @@ impl Renderer {
         if s.is_empty() || r.w <= 0.0 {
             return;
         }
-        let key = self.layout(s, size, bold, Some(r.w));
+        let key = self.layout(s, size, bold as u8, Some(r.w));
         self.draw_layout(&key, r.x, r.y, Some((r.w, Align::Left)), c, Some(r));
     }
 
@@ -488,7 +618,7 @@ impl Renderer {
         }
         let px = (size * 1.1).round().max(8.0) as u32;
         let Some(alpha) = self.icons.mask(glyph, px) else {
-            // sem ícone no tema: um pontinho no lugar
+            // sem desenho: um pontinho no lugar
             self.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, size * 0.18, c);
             return;
         };
@@ -509,10 +639,11 @@ impl Renderer {
             }
             self.tintados.insert(chave, tinted);
         }
-        let Some(tinted) = self.tintados.get(&chave) else { return };
+        let Some(tinted) = self.tintados.remove(&chave) else { return };
         let x = (r.x + (r.w - px as f32) / 2.0).round() as i32;
         let y = (r.y + (r.h - px as f32) / 2.0).round() as i32;
-        self.pix.draw_pixmap(x, y, tinted.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), self.mask.as_ref());
+        self.carimba(&tinted, x, y, &tiny_skia::PixmapPaint::default(), Transform::identity());
+        self.tintados.insert(chave, tinted);
     }
 
     // ---------- imagens (capa do álbum, ícones de programas) ----------
@@ -541,30 +672,38 @@ impl Renderer {
 
     pub fn image(&mut self, id: u64, bytes: &[u8], r: Rect, radius: f32, alpha: f32) {
         self.ensure_art(id, bytes);
-        let Some(art) = self.art.as_ref() else { return };
+        let Some(art) = self.art.take() else { return };
         let (w, h) = (art.px.width() as f32, art.px.height() as f32);
         // cobre o retângulo mantendo a proporção (corte central)
         let s = (r.w / w).max(r.h / h);
         let ox = r.x + (r.w - w * s) / 2.0;
         let oy = r.y + (r.h - h * s) / 2.0;
         let shader: Shader = Pattern::new(art.px.as_ref(), SpreadMode::Pad, tiny_skia::FilterQuality::Bicubic, alpha.clamp(0.0, 1.0), Transform::from_row(s, 0.0, 0.0, s, ox, oy));
-        let Some(path) = round_rect_path(r, radius) else { return };
+        let Some(path) = round_rect_path(r, radius) else {
+            self.art = Some(art);
+            return;
+        };
         let p = Paint { shader, anti_alias: true, ..Default::default() };
-        self.pix.fill_path(&path, &p, FillRule::Winding, Transform::identity(), self.mask.as_ref());
+        self.pinta(&path, &p);
+        self.art = Some(art);
     }
 
     /// Capa redonda girada `angle` rad em volta do centro (disco de vinil).
     pub fn image_spin(&mut self, id: u64, bytes: &[u8], cx: f32, cy: f32, rad: f32, angle: f32, alpha: f32) {
         self.ensure_art(id, bytes);
-        let Some(art) = self.art.as_ref() else { return };
+        let Some(art) = self.art.take() else { return };
         let (w, h) = (art.px.width() as f32, art.px.height() as f32);
         let s = rad * 2.0 / w.min(h).max(1.0);
         let (sn, cs) = angle.sin_cos();
         let tr = Transform::from_row(s * cs, s * sn, -s * sn, s * cs, cx - s * (cs * w / 2.0 - sn * h / 2.0), cy - s * (sn * w / 2.0 + cs * h / 2.0));
         let shader: Shader = Pattern::new(art.px.as_ref(), SpreadMode::Pad, tiny_skia::FilterQuality::Bicubic, alpha.clamp(0.0, 1.0), tr);
-        let Some(path) = PathBuilder::from_circle(cx, cy, rad) else { return };
+        let Some(path) = PathBuilder::from_circle(cx, cy, rad) else {
+            self.art = Some(art);
+            return;
+        };
         let p = Paint { shader, anti_alias: true, ..Default::default() };
-        self.pix.fill_path(&path, &p, FillRule::Winding, Transform::identity(), self.mask.as_ref());
+        self.pinta(&path, &p);
+        self.art = Some(art);
     }
 
     pub fn clear_image(&mut self) {
@@ -585,34 +724,99 @@ impl Renderer {
     }
 
     pub fn draw_image(&mut self, key: &str, r: Rect, alpha: f32) {
-        let Some(img) = self.images.get(key) else { return };
-        let (w, h) = (img.width() as f32, img.height() as f32);
-        let k = (r.w / w).min(r.h / h);
-        let (dw, dh) = (w * k, h * k);
-        let tr = Transform::from_row(k, 0.0, 0.0, k, r.x + (r.w - dw) / 2.0, r.y + (r.h - dh) / 2.0);
-        let paint = tiny_skia::PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-        self.pix.draw_pixmap(0, 0, img.as_ref(), &paint, tr, self.mask.as_ref());
+        self.imagem(key, r, alpha, false);
     }
 
     /// A imagem de cabeça para baixo (reflexo), espelhada na linha de baixo de `r`.
     pub fn draw_image_flip(&mut self, key: &str, r: Rect, alpha: f32) {
-        let Some(img) = self.images.get(key) else { return };
+        self.imagem(key, r, alpha, true);
+    }
+
+    fn imagem(&mut self, key: &str, r: Rect, alpha: f32, espelho: bool) {
+        // sai do mapa enquanto desenha (o recorte precisa do `self` inteiro) e volta
+        let Some((nome, img)) = self.images.remove_entry(key) else { return };
         let (w, h) = (img.width() as f32, img.height() as f32);
         let k = (r.w / w).min(r.h / h);
-        let (dw, dh) = (w * k, h * k);
-        let axis = r.y + r.h;
-        let tr = Transform::from_row(k, 0.0, 0.0, k, r.x + (r.w - dw) / 2.0, r.y + (r.h - dh) / 2.0).post_concat(Transform::from_row(1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * axis));
-        let paint = tiny_skia::PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-        self.pix.draw_pixmap(0, 0, img.as_ref(), &paint, tr, self.mask.as_ref());
+        let (x, y) = (r.x + (r.w - w * k) / 2.0, r.y + (r.h - h * k) / 2.0);
+        let mut paint = tiny_skia::PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+        if !espelho && (k - 1.0).abs() < 0.02 && self.rot.is_identity() {
+            // já no tamanho certo: copia, sem interpolar
+            paint.quality = tiny_skia::FilterQuality::Nearest;
+            self.carimba(&img, x.round() as i32, y.round() as i32, &paint, Transform::identity());
+        } else {
+            let mut tr = Transform::from_row(k, 0.0, 0.0, k, x, y);
+            if espelho {
+                tr = tr.post_concat(Transform::from_row(1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * (r.y + r.h)));
+            }
+            self.carimba(&img, 0, 0, &paint, tr);
+        }
+        self.images.insert(nome, img);
+    }
+
+    pub fn remove_image(&mut self, key: &str) {
+        self.images.remove(key);
+        self.markers.remove(key);
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    pub fn clear_images(&mut self) {
+        self.images.clear();
+        self.markers.clear();
+    }
+
+    /// A chave tem bitmap (e não só o marcador de "não deu").
+    pub fn tem_bitmap(&self, key: &str) -> bool {
+        self.images.contains_key(key)
+    }
+
+    /// Guarda uma imagem RGBA comum (alfa não multiplicado) em `key`.
+    pub fn add_rgba(&mut self, key: &str, w: u32, h: u32, rgba: &[u8]) -> bool {
+        let Some(px) = premultiplica(w, h, rgba) else { return false };
+        self.markers.remove(key);
+        self.images.insert(key.to_string(), px);
+        true
+    }
+
+    /// Ícone de um arquivo SVG ou PNG, já no tamanho `px`.
+    pub fn add_icone(&mut self, key: &str, path: &std::path::Path, px: u32) -> bool {
+        let img = std::fs::read(path).ok().and_then(|b| {
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")) {
+                svg_pixmap(&b, px)
+            } else {
+                let i = image::load_from_memory(&b).ok()?;
+                let i = if i.width().max(i.height()) > px { i.resize(px, px, image::imageops::FilterType::CatmullRom) } else { i };
+                premultiplica(i.width(), i.height(), i.to_rgba8().as_raw())
+            }
+        });
+        let Some(img) = img else { return false };
+        self.markers.remove(key);
+        self.images.insert(key.to_string(), img);
+        true
+    }
+
+    /// Lê um arquivo de imagem, reduz o que passar de `LADO_CACHE` e guarda em `key`.
+    /// Devolve o tamanho original; `None`: grande demais, ilegível ou não é imagem.
+    pub fn add_arquivo(&mut self, key: &str, path: &std::path::Path) -> Option<(u32, u32)> {
+        let (px, tam) = ler_imagem(path, LADO_CACHE)?;
+        self.markers.remove(key);
+        self.images.insert(key.to_string(), px);
+        Some(tam)
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<Pixmap> {
-    // reduz antes de copiar: capa grande ficava com dezenas de MB e um laço enorme na UI thread
-    let img = image::load_from_memory(bytes).ok()?.thumbnail(256, 256).to_rgba8();
-    let (w, h) = img.dimensions();
+pub const BYTES_MAX_IMAGEM: u64 = 20 * 1024 * 1024;
+const PIXELS_MAX_IMAGEM: u64 = 40_000_000;
+const LADO_CACHE: u32 = 2048;
+
+fn premultiplica(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     let mut px = Pixmap::new(w, h)?;
-    for (o, p) in px.data_mut().chunks_exact_mut(4).zip(img.as_raw().chunks_exact(4)) {
+    if rgba.len() != px.data().len() {
+        return None;
+    }
+    for (o, p) in px.data_mut().chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
         let a = p[3] as u32;
         o[0] = (p[0] as u32 * a / 255) as u8;
         o[1] = (p[1] as u32 * a / 255) as u8;
@@ -620,6 +824,236 @@ fn decode(bytes: &[u8]) -> Option<Pixmap> {
         o[3] = p[3];
     }
     Some(px)
+}
+
+/// Decodifica com limites (um cabeçalho absurdo não pode alocar gigabytes) e reduz para `lado`.
+fn ler_imagem(path: &std::path::Path, lado: u32) -> Option<(Pixmap, (u32, u32))> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > BYTES_MAX_IMAGEM {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > 16_384 || h > 16_384 || u64::from(w) * u64::from(h) > PIXELS_MAX_IMAGEM {
+        return None;
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    let img = if w.max(h) > lado { img.thumbnail(lado, lado) } else { img };
+    Some((premultiplica(img.width(), img.height(), img.to_rgba8().as_raw())?, (w, h)))
+}
+
+// ---------- texto ----------
+
+fn diagrama(sis: &mut FontSystem, s: &str, size: f32, negrito: bool, familia: Family, quebra: Option<f32>, centro: bool) -> Buffer {
+    let mut buf = Buffer::new(sis, Metrics::new(size, size * 1.3));
+    buf.set_wrap(sis, if quebra.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
+    buf.set_size(sis, quebra, None);
+    let attrs = Attrs::new().family(familia).weight(if negrito { Weight::BOLD } else { Weight::NORMAL });
+    buf.set_text(sis, s, attrs, Shaping::Advanced);
+    if centro {
+        for l in &mut buf.lines {
+            l.set_align(Some(cosmic_text::Align::Center));
+        }
+    }
+    buf.shape_until_scroll(sis, false);
+    buf
+}
+
+/// Pinta as letras direto nos pixels; com rotação, numa imagem à parte que é girada.
+#[allow(clippy::too_many_arguments)]
+fn letras(pix: &mut Pixmap, f: &mut Fontes, rot: Transform, buf: &Buffer, x: f32, y: f32, w: Option<(f32, Align)>, c: Color, clip: Option<Rect>) {
+    if !rot.is_identity() {
+        let (lw, lh) = buf.layout_runs().fold((0f32, 0f32), |(a, b), r| (a.max(r.line_w), b.max(r.line_top + r.line_height)));
+        let lw = w.map_or(lw, |(w, _)| w.max(lw));
+        let Some(mut tmp) = Pixmap::new(lw.ceil().max(1.0) as u32 + 4, lh.ceil().max(1.0) as u32 + 4) else { return };
+        letras(&mut tmp, f, Transform::identity(), buf, 2.0, 2.0, w, c, None);
+        let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+        pix.draw_pixmap(0, 0, tmp.as_ref(), &paint, Transform::from_translate(x - 2.0, y - 2.0).post_concat(rot), None);
+        return;
+    }
+    let (pw, ph) = (pix.width() as i32, pix.height() as i32);
+    // limites em pixels inteiros: a conta por ponto vira só comparação de inteiros
+    let cl = clip.map_or(Rect::new(0.0, 0.0, pw as f32, ph as f32), |c| cruza(c, Rect::new(0.0, 0.0, pw as f32, ph as f32)));
+    let (x0, y0, x1, y1) = (cl.x.ceil() as i32, cl.y.ceil() as i32, (cl.x + cl.w).ceil() as i32, (cl.y + cl.h).ceil() as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (cr, cg, cb) = ((c[0].clamp(0.0, 1.0) * 255.0) as u32, (c[1].clamp(0.0, 1.0) * 255.0) as u32, (c[2].clamp(0.0, 1.0) * 255.0) as u32);
+    let ca = c[3].clamp(0.0, 1.0);
+    let data = pix.data_mut();
+    let branco = cosmic_text::Color::rgb(255, 255, 255);
+    for run in buf.layout_runs() {
+        // linha inteira fora do recorte: pula sem olhar as letras
+        if y + run.line_top > y1 as f32 || y + run.line_top + run.line_height * 1.3 < y0 as f32 {
+            continue;
+        }
+        let ox = match w {
+            Some((w, Align::Center)) => x + (w - run.line_w) / 2.0,
+            Some((w, Align::Right)) => x + w - run.line_w,
+            _ => x,
+        };
+        for g in run.glyphs.iter() {
+            let phys = g.physical((ox, y), 1.0);
+            let base_y = run.line_y as i32;
+            f.glifos.with_pixels(&mut f.sis, phys.cache_key, branco, |gx, gy, gc| {
+                let px = phys.x + gx;
+                let py = phys.y + base_y + gy;
+                if px < x0 || py < y0 || px >= x1 || py >= y1 {
+                    return;
+                }
+                let a = (gc.a() as f32 * ca) as u32;
+                if a == 0 {
+                    return;
+                }
+                // letra colorida (emoji) traz a cor dela; a comum vem branca e recebe a nossa
+                let (r, gr, b) = if gc.r() & gc.g() & gc.b() == 255 { (cr, cg, cb) } else { (gc.r() as u32, gc.g() as u32, gc.b() as u32) };
+                let i = ((py * pw + px) * 4) as usize;
+                let inv = 255 - a;
+                data[i] = ((r * a + data[i] as u32 * inv) / 255) as u8;
+                data[i + 1] = ((gr * a + data[i + 1] as u32 * inv) / 255) as u8;
+                data[i + 2] = ((b * a + data[i + 2] as u32 * inv) / 255) as u8;
+                data[i + 3] = (a + data[i + 3] as u32 * inv / 255) as u8;
+            });
+        }
+    }
+}
+
+// ---------- texto com cursor e seleção (editor de Páginas) ----------
+
+/// Texto já quebrado em linhas. Coordenadas relativas à origem do desenho; índices em chars.
+pub struct TextoLayout {
+    buf: Buffer,
+    /// (parágrafo, byte) de cada char, mais a do fim.
+    pos: Vec<(usize, usize)>,
+    tamanho: f32,
+}
+
+impl Renderer {
+    pub fn layout_texto(&mut self, s: &str, largura: f32, tamanho: f32, negrito: bool) -> Option<TextoLayout> {
+        let fam = self.family.clone();
+        self.texto_layout(s, largura, tamanho, negrito, fam.as_deref(), false)
+    }
+
+    /// Como `layout_texto`, mas com outra família e, se pedido, cada linha centralizada em `largura`.
+    pub fn layout_texto_fonte(&mut self, s: &str, largura: f32, tamanho: f32, fonte: &str, centralizado: bool) -> Option<TextoLayout> {
+        let existe = self.fonts.borrow().sis.db().faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(fonte)));
+        let fam = if existe { Some(fonte.to_string()) } else { self.family.clone() };
+        self.texto_layout(s, largura, tamanho, false, fam.as_deref(), centralizado)
+    }
+
+    fn texto_layout(&mut self, s: &str, largura: f32, tamanho: f32, negrito: bool, fam: Option<&str>, centro: bool) -> Option<TextoLayout> {
+        let familia = fam.map_or(Family::SansSerif, Family::Name);
+        let buf = diagrama(&mut self.fonts.borrow_mut().sis, s, tamanho, negrito, familia, Some(largura.max(1.0)), centro);
+        let mut pos = Vec::with_capacity(s.len() + 1);
+        let (mut par, mut byte) = (0, 0);
+        for c in s.chars() {
+            pos.push((par, byte));
+            if c == '\n' {
+                (par, byte) = (par + 1, 0);
+            } else {
+                byte += c.len_utf8();
+            }
+        }
+        pos.push((par, byte));
+        Some(TextoLayout { buf, pos, tamanho })
+    }
+
+    pub fn desenhar_layout(&mut self, t: &TextoLayout, x: f32, y: f32, cor: Color) {
+        let clip = self.clip_rect();
+        letras(&mut self.pix, &mut self.fonts.borrow_mut(), self.rot, &t.buf, x, y, None, cor, clip);
+    }
+}
+
+/// x de um byte dentro da linha (no meio de uma ligadura, na proporção).
+fn x_do_byte(run: &cosmic_text::LayoutRun, byte: usize) -> f32 {
+    for g in run.glyphs {
+        if byte < g.end {
+            return g.x + g.w * (byte.saturating_sub(g.start)) as f32 / (g.end - g.start).max(1) as f32;
+        }
+    }
+    run.glyphs.last().map_or(0.0, |g| g.x + g.w)
+}
+
+impl TextoLayout {
+    /// Largura da linha mais comprida.
+    pub fn largura(&self) -> f32 {
+        self.buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
+    }
+
+    /// Texto vazio mede uma linha.
+    pub fn altura(&self) -> f32 {
+        self.buf.layout_runs().map(|r| r.line_top + r.line_height).fold(self.tamanho * 1.3, f32::max)
+    }
+
+    /// Posição do cursor mais próxima do ponto; `true` = pegou a borda de trás do
+    /// char anterior (passe a `cursor`: na quebra, as duas bordas têm o mesmo índice).
+    pub fn indice_em(&self, x: f32, y: f32) -> (usize, bool) {
+        let mut linha = None;
+        for r in self.buf.layout_runs() {
+            let fim = y < r.line_top + r.line_height;
+            linha = Some(r);
+            if fim {
+                break;
+            }
+        }
+        let Some(r) = linha else { return (0, false) };
+        let (byte, depois) = match r.glyphs.iter().find(|g| x < g.x + g.w) {
+            // "fi" pode ser um desenho só para duas letras: vale a borda de letra mais perto
+            Some(g) => {
+                let ini = self.pos.partition_point(|&p| p < (r.line_i, g.start));
+                let perto = self.pos[ini..].iter().take_while(|p| p.0 == r.line_i && p.1 <= g.end).min_by(|a, b| (x_do_byte(&r, a.1) - x).abs().total_cmp(&(x_do_byte(&r, b.1) - x).abs()));
+                let b = perto.map_or(g.start, |p| p.1);
+                (b, b == g.end)
+            }
+            None => r.glyphs.last().map_or((0, false), |g| (g.end, true)),
+        };
+        (self.pos.partition_point(|&p| p < (r.line_i, byte)).min(self.pos.len() - 1), depois)
+    }
+
+    /// Onde desenhar o cursor na posição `i` (largura zero). `depois` o prende ao
+    /// char anterior (fim da linha quebrada) em vez do começo do seguinte.
+    pub fn cursor(&self, i: usize, depois: bool) -> Rect {
+        let (par, byte) = self.pos[i.min(self.pos.len() - 1)];
+        let depois = depois && byte > 0;
+        let mut achado: Option<Rect> = None;
+        for r in self.buf.layout_runs().filter(|r| r.line_i == par) {
+            let ini = r.glyphs.first().map_or(0, |g| g.start);
+            // a primeira linha que termina no byte (depois) ou a última que começa até ele
+            if achado.is_some() && (ini > byte || (depois && ini >= byte)) {
+                break;
+            }
+            achado = Some(Rect::new(x_do_byte(&r, byte), r.line_top, 0.0, r.line_height));
+        }
+        achado.unwrap_or(Rect::new(0.0, 0.0, 0.0, self.tamanho * 1.3))
+    }
+
+    /// Um retângulo por linha de `de..ate`.
+    pub fn selecao(&self, de: usize, ate: usize) -> Vec<Rect> {
+        let fim = self.pos.len() - 1;
+        let (a, b) = (self.pos[de.min(fim)], self.pos[ate.min(fim)]);
+        if a >= b {
+            return Vec::new();
+        }
+        let mut v = Vec::new();
+        for r in self.buf.layout_runs() {
+            let (ini, fim) = (r.glyphs.first().map_or(0, |g| g.start), r.glyphs.last().map_or(0, |g| g.end));
+            let (p0, p1) = ((r.line_i, ini).max(a), (r.line_i, fim).min(b));
+            if p0 < p1 {
+                let (x0, x1) = (x_do_byte(&r, p0.1), x_do_byte(&r, p1.1));
+                v.push(Rect::new(x0, r.line_top, x1 - x0, r.line_height));
+            } else if ini == fim && (r.line_i, 0) >= a && (r.line_i, 0) < b {
+                // linha em branco no meio da seleção: um toquinho, para dar para ver
+                v.push(Rect::new(0.0, r.line_top, self.tamanho * 0.3, r.line_height));
+            }
+        }
+        v
+    }
+}
+
+fn decode(bytes: &[u8]) -> Option<Pixmap> {
+    // reduz antes de copiar: capa grande ficava com dezenas de MB e um laço enorme na UI thread
+    let img = image::load_from_memory(bytes).ok()?.thumbnail(256, 256).to_rgba8();
+    premultiplica(img.width(), img.height(), img.as_raw())
 }
 
 fn svg_pixmap(bytes: &[u8], size: u32) -> Option<Pixmap> {
@@ -637,121 +1071,64 @@ fn dominant(px: &Pixmap) -> Option<Color> {
     super::dominante(px.data().chunks_exact(4).map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]))
 }
 
-// ---------- ícones do tema ----------
+// ---------- ícones ----------
 
-/// Ícone do tema (freedesktop) para cada caractere da fonte de ícones do Windows.
-fn icon_names(glyph: char) -> &'static [&'static str] {
-    match glyph as u32 {
-        0xE701 => &["network-wireless", "network-wireless-symbolic"],
-        0xE702 => &["network-bluetooth", "bluetooth-active", "bluetooth"],
-        0xE706 => &["brightness-high", "weather-clear", "display-brightness"],
-        0xE708 => &["weather-clear-night"],
-        0xE711 => &["window-close", "dialog-close"],
-        0xE713 => &["configure", "settings-configure", "preferences-system"],
-        0xE714 => &["camera-web", "camera-photo"],
-        0xE717 => &["call-start", "phone"],
-        0xE720 => &["audio-input-microphone", "mic-ready"],
-        0xE721 => &["search", "edit-find"],
-        0xE72E => &["object-locked", "system-lock-screen"],
-        0xE73E => &["dialog-ok", "checkmark", "emblem-ok-symbolic"],
-        0xE74F => &["audio-volume-muted"],
-        0xE753 => &["weather-many-clouds", "weather-overcast"],
-        0xE767 => &["audio-volume-high"],
-        0xE768 => &["media-playback-start"],
-        0xE769 => &["media-playback-pause"],
-        0xE76B => &["go-previous", "arrow-left"],
-        0xE76C => &["go-next", "arrow-right"],
-        0xE774 => &["globe", "applications-internet", "internet-services"],
-        0xE77F => &["edit-paste"],
-        0xE783 => &["dialog-error"],
-        0xE787 => &["view-calendar", "office-calendar", "view-calendar-day", "x-office-calendar", "calendar"],
-        0xE7B8 => &["package", "folder-open"],
-        0xE7BA => &["dialog-warning"],
-        0xE7C3 => &["document-new", "text-x-generic"],
-        0xE823 => &["view-history", "chronometer"],
-        0xE839 => &["network-wired"],
-        0xE83E => &["battery-full-charging", "battery-100-charging", "ac-adapter"],
-        0xE83F => &["battery-080", "battery-good", "battery"],
-        0xE892 => &["media-skip-backward"],
-        0xE893 => &["media-skip-forward"],
-        0xE895 => &["view-refresh"],
-        0xE896 => &["download", "go-down"],
-        0xE8A9 => &["view-grid", "view-list-icons"],
-        0xE8B7 => &["folder"],
-        0xE8C8 => &["edit-copy"],
-        0xE8D2 => &["view-media-lyrics", "text-x-generic"],
-        0xE8EA => &["smartphone", "phone"],
-        0xE8EF => &["accessories-calculator"],
-        0xE916 => &["chronometer", "alarm-symbolic", "player-time"],
-        0xE943 => &["code-context", "text-x-script"],
-        0xE946 => &["dialog-information"],
-        0xE9D9 => &["office-chart-line", "view-statistics"],
-        0xEA8F => &["notifications", "preferences-desktop-notification-bell"],
-        0xEB51 | 0xEB52 => &["emblem-favorite", "rating"],
-        0xEC4F => &["audio-x-generic", "view-media-track"],
-        _ => &[],
-    }
-}
-
+/// (caractere, px) → alfa.
 #[derive(Default)]
-struct Icons {
-    /// nome → arquivo SVG (montado na primeira vez).
-    index: Option<HashMap<String, std::path::PathBuf>>,
-    /// (caractere, px) → alfa.
-    masks: HashMap<(char, u32), Option<Vec<u8>>>,
-}
+struct Icons(HashMap<(char, u32), Option<Vec<u8>>>);
 
 impl Icons {
-    fn build_index() -> HashMap<String, std::path::PathBuf> {
-        let mut idx: HashMap<String, (u8, std::path::PathBuf)> = HashMap::new();
-        let mut roots = Vec::new();
-        if let Some(h) = std::env::var_os("HOME") {
-            roots.push(std::path::PathBuf::from(h).join(".local/share/icons"));
-        }
-        roots.push("/usr/share/icons".into());
-        // tema escuro primeiro (a ilha é preta), depois os de reserva
-        for (rank, theme) in ["breeze-dark", "breeze", "Adwaita", "hicolor"].iter().enumerate() {
-            for root in &roots {
-                walk(&root.join(theme), 0, &mut |p| {
-                    let Some(name) = p.file_stem().and_then(|s| s.to_str()) else { return };
-                    if p.extension().and_then(|e| e.to_str()) != Some("svg") {
-                        return;
-                    }
-                    let s = p.to_string_lossy();
-                    // tamanhos pequenos desenham melhor em 12-16 px
-                    let size_rank = if s.contains("/16/") || s.contains("/16x16/") { 0 } else if s.contains("/22/") || s.contains("symbolic") { 1 } else { 2 };
-                    let score = (rank as u8) * 4 + size_rank;
-                    let key = name.trim_end_matches("-symbolic").to_string();
-                    if idx.get(&key).is_none_or(|(sc, _)| score < *sc) {
-                        idx.insert(key, (score, p.to_path_buf()));
-                    }
-                });
-            }
-        }
-        idx.into_iter().map(|(k, (_, p))| (k, p)).collect()
-    }
-
     fn mask(&mut self, glyph: char, px: u32) -> Option<&Vec<u8>> {
-        if !self.masks.contains_key(&(glyph, px)) {
-            let index = self.index.get_or_insert_with(Self::build_index);
-            let m = icon_names(glyph).iter().find_map(|n| index.get(*n)).and_then(|p| std::fs::read(p).ok()).and_then(|b| svg_pixmap(&b, px)).map(|p| p.data().chunks_exact(4).map(|c| c[3]).collect());
-            self.masks.insert((glyph, px), m);
-        }
-        self.masks.get(&(glyph, px)).and_then(|m| m.as_ref())
+        self.0.entry((glyph, px)).or_insert_with(|| svg_pixmap(crate::icones::svg(glyph)?.as_bytes(), px).map(|p| p.data().chunks_exact(4).map(|c| c[3]).collect())).as_ref()
     }
 }
 
-fn walk(dir: &std::path::Path, depth: u32, f: &mut impl FnMut(&std::path::Path)) {
-    if depth > 4 {
-        return;
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn r() -> Renderer {
+        Renderer::new(200, 100, 1.0, "Noto Sans").unwrap()
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() => walk(&p, depth + 1, f),
-            Ok(_) => f(&p),
-            Err(_) => {}
+
+    #[test]
+    fn cursor_vai_e_volta_em_texto_quebrado() {
+        let mut r = r();
+        let texto = "Olá, ação número três\n\nfim da página";
+        let t = r.layout_texto(texto, 90.0, 14.0, false).unwrap();
+        let n = texto.chars().count();
+        assert!(t.altura() > 14.0 * 1.3 * 3.5, "quebrou em várias linhas");
+        for i in 0..=n {
+            let c = t.cursor(i, false);
+            let (volta, _) = t.indice_em(c.x + 0.01, c.y + c.h / 2.0);
+            assert_eq!(volta, i, "cursor {i} em {:?}", (c.x, c.y));
+        }
+        assert!(t.selecao(0, n).len() >= 4);
+        assert!(t.selecao(3, 3).is_empty());
+    }
+
+    #[test]
+    fn texto_vazio_tem_uma_linha() {
+        let t = r().layout_texto("", 90.0, 14.0, false).unwrap();
+        assert!((t.altura() - 14.0 * 1.3).abs() < 1.0);
+        assert_eq!(t.indice_em(50.0, 5.0).0, 0);
+    }
+
+    #[test]
+    fn recorte_segura_formas_e_textos() {
+        let mut r = r();
+        r.begin();
+        r.push_clip(Rect::new(20.0, 20.0, 40.0, 40.0));
+        r.round_rect(Rect::new(0.0, 0.0, 200.0, 100.0), 12.0, [1.0; 4]);
+        r.round_rect(Rect::new(0.0, 0.0, 200.0, 100.0), 0.0, [1.0; 4]);
+        r.text("MMMMMMMMMMMMMMMMMMM", Rect::new(0.0, 0.0, 200.0, 100.0), 30.0, [1.0; 4], Align::Left, true);
+        r.pop_clip();
+        let px = r.end_pixels().unwrap();
+        for y in 0..100 {
+            for x in 0..200 {
+                let dentro = (20..60).contains(&x) && (20..60).contains(&y);
+                assert_eq!(px[(y * 200 + x) * 4 + 3] > 0, dentro, "pixel {x},{y}");
+            }
         }
     }
 }

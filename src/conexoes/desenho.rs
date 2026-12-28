@@ -284,7 +284,7 @@ pub fn salvar_form(f: &Form, lista: &mut Vec<Conexao>, cofre: &dyn Cofre, path: 
     };
     if let Some(s) = novo_segredo {
         if s.encode_utf16().count() > SENHA_MAX_UNIDADES {
-            return Err(format!("{nome_segredo} longa demais: o cofre do Windows aceita até {SENHA_MAX_UNIDADES} caracteres."));
+            return Err(format!("{nome_segredo} longa demais: o cofre aceita até {SENHA_MAX_UNIDADES} caracteres."));
         }
     }
 
@@ -558,11 +558,11 @@ fn modelo(f: &Form, i: usize) -> &'static str {
         CAMPO_HOST => "host ou host:porta",
         CAMPO_PORTA if rdp => "3389",
         CAMPO_PORTA => "22",
-        CAMPO_USUARIO if rdp => "opcional: o Windows pergunta se vazio",
+        CAMPO_USUARIO if rdp => "opcional: pergunta se vazio",
         CAMPO_USUARIO => "usuário no servidor",
         CAMPO_SEGREDO if f.c.auth == Auth::Chave => "caminho do arquivo da chave privada",
-        CAMPO_SEGREDO if rdp => "opcional (fica no cofre do Windows)",
-        CAMPO_SEGREDO => "senha (fica no cofre do Windows)",
+        CAMPO_SEGREDO if rdp => "opcional (fica no cofre do sistema)",
+        CAMPO_SEGREDO => "senha (fica no cofre do sistema)",
         CAMPO_FRASE => "Opcional: só se a chave tiver frase (fica no cofre)",
         CAMPO_OBS => "Opcional",
         _ => "",

@@ -99,10 +99,11 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-# Linux (KDE Plasma / Wayland): tudo em Rust puro, sem pacotes do sistema
+# Linux (KDE Plasma / Wayland): Rust puro, fora a libxkbcommon (teclado), que todo desktop Wayland tem
 [target.'cfg(target_os = "linux")'.dependencies]
-smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 tiny-skia = "0.11"
 cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash", "fontconfig"] }
 resvg = { version = "0.44", default-features = false }

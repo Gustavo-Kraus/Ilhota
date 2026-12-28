@@ -116,7 +116,7 @@ const PW: Kind = Kind::Text { secret: true };
 const DK: usize = DOCK_CAT;
 
 const MODE: &[(&str, &str)] = &[("island", "Ilha"), ("notch", "Notch")];
-const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", "Windows")];
+const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", crate::platform::por_sistema("Windows", "Sistema"))];
 const FULLSCREEN: &[(&str, &str)] = &[("strip", "Faixa de FPS"), ("hide", "Esconder")];
 const STRIP_POS: &[(&str, &str)] = &[("top-left", "↖"), ("top", "↑"), ("top-right", "↗"), ("bottom-left", "↙"), ("bottom", "↓"), ("bottom-right", "↘")];
 const DOCK_THEME: &[(&str, &str)] = &[("ilha", "Ilha"), ("escuro", "Escuro"), ("claro", "Claro"), ("vidro", "Vidro"), ("musica", "Música")];
@@ -215,13 +215,13 @@ pub const ITEMS: &[Item] = &[
     sec(AVI, "Volume e brilho"),
     it(AVI, "osd_volume", "Pop-up de volume", T),
     it(AVI, "osd_brightness", "Pop-up de brilho", T),
-    it(AVI, "replace_volume_keys", "Esconder o pop-up do Windows", T).h("Ao mudar o volume pelo teclado, aparece só o da ilha"),
+    it(AVI, "replace_volume_keys", crate::platform::por_sistema("Esconder o pop-up do Windows", "Esconder o pop-up do sistema"), T).h("Ao mudar o volume pelo teclado, aparece só o da ilha"),
     it(AVI, "osd_ms", "Tempo do pop-up (ms)", sl(500.0, 5000.0, 100.0)),
     it(AVI, "wheel_volume", "Roda do mouse muda o volume", T).h("Girando a roda com o mouse em cima da ilha"),
     it(AVI, "wheel_target", "Volume de", Kind::Choice(WHEEL)).se("wheel_volume"),
     sec(AVI, "Avisos na ilha"),
     it(AVI, "notice_ms", "Tempo do aviso (ms)", sl(1000.0, 10000.0, 250.0)),
-    it(AVI, "notice_notifications", "Notificações do Windows", T),
+    it(AVI, "notice_notifications", crate::platform::por_sistema("Notificações do Windows", "Notificações do sistema"), T),
     it(AVI, "notice_bluetooth", "Bluetooth conectou ou saiu", T),
     it(AVI, "notice_privacy", "Câmera e microfone em uso", T),
     it(AVI, "battery_notices", "Bateria do fone e do controle", T),
@@ -309,7 +309,7 @@ pub const ITEMS: &[Item] = &[
     it(DK, "dock_genie", "Animação de abrir saindo do ícone", T).se("dock"),
     it(DK, "dock_load", "Anel nos apps pesando", T).se("dock").h("Mostra quem está usando muita CPU ou memória"),
     sec(DK, "Comportamento"),
-    it(DK, "dock_hide_taskbar", "Esconder a barra de tarefas do Windows", T).se("dock"),
+    it(DK, "dock_hide_taskbar", crate::platform::por_sistema("Esconder a barra de tarefas do Windows", "Esconder o painel do Plasma"), T).se("dock"),
     it(DK, "dock_autohide", "Esconder sozinha", T).se("dock").h("Aparece quando o mouse encosta embaixo"),
     it(DK, "dock_focus_hide", "Esconder durante o timer de foco", T).se("dock"),
     it(DK, "dock_reserve", "Janelas maximizadas param em cima da dock", T).se("dock"),
@@ -322,7 +322,7 @@ pub const ITEMS: &[Item] = &[
     sec(DK, "Botões"),
     it(DK, "dock_launcher", "Lançador da Ilhota no começo", T).se("dock"),
     it(DK, "dock_files", "Explorador da Ilhota ao lado", T).se("dock"),
-    it(DK, "dock_tray", "Bandeja (Wi-Fi, som, ícones do Windows)", T).se("dock"),
+    it(DK, "dock_tray", "Bandeja (Wi-Fi, som, ícones do sistema)", T).se("dock"),
     it(DK, "dock_tasks", "Botão do gerenciador de tarefas", T).se("dock"),
     it(DK, "dock_clock", "Relógio (clique abre o calendário)", T).se("dock"),
     it(DK, "dock_desktop", "Mostrar a área de trabalho", T).se("dock"),
@@ -380,7 +380,7 @@ pub const ITEMS: &[Item] = &[
     it(INTEG, "api_enabled", "API local para scripts", T).h("Scripts e extensões mostram avisos na ilha · desligar vale ao reiniciar"),
     it(INTEG, "api_port", "Porta (reinicie a Ilhota)", Kind::Number).se("api_enabled"),
     // ---------- Sistema ----------
-    it(SIST, "start_with_windows", "Iniciar com o Windows", T),
+    it(SIST, "start_with_windows", crate::platform::por_sistema("Iniciar com o Windows", "Iniciar com o sistema"), T),
     it(SIST, "auto_update", "Atualizar sozinha", T),
     it(SIST, "profile", "Perfil", Kind::Choice(PROFILE)).h("Trabalho e Jogo mostram só as abas escolhidas no arquivo"),
     it(SIST, "layout_launch", "Layout de janelas abre o que falta", T),

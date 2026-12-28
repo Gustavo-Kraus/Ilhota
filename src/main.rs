@@ -29,6 +29,8 @@ mod home;
 mod gcal;
 mod gputemp;
 mod http;
+#[cfg(target_os = "linux")]
+mod icones;
 mod launcher;
 mod launcher_sys;
 mod lyrics;
@@ -102,6 +104,10 @@ fn main() {
     if queda::comecar(&args) {
         return;
     }
+    // askpass do ssh: a saída padrão é o cano por onde a resposta volta
+    if std::env::var_os("ILHOTA_SSH_ID").is_some() && args.len() == 2 {
+        std::process::exit(conexoes::askpass::rodar(&args[1]));
+    }
     linux::main();
 }
 
@@ -172,11 +178,15 @@ fn edit_char(text: &mut String, caret: &mut usize, ch: u32) {
     *text = v.into_iter().collect();
 }
 
-/// Linux: texto da área de transferência (Wayland, pelo `wl-paste`).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn clipboard_text() -> Option<String> {
-    let o = std::process::Command::new("wl-paste").arg("-n").output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    linux::clip::texto()
+}
+
+/// Falso se não deu.
+#[cfg(target_os = "linux")]
+fn set_clipboard(text: &str) -> bool {
+    linux::clip::copiar(text)
 }
 
 #[cfg(test)]

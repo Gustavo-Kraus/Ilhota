@@ -135,3 +135,8 @@ pub fn config_dir() -> std::path::PathBuf {
         base.join("ilhota")
     }
 }
+
+/// Texto que muda com o sistema.
+pub const fn por_sistema(windows: &'static str, linux: &'static str) -> &'static str {
+    if cfg!(windows) { windows } else { linux }
+}

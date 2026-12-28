@@ -129,3 +129,19 @@ pub fn run(dir: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `--icones arquivo.png`: todos os ícones numa folha, para conferir o desenho.
+pub fn icones(arquivo: &str) -> Result<(), String> {
+    use crate::render::{Align, Rect, Renderer};
+    let todos: Vec<char> = (0xE700..=0xF7FFu32).filter_map(char::from_u32).filter(|c| crate::icones::svg(*c).is_some()).collect();
+    let (c, col) = (76.0, 14);
+    let mut r = Renderer::new((c * col as f32) as i32, (c * todos.len().div_ceil(col) as f32) as i32, 1.0, "")?;
+    r.fill([0.1, 0.1, 0.12, 1.0]);
+    for (i, g) in todos.iter().enumerate() {
+        let q = Rect::new((i % col) as f32 * c, (i / col) as f32 * c, c, c);
+        r.icon(*g, Rect::new(q.x, q.y + 4.0, 50.0, 48.0), 32.0, [1.0; 4]);
+        r.icon(*g, Rect::new(q.x + 48.0, q.y + 4.0, 20.0, 48.0), 13.0, [1.0; 4]);
+        r.text(&format!("{:X}", *g as u32), Rect::new(q.x, q.y + 54.0, c, 16.0), 10.0, [0.6, 0.6, 0.6, 1.0], Align::Center, false);
+    }
+    r.save_png(arquivo)
+}

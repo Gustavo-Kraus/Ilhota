@@ -6,6 +6,13 @@
 //! (`platform::post` → ping) e um prazo calculado para animações e timers.
 
 mod install;
+pub mod clip;
+pub mod janelas;
+pub mod menu;
+pub mod pergunta;
+pub mod programas;
+pub mod segredos;
+pub mod terminal;
 mod mpris;
 mod snapshot;
 mod stats;
@@ -645,7 +652,19 @@ pub fn main() {
         }
         return;
     }
+    // janelas avulsas, sem a ilha
+    let cor = || Theme::from(&crate::config::load().0).accent;
     match args.get(1).map(|s| s.as_str()) {
+        Some("--conexoes") => {
+            crate::conexoes::janela::abrir(cor());
+            return janelas::esperar();
+        }
+        Some("--icones") => {
+            if let Err(e) = snapshot::icones(args.get(2).map(|s| s.as_str()).unwrap_or("icones.png")) {
+                eprintln!("{e}");
+            }
+            return;
+        }
         Some("--install") => {
             if let Err(e) = install::install() {
                 eprintln!("Ilhota: não deu para instalar: {e}");
