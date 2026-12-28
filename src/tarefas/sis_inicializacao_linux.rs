@@ -121,7 +121,8 @@ fn ler(usuario: &Path, sistema: &[PathBuf], desktop: &str) -> Lista {
             let original = sistema.iter().find_map(|p| std::fs::read_to_string(p.join(&arquivo)).ok());
             // a cópia que só desliga pode não ter mais nada escrito
             let t = if valor_ini(&meu, SECAO, "Exec").is_some() { &meu } else { original.as_ref().unwrap_or(&meu) };
-            if !daqui(t, desktop) {
+            // com X-systemd-skip quem abre é o systemd (plasmashell, polkit…): desligar aqui não teria efeito
+            if !daqui(t, desktop) || original.as_ref().is_some_and(|o| sim(o, "X-systemd-skip")) {
                 continue;
             }
             let comando = valor_ini(t, SECAO, "Exec").unwrap_or_default();

@@ -95,11 +95,12 @@ fn tempo(s: u32) -> String {
 
 fn situacao(b: &Bateria) -> String {
     if !b.na_tomada {
-        b.restante_s.map_or_else(|| "Na bateria".into(), |s| format!("{} restantes", tempo(s)))
+        b.restante_s.map_or_else(|| crate::platform::por_sistema("Na bateria", "Na\u{a0}bateria").into(), |s| format!("{} restantes", tempo(s)))
     } else if b.carga >= 0.995 {
         "Carregada".into()
     } else {
-        "Na tomada".into()
+        // espaço que não quebra: o número grande separa a unidade no espaço comum
+        crate::platform::por_sistema("Na tomada", "Na\u{a0}tomada").into()
     }
 }
 

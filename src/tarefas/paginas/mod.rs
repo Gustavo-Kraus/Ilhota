@@ -18,7 +18,7 @@ pub const DESEMPENHO: usize = 1;
 
 pub fn todas() -> Vec<Box<dyn Pagina>> {
     vec![
-        Box::<processos::Processos>::default(),
+        Box::new(processos::Processos::inicial()),
         Box::<desempenho::Desempenho>::default(),
         Box::<servicos::Servicos>::default(),
         Box::<inicializacao::Inicializacao>::default(),

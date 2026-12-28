@@ -576,7 +576,13 @@ impl Renderer {
         if s.is_empty() || c[3] <= 0.0 {
             return;
         }
-        let key = self.layout(s, size, FIXA, None);
+        let mut key = self.layout(s, size, FIXA, None);
+        let larg = self.layouts[&key].layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
+        if larg > r.w + 0.5 {
+            // todas as letras têm a mesma largura: dá para contar quantas cabem com as reticências
+            let n = (r.w / larg * s.chars().count() as f32) as usize;
+            key = self.layout(&(s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"), size, FIXA, None);
+        }
         self.draw_layout(&key, r.x, r.y + (r.h - size * 1.3) / 2.0, Some((r.w, align)), c, Some(r));
     }
 

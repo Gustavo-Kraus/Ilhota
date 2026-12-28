@@ -235,6 +235,11 @@ fn area_de_transferencia(texto: String) -> Efeito {
 }
 
 impl Processos {
+    pub fn inicial() -> Processos {
+        // no Linux tudo descende do 1: a árvore já começa com ele aberto
+        Processos { ramos: (!cfg!(windows)).then_some(1).into_iter().collect(), ..Default::default() }
+    }
+
     fn ordenar(&self, a: (&str, u32, Nums), b: (&str, u32, Nums)) -> std::cmp::Ordering {
         // números: o maior primeiro; nome e PID: crescente
         let o = match self.col {
