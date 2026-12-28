@@ -5,8 +5,7 @@
 //! chega por evento: o KWin avisa das janelas, o kernel das pastas, o relógio acorda uma vez
 //! por minuto. Parada, ela não faz nada.
 //!
-//! Diferenças do Windows: o painel do Plasma nunca é tocado; Win+1…9 é do próprio Plasma;
-//! sem miniatura ao vivo (o painel mostra ícone e título, e o KWin destaca a janela na tela);
+//! Diferenças do Windows: o painel do Plasma nunca é tocado; sem miniatura ao vivo (o painel mostra ícone e título, e o KWin destaca a janela na tela);
 //! a animação de minimizar é a do KWin, apontada para o ícone.
 
 use crate::config::Config;
@@ -15,6 +14,7 @@ use crate::dock::{self, app_matches, folder_parse, folder_pin, recent_files, Kin
 use crate::launcher::fold;
 use crate::linux::janelas::{self, Anchor, Botao, Cx, Evento, Janela, KeyboardInteractivity, Layer, Opcoes, Tipo};
 use crate::linux::plasma::{Aberta, Acao};
+use crate::linux::w32::HWND;
 use crate::linux::programas::{self, Programa};
 use crate::render::{Color, Rect, Renderer};
 use std::collections::{HashMap, HashSet};
@@ -33,12 +33,17 @@ use sistema::{Anuncio, ItemBandeja};
 
 /// Para a ilha (o mesmo número e os mesmos códigos do Windows): 1 lançador, 2 configurações da
 /// dock, 3 fixados salvos, 4 tocar/pausar, 5 próxima, 6 anterior, 9 foco, 10 tarefas, 11 Páginas.
+/// 7 volume do app em `WHEEL_APP`, 8 volume geral.
 pub const WM_DOCK: u32 = crate::platform::WM_APP + 77;
+/// App embaixo do mouse quando a roda pediu para mudar o volume dele.
+pub static WHEEL_APP: Mutex<String> = Mutex::new(String::new());
 const CHAVE: &str = "dock";
 const RECADO: u32 = 1;
 
-/// As Páginas ainda não existem no Linux: sem botão morto. Trocar quando a janela chegar.
-const TEM_PAGINAS: bool = false;
+/// O explorador e o gerenciador de tarefas da Ilhota ainda não têm janela no Linux: até lá os
+/// botões abrem os do Plasma. Trocar para `true` quando chegarem.
+const TEM_EXPLORADOR: bool = false;
+const TEM_TAREFAS: bool = false;
 
 const T_RELOGIO: u32 = 1;
 const T_JANELAS: u32 = 2;
@@ -55,8 +60,6 @@ const JUNTA_MS: u128 = 350;
 static ILHA: AtomicBool = AtomicBool::new(false);
 static LIGADA: AtomicBool = AtomicBool::new(false);
 static CAIXA: Mutex<Vec<Recado>> = Mutex::new(Vec::new());
-/// Programas com janela aberta, para `bring` responder de qualquer thread.
-static COM_JANELA: Mutex<Vec<Alvo>> = Mutex::new(Vec::new());
 
 /// O que a dock pode fazer a partir de um clique, menu ou painel.
 #[derive(Clone, Debug)]
@@ -66,7 +69,6 @@ enum Do {
     Ilha(usize),
     Arquivos,
     Tarefas,
-    Lancador,
     Config,
     /// Abre (ou abre outra vez) o fixado.
     Abre(String),
@@ -117,7 +119,6 @@ enum Recado {
     Agenda(Vec<Agenda>),
     Chama(String),
     Download(String),
-    Traz(String),
     Nth(usize),
     Faz(Do),
     PainelFechou(String),
@@ -138,9 +139,9 @@ fn recado(r: Recado) {
 
 // ---------- o que a ilha chama ----------
 
-/// Liga, desliga ou atualiza a dock com a config nova. `main` diferente de 0: há uma ilha.
-pub fn configure(main: isize, cfg: &Config) {
-    ILHA.store(main != 0, Ordering::Relaxed);
+/// Liga, desliga ou atualiza a dock com a config nova. `main` vazio: aberta sem a ilha.
+pub fn configure(main: HWND, cfg: &Config) {
+    ILHA.store(!main.0.is_null(), Ordering::Relaxed);
     if !cfg.dock {
         return shutdown();
     }
@@ -154,47 +155,17 @@ pub fn configure(main: isize, cfg: &Config) {
     janelas::abrir(o, move |cx| Box::new(Dock::nova(cfg, cx)));
 }
 
-/// `ilhota --dock`: só a dock, sem a ilha (com a música, para o mini player).
+/// `ilhota --dock`: só a dock, sem a ilha (os botões que são dela não fazem nada).
 pub fn sozinha(mut cfg: Config) {
-    use crate::linux::mpris::{Media, WM_MEDIA};
-    use crate::media::Cmd;
     cfg.dock = true;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let tx = Mutex::new(tx);
-    crate::platform::set_waker(move || {
-        let _ = tx.lock().unwrap().send(());
-    });
-    configure(0, &cfg);
-    let media = Media::start();
-    std::thread::spawn(move || {
-        while rx.recv().is_ok() {
-            for (msg, n, _) in crate::platform::take_messages() {
-                match (msg, n) {
-                    (WM_MEDIA, _) => midia(media.now.lock().unwrap().as_ref()),
-                    (WM_DOCK, 4) => media.send(Cmd::TogglePlay),
-                    (WM_DOCK, 5) => media.send(Cmd::Next),
-                    (WM_DOCK, 6) => media.send(Cmd::Prev),
-                    _ => {}
-                }
-            }
-        }
-    });
+    configure(HWND::default(), &cfg);
     janelas::esperar();
-}
-
-/// O que está tocando, na forma da dock.
-pub fn midia(m: Option<&crate::media::NowPlaying>) {
-    match m {
-        Some(m) => set_media(&m.app, &m.title, m.art.clone(), m.art_id, m.playing),
-        None => set_media("", "", None, 0, false),
-    }
 }
 
 /// Tira a dock (e devolve o espaço reservado).
 pub fn shutdown() {
     if LIGADA.swap(false, Ordering::Relaxed) {
         CAIXA.lock().unwrap().clear();
-        COM_JANELA.lock().unwrap().clear();
         for c in [menus::CHAVE, painel::CHAVE, CHAVE] {
             janelas::fechar(c);
         }
@@ -239,14 +210,10 @@ pub fn folder_key(p: &Path) -> String {
     p.to_string_lossy().trim_end_matches('/').to_string()
 }
 
-/// Traz para frente a janela do app que casa com `hint`. `true` se achou. Precisa da dock
-/// ligada: é ela que acompanha as janelas abertas.
+/// Traz para frente a janela do app que casa com `hint` (com ou sem a dock). `true` se achou.
 pub fn bring(hint: &str) -> bool {
-    let achou = COM_JANELA.lock().unwrap().iter().any(|a| a.casa(hint));
-    if achou {
-        recado(Recado::Traz(hint.into()));
-    }
-    achou
+    let nome = |j: &Aberta| programas::da_janela(&j.app_id).map_or_else(String::new, |p| p.nome);
+    crate::linux::ilha::ativar(|j| j.pid != std::process::id() && !j.fora_da_barra() && Alvo::novo(&j.app_id, &nome(j)).casa(hint))
 }
 
 /// O app na posição N (só apps, contando do 1).
@@ -274,6 +241,10 @@ pub struct Alvo {
 }
 
 impl Alvo {
+    /// "org.kde.dolphin" → "dolphin"
+    fn novo(id: &str, nome: &str) -> Alvo {
+        Alvo { stem: fold(id.rsplit(['/', '.']).next().unwrap_or("")), nome: fold(nome) }
+    }
     fn casa(&self, dica: &str) -> bool {
         app_matches(&self.stem, &self.nome, &fold(dica))
     }
@@ -321,8 +292,7 @@ impl App {
         self.path == "-"
     }
     fn alvo(&self) -> Alvo {
-        // "org.kde.dolphin" → "dolphin"
-        Alvo { stem: fold(self.key.rsplit(['/', '.']).next().unwrap_or("")), nome: fold(&self.name) }
+        Alvo::novo(&self.key, &self.name)
     }
     fn matches(&self, dica: &str) -> bool {
         !self.spacer() && self.alvo().casa(dica)
@@ -420,6 +390,8 @@ struct Dock {
 
 impl Dock {
     fn nova(cfg: Config, cx: &mut Cx) -> Dock {
+        // desligar e ligar em seguida: o fechar da antiga chega depois do `configure`
+        LIGADA.store(true, Ordering::Relaxed);
         let agora = Instant::now();
         let mut d = Dock {
             apps: Vec::new(),
@@ -501,7 +473,7 @@ impl Dock {
 
     fn tick_clock(&mut self, cx: &mut Cx) {
         let t = crate::platform::local_time();
-        self.clock = clock_text(t.wHour, t.wMinute, t.wDayOfWeek, t.wDay, t.wMonth, crate::linux::bateria().map(|b| b.percent));
+        self.clock = clock_text(t.wHour, t.wMinute, t.wDayOfWeek, t.wDay, t.wMonth, crate::linux::stats::battery().map(|b| b.percent));
         // acorda logo depois da virada do minuto
         cx.timer(T_RELOGIO, 60_050 - (t.wSecond as u32 % 60) * 1000 - t.wMilliseconds as u32);
         cx.redesenhar();
@@ -710,7 +682,11 @@ impl Dock {
             reflect: self.cfg.dock_reflection,
             player: self.player_slot.zip(self.media.as_ref()).map(|(i, md)| (i, md.playing, md.title.as_str())),
         };
-        let (rects, bar) = dock::draw(r, &m, &p, cx.w, cx.h, self.centro(cx));
+        // encostada num canto, a lupa empurra a barra para dentro em vez de sair da tela
+        let appear: Vec<f32> = itens.iter().map(|i| i.appear).collect();
+        let meia = dock::layout_a(&kinds, p.scales, &appear, &m, 0.0, 0.0).1.w / 2.0 + 4.0 * cx.s;
+        let centro = self.centro(cx).min(cx.w - meia).max(meia);
+        let (rects, bar) = dock::draw(r, &m, &p, cx.w, cx.h, centro);
         self.rects = rects;
         self.bar = bar;
         self.contar_ao_compositor(blur, cx);
@@ -830,7 +806,7 @@ impl Dock {
     /// Clique na posição `i`: o que fazer.
     fn click(&mut self, i: usize) -> Do {
         match self.kinds().get(i) {
-            Some(Kind::Start) => Do::Lancador,
+            Some(Kind::Start) => Do::Ilha(1),
             Some(Kind::Files) => Do::Arquivos,
             Some(Kind::Trash) => Do::Lixeira,
             Some(Kind::Tray) => Do::Bandeja,
@@ -868,17 +844,12 @@ impl Dock {
             Do::Nada => {}
             Do::Varios(v) => v.into_iter().for_each(|d| self.fazer(d, cx)),
             Do::Ilha(n) => crate::platform::post(0, WM_DOCK, n, 0),
-            // sem lançador nem explorador próprios no Linux ainda: os do Plasma, para o botão funcionar
-            Do::Lancador => drop(std::thread::spawn(|| {
-                let r = zbus::blocking::Connection::session().and_then(|c| c.call_method(Some("org.kde.krunner"), "/App", Some("org.kde.krunner.App"), "display", &()).map(drop));
-                if let Err(e) = r {
-                    sistema::falhou("Não consegui abrir a busca", &e.to_string());
-                }
-            })),
+            Do::Arquivos if TEM_EXPLORADOR => crate::explorer::toggle(crate::ui::Theme::from(&self.cfg).accent),
             Do::Arquivos => match programas::para_abrir("inode/directory").first() {
                 Some(p) => self.executar(p, &p.exec, &[]),
                 None => crate::platform::open(&std::env::var("HOME").unwrap_or_else(|_| "/".into())),
             },
+            Do::Tarefas if TEM_TAREFAS => self.fazer(Do::Ilha(10), cx),
             Do::Tarefas => self.fazer(Do::Abre("org.kde.plasma-systemmonitor.desktop".into()), cx),
             Do::Som => self.fazer(Do::Abre("kcm_pulseaudio.desktop".into()), cx),
             Do::DataHora => self.fazer(Do::Abre("kcm_clock.desktop".into()), cx),
@@ -1087,6 +1058,9 @@ impl Dock {
             (Kind::Tray, _) => drop(l.por("Configurações de som", Some(crate::ui::G_SPEAKER), Do::Som)),
             (Kind::Clock, _) => {
                 l.por("Calendário", Some('\u{E787}'), Do::Calendario);
+                if ILHA.load(Ordering::Relaxed) {
+                    l.por(if self.focusing() { "Pausar o foco" } else { "Começar o foco" }, None, Do::Ilha(9));
+                }
                 l.por("Ajustar data e hora", Some(ENGRENAGEM), Do::DataHora);
             }
             (Kind::Desktop | Kind::Tasks | Kind::Paginas | Kind::Sep, _) => {}
@@ -1144,13 +1118,13 @@ impl Dock {
                 }
             }
             (k, None) => {
-                l.por(if k == Kind::Files { "Abrir os arquivos" } else { "Abrir a busca" }, None, if k == Kind::Files { Do::Arquivos } else { Do::Lancador });
+                l.por(if k == Kind::Files { "Abrir os arquivos" } else { "Abrir o lançador" }, None, if k == Kind::Files { Do::Arquivos } else { Do::Ilha(1) });
                 l.linha();
                 if self.apps.iter().filter(|a| !a.wins.is_empty() && !a.path.is_empty()).count() >= 2 {
                     l.por("Novo grupo com os apps abertos", Some(G_ADD), Do::GrupoNovo);
                 }
                 for (nome, qual) in [("Downloads", "DOWNLOAD"), ("Documentos", "DOCUMENTS")] {
-                    if let Some(p) = sistema::pasta_xdg(qual).map(|p| folder_key(&p)).filter(|p| !pins(&self.cfg.dock_apps).contains(p)) {
+                    if let Some(p) = crate::linux::pastas::de(qual).map(|p| folder_key(&p)).filter(|p| !pins(&self.cfg.dock_apps).contains(p)) {
                         l.por(&format!("Fixar a pilha de {nome}"), Some(FIXAR), Do::Fixa(p));
                     }
                 }
@@ -1240,7 +1214,7 @@ impl Dock {
         let d = std::mem::take(&mut self.roda).trunc();
         let Some(i) = self.em(x, y) else { return };
         if self.kinds()[i] == Kind::Tray {
-            return sistema::volume(d, None);
+            return crate::platform::post(0, WM_DOCK, 8, (d * 120.0) as isize);
         }
         let Some(a) = self.app_at(i).map(|a| &self.apps[a]).filter(|a| !a.leaving && a.group.is_empty() && !a.folder && !a.spacer()) else { return };
         let musica = self.media.as_ref().is_some_and(|m| a.matches(&m.app));
@@ -1254,7 +1228,8 @@ impl Dock {
             };
             return cx.agir(w, Acao::Ativar);
         }
-        sistema::volume(d, Some(a.alvo()));
+        *WHEEL_APP.lock().unwrap() = if musica { self.media.as_ref().map(|m| m.app.clone()).unwrap_or_default() } else { a.alvo().stem };
+        crate::platform::post(0, WM_DOCK, 7, (d * 120.0) as isize);
     }
 
     fn ler_recado(&mut self, r: Recado, cx: &mut Cx) {
@@ -1291,11 +1266,6 @@ impl Dock {
                 let k = folder_key(Path::new(&p));
                 let alvo = self.apps.iter().find(|a| a.key == k).or_else(|| self.apps.iter().find(|a| !a.wins.is_empty() && a.navegador())).map(|a| a.key.clone());
                 self.chamar(|a| Some(&a.key) == alvo.as_ref());
-            }
-            Recado::Traz(h) => {
-                if let Some(w) = self.apps.iter().filter(|a| a.matches(&h)).find_map(|a| a.wins.first()) {
-                    cx.agir(*w, Acao::Ativar);
-                }
             }
             Recado::Nth(n) => {
                 let s = self.slots().iter().enumerate().filter(|(_, (k, a))| *k == Kind::App && a.is_some_and(|a| !self.apps[a].leaving)).map(|x| x.0).nth(n.wrapping_sub(1));

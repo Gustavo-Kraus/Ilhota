@@ -202,45 +202,6 @@ pub fn miniatura(p: &Path, px: u32) -> Option<Imagem> {
     Some((i.width(), i.height(), i.into_raw()))
 }
 
-// ---------- volume ----------
-
-/// Muda o volume geral ou, com `app`, só o dos sons daquele programa.
-pub fn volume(dentes: f32, app: Option<super::Alvo>) {
-    let passo = format!("{}{}%", if dentes > 0.0 { "+" } else { "-" }, (dentes.abs() * 5.0).round().clamp(1.0, 25.0));
-    numa_thread("dock-volume", move || {
-        let ler = |args: &[&str]| Command::new("pactl").args(args).env("LC_ALL", "C").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let por_cento = |t: &str| t.split('%').next().and_then(|t| t.rsplit(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<i32>().ok());
-        let Some(app) = app else {
-            // não sobe além de 100 %, mas também não derruba quem já está acima
-            let agora = por_cento(&ler(&["get-sink-volume", "@DEFAULT_SINK@"])).unwrap_or(0);
-            if passo.starts_with('-') || agora < 100 {
-                let _ = rodar_pactl(&["set-sink-volume", "@DEFAULT_SINK@", &passo]);
-            }
-            let novo = por_cento(&ler(&["get-sink-volume", "@DEFAULT_SINK@"])).unwrap_or(agora);
-            // a barrinha do próprio Plasma mostra quanto ficou
-            if let Ok(c) = Connection::session() {
-                let _ = c.call_method(Some("org.kde.plasmashell"), "/org/kde/osdService", Some("org.kde.osdService"), "volumeChanged", &(novo,));
-            }
-            return;
-        };
-        let sons: serde_json::Value = serde_json::from_str(&ler(&["-f", "json", "list", "sink-inputs"])).unwrap_or_default();
-        for s in sons.as_array().into_iter().flatten() {
-            let p = |k: &str| s["properties"][k].as_str().unwrap_or("").to_string();
-            if app.casa(&p("application.name")) || app.casa(&p("application.process.binary")) {
-                if let Some(i) = s["index"].as_u64() {
-                    let _ = rodar_pactl(&["set-sink-input-volume", &i.to_string(), &passo]);
-                }
-            }
-        }
-    });
-}
-
-fn rodar_pactl(args: &[&str]) -> Result<(), String> {
-    let mut c = Command::new("pactl");
-    c.args(args);
-    rodar(c)
-}
-
 // ---------- carga ----------
 
 pub fn exe_de(pid: u32) -> Option<PathBuf> {
@@ -276,21 +237,7 @@ fn tiques(stat: &str) -> Option<u64> {
     Some(c.get(11)?.parse::<u64>().ok()? + c.get(12)?.parse::<u64>().ok()?)
 }
 
-// ---------- pastas do usuário e recentes ----------
-
-/// Pasta do usuário (`DOWNLOAD`, `DOCUMENTS`…) segundo o user-dirs.dirs.
-pub fn pasta_xdg(qual: &str) -> Option<PathBuf> {
-    let casa = PathBuf::from(std::env::var_os("HOME")?);
-    let conf = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| casa.join(".config")).join("user-dirs.dirs");
-    let txt = std::fs::read_to_string(conf).unwrap_or_default();
-    let v = txt.lines().find_map(|l| l.trim().strip_prefix(&format!("XDG_{qual}_DIR="))).map(|v| v.trim_matches('"').to_string())?;
-    let p = match v.strip_prefix("$HOME/") {
-        Some(r) => casa.join(r),
-        None => PathBuf::from(v),
-    };
-    // apontar para a própria pasta pessoal quer dizer "não tenho"
-    (p.is_dir() && p != casa).then_some(p)
-}
+// ---------- recentes ----------
 
 /// Arquivos abertos há pouco com o programa (`recently-used.xbel`, que o KDE e o GTK gravam).
 pub fn recentes(id: &str, exe: &str, max: usize) -> Vec<PathBuf> {

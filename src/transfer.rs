@@ -12,16 +12,17 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
-use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SIZE};
-use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible, PostMessageW, WM_APP};
+use crate::platform::WM_APP;
+#[cfg(windows)]
+use windows::Win32::Foundation::HWND;
+#[cfg(not(windows))]
+use crate::linux::w32::HWND;
 
 /// Algo mudou em Downloads ou apareceu uma janela de cópia: consulte.
 pub const WM_TRANSFER: u32 = WM_APP + 63;
 
 const TEMP_EXT: &[&str] = &["crdownload", "part", "partial", "download", "opdownload"];
+#[cfg(windows)]
 pub const COPY_CLASS: &str = "OperationStatusWindow";
 
 #[derive(Clone, Debug)]
@@ -56,30 +57,9 @@ pub struct Watch {
 
 impl Watch {
     pub fn start(hwnd: HWND) -> Watch {
-        let downloads = crate::explorer::fs::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads);
-        if let Some(dir) = downloads.clone() {
-            let raw = hwnd.0 as isize;
-            let _ = std::thread::Builder::new().name("downloads".into()).spawn(move || unsafe {
-                // se a vigia quebrar, fecha o handle e reabre depois de uma pausa; sem reabrir, para com log
-                loop {
-                    let Ok(h) = FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE) else {
-                        crate::log("downloads: não consegui vigiar a pasta de Downloads");
-                        return;
-                    };
-                    loop {
-                        WaitForSingleObject(h, INFINITE);
-                        let _ = PostMessageW(HWND(raw as _), WM_TRANSFER, WPARAM(0), LPARAM(0));
-                        // um download avisa a cada pedacinho: no máximo 2 por segundo
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        if FindNextChangeNotification(h).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = FindCloseChangeNotification(h);
-                    crate::log("downloads: a vigia da pasta parou; tentando de novo");
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                }
-            });
+        let downloads = pasta();
+        if let Some(dir) = &downloads {
+            vigiar(dir, hwnd);
         }
         Watch { downloads, seen: HashMap::new(), copies: HashMap::new() }
     }
@@ -123,12 +103,8 @@ impl Watch {
         self.seen = now_seen;
 
         // ---- cópias do Explorer ----
-        let mut wins: Vec<(isize, String)> = Vec::new();
-        unsafe {
-            let _ = EnumWindows(Some(enum_copy), LPARAM(&mut wins as *mut _ as isize));
-        }
         let mut copies = HashMap::new();
-        for (h, title) in wins {
+        for (h, title) in janelas_de_copia() {
             let pct = percent(&title);
             let last = pct.or_else(|| self.copies.get(&h).copied()).unwrap_or(0.0);
             copies.insert(h, last);
@@ -144,16 +120,83 @@ impl Watch {
     }
 }
 
-unsafe extern "system" fn enum_copy(h: HWND, lp: LPARAM) -> BOOL {
-    let mut buf = [0u16; 64];
-    let n = GetClassNameW(h, &mut buf) as usize;
-    if String::from_utf16_lossy(&buf[..n]) == COPY_CLASS && IsWindowVisible(h).as_bool() {
-        let mut t = [0u16; 256];
-        let tn = GetWindowTextW(h, &mut t) as usize;
-        let v = &mut *(lp.0 as *mut Vec<(isize, String)>);
-        v.push((h.0 as isize, String::from_utf16_lossy(&t[..tn])));
+#[cfg(windows)]
+pub fn pasta() -> Option<PathBuf> {
+    crate::explorer::fs::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
+}
+
+#[cfg(windows)]
+fn vigiar(dir: &Path, hwnd: HWND) {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SIZE};
+    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let (dir, raw) = (dir.to_path_buf(), hwnd.0 as isize);
+    let _ = std::thread::Builder::new().name("downloads".into()).spawn(move || unsafe {
+        // se a vigia quebrar, fecha o handle e reabre depois de uma pausa; sem reabrir, para com log
+        loop {
+            let Ok(h) = FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE) else {
+                crate::log("downloads: não consegui vigiar a pasta de Downloads");
+                return;
+            };
+            loop {
+                WaitForSingleObject(h, INFINITE);
+                let _ = PostMessageW(HWND(raw as _), WM_TRANSFER, WPARAM(0), LPARAM(0));
+                // um download avisa a cada pedacinho: no máximo 2 por segundo
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if FindNextChangeNotification(h).is_err() {
+                    break;
+                }
+            }
+            let _ = FindCloseChangeNotification(h);
+            crate::log("downloads: a vigia da pasta parou; tentando de novo");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
+}
+
+#[cfg(windows)]
+fn janelas_de_copia() -> Vec<(isize, String)> {
+    use windows::Win32::Foundation::{BOOL, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible};
+    unsafe extern "system" fn enum_copy(h: HWND, lp: LPARAM) -> BOOL {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h, &mut buf) as usize;
+        if String::from_utf16_lossy(&buf[..n]) == COPY_CLASS && IsWindowVisible(h).as_bool() {
+            let mut t = [0u16; 256];
+            let tn = GetWindowTextW(h, &mut t) as usize;
+            let v = &mut *(lp.0 as *mut Vec<(isize, String)>);
+            v.push((h.0 as isize, String::from_utf16_lossy(&t[..tn])));
+        }
+        BOOL(1)
     }
-    BOOL(1)
+    let mut wins: Vec<(isize, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_copy), LPARAM(&mut wins as *mut _ as isize));
+    }
+    wins
+}
+
+#[cfg(target_os = "linux")]
+pub fn pasta() -> Option<PathBuf> {
+    crate::linux::pastas::de("DOWNLOAD")
+}
+
+#[cfg(target_os = "linux")]
+fn vigiar(dir: &Path, _: HWND) {
+    let ev = libc::IN_CREATE | libc::IN_MODIFY | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+    crate::linux::inotify::vigiar("downloads", &[dir], ev, || {
+        crate::platform::post(0, WM_TRANSFER, 0, 0);
+        std::thread::sleep(std::time::Duration::from_millis(500)); // no máximo 2 avisos por segundo
+        true
+    });
+}
+
+/// O Plasma já mostra o progresso das cópias nas notificações dele.
+#[cfg(target_os = "linux")]
+fn janelas_de_copia() -> Vec<(isize, String)> {
+    Vec::new()
 }
 
 /// "45% concluído" → 0.45; "12,5% concluído" (vírgula decimal) → 0.125.
@@ -216,13 +259,13 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(download_name(Path::new(r"C:\d\relatorio.pdf.crdownload")), "relatorio.pdf");
-        assert_eq!(download_name(Path::new(r"C:\d\Não confirmado 123456.crdownload")), "arquivo");
-        assert_eq!(download_name(Path::new(r"C:\d\video.mp4.part")), "video.mp4");
+        assert_eq!(download_name(Path::new(r"relatorio.pdf.crdownload")), "relatorio.pdf");
+        assert_eq!(download_name(Path::new(r"Não confirmado 123456.crdownload")), "arquivo");
+        assert_eq!(download_name(Path::new(r"video.mp4.part")), "video.mp4");
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod live {
     #[test]
     #[ignore]

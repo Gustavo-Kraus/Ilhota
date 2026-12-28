@@ -16,13 +16,14 @@ pub const WM_MEDIA: u32 = crate::platform::WM_APP + 1;
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 
+#[derive(Clone)]
 pub struct Media {
     tx: Sender<Cmd>,
-    pub now: Arc<Mutex<Option<NowPlaying>>>,
+    pub state: Arc<Mutex<Option<NowPlaying>>>,
 }
 
 impl Media {
-    pub fn start() -> Media {
+    pub fn start(_: isize) -> Media {
         let (tx, rx) = channel();
         let now = Arc::new(Mutex::new(None));
         let shared = now.clone();
@@ -44,7 +45,7 @@ impl Media {
                 std::thread::sleep(Duration::from_secs(5));
             }
         });
-        Media { tx, now }
+        Media { tx, state: now }
     }
 
     pub fn send(&self, c: Cmd) {

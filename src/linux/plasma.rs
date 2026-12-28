@@ -58,8 +58,12 @@ pub struct Aberta {
 
 impl Aberta {
     #[cfg(test)]
-    pub fn com_estado(estado: u32) -> Aberta {
-        Aberta { estado, ..Default::default() }
+    pub fn com_estado(mut self, e: u32) -> Aberta {
+        self.estado = e;
+        self
+    }
+    pub fn maximizada(&self) -> bool {
+        self.estado & 4 != 0
     }
     pub fn ativa(&self) -> bool {
         self.estado & ATIVA != 0

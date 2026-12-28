@@ -504,7 +504,7 @@ fn botao(r: &mut Renderer, q: Rect, a: AcaoQuadro, marcado: bool, v: &VistaQuadr
 }
 
 /// Traço de um ícone desenhado numa grade de 20×20 centrada em `c`.
-fn risco(r: &Renderer, c: Ponto, cor: Color, fechado: bool, pontos: &[Ponto]) {
+fn risco(r: &mut Renderer, c: Ponto, cor: Color, fechado: bool, pontos: &[Ponto]) {
     let s = r.scale;
     let p: Vec<Ponto> = pontos.iter().map(|&(x, y)| (c.0 + (x - 10.0) * s, c.1 + (y - 10.0) * s)).collect();
     r.stroke_poly(&p, fechado, 1.5 * s, cor, 0);
@@ -520,43 +520,43 @@ fn arco(centro: Ponto, rx: f32, ry: f32, de: f32, ate: f32) -> Vec<Ponto> {
         .collect()
 }
 
-fn icone(r: &Renderer, f: Ferramenta, c: Ponto, cor: Color) {
-    let linha = |p: &[Ponto]| risco(r, c, cor, false, p);
-    let forma = |p: &[Ponto]| risco(r, c, cor, true, p);
+fn icone(r: &mut Renderer, f: Ferramenta, c: Ponto, cor: Color) {
+    let linha = |r: &mut Renderer, p: &[Ponto]| risco(r, c, cor, false, p);
+    let forma = |r: &mut Renderer, p: &[Ponto]| risco(r, c, cor, true, p);
     match f {
         Ferramenta::Mao => {
             for (x, y) in [(6.5, 5.0), (9.5, 3.0), (12.5, 4.0), (15.5, 6.0)] {
-                linha(&[(x, y), (x, 11.0)]);
+                linha(r, &[(x, y), (x, 11.0)]);
             }
-            linha(&[(15.5, 11.0), (15.0, 15.0), (12.5, 18.0), (9.0, 18.0), (6.5, 15.5), (3.0, 10.5), (4.5, 9.5), (6.5, 12.0), (6.5, 5.0)]);
+            linha(r, &[(15.5, 11.0), (15.0, 15.0), (12.5, 18.0), (9.0, 18.0), (6.5, 15.5), (3.0, 10.5), (4.5, 9.5), (6.5, 12.0), (6.5, 5.0)]);
         }
-        Ferramenta::Selecionar => forma(&[(5.0, 3.0), (16.0, 11.5), (11.0, 12.0), (13.5, 17.0), (11.0, 18.0), (8.5, 13.0), (5.0, 16.0)]),
-        Ferramenta::Retangulo => forma(&[
+        Ferramenta::Selecionar => forma(r, &[(5.0, 3.0), (16.0, 11.5), (11.0, 12.0), (13.5, 17.0), (11.0, 18.0), (8.5, 13.0), (5.0, 16.0)]),
+        Ferramenta::Retangulo => forma(r, &[
             (5.0, 4.0), (15.0, 4.0), (17.0, 6.0), (17.0, 14.0), (15.0, 16.0), (5.0, 16.0), (3.0, 14.0), (3.0, 6.0),
         ]),
-        Ferramenta::Losango => forma(&[(10.0, 2.0), (18.0, 10.0), (10.0, 18.0), (2.0, 10.0)]),
-        Ferramenta::Elipse => forma(&arco((10.0, 10.0), 7.5, 7.5, 0.0, 337.5)),
+        Ferramenta::Losango => forma(r, &[(10.0, 2.0), (18.0, 10.0), (10.0, 18.0), (2.0, 10.0)]),
+        Ferramenta::Elipse => forma(r, &arco((10.0, 10.0), 7.5, 7.5, 0.0, 337.5)),
         Ferramenta::Seta => {
-            linha(&[(3.0, 10.0), (17.0, 10.0)]);
-            linha(&[(12.5, 5.5), (17.0, 10.0), (12.5, 14.5)]);
+            linha(r, &[(3.0, 10.0), (17.0, 10.0)]);
+            linha(r, &[(12.5, 5.5), (17.0, 10.0), (12.5, 14.5)]);
         }
-        Ferramenta::Linha => linha(&[(3.0, 10.0), (17.0, 10.0)]),
+        Ferramenta::Linha => linha(r, &[(3.0, 10.0), (17.0, 10.0)]),
         Ferramenta::Caneta => {
-            forma(&[(3.0, 17.0), (4.0, 13.0), (14.0, 3.0), (17.0, 6.0), (7.0, 16.0)]);
-            linha(&[(12.0, 5.0), (15.0, 8.0)]);
+            forma(r, &[(3.0, 17.0), (4.0, 13.0), (14.0, 3.0), (17.0, 6.0), (7.0, 16.0)]);
+            linha(r, &[(12.0, 5.0), (15.0, 8.0)]);
         }
         Ferramenta::Texto => {
-            linha(&[(4.0, 17.0), (10.0, 3.0), (16.0, 17.0)]);
-            linha(&[(6.5, 12.0), (13.5, 12.0)]);
+            linha(r, &[(4.0, 17.0), (10.0, 3.0), (16.0, 17.0)]);
+            linha(r, &[(6.5, 12.0), (13.5, 12.0)]);
         }
         Ferramenta::Nota => {
-            forma(&[(4.0, 3.0), (16.0, 3.0), (16.0, 12.0), (11.0, 17.0), (4.0, 17.0)]);
-            linha(&[(16.0, 12.0), (11.0, 12.0), (11.0, 17.0)]);
+            forma(r, &[(4.0, 3.0), (16.0, 3.0), (16.0, 12.0), (11.0, 17.0), (4.0, 17.0)]);
+            linha(r, &[(16.0, 12.0), (11.0, 12.0), (11.0, 17.0)]);
         }
         Ferramenta::Borracha => {
-            forma(&[(2.5, 12.5), (11.5, 3.5), (17.0, 9.0), (9.0, 17.0), (7.0, 17.0)]);
-            linha(&[(7.0, 8.0), (13.0, 14.0)]);
-            linha(&[(9.0, 17.0), (17.0, 17.0)]);
+            forma(r, &[(2.5, 12.5), (11.5, 3.5), (17.0, 9.0), (9.0, 17.0), (7.0, 17.0)]);
+            linha(r, &[(7.0, 8.0), (13.0, 14.0)]);
+            linha(r, &[(9.0, 17.0), (17.0, 17.0)]);
         }
     }
 }
@@ -842,7 +842,9 @@ pub fn exportar(lista: Vec<Forma>, pasta: PathBuf, destino: &Path) -> Result<(),
     q.sel = q.formas.iter().map(|f| f.id).collect();
     let cx = q.limites_sel().ok_or("Não há nada para exportar.")?;
     let (w, h, k) = medida_png(cx, folga).ok_or("O desenho tem coordenadas inválidas.")?;
-    let erro = |e: windows::core::Error| format!("Não consegui gravar o PNG ({e}).");
+    fn erro(e: impl std::fmt::Display) -> String {
+        format!("Não consegui gravar o PNG ({e}).")
+    }
     let mut r = Renderer::new(w, h, k, "Segoe UI Variable Text").map_err(erro)?;
     let area = Rect::new(0.0, 0.0, w as f32, h as f32);
     let camera = Camera { origem: (cx.0 .0 - folga, cx.0 .1 - folga), zoom: 1.0 };
@@ -856,7 +858,7 @@ pub fn exportar(lista: Vec<Forma>, pasta: PathBuf, destino: &Path) -> Result<(),
     let gravado = r
         .save_png(&tmp.to_string_lossy())
         .map_err(erro)
-        .and_then(|()| std::fs::rename(&tmp, destino).map_err(|e| format!("Não consegui gravar o PNG ({e}).")));
+        .and_then(|()| std::fs::rename(&tmp, destino).map_err(erro));
     if gravado.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -923,7 +925,6 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::paginas::desenho::{ALTURA, LARGURA_MIN, LATERAL};
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     #[test]
     fn limites_do_png() {
@@ -942,7 +943,7 @@ mod tests {
     #[test]
     fn conversoes_hits_e_alcas() {
         // a fábrica WIC precisa de COM na thread do teste
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        crate::paginas::com();
         let s = 1.5;
         let mut r = Renderer::new(1290, 1080, s, "Segoe UI").unwrap();
         let area = Rect::new(360.0, 0.0, 1290.0, 1080.0);
@@ -1005,7 +1006,7 @@ mod tests {
 
     #[test]
     fn texto_de_forma_girada_cai_na_caixa_girada() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        crate::paginas::com();
         let mut r = Renderer::new(300, 300, 1.0, "Segoe UI").unwrap();
         let area = Rect::new(0.0, 0.0, 300.0, 300.0);
         // deitada 200x40 em volta de (150, 120); girada 90 graus fica de pé em x 130..170
@@ -1030,7 +1031,7 @@ mod tests {
 
     #[test]
     fn botoes_da_selecao_aparecem_e_cabem_na_janela() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        crate::paginas::com();
         let mut r = Renderer::new(1100, 720, 1.0, "Segoe UI").unwrap();
         // 40 px de barra de título e bordas
         let area = Rect::new(LATERAL, 0.0, 1100.0 - LATERAL, ALTURA - 40.0);
@@ -1061,7 +1062,7 @@ mod tests {
 
     #[test]
     fn janela_no_minimo_nao_corta_a_barra_nem_esconde_o_rodape() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        crate::paginas::com();
         let mut r = Renderer::new(1100, 720, 1.0, "Segoe UI").unwrap();
         // 16 px de moldura da janela
         let area = Rect::new(LATERAL, 0.0, LARGURA_MIN - 16.0 - LATERAL, 400.0);

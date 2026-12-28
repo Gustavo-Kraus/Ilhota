@@ -535,9 +535,8 @@ impl View {
     }
 }
 
-/// Opções da dock sem efeito no Linux: o painel é do Plasma (a Ilhota não mexe nele), Meta+1…9
-/// também, e as Páginas ainda não têm janela lá (`TEM_PAGINAS` em `dock_linux/mod.rs`).
-const SO_WINDOWS: &[&str] = &["dock_hide_taskbar", "dock_hotkeys", "dock_paginas"];
+/// Sem efeito no Linux: o painel é do Plasma, e a Ilhota não mexe nele.
+const SO_WINDOWS: &[&str] = &["dock_hide_taskbar"];
 
 pub fn items_in(cat: usize) -> impl Iterator<Item = (usize, &'static Item)> {
     ITEMS.iter().enumerate().filter(move |(_, it)| it.cat == cat && (cfg!(windows) || !SO_WINDOWS.contains(&it.key)))

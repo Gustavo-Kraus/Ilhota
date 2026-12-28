@@ -1,6 +1,8 @@
 //! Tela cheia e modo jogo (faixa de FPS, GPU e resumo da sessão).
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::linux::ilha::{deciding, is_fullscreen};
 
 impl App {
     pub(super) fn check_fullscreen(&mut self) {
@@ -63,8 +65,11 @@ impl App {
         self.game = Some(Game { pid, fps, err, nvml, gpu_temp, gpu_util: None, vram: None, ping: Some(ping::Ping::start(pid)), voice: None, msg: None, ticks: 0, name, started: Instant::now(), fps_sum: 0.0, fps_n: 0, low_sum: 0.0, low_n: 0 });
         unsafe {
             // o clique passa direto para o jogo
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as isize);
+            #[cfg(windows)]
+            {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as isize);
+            }
             SetTimer(self.hwnd, T_GAME, 250, None);
         }
         self.sampler.sample();
@@ -76,8 +81,11 @@ impl App {
         let summary = self.cfg.game_summary.then(|| session_text(&g.name, g.started.elapsed().as_secs(), g.fps_avg(), g.low_avg())).flatten();
         unsafe {
             let _ = KillTimer(self.hwnd, T_GAME);
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_TRANSPARENT.0 as isize));
+            #[cfg(windows)]
+            {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_TRANSPARENT.0 as isize));
+            }
         }
         self.paint();
         drop(g);
@@ -143,6 +151,7 @@ fn foreground_app_hidden(list: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn is_fullscreen(own: HWND, shadow: HWND) -> bool {
     unsafe {
         // a tela do recorte (Win+Shift+S) cobre tudo, mas não é jogo; e janela
@@ -186,6 +195,7 @@ fn is_fullscreen(own: HWND, shadow: HWND) -> bool {
     }
 }
 
+#[cfg(windows)]
 /// `false` para janelas que nunca são jogo/vídeo: o recorte de tela e janelas
 /// que não estão visíveis de verdade.
 fn counts_as_fullscreen(h: HWND) -> bool {
@@ -204,6 +214,7 @@ fn counts_as_fullscreen(h: HWND) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn is_snip_tool(exe: &str) -> bool {
     matches!(exe, "screenclippinghost" | "snippingtool" | "screensketch")
 }
@@ -242,6 +253,7 @@ pub(super) fn session_text(name: &str, secs: u64, fps: Option<f32>, low: Option<
     Some((title, sub))
 }
 
+#[cfg(windows)]
 /// A janela que manda na tela principal (onde a ilha fica): a da frente se estiver nela; senão a
 /// de cima dela. Clicar na outra tela não tira o vídeo/jogo em tela cheia desta.
 fn deciding() -> HWND {

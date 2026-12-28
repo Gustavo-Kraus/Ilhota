@@ -4,6 +4,7 @@
 use super::janelas::{vk, Botao, Cx, Evento};
 use crate::render::{Align, Color, Rect, Renderer, Shape};
 use std::path::PathBuf;
+use zbus::zvariant::Value;
 
 const FUNDO: Color = [0.165, 0.169, 0.188, 0.99];
 const TEXTO: Color = [0.94, 0.94, 0.96, 1.0];
@@ -252,13 +253,20 @@ pub struct Confirma {
     pub perigo: bool,
     /// O que fazer se confirmar (código de quem abriu).
     pub id: u32,
+    /// Só avisa: sem o "Cancelar".
+    aviso: bool,
     hits: [Rect; 2],
     hover: Option<usize>,
 }
 
 impl Confirma {
     pub fn nova(id: u32, titulo: &str, texto: &str, botao: &str, perigo: bool) -> Confirma {
-        Confirma { titulo: titulo.into(), texto: texto.into(), botao: botao.into(), perigo, id, hits: [Rect::default(); 2], hover: None }
+        Confirma { titulo: titulo.into(), texto: texto.into(), botao: botao.into(), perigo, id, aviso: false, hits: [Rect::default(); 2], hover: None }
+    }
+
+    /// Um recado com um botão só.
+    pub fn aviso(titulo: &str, texto: &str) -> Confirma {
+        Confirma { aviso: true, ..Confirma::nova(u32::MAX, titulo, texto, "Entendi", false) }
     }
 
     pub fn desenhar(&mut self, r: &mut Renderer, accent: Color) {
@@ -279,8 +287,11 @@ impl Confirma {
         let sim = Rect::new(q.x + w - 20.0 * s - bw, by, bw, 32.0 * s);
         let nao = Rect::new(sim.x - 104.0 * s, by, 96.0 * s, 32.0 * s);
         let cor = if self.perigo { [0.8, 0.27, 0.27, 1.0] } else { accent };
-        r.round_rect(nao, 8.0 * s, if self.hover == Some(1) { [1.0, 1.0, 1.0, 0.13] } else { SOBRE });
-        r.text("Cancelar", nao, 13.0 * s, TEXTO, Align::Center, false);
+        let nao = if self.aviso { Rect::default() } else { nao };
+        if !self.aviso {
+            r.round_rect(nao, 8.0 * s, if self.hover == Some(1) { [1.0, 1.0, 1.0, 0.13] } else { SOBRE });
+            r.text("Cancelar", nao, 13.0 * s, TEXTO, Align::Center, false);
+        }
         r.round_rect(sim, 8.0 * s, cor);
         if self.hover == Some(0) {
             r.round_rect(sim, 8.0 * s, SOBRE);
@@ -316,10 +327,38 @@ impl Confirma {
 
 /// Seletor de arquivo (ou pasta) do sistema, pelo portal. Bloqueia: chame numa thread.
 pub fn escolher_arquivo(titulo: &str, pasta: bool, comecar_em: Option<&std::path::Path>) -> Option<PathBuf> {
-    use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
+    let mut op = Opcoes::from([("directory", Value::from(pasta))]);
+    if let Some(p) = comecar_em.filter(|p| p.is_dir()) {
+        let mut b = p.as_os_str().as_bytes().to_vec();
+        b.push(0);
+        op.insert("current_folder", Value::from(b));
+    }
+    portal("OpenFile", titulo, op)
+}
+
+/// Seletor que só mostra os arquivos dos `padroes` ("*.png"). Bloqueia: chame numa thread.
+pub fn escolher_tipo(titulo: &str, nome: &str, padroes: &[&str]) -> Option<PathBuf> {
+    portal("OpenFile", titulo, Opcoes::from([("filters", filtro(nome, padroes))]))
+}
+
+/// "Salvar como", com o nome sugerido; o próprio seletor pergunta antes de substituir.
+/// Bloqueia: chame numa thread.
+pub fn salvar_arquivo(titulo: &str, sugestao: &str, nome: &str, padroes: &[&str]) -> Option<PathBuf> {
+    portal("SaveFile", titulo, Opcoes::from([("current_name", Value::from(sugestao.to_string())), ("filters", filtro(nome, padroes))]))
+}
+
+type Opcoes = std::collections::HashMap<&'static str, Value<'static>>;
+
+/// Um filtro do portal (`a(sa(us))`); 0 = padrão de nome.
+fn filtro(nome: &str, padroes: &[&str]) -> Value<'static> {
+    Value::from(vec![(nome.to_string(), padroes.iter().map(|p| (0u32, p.to_string())).collect::<Vec<_>>())])
+}
+
+fn portal(metodo: &str, titulo: &str, mut op: Opcoes) -> Option<PathBuf> {
+    use std::collections::HashMap;
     use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
     let r = (|| -> zbus::Result<Option<PathBuf>> {
         let conn = Connection::session()?;
         let nome = "org.freedesktop.portal.Desktop";
@@ -328,13 +367,8 @@ pub fn escolher_arquivo(titulo: &str, pasta: bool, comecar_em: Option<&std::path
         let quem = conn.unique_name().map(|n| n.trim_start_matches(':').replace('.', "_")).unwrap_or_default();
         let pedido = Proxy::new(&conn, nome, format!("/org/freedesktop/portal/desktop/request/{quem}/{ficha}"), "org.freedesktop.portal.Request")?;
         let mut fim = pedido.receive_signal("Response")?;
-        let mut op: HashMap<&str, Value> = HashMap::from([("handle_token", Value::from(ficha.as_str())), ("directory", Value::from(pasta))]);
-        if let Some(p) = comecar_em.filter(|p| p.is_dir()) {
-            let mut b = p.as_os_str().as_bytes().to_vec();
-            b.push(0);
-            op.insert("current_folder", Value::from(b));
-        }
-        let _: OwnedObjectPath = Proxy::new(&conn, nome, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser")?.call("OpenFile", &("", titulo, op))?;
+        op.insert("handle_token", Value::from(ficha.clone()));
+        let _: OwnedObjectPath = Proxy::new(&conn, nome, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser")?.call(metodo, &("", titulo, op))?;
         let Some(m) = fim.next() else { return Ok(None) };
         let (codigo, mut dados): (u32, HashMap<String, OwnedValue>) = m.body().deserialize()?;
         if codigo != 0 {

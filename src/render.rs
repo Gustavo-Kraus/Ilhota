@@ -8,9 +8,7 @@ mod imp;
 #[cfg(not(windows))]
 #[path = "render_skia.rs"]
 mod imp;
-pub use imp::Renderer;
-#[cfg(windows)]
-pub use imp::TextoLayout;
+pub use imp::{Renderer, TextoLayout};
 
 pub type Color = [f32; 4];
 

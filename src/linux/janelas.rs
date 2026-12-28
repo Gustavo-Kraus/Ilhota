@@ -139,6 +139,8 @@ pub trait Janela {
     /// Desenha o quadro inteiro. `r` já está limpo e do tamanho de `cx.w` × `cx.h`.
     fn desenhar(&mut self, r: &mut Renderer, cx: &mut Cx);
     fn evento(&mut self, e: Evento, cx: &mut Cx);
+    /// Logo antes de um quadro sair: passo da animação, mudança de tamanho.
+    fn antes(&mut self, _cx: &mut Cx) {}
     /// Pediram para fechar; `false` segura a janela aberta.
     fn fechando(&mut self, _cx: &mut Cx) -> bool {
         true
@@ -331,10 +333,18 @@ struct Portao {
     abertas: Vec<String>,
 }
 
-static PORTAO: Mutex<Portao> = Mutex::new(Portao { fila: Vec::new(), acorda: None, thread: None, abertas: Vec::new() });
+type Porta = &'static Mutex<Portao>;
+const FECHADO: Portao = Portao { fila: Vec::new(), acorda: None, thread: None, abertas: Vec::new() };
+static JANELAS: Mutex<Portao> = Mutex::new(FECHADO);
+/// A ilha tem a thread dela: uma janela pesada não atrasa a animação.
+static ILHA: Mutex<Portao> = Mutex::new(FECHADO);
 
-fn pedir(p: Pedido) {
-    let mut g = PORTAO.lock().unwrap();
+fn porta(chave: &str) -> Porta {
+    if chave == super::ilha::CHAVE { &ILHA } else { &JANELAS }
+}
+
+fn pedir(porta: Porta, p: Pedido) {
+    let mut g = porta.lock().unwrap();
     if g.acorda.is_none() {
         if !matches!(p, Pedido::Abrir(..)) {
             return; // sem janelas não há a quem avisar
@@ -343,9 +353,9 @@ fn pedir(p: Pedido) {
         g.acorda = Some(ping);
         g.fila.clear();
         g.thread = std::thread::Builder::new().name("janelas".into()).spawn(move || {
-            if let Err(e) = laco(fonte) {
+            if let Err(e) = laco(fonte, porta) {
                 crate::log(&format!("janelas: {e}"));
-                let mut g = PORTAO.lock().unwrap();
+                let mut g = porta.lock().unwrap();
                 g.acorda = None;
                 g.fila.clear();
                 g.abertas.clear();
@@ -365,33 +375,40 @@ pub fn abrir(o: Opcoes, criar: impl FnOnce(&mut Cx) -> Box<dyn Janela> + Send + 
 
 /// Como `abrir`, com o passe (xdg-activation) que deixa a janela tomar o foco.
 pub fn abrir_com(o: Opcoes, passe: Option<String>, criar: impl FnOnce(&mut Cx) -> Box<dyn Janela> + Send + 'static) {
-    pedir(Pedido::Abrir(o, Box::new(criar), passe));
+    pedir(porta(&o.chave), Pedido::Abrir(o, Box::new(criar), passe));
 }
 
 pub fn fechar(chave: &str) {
-    pedir(Pedido::Fechar(chave.into()));
+    pedir(porta(chave), Pedido::Fechar(chave.into()));
 }
 
 /// `Evento::Aviso` para a janela `chave`, de qualquer thread.
 pub fn avisar(chave: &str, msg: u32, wp: usize, lp: isize) {
-    pedir(Pedido::Aviso(chave.into(), msg, wp, lp));
+    pedir(porta(chave), Pedido::Aviso(chave.into(), msg, wp, lp));
 }
 
 /// Qualquer evento para a janela `chave`, de qualquer thread (resposta de seletor, etc.).
 pub fn mandar(chave: &str, e: Evento) {
-    pedir(Pedido::Mandar(chave.into(), e));
+    pedir(porta(chave), Pedido::Mandar(chave.into(), e));
 }
 
 pub fn aberta(chave: &str) -> bool {
-    PORTAO.lock().unwrap().abertas.iter().any(|c| c == chave)
+    porta(chave).lock().unwrap().abertas.iter().any(|c| c == chave)
 }
 
 /// Roteiro de teste (`ILHOTA_ROTEIRO=arquivo`), uma ação por linha, coordenadas em pixels:
 /// `janela chave` · `espera ms` · `mover x y` · `clicar x y` · `duplo x y` · `direito x y` ·
 /// `apertar x y` · `soltar x y` · `roda x y dentes` · `tecla ctrl+shift+F5` · `texto olá` ·
-/// `meio x y` · `sair` · `largar x y caminho` · `foto nome` (grava o quadro atual em $ILHOTA_FOTOS/nome.png) · `fechar`.
+/// `aviso msg wp lp` · `meio x y` · `sair` · `largar x y caminho` · `foto nome` (grava o quadro atual em $ILHOTA_FOTOS/nome.png) · `fechar` ·
+/// `mods ctrl+shift` · `png arquivo` (como se colasse a imagem).
 #[cfg(debug_assertions)]
 fn roteiro() {
+    static UMA: std::sync::Once = std::sync::Once::new();
+    let mut primeira = false;
+    UMA.call_once(|| primeira = true);
+    if !primeira {
+        return;
+    }
     let Some(txt) = std::env::var_os("ILHOTA_ROTEIRO").and_then(|p| std::fs::read_to_string(p).ok()) else { return };
     let _ = std::thread::Builder::new().name("roteiro".into()).spawn(move || {
         let mut chave = String::new();
@@ -420,6 +437,9 @@ fn roteiro() {
                 "sair" => m(Evento::Sair),
                 // largar x y caminho
                 "largar" => m(Evento::Largou { x, y, dados: Conteudo { arquivos: vec![resto.splitn(3, ' ').nth(2).unwrap_or("").into()], ..Default::default() } }),
+                "png" => m(Evento::Colou(Conteudo { png: std::fs::read(resto).ok(), ..Default::default() })),
+                // valem para os cliques seguintes, até outro `mods` (vazio solta)
+                "mods" => pedir(porta(&chave), Pedido::Mods(Mods { ctrl: resto.contains("ctrl"), shift: resto.contains("shift"), alt: resto.contains("alt"), logo: false })),
                 "roda" => m(Evento::Roda { x, y, dx: 0.0, dy: n.get(2).copied().unwrap_or(-1.0) }),
                 "texto" => resto.chars().for_each(|c| m(Evento::Letra(c))),
                 "tecla" => {
@@ -444,20 +464,22 @@ fn roteiro() {
                         f if f.len() > 1 && f.starts_with('f') => vk::F1 + f[1..].parse::<u32>().unwrap_or(1) - 1,
                         c => c.chars().next().map_or(0, |c| c.to_ascii_uppercase() as u32),
                     };
-                    pedir(Pedido::Mods(mods));
+                    pedir(porta(&chave), Pedido::Mods(mods));
                     m(Evento::Tecla { vk: v, sim: Keysym::NoSymbol, repetida: false });
                     let txt = if nome == "espaco" { " " } else { nome.as_str() };
                     let txt = (v >= 0x20 && txt.chars().count() == 1).then_some(txt);
                     letras(v, txt, mods).into_iter().for_each(|c| m(Evento::Letra(c)));
                     m(Evento::TeclaSolta { vk: v });
-                    pedir(Pedido::Mods(Mods::default()));
+                    pedir(porta(&chave), Pedido::Mods(Mods::default()));
                 }
                 "foto" => {
                     std::thread::sleep(Duration::from_millis(250));
                     if let Some(d) = std::env::var_os("ILHOTA_FOTOS").map(PathBuf::from) {
-                        pedir(Pedido::Foto(chave.clone(), d.join(format!("{resto}.png"))));
+                        pedir(porta(&chave), Pedido::Foto(chave.clone(), d.join(format!("{resto}.png"))));
                     }
                 }
+                // aviso para a ilha: mensagem wp lp
+                "aviso" => crate::platform::post(0, x as u32, y as usize, n.get(2).copied().unwrap_or(0.0) as isize),
                 "fechar" => fechar(&chave),
                 _ => eprintln!("roteiro: não entendi: {l}"),
             }
@@ -467,7 +489,16 @@ fn roteiro() {
 
 /// Espera a última janela fechar (para `ilhota --explorer` e afins, sem a ilha).
 pub fn esperar() {
-    let t = PORTAO.lock().unwrap().thread.take();
+    espera_thread(&JANELAS);
+}
+
+/// Espera a ilha fechar.
+pub fn esperar_ilha() {
+    espera_thread(&ILHA);
+}
+
+fn espera_thread(p: Porta) {
+    let t = p.lock().unwrap().thread.take();
     if let Some(t) = t {
         let _ = t.join();
     }
@@ -518,6 +549,7 @@ struct Item {
 }
 
 pub(super) struct Host {
+    porta: Porta,
     registry: RegistryState,
     seat: SeatState,
     outputs: OutputState,
@@ -586,7 +618,7 @@ impl Dispatch<fesc::WpFractionalScaleV1, u64> for Host {
     }
 }
 
-fn laco(fonte: ping::PingSource) -> Result<(), String> {
+fn laco(fonte: ping::PingSource, porta: Porta) -> Result<(), String> {
     fn txt(e: impl std::fmt::Display) -> String {
         e.to_string()
     }
@@ -597,6 +629,7 @@ fn laco(fonte: ping::PingSource) -> Result<(), String> {
     WaylandSource::new(conn.clone(), queue).insert(ev.handle()).map_err(txt)?;
     ev.handle().insert_source(fonte, |_, _, h: &mut Host| h.pedidos()).map_err(txt)?;
     let mut h = Host {
+        porta,
         registry: RegistryState::new(&globals),
         seat: SeatState::new(&globals, &qh),
         outputs: OutputState::new(&globals, &qh),
@@ -635,7 +668,7 @@ fn laco(fonte: ping::PingSource) -> Result<(), String> {
     loop {
         if h.itens.is_empty() {
             // some junto com a última janela, sem perder um pedido que chegou agora
-            let mut g = PORTAO.lock().unwrap();
+            let mut g = porta.lock().unwrap();
             if g.fila.is_empty() {
                 g.acorda = None;
                 g.abertas.clear();
@@ -662,7 +695,7 @@ fn laco(fonte: ping::PingSource) -> Result<(), String> {
 
 impl Host {
     fn pedidos(&mut self) {
-        let lista = std::mem::take(&mut PORTAO.lock().unwrap().fila);
+        let lista = std::mem::take(&mut self.porta.lock().unwrap().fila);
         for p in lista {
             match p {
                 Pedido::Abrir(o, criar, passe) => self.abrir(o, criar, passe),
@@ -774,7 +807,7 @@ impl Host {
             clique: None,
             passe,
         });
-        PORTAO.lock().unwrap().abertas.push(o.chave);
+        self.porta.lock().unwrap().abertas.push(o.chave);
         self.executa(id);
     }
 
@@ -812,7 +845,7 @@ impl Host {
         if let Some(v) = &i.viewport {
             v.destroy();
         }
-        PORTAO.lock().unwrap().abertas.retain(|c| *c != i.cx.chave);
+        self.porta.lock().unwrap().abertas.retain(|c| *c != i.cx.chave);
         self.com_foco = self.com_foco.filter(|f| *f != id);
         self.sob_mouse = self.sob_mouse.filter(|f| *f != id);
         self.sobre = self.sobre.filter(|f| f.0 != id);
@@ -1028,10 +1061,16 @@ impl Host {
 
     fn pinta(&mut self) {
         for p in 0..self.itens.len() {
-            let i = &mut self.itens[p];
+            // uma janela pode ter fechado ao desenhar a anterior; quem sobrou suja vem na volta seguinte
+            let Some(i) = self.itens.get_mut(p) else { break };
             if !i.pronta || !i.suja || i.quadro.is_some_and(|q| q.elapsed() < Duration::from_secs(1)) {
                 continue;
             }
+            let id = i.id;
+            i.corpo.antes(&mut i.cx);
+            self.executa(id);
+            let Some(p) = self.pos(id) else { break };
+            let i = &mut self.itens[p];
             i.suja = false;
             i.r.begin();
             i.cx.mods = self.mods;
@@ -1096,7 +1135,8 @@ impl Host {
         };
         let canos = canos(&oferta.with_mime_types(|m| m.to_vec()), |m| oferta.receive(m).ok());
         let _ = self.conn.flush();
-        ler_canos(canos, move |c| pedir(Pedido::Evento(id, Evento::Colou(c))));
+        let porta = self.porta;
+        ler_canos(canos, move |c| pedir(porta, Pedido::Evento(id, Evento::Colou(c))));
     }
 
     fn arrastar(&mut self, id: u64, arquivos: Vec<PathBuf>) {
@@ -1561,11 +1601,12 @@ impl DataDeviceHandler for Host {
         let canos = canos(&o.with_mime_types(|m| m.to_vec()), |m| o.receive(m).ok());
         let _ = self.conn.flush();
         let conn = self.conn.clone();
+        let porta = self.porta;
         ler_canos(canos, move |dados| {
             o.finish();
             o.destroy();
             let _ = conn.flush();
-            pedir(Pedido::Evento(id, Evento::Largou { x, y, dados }));
+            pedir(porta, Pedido::Evento(id, Evento::Largou { x, y, dados }));
         });
     }
 }

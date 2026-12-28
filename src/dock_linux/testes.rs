@@ -1,7 +1,7 @@
 use super::*;
 
 fn jan(id: u32, mae: u32, estado: u32, x: i32) -> Aberta {
-    let mut j = Aberta::com_estado(estado);
+    let mut j = Aberta::default().com_estado(estado);
     (j.id, j.mae, j.geo) = (id, mae, (x, 0, 100, 100));
     j
 }
