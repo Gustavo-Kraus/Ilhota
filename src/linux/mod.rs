@@ -10,12 +10,14 @@ pub mod clip;
 pub mod janelas;
 pub mod menu;
 pub mod pergunta;
+pub mod plasma;
 pub mod programas;
 pub mod segredos;
 pub mod terminal;
-mod mpris;
+pub mod mpris;
 mod snapshot;
 mod stats;
+pub use stats::battery as bateria;
 
 use crate::config::{self, Config};
 use crate::face;
@@ -352,6 +354,7 @@ impl App {
             self.r.set_font(&self.cfg.font_family);
             self.resize_surface();
             self.dirty = true;
+            crate::dock_win::configure(1, &self.cfg);
         }
     }
 
@@ -368,7 +371,7 @@ impl App {
 
     /// Avisos das threads (música, letra, clima).
     fn messages(&mut self) {
-        for (msg, _, _) in crate::platform::take_messages() {
+        for (msg, n, _) in crate::platform::take_messages() {
             match msg {
                 mpris::WM_MEDIA => self.media_changed(),
                 lyrics::WM_LYRICS => {
@@ -378,6 +381,14 @@ impl App {
                 }
                 weather::WM_WEATHER => self.weather_now = self.weather.state.lock().unwrap().clone(),
                 WM_UPDATE => self.update_ready(),
+                crate::dock_win::WM_DOCK => match n {
+                    2 => crate::platform::open(&config::path().to_string_lossy()),
+                    3 => {} // a dock gravou os fixados: o `second_tick` relê a config
+                    4 => self.media.send(Cmd::TogglePlay),
+                    5 => self.media.send(Cmd::Next),
+                    6 => self.media.send(Cmd::Prev),
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -408,6 +419,7 @@ impl App {
             _ => true,
         };
         self.now = new;
+        crate::dock_win::midia(self.now.as_ref());
         if changed_track {
             self.lyrics_now = None;
             self.lyr.clear();
@@ -659,6 +671,7 @@ pub fn main() {
             crate::conexoes::janela::abrir(cor());
             return janelas::esperar();
         }
+        Some("--dock") => return crate::dock_win::sozinha(load_config()),
         Some("--icones") => {
             if let Err(e) = snapshot::icones(args.get(2).map(|s| s.as_str()).unwrap_or("icones.png")) {
                 eprintln!("{e}");
@@ -729,6 +742,7 @@ pub fn main() {
     };
     layer.set_size(w, h);
     layer.commit();
+    crate::dock_win::configure(1, &cfg);
 
     let pool = ou_sai(SlotPool::new((w * h * 4) as usize, &shm), "reservar memória para os quadros");
     let r = ou_sai(Renderer::new(w as i32, h as i32, 1.0, &cfg.font_family), "preparar o desenho");

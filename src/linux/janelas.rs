@@ -7,6 +7,7 @@
 //! Quem usa implementa [`Janela`] e chama [`abrir`]. Coordenadas sempre em pixels de
 //! verdade (já com a escala, inclusive 1,25), como no Windows.
 
+use super::plasma::{Aberta, Acao, Plasma};
 use crate::render::{Rect, Renderer};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
@@ -36,6 +37,7 @@ use std::time::{Duration, Instant};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_data_device, wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_protocols::ext::background_effect::v1::client::{ext_background_effect_manager_v1 as dman, ext_background_effect_surface_v1 as dsup};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1 as fman, wp_fractional_scale_v1 as fesc};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1;
@@ -129,6 +131,8 @@ pub enum Evento {
     Largou { x: f32, y: f32, dados: Conteudo },
     /// O arrasto que saiu desta janela acabou (`true` = o destino moveu os arquivos).
     ArrastoFim(bool),
+    /// Janelas abertas dos outros programas (`cx.vigiar_abertas`); `None` = o compositor não deixa ver.
+    Abertas(Option<std::sync::Arc<Vec<Aberta>>>),
 }
 
 pub trait Janela {
@@ -150,6 +154,7 @@ pub enum Tipo {
     /// redimensionar ficam por conta daqui.
     SemBorda,
     /// Superfície fixa na tela (dock, painéis). `margem`: topo, direita, baixo, esquerda.
+    /// Largura ou altura 0 = a tela toda (com as duas bordas daquele lado na `ancora`).
     Camada { camada: Layer, ancora: Anchor, reserva: i32, margem: (i32, i32, i32, i32), teclado: KeyboardInteractivity },
 }
 
@@ -184,6 +189,11 @@ enum Cmd {
     Reserva(i32),
     Entrada(Vec<Rect>),
     Teclado(KeyboardInteractivity),
+    Desfoque(Option<(Rect, f32)>),
+    VigiarAbertas,
+    Aberta(u32, Acao),
+    IconeEm(u32, Option<Rect>),
+    MostrarMesa,
 }
 
 /// O que a janela sabe e pode pedir. Os pedidos valem quando o evento termina.
@@ -197,6 +207,12 @@ pub struct Cx {
     pub maximizada: bool,
     pub ativa: bool,
     pub chave: String,
+    /// O monitor onde a janela está, em pixels lógicos da área de trabalho (vazio até aparecer).
+    pub tela: Rect,
+    /// Opacidade da janela inteira (1 = normal), para aparecer e sumir aos poucos.
+    pub alfa: f32,
+    /// O compositor sabe desfocar o que está atrás (`desfoque`).
+    pub sabe_desfocar: bool,
     cmds: Vec<Cmd>,
 }
 
@@ -269,6 +285,25 @@ impl Cx {
     }
     pub fn teclado(&mut self, k: KeyboardInteractivity) {
         self.cmds.push(Cmd::Teclado(k));
+    }
+    /// Desfoca o que está atrás deste retângulo de cantos redondos (em pixels); `None` tira.
+    pub fn desfoque(&mut self, area: Option<(Rect, f32)>) {
+        self.cmds.push(Cmd::Desfoque(area));
+    }
+    /// Passa a receber `Evento::Abertas` a cada mudança nas janelas dos outros programas.
+    pub fn vigiar_abertas(&mut self) {
+        self.cmds.push(Cmd::VigiarAbertas);
+    }
+    /// Ativa, minimiza ou fecha a janela `id` de outro programa.
+    pub fn agir(&mut self, id: u32, a: Acao) {
+        self.cmds.push(Cmd::Aberta(id, a));
+    }
+    /// Onde fica o ícone da janela `id`: o KWin anima o minimizar para lá.
+    pub fn icone_em(&mut self, id: u32, r: Option<Rect>) {
+        self.cmds.push(Cmd::IconeEm(id, r));
+    }
+    pub fn mostrar_mesa(&mut self) {
+        self.cmds.push(Cmd::MostrarMesa);
     }
 }
 
@@ -354,7 +389,7 @@ pub fn aberta(chave: &str) -> bool {
 /// Roteiro de teste (`ILHOTA_ROTEIRO=arquivo`), uma ação por linha, coordenadas em pixels:
 /// `janela chave` · `espera ms` · `mover x y` · `clicar x y` · `duplo x y` · `direito x y` ·
 /// `apertar x y` · `soltar x y` · `roda x y dentes` · `tecla ctrl+shift+F5` · `texto olá` ·
-/// `foto nome` (grava o quadro atual em $ILHOTA_FOTOS/nome.png) · `fechar`.
+/// `meio x y` · `sair` · `largar x y caminho` · `foto nome` (grava o quadro atual em $ILHOTA_FOTOS/nome.png) · `fechar`.
 #[cfg(debug_assertions)]
 fn roteiro() {
     let Some(txt) = std::env::var_os("ILHOTA_ROTEIRO").and_then(|p| std::fs::read_to_string(p).ok()) else { return };
@@ -381,6 +416,10 @@ fn roteiro() {
                 "direito" => clique(Botao::Dir, 1),
                 "apertar" => m(Evento::Apertar { x, y, botao: Botao::Esq, cliques: 1 }),
                 "soltar" => m(Evento::Soltar { x, y, botao: Botao::Esq }),
+                "meio" => clique(Botao::Meio, 1),
+                "sair" => m(Evento::Sair),
+                // largar x y caminho
+                "largar" => m(Evento::Largou { x, y, dados: Conteudo { arquivos: vec![resto.splitn(3, ' ').nth(2).unwrap_or("").into()], ..Default::default() } }),
                 "roda" => m(Evento::Roda { x, y, dx: 0.0, dy: n.get(2).copied().unwrap_or(-1.0) }),
                 "texto" => resto.chars().for_each(|c| m(Evento::Letra(c))),
                 "tecla" => {
@@ -466,6 +505,9 @@ struct Item {
     inteira: i32,
     viewport: Option<wp_viewport::WpViewport>,
     fracao: Option<fesc::WpFractionalScaleV1>,
+    desfoque: Option<dsup::ExtBackgroundEffectSurfaceV1>,
+    saida: Option<wl_output::WlOutput>,
+    vigia: bool,
     pronta: bool,
     suja: bool,
     quadro: Option<Instant>,
@@ -475,7 +517,7 @@ struct Item {
     passe: Option<String>,
 }
 
-struct Host {
+pub(super) struct Host {
     registry: RegistryState,
     seat: SeatState,
     outputs: OutputState,
@@ -487,6 +529,9 @@ struct Host {
     dispositivo: Option<DataDevice>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     fracoes: Option<fman::WpFractionalScaleManagerV1>,
+    desfoques: Option<dman::ExtBackgroundEffectManagerV1>,
+    sabe_desfocar: bool,
+    pub(super) plasma: Plasma,
     ativacao: Option<xdg_activation_v1::XdgActivationV1>,
     laco: LoopHandle<'static, Host>,
     conn: Connection,
@@ -519,6 +564,20 @@ impl Dispatch<fman::WpFractionalScaleManagerV1, ()> for Host {
 impl Dispatch<xdg_activation_v1::XdgActivationV1, ()> for Host {
     fn event(_: &mut Self, _: &xdg_activation_v1::XdgActivationV1, _: xdg_activation_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
+impl Dispatch<dman::ExtBackgroundEffectManagerV1, ()> for Host {
+    fn event(h: &mut Self, _: &dman::ExtBackgroundEffectManagerV1, e: dman::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let dman::Event::Capabilities { flags } = e {
+            h.sabe_desfocar = flags.into_result().is_ok_and(|f| f.contains(dman::Capability::Blur));
+            for i in &mut h.itens {
+                i.cx.sabe_desfocar = h.sabe_desfocar;
+                i.suja = true;
+            }
+        }
+    }
+}
+impl Dispatch<dsup::ExtBackgroundEffectSurfaceV1, ()> for Host {
+    fn event(_: &mut Self, _: &dsup::ExtBackgroundEffectSurfaceV1, _: dsup::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
 impl Dispatch<fesc::WpFractionalScaleV1, u64> for Host {
     fn event(h: &mut Self, _: &fesc::WpFractionalScaleV1, e: fesc::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
         if let fesc::Event::PreferredScale { scale } = e {
@@ -550,6 +609,9 @@ fn laco(fonte: ping::PingSource) -> Result<(), String> {
         viewporter: globals.bind(&qh, 1..=1, ()).ok(),
         fracoes: globals.bind(&qh, 1..=1, ()).ok(),
         ativacao: globals.bind(&qh, 1..=1, ()).ok(),
+        desfoques: globals.bind(&qh, 1..=1, ()).ok(),
+        sabe_desfocar: false,
+        plasma: Plasma::default(),
         laco: ev.handle(),
         conn,
         qh,
@@ -586,6 +648,7 @@ fn laco(fonte: ping::PingSource) -> Result<(), String> {
         let espera = h.espera();
         ev.dispatch(espera, &mut h).map_err(txt)?;
         h.relogio();
+        h.avisa_abertas();
         h.pinta();
     }
     drop(h);
@@ -655,15 +718,17 @@ impl Host {
         // sem viewport a escala fracionada não tem como ser aplicada
         let fracao = self.fracoes.as_ref().filter(|_| viewport.is_some()).map(|f| f.get_fractional_scale(&surface, &self.qh, id));
         let (w, h) = (o.largura.max(1), o.altura.max(1));
+        // painel aberto a partir da dock nasce no monitor dela
+        let saida = self.sob_mouse.and_then(|m| self.pos(m)).and_then(|p| self.itens[p].saida.clone());
         let mut sem_borda = false;
         let surf = match (&o.tipo, &self.camadas) {
             (Tipo::Camada { camada, ancora, reserva, margem, teclado }, Some(shell)) => {
-                let l = shell.create_layer_surface(&self.qh, surface, *camada, Some(o.chave.clone()), None);
+                let l = shell.create_layer_surface(&self.qh, surface, *camada, Some(o.chave.clone()), saida.as_ref());
                 l.set_anchor(*ancora);
                 l.set_exclusive_zone(*reserva);
                 l.set_margin(margem.0, margem.1, margem.2, margem.3);
                 l.set_keyboard_interactivity(*teclado);
-                l.set_size(w, h);
+                l.set_size(o.largura, o.altura);
                 l.commit();
                 Surf::Camada(l)
             }
@@ -682,7 +747,7 @@ impl Host {
             crate::log("janelas: sem memória para abrir");
             return;
         };
-        let mut cx = Cx { w: w as f32, h: h as f32, s: 1.0, mods: self.mods, maximizada: false, ativa: false, chave: o.chave.clone(), cmds: Vec::new() };
+        let mut cx = Cx { w: w as f32, h: h as f32, s: 1.0, mods: self.mods, maximizada: false, ativa: false, chave: o.chave.clone(), tela: self.tela(saida.as_ref()), alfa: 1.0, sabe_desfocar: self.sabe_desfocar, cmds: Vec::new() };
         let corpo = criar(&mut cx);
         self.itens.push(Item {
             id,
@@ -698,6 +763,9 @@ impl Host {
             inteira: 1,
             viewport,
             fracao,
+            desfoque: None,
+            saida,
+            vigia: false,
             pronta: false,
             suja: true,
             quadro: None,
@@ -735,6 +803,9 @@ impl Host {
             return;
         }
         let i = self.itens.remove(p);
+        if let Some(d) = &i.desfoque {
+            d.destroy();
+        }
         if let Some(f) = &i.fracao {
             f.destroy();
         }
@@ -805,6 +876,8 @@ impl Host {
                         }
                         Surf::Janela(_) => i.livre = (w, h),
                     }
+                    // 0 = a tela toda: a largura de verdade vem no configure
+                    let (w, h) = (if w == 0 { i.lw } else { w }, if h == 0 { i.lh } else { h });
                     self.redimensiona(id, w, h);
                 }
                 Cmd::Margem(t, d, b, e) => {
@@ -835,8 +908,50 @@ impl Host {
                         l.commit();
                     }
                 }
+                Cmd::Desfoque(area) => {
+                    let Some(m) = &self.desfoques else { continue };
+                    let d = i.desfoque.get_or_insert_with(|| m.get_background_effect(i.surf.wl(), &self.qh, ()));
+                    if let Ok(reg) = Region::new(&self.compositor) {
+                        for (x, y, w, h) in area.map(|(r, raio)| faixas(r, raio, i.cx.s)).unwrap_or_default() {
+                            reg.add(x, y, w, h);
+                        }
+                        d.set_blur_region(area.is_some().then(|| reg.wl_region()));
+                        i.surf.wl().commit();
+                    }
+                }
+                Cmd::VigiarAbertas => {
+                    i.vigia = true;
+                    self.plasma.ligar(&self.registry, &self.qh);
+                }
+                Cmd::Aberta(j, a) => self.plasma.agir(j, a),
+                Cmd::IconeEm(j, r) => {
+                    let s = i.cx.s;
+                    let r = r.map(|r| ((r.x / s).max(0.0) as u32, (r.y / s).max(0.0) as u32, (r.w / s) as u32, (r.h / s) as u32));
+                    self.plasma.icone_em(j, i.surf.wl(), r);
+                }
+                Cmd::MostrarMesa => self.plasma.mostrar_mesa(),
             }
         }
+    }
+
+    fn avisa_abertas(&mut self) {
+        if std::mem::take(&mut self.plasma.mudou) {
+            let l = self.plasma.lista();
+            for id in self.itens.iter().filter(|i| i.vigia).map(|i| i.id).collect::<Vec<_>>() {
+                self.manda(id, Evento::Abertas(l.clone()));
+            }
+        }
+    }
+
+    /// Lugar e tamanho lógicos do monitor (sem saber qual, o primeiro).
+    fn tela(&self, o: Option<&wl_output::WlOutput>) -> Rect {
+        let i = match o {
+            Some(o) => self.outputs.info(o),
+            None => self.outputs.outputs().next().and_then(|o| self.outputs.info(&o)),
+        };
+        let Some(i) = i else { return Rect::default() };
+        let ((x, y), (w, h)) = (i.logical_position.unwrap_or(i.location), i.logical_size.unwrap_or_default());
+        Rect::new(x as f32, y as f32, w as f32, h as f32)
     }
 
     fn poe_cursor(&mut self, c: Cursor) {
@@ -931,6 +1046,11 @@ impl Host {
                 continue;
             };
             i.r.copy_bgra(tela);
+            if i.cx.alfa < 1.0 {
+                // premultiplicado: a opacidade vale para os quatro canais
+                let a = (i.cx.alfa.max(0.0) * 256.0) as u16;
+                tela.iter_mut().for_each(|b| *b = ((*b as u16 * a) >> 8) as u8);
+            }
             let s = i.surf.wl();
             match &i.viewport {
                 Some(v) if i.fracao.is_some() => v.set_destination(i.lw as i32, i.lh as i32),
@@ -1000,6 +1120,26 @@ impl Host {
             self.manda(id, Evento::Letra(c));
         }
     }
+}
+
+/// Retângulo de cantos redondos (pixels) em faixas lógicas, que é o que uma região aceita.
+fn faixas(r: Rect, raio: f32, s: f32) -> Vec<(i32, i32, i32, i32)> {
+    let (x0, y0, x1, y1) = (r.x / s, r.y / s, (r.x + r.w) / s, (r.y + r.h) / s);
+    let q = (raio / s).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+    let n = q.ceil() as i32;
+    let faixa = |y: i32, h: i32, dentro: f32| {
+        let (a, b) = ((x0 + dentro).ceil() as i32, (x1 - dentro).floor() as i32);
+        (a, y, (b - a).max(0), h)
+    };
+    let (topo, base) = (y0.ceil() as i32, y1.floor() as i32);
+    let mut v = vec![faixa(topo + n, (base - topo - 2 * n).max(0), 0.0)];
+    for i in 0..n {
+        let d = q - (i as f32 + 0.5);
+        let dentro = q - (q * q - d * d).max(0.0).sqrt();
+        v.push(faixa(topo + i, 1, dentro));
+        v.push(faixa(base - 1 - i, 1, dentro));
+    }
+    v
 }
 
 /// O que o WM_CHAR do Windows mandaria para esta tecla.
@@ -1159,7 +1299,14 @@ impl CompositorHandler for Host {
             i.quadro = None;
         }
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, s: &wl_surface::WlSurface, o: &wl_output::WlOutput) {
+        let tela = self.tela(Some(o));
+        if let Some(i) = self.itens.iter_mut().find(|i| i.surf.wl() == s) {
+            i.saida = Some(o.clone());
+            i.cx.tela = tela;
+            self.plasma.mudou = true; // quem mede tela cheia confere no monitor certo
+        }
+    }
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
@@ -1168,7 +1315,10 @@ impl OutputHandler for Host {
         &mut self.outputs
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, o: wl_output::WlOutput) {
+        let tela = self.tela(Some(&o));
+        self.itens.iter_mut().filter(|i| i.saida.as_ref() == Some(&o)).for_each(|i| i.cx.tela = tela);
+    }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
@@ -1388,7 +1538,10 @@ impl DataDeviceHandler for Host {
         if let Some(o) = self.dispositivo.as_ref().and_then(|d| d.data().drag_offer()) {
             let mime = o.with_mime_types(|m| [URI, TEXTO, "text/plain"].into_iter().find(|t| m.iter().any(|x| x == t)));
             o.accept_mime_type(o.serial, mime.map(String::from));
-            o.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+            // soltar na dock abre ou copia: aceitar "mover" faria a origem apagar o dela
+            let camada = self.pos(id).is_some_and(|p| matches!(self.itens[p].surf, Surf::Camada(_)));
+            let (pode, prefere) = if camada { (DndAction::Copy, DndAction::Copy) } else { (DndAction::Copy | DndAction::Move, DndAction::Move) };
+            o.set_actions(pode, prefere);
         }
         self.arrasto_em(id, x, y);
     }
@@ -1522,6 +1675,15 @@ mod testes {
         assert!(letras(vk::DELETE, Some("\u{7f}"), Mods::default()).is_empty());
         assert_eq!(vk_de(Keysym::from_char('q')), 0x51);
         assert_eq!(vk_de(Keysym::F5), 0x74);
+    }
+
+    #[test]
+    fn faixas_do_desfoque_ficam_dentro_e_fecham_a_altura() {
+        let v = faixas(Rect::new(10.0, 20.0, 200.0, 50.0), 20.0, 1.25);
+        assert_eq!(v.iter().map(|f| f.3).sum::<i32>(), 40);
+        assert!(v.iter().all(|f| f.0 >= 8 && f.0 + f.2 <= 168 && f.1 >= 16 && f.1 + f.3 <= 56));
+        // a primeira linha é mais curta que o meio
+        assert!(v[1].2 < v[0].2);
     }
 
     #[test]

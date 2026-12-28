@@ -68,6 +68,9 @@ mod layouts;
 mod games;
 #[cfg(windows)]
 mod dock_win;
+#[cfg(target_os = "linux")]
+#[path = "dock_linux/mod.rs"]
+mod dock_win;
 #[cfg(windows)]
 mod corsair;
 #[cfg(windows)]

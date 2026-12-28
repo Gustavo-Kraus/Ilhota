@@ -53,7 +53,7 @@ fn exec_quote(p: &Path) -> String {
 
 fn desktop_entry(exe: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Ilhota\nComment=Ilha dinâmica no topo da tela\nExec={}\nIcon=media-playback-start\nTerminal=false\nCategories=Utility;\nX-KDE-autostart-after=panel\n",
+        "[Desktop Entry]\nType=Application\nName=Ilhota\nComment=Ilha dinâmica no topo da tela\nExec={}\nIcon=media-playback-start\nTerminal=false\nCategories=Utility;\nX-KDE-autostart-after=panel\nX-KDE-Wayland-Interfaces=org_kde_plasma_window_management\n",
         exec_quote(exe)
     )
 }

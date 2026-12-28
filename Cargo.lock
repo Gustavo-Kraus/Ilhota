@@ -1105,6 +1105,7 @@ dependencies = [
  "toml_edit 0.22.27",
  "wayland-client",
  "wayland-protocols",
+ "wayland-scanner",
  "webpki-roots 0.26.11",
  "windows",
  "windows-core",

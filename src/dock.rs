@@ -1,10 +1,11 @@
 //! Dock da Ilhota: barra de apps flutuante embaixo, no centro, com cantos
 //! arredondados, fundo translúcido e ícones que crescem perto do mouse.
 //! Aqui fica a parte comum (conta do tamanho de cada ícone e o desenho); a
-//! janela, os apps abertos e os cliques ficam em `dock_win.rs`.
+//! janela, os apps abertos e os cliques ficam em `dock_win.rs` (Windows) e `dock_linux/` (KDE Plasma).
 
 use crate::config::Config;
 use crate::render::{with_alpha, Align, Color, Fill, Rect, Renderer, Shape};
+use std::path::{Path, PathBuf};
 
 /// O que cada posição da dock é.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,6 +633,164 @@ pub fn theme_colors(theme: &str, island_bg: Color, island_fg: Color, opacity: f3
 /// Posição de destino ao arrastar: quantos outros ícones de app ficam à esquerda de `x`.
 pub fn drop_index(centers: &[f32], x: f32) -> usize {
     centers.iter().filter(|c| **c < x).count()
+}
+
+// ---------- contas e formatos comuns ao Windows e ao Linux ----------
+
+/// O que a ilha manda: notificações por app e barras de progresso.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// (nome do app da notificação, quantas)
+    pub badges: Vec<(String, u32)>,
+    /// (quem mostra — chave do app ou nome do exe, em ordem de preferência —, fração; `None` = sem total)
+    pub progress: Vec<(Vec<String>, Option<f32>)>,
+    /// Apps usando câmera / microfone agora.
+    pub cam: Vec<String>,
+    pub mic: Vec<String>,
+}
+
+/// "(3) WhatsApp", "[12] Caixa de entrada" → o número.
+pub fn title_count(t: &str) -> u32 {
+    let t = t.trim_start();
+    let close = match t.chars().next() {
+        Some('(') => ')',
+        Some('[') => ']',
+        _ => return 0,
+    };
+    let Some(end) = t[1..].find(close) else { return 0 };
+    let inner = t[1..1 + end].trim().trim_end_matches('+');
+    if inner.is_empty() || inner.len() > 4 || !inner.chars().all(|c| c.is_ascii_digit()) {
+        return 0;
+    }
+    inner.parse().unwrap_or(0)
+}
+
+/// Casa um nome solto ("Spotify.exe", "WhatsApp", "Google Chrome") com o app.
+pub fn app_matches(stem: &str, name: &str, hint: &str) -> bool {
+    if hint.trim().is_empty() {
+        return false;
+    }
+    // hint curto ("e", "a") não pode casar com qualquer nome que tenha essa letra
+    (stem.len() >= 3 && hint.contains(stem)) || (name.len() >= 3 && (hint.contains(name) || (hint.len() >= 3 && name.contains(hint))))
+}
+
+/// Grupos da config: "Trabalho = code, chrome; Jogos = steam, discord".
+pub fn groups(s: &str) -> Vec<(String, Vec<String>)> {
+    s.split([';', '\n'])
+        .filter_map(|g| {
+            let (name, list) = g.split_once('=')?;
+            let name = name.trim();
+            let items: Vec<String> = list.split([',', '|']).map(|x| x.trim().trim_matches('"').to_string()).filter(|x| !x.is_empty()).collect();
+            (!name.is_empty() && !items.is_empty()).then(|| (name.to_string(), items))
+        })
+        .collect()
+}
+
+/// Um evento da agenda para o calendário do relógio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Agenda {
+    pub title: String,
+    /// "hoje 15:00", "amanhã 9:00".
+    pub when: String,
+    pub link: String,
+}
+
+pub const WEEKDAYS: [&str; 7] = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
+pub const MONTHS: [&str; 12] = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+pub const MONTHS_LONG: [&str; 12] = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
+
+/// Texto do relógio: "18:42\nqui, 4 dez" (com bateria: "4 dez · 87%").
+pub fn clock_text(h: u16, mi: u16, wd: u16, day: u16, month: u16, battery: Option<u8>) -> String {
+    let mon = MONTHS[(month.clamp(1, 12) - 1) as usize];
+    match battery {
+        Some(b) => format!("{h}:{mi:02}\n{day} {mon} · {b}%"),
+        None => format!("{h}:{mi:02}\n{}, {day} {mon}", WEEKDAYS[(wd % 7) as usize]),
+    }
+}
+
+/// Dias do mês e em que dia da semana ele começa (0 = domingo).
+pub fn month_grid(year: i32, month: u32) -> (u32, u32) {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    // Zeller (Sakamoto)
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if month < 3 { year - 1 } else { year };
+    let wd = (y + y / 4 - y / 100 + y / 400 + T[(month as usize - 1) % 12] + 1).rem_euclid(7);
+    (days, wd as u32)
+}
+
+/// Pasta de apps na lista de fixados: "@Nome>app1>app2".
+pub fn folder_parse(p: &str) -> Option<(String, Vec<String>)> {
+    let rest = p.strip_prefix('@')?;
+    let mut it = rest.split('>');
+    let name = it.next()?.trim().to_string();
+    let items: Vec<String> = it.map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+    (!name.is_empty()).then_some((name, items))
+}
+
+pub fn folder_pin(name: &str, items: &[String]) -> String {
+    let mut s = format!("@{}", name.replace(['>', '|', '@'], " "));
+    for i in items {
+        s.push('>');
+        s.push_str(i);
+    }
+    s
+}
+
+/// Arquivos mais recentes da pasta (para a pilha).
+pub fn recent_files(dir: &Path, n: usize) -> Vec<(PathBuf, String)> {
+    const TEMP: &[&str] = &["crdownload", "part", "partial", "download", "opdownload", "tmp"];
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with('.') || name.starts_with('~') || name == "desktop.ini" || name == "thumbs.db" {
+                return None;
+            }
+            let ext = Path::new(&name).extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            if TEMP.contains(&ext.as_str()) {
+                return None;
+            }
+            let md = e.metadata().ok()?;
+            let t = md.modified().or_else(|_| md.created()).ok()?;
+            Some((t, e.path()))
+        })
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().take(n).map(|(_, p)| (p.clone(), p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())).collect()
+}
+
+/// Fixados da config ("C:\...\app.exe|C:\...\atalho.lnk").
+pub fn pins(s: &str) -> Vec<String> {
+    s.split('|').map(|p| p.trim().trim_matches('"').to_string()).filter(|p| !p.is_empty()).collect()
+}
+
+/// Link de reunião aceito para abrir: só `https://` sem espaços (o texto do convite não é confiável).
+pub fn link_https(s: &str) -> bool {
+    s.starts_with("https://") && !s.chars().any(char::is_whitespace)
+}
+
+/// Corta o texto com "…" para caber em `max` pixels.
+pub fn fit_text(r: &mut Renderer, t: &str, max: f32, size: f32, bold: bool) -> String {
+    if r.text_width(t, size, bold) <= max {
+        return t.to_string();
+    }
+    let mut v: Vec<char> = t.chars().collect();
+    while v.len() > 1 {
+        v.pop();
+        let c = format!("{}…", v.iter().collect::<String>().trim_end());
+        if r.text_width(&c, size, bold) <= max {
+            return c;
+        }
+    }
+    "…".into()
 }
 
 #[cfg(test)]

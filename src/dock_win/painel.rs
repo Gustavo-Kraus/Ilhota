@@ -1000,11 +1000,6 @@ impl Dock {
     }
 }
 
-/// Link de reunião aceito para abrir: só `https://` sem espaços (o texto do convite não é confiável).
-pub(super) fn link_https(s: &str) -> bool {
-    s.starts_with("https://") && !s.chars().any(char::is_whitespace)
-}
-
 #[cfg(test)]
 mod tests {
     use super::link_https;
