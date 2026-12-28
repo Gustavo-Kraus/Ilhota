@@ -6,33 +6,81 @@ pub mod batch;
 mod busca;
 mod comandos;
 mod desenho;
+#[cfg(windows)]
 pub mod dnd;
 mod editar;
 mod entrada;
 pub mod fs;
+#[cfg(windows)]
+#[path = "fs_windows.rs"]
+mod fs_sis;
+#[cfg(target_os = "linux")]
+#[path = "fs_linux.rs"]
+mod fs_sis;
 mod grade;
 mod icones;
+#[cfg(target_os = "linux")]
+mod icones_linux;
+#[cfg(windows)]
 mod janela;
+#[cfg(target_os = "linux")]
+#[path = "janela_linux.rs"]
+mod janela;
+#[cfg(target_os = "linux")]
+mod lixeira;
+#[cfg(target_os = "linux")]
+mod miniaturas;
 mod navegar;
+#[cfg(target_os = "linux")]
+mod operacoes;
+#[cfg(windows)]
 mod pares;
 mod previa;
+#[cfg(target_os = "linux")]
+mod propriedades;
 mod selecao;
+#[cfg(windows)]
+pub mod shell;
+#[cfg(target_os = "linux")]
+#[path = "shell_linux.rs"]
 pub mod shell;
 pub mod sizes;
+#[cfg(target_os = "linux")]
+mod trabalhos;
+#[cfg(target_os = "linux")]
+mod unidades;
+#[cfg(windows)]
+#[path = "vigia_windows.rs"]
+mod vigia;
+#[cfg(target_os = "linux")]
+#[path = "vigia_linux.rs"]
+mod vigia;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use windows::core::HSTRING;
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::Win32::System::Threading::SetEvent;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
+#[cfg(target_os = "linux")]
+use janela::*;
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)] // a ilha usa
+pub use janela::{is_open, open_at, open_folder, set_phone, show, toggle};
 
 use crate::render::{Color, Rect, Renderer};
 use fs::{Cloud, Entry, SortKey};
+#[cfg(windows)]
 use janela::create;
 
 const WM_DIRCHANGED: u32 = WM_APP + 50;
@@ -41,18 +89,23 @@ const T_PREVIEW: usize = 2;
 /// Gira o "carregando" enquanto há ícones/miniaturas a caminho.
 const T_GIRAR: usize = 3;
 const WM_SEARCH: u32 = WM_APP + 51;
+#[cfg(windows)]
 const WM_QUICK: u32 = WM_APP + 52;
 const WM_SIZES: u32 = WM_APP + 53;
 const WM_SORTMENU: u32 = WM_APP + 54;
 /// Fica em UI::Controls no windows-rs (feature que não usamos).
+#[cfg(windows)]
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Parou de digitar na busca: procura nas subpastas sozinho.
 const T_DEEP: usize = 4;
 const T_UNDO: usize = 5;
 /// Relê a cesta e os celulares de tempos em tempos (a pintura só lê a cópia).
+#[cfg(windows)]
 const T_CACHES: usize = 6;
+#[cfg(windows)]
 const CACHES_MS: u32 = 3000;
 /// Chegou/saiu aparelho: relê as unidades depois de uma pausa (ver janela.rs).
+#[cfg(windows)]
 const T_DEVICES: usize = 8;
 /// Tenta de novo entregar o resultado de compactar/extrair (janela ocupada com menu).
 const T_ARQUIVO: usize = 9;
@@ -182,6 +235,9 @@ enum Hit {
     WinMin,
     WinMax,
     WinClose,
+    /// Cancela a cópia em andamento.
+    #[cfg(target_os = "linux")]
+    Parar,
 }
 
 /// O que a barra "Desfazer" sabe reverter.
@@ -189,11 +245,16 @@ enum UndoOp {
     /// (nome agora, nome antes)
     Renamed(Vec<(PathBuf, PathBuf)>),
     /// Foram para a Lixeira daqui.
+    #[cfg(windows)]
     Trashed(Vec<PathBuf>),
     /// Criados (cópias, pasta nova, zip...): desfazer manda para a Lixeira.
     Created(Vec<PathBuf>),
     /// (onde está agora, onde estava)
+    #[cfg(windows)]
     Moved(Vec<(PathBuf, PathBuf)>),
+    /// O que uma operação fez, tudo junto: os pares de `Moved`, os novos e o que foi para a Lixeira.
+    #[cfg(target_os = "linux")]
+    Feito { movidos: Vec<(PathBuf, PathBuf)>, criados: Vec<PathBuf>, lixo: Vec<lixeira::Lixo> },
     /// Só um aviso (nada para desfazer).
     Info,
 }
@@ -332,6 +393,7 @@ struct Explorer {
     deep: Option<Deep>,
     /// Acesso rápido do Windows (chega em segundo plano).
     pinned_quick: Vec<PathBuf>,
+    #[cfg(windows)]
     quick_loading: bool,
     /// Visualização rápida (espaço): a prévia grande no meio da janela.
     look: bool,
@@ -347,6 +409,7 @@ struct Explorer {
     /// Pastas que a conta em andamento está somando (para não recomeçar à toa).
     sizes_dirs: Vec<PathBuf>,
     /// Acesso rápido lido pela thread (ela deixa aqui e avisa com WM_QUICK).
+    #[cfg(windows)]
     quick_recebe: std::sync::Arc<std::sync::Mutex<Option<Vec<PathBuf>>>>,
     /// Compactar/extrair em andamento: a thread deixa o resultado aqui (`Some` = ocupado).
     arquivo: Option<std::sync::Arc<std::sync::Mutex<Option<(u32, Result<PathBuf, String>)>>>>,
@@ -365,6 +428,9 @@ struct Explorer {
     basket: Vec<PathBuf>,
     phones_gen: u64,
     phones: Vec<(String, String)>,
+    /// Cópias, exclusões... em andamento.
+    #[cfg(target_os = "linux")]
+    trabalhos: trabalhos::Trabalhos,
 }
 
 /// Busca nas subpastas: uma thread anda pelas pastas e entrega lotes.
@@ -379,20 +445,23 @@ struct Deep {
     label: Option<String>,
 }
 
+static LAST_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static LAST_MODE: std::sync::Mutex<Option<ViewMode>> = std::sync::Mutex::new(None);
+static LAST_SORT: std::sync::Mutex<Option<(SortKey, bool)>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
 thread_local! {
     /// Janelas abertas (pode haver duas lado a lado): (hwnd, explorador).
     static EXPS: RefCell<Vec<(isize, std::rc::Rc<RefCell<Explorer>>)>> = const { RefCell::new(Vec::new()) };
     /// A que esteve na frente por último.
     static FRONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    static LAST_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    static LAST_MODE: RefCell<Option<ViewMode>> = const { RefCell::new(None) };
-    static LAST_SORT: RefCell<Option<(SortKey, bool)>> = const { RefCell::new(None) };
     /// Desenho de teste (`--explorer-snapshot`): a janela nunca aparece nem pega o foco.
     static OFFSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Explorador desta janela. `None` se ela já está ocupada (mensagem que chega
 /// no meio de outra: menu do Windows, arrasto...).
+#[cfg(windows)]
 fn with_win<R>(hwnd: HWND, f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
     let rc = EXPS.with(|v| v.try_borrow().ok().and_then(|v| v.iter().find(|(h, _)| *h == hwnd.0 as isize).map(|(_, e)| e.clone())))?;
     let mut g = rc.try_borrow_mut().ok()?;
@@ -400,6 +469,7 @@ fn with_win<R>(hwnd: HWND, f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
 }
 
 /// O explorador desta janela existe mas está ocupado (`with_win` daria `None`).
+#[cfg(windows)]
 fn busy(hwnd: HWND) -> bool {
     EXPS.with(|v| match v.try_borrow() {
         Ok(v) => v.iter().find(|(h, _)| *h == hwnd.0 as isize).is_some_and(|(_, e)| e.try_borrow_mut().is_err()),
@@ -408,6 +478,7 @@ fn busy(hwnd: HWND) -> bool {
 }
 
 /// A janela da frente (ou a última aberta).
+#[cfg(windows)]
 fn front_hwnd() -> Option<HWND> {
     let f = FRONT.with(|f| f.get());
     EXPS.with(|v| {
@@ -416,15 +487,18 @@ fn front_hwnd() -> Option<HWND> {
     })
 }
 
+#[cfg(windows)]
 fn all_hwnds() -> Vec<HWND> {
     EXPS.with(|v| v.try_borrow().map(|v| v.iter().map(|(h, _)| HWND(*h as _)).collect()).unwrap_or_default())
 }
 
+#[cfg(windows)]
 fn with_exp<R>(f: impl FnOnce(&mut Explorer) -> R) -> Option<R> {
     with_win(front_hwnd()?, f)
 }
 
 /// `ilhota --explorer-snapshot <png> [pasta] [nº do item, "N!" = só ele] [grid]`: desenha o explorador num PNG.
+#[cfg(windows)]
 pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, single: bool, grid: bool) -> windows::core::Result<()> {
     batch::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
     OFFSCREEN.with(|o| o.set(true));
@@ -494,6 +568,7 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
 }
 
 /// Alt+X: abre; se já está na frente, fecha; se está atrás, traz para a frente.
+#[cfg(windows)]
 pub fn toggle(accent: Color) {
     if let Some(hwnd) = front_hwnd() {
         unsafe {
@@ -514,6 +589,7 @@ pub fn toggle(accent: Color) {
 }
 
 /// Botão da dock: traz o explorador para a frente, ou abre na última pasta.
+#[cfg(windows)]
 pub fn show() {
     match front_hwnd() {
         Some(hwnd) => unsafe {
@@ -532,6 +608,7 @@ pub fn show() {
 }
 
 /// A janela do explorador está aberta?
+#[cfg(windows)]
 pub fn is_open() -> bool {
     front_hwnd().is_some()
 }
@@ -544,6 +621,7 @@ static PHONE: std::sync::Mutex<Option<crate::phone::Handle>> = std::sync::Mutex:
 /// Muda a cada `set_phone`: a janela confere ao desenhar e relê a lista só então.
 static PHONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(windows)]
 pub fn set_phone(h: Option<crate::phone::Handle>) {
     if let Ok(mut p) = PHONE.lock() {
         *p = h;
@@ -568,7 +646,7 @@ fn basket_raw() -> Vec<PathBuf> {
 
 fn basket() -> Vec<PathBuf> {
     let mut b = basket_raw();
-    b.retain(|p| p.exists());
+    b.retain(|p| fs::existe(p));
     b
 }
 
@@ -599,6 +677,7 @@ fn basket_clear() {
 }
 
 /// As outras janelas abertas também mostram a cesta: avisa para relerem.
+#[cfg(windows)]
 fn basket_notify() {
     for h in all_hwnds() {
         unsafe {
@@ -622,6 +701,7 @@ pub fn set_defaults(own: bool, accent: Color) {
 
 /// Abre a pasta (com o arquivo selecionado) no nosso explorador, ou no do
 /// Windows se a opção estiver desligada.
+#[cfg(windows)]
 pub fn open_folder(folder: &std::path::Path, select: Option<&std::path::Path>) {
     if !OWN.load(std::sync::atomic::Ordering::Relaxed) {
         match select {
@@ -636,10 +716,11 @@ pub fn open_folder(folder: &std::path::Path, select: Option<&std::path::Path>) {
 
 /// Abre o explorador da Ilhota nesta pasta (e com este arquivo selecionado).
 /// Já aberto: navega e traz para a frente.
+#[cfg(windows)]
 pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::path::Path>) {
     let exists = front_hwnd().is_some();
     if !exists {
-        LAST_PATH.with(|l| *l.borrow_mut() = Some(folder.to_path_buf()));
+        *LAST_PATH.lock().unwrap() = Some(folder.to_path_buf());
         if let Err(e) = create(accent) {
             crate::log(&format!("explorador não abriu: {e:?}"));
             return;
@@ -674,24 +755,28 @@ pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::pat
 impl Explorer {
     /// Lê o Acesso rápido do Windows numa thread: no Windows 11 a consulta pode
     /// demorar (recomendações do OneDrive/Office) e travaria a abertura da janela.
+    #[cfg(windows)]
     fn load_quick_async(&mut self) {
         if self.quick_loading {
             return;
         }
         self.quick_loading = true;
-        let hwnd = self.hwnd.0 as isize;
+        let avisa = self.avisador();
         let recebe = self.quick_recebe.clone();
-        let _ = std::thread::Builder::new().name("explorer-quick".into()).spawn(move || unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        let _ = std::thread::Builder::new().name("explorer-quick".into()).spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
             let list = fs::windows_quick_access();
             if let Ok(mut g) = recebe.lock() {
                 *g = Some(list);
             }
             // se a janela já fechou, a mensagem se perde e o Arc cai junto com o explorador
-            let _ = PostMessageW(HWND(hwnd as _), WM_QUICK, WPARAM(0), LPARAM(0));
+            avisa(WM_QUICK, 0);
         });
     }
 
+    #[cfg(windows)]
     fn quick_arrived(&mut self, list: Vec<PathBuf>) {
         self.quick_loading = false;
         if list != self.pinned_quick {
@@ -726,6 +811,8 @@ impl Explorer {
                 v.push(Side::Item { label, path: Some(p), glyph, usage: None, tag: None });
             }
         }
+        #[cfg(target_os = "linux")]
+        v.push(Side::Item { label: "Lixeira".into(), path: Some(lixeira::da_casa().join("files")), glyph: '\u{E74D}', usage: None, tag: None });
         // pastas abertas há pouco aqui (as que não estão no acesso rápido nem fixadas)
         let pinned: Vec<PathBuf> = batch::pinned_folders().into_iter().filter(|p| p.is_dir()).collect();
         let shown: Vec<PathBuf> = v.iter().filter_map(|x| if let Side::Item { path: Some(p), .. } = x { Some(p.clone()) } else { None }).chain(pinned.iter().cloned()).collect();
@@ -795,12 +882,6 @@ impl Explorer {
         }
         self.invalidate();
     }
-
-    fn invalidate(&self) {
-        unsafe {
-            let _ = InvalidateRect(self.hwnd, None, false);
-        }
-    }
 }
 
 impl Drop for Explorer {
@@ -811,7 +892,7 @@ impl Drop for Explorer {
         self.stop_deep();
         self.preview = None;
         if self.watch_stop != 0 {
-            busca::solta_vigia(self.watch_stop);
+            vigia::solta_vigia(self.watch_stop);
         }
     }
 }
@@ -844,6 +925,10 @@ struct Cols {
 }
 
 fn expand_env(s: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if let (true, Some(c)) = (s == "~" || s.starts_with("~/"), fs::casa()) {
+        return format!("{}{}", c.display(), &s[1..]);
+    }
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find('%') {
@@ -865,7 +950,9 @@ fn expand_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::janela::{caption_buttons, caption_ht};
+    use super::desenho::caption_buttons;
+    #[cfg(windows)]
+    use super::janela::caption_ht;
 
     #[test]
     fn rolagem_da_lateral() {
@@ -933,6 +1020,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn hit_test_da_barra_de_titulo() {
         let (w, s) = (1000.0, 1.0);

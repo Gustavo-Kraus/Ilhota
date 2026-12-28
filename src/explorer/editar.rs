@@ -7,11 +7,12 @@ impl Explorer {
 
     pub(super) fn offer_undo(&mut self, text: String, op: UndoOp) {
         self.undo = Some((text, op, std::time::Instant::now()));
-        unsafe { SetTimer(self.hwnd, T_UNDO, 500, None) };
+        self.timer(T_UNDO, 500);
         self.invalidate();
     }
 
     /// Delete: vai para a Lixeira e dá para desfazer.
+    #[cfg(windows)]
     pub(super) fn delete_selected(&mut self) {
         if self.path.as_deref().is_some_and(fs::is_shell) {
             return; // celular: exclusão seria definitiva, sem Desfazer
@@ -42,6 +43,7 @@ impl Explorer {
     }
 
     /// Ctrl+V: cola o que foi copiado/recortado (no Explorer também) e dá para desfazer.
+    #[cfg(windows)]
     pub(super) fn paste(&mut self) {
         let Some(dest) = self.path.clone() else { return };
         if fs::is_shell(&dest) {
@@ -55,6 +57,7 @@ impl Explorer {
     }
 
     /// Devolve as origens que o shell de fato copiou/moveu (a cesta tira só essas).
+    #[cfg(windows)]
     pub(super) fn paste_files(&mut self, files: &[PathBuf], dest: &Path, mv: bool) -> Vec<PathBuf> {
         let before: std::collections::HashSet<PathBuf> = pares::listing(dest).unwrap_or_default().into_iter().collect();
         // como eram as origens (para casar pelo conteúdo se o shell não contar nada)
@@ -87,6 +90,7 @@ impl Explorer {
 
     /// Barra "Desfazer" para o que foi copiado/movido. `to`: nome da pasta,
     /// quando não é a que está aberta.
+    #[cfg(windows)]
     fn offer_transfer_undo(&mut self, o: pares::Outcome, to: Option<String>) {
         let place = to.map(|n| format!("para {n}")).unwrap_or_else(|| "para cá".into());
         match o {
@@ -96,6 +100,7 @@ impl Explorer {
     }
 
     /// Algo foi solto aqui (arrastado de fora ou de outra pasta) e já terminou.
+    #[cfg(windows)]
     pub(super) fn dropped(&mut self, o: pares::Outcome, dest: &Path) {
         let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
         let here = self.path.as_deref().is_some_and(|p| norm(p) == norm(dest));
@@ -103,11 +108,10 @@ impl Explorer {
         self.offer_transfer_undo(o, to);
     }
 
+    #[cfg(windows)]
     pub(super) fn do_undo(&mut self) {
         let Some((_, op, _)) = self.undo.take() else { return };
-        unsafe {
-            let _ = KillTimer(self.hwnd, T_UNDO);
-        }
+        self.parar_timer(T_UNDO);
         let ok = match op {
             UndoOp::Renamed(pairs) => batch::rename_pairs(&pairs).len() == pairs.len(),
             UndoOp::Trashed(paths) => shell::restore(self.hwnd, &paths) == paths.len(),
@@ -130,11 +134,9 @@ impl Explorer {
     pub(super) fn undo_tick(&mut self) {
         if self.undo.as_ref().is_none_or(|(_, _, t)| t.elapsed().as_secs() >= UNDO_SECS) {
             self.undo = None;
-            unsafe {
-                let _ = KillTimer(self.hwnd, T_UNDO);
-            }
+            self.parar_timer(T_UNDO);
         } else {
-            unsafe { SetTimer(self.hwnd, T_UNDO, 250, None) };
+            self.timer(T_UNDO, 250);
         }
         self.invalidate(); // a barrinha do tempo anda
     }
@@ -144,15 +146,26 @@ impl Explorer {
         if fs::is_shell(&dir) {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if lixeira::base_de(&dir).is_some() {
+            return;
+        }
         // a pasta nova fica na pasta aberta, não entre os resultados da busca
         self.end_deep();
         let mut name = "Nova pasta".to_string();
         let mut n = 2;
-        while dir.join(&name).exists() {
+        while fs::existe(&dir.join(&name)) {
             name = format!("Nova pasta ({n})");
             n += 1;
         }
-        if std::fs::create_dir(dir.join(&name)).is_ok() {
+        #[cfg(target_os = "linux")]
+        if let Err(e) = std::fs::create_dir(dir.join(&name)) {
+            self.error = Some(format!("Não deu para criar a pasta: {}", fs::motivo(&e)));
+            return;
+        }
+        #[cfg(windows)]
+        let _ = std::fs::create_dir(dir.join(&name));
+        if dir.join(&name).is_dir() {
             self.offer_undo("Pasta nova criada".into(), UndoOp::Created(vec![dir.join(&name)]));
             self.refresh();
             if let Some(i) = self.view.iter().position(|&k| self.all[k].name == name) {

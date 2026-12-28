@@ -7,23 +7,40 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, HICON, WM_APP};
 
+#[cfg(target_os = "linux")]
+pub use super::icones_linux::Resposta;
+#[cfg(windows)]
 use super::shell;
 
 /// A resposta chegou: `LPARAM` é um `Box<Resposta>`.
+#[cfg(windows)]
 pub const WM_ICONE: u32 = WM_APP + 56;
 
 pub enum Pedido {
     /// `real`: lê o ícone do próprio arquivo (exe, atalho...), não só da extensão.
     /// `ext`: extensão do arquivo, para guardar o nome do tipo (`None` em pastas).
-    Icone { path: PathBuf, is_dir: bool, real: bool, ext: Option<String> },
+    Icone {
+        path: PathBuf,
+        is_dir: bool,
+        #[cfg(windows)]
+        real: bool,
+        ext: Option<String>,
+        /// Tamanho em pixels.
+        #[cfg(target_os = "linux")]
+        px: u32,
+    },
     /// `so_cache`: usa só a miniatura que já existe (arquivo na nuvem: não baixa).
     Miniatura { path: PathBuf, tam: i32, so_cache: bool },
 }
 
+#[cfg(windows)]
 pub struct Resposta {
     pub chave: String,
     pub ger: u64,
@@ -33,6 +50,7 @@ pub struct Resposta {
     pub tipo: Option<(String, String)>,
 }
 
+#[cfg(windows)]
 impl Resposta {
     /// Solta os handles do Windows que ninguém usou.
     pub fn descartar(self) {
@@ -49,7 +67,7 @@ impl Resposta {
 
 /// Ícones primeiro (aparecem logo); miniaturas depois, a mais recente na frente.
 #[derive(Default)]
-struct Filas {
+pub(super) struct Filas {
     icones: VecDeque<(u64, String, Pedido)>,
     miniaturas: VecDeque<(u64, String, Pedido)>,
     fim: bool,
@@ -61,18 +79,27 @@ impl Filas {
     }
 }
 
+pub(super) type Fila = Arc<(Mutex<Filas>, Condvar)>;
+
 pub struct Carregador {
-    filas: Arc<(Mutex<Filas>, Condvar)>,
+    filas: Fila,
     ger: Arc<AtomicU64>,
     pendentes: HashSet<String>,
 }
 
 impl Carregador {
+    #[cfg(windows)]
     pub fn new(hwnd: HWND) -> Carregador {
-        let filas: Arc<(Mutex<Filas>, Condvar)> = Arc::default();
+        let h = hwnd.0 as isize;
+        Self::com(move |f, g| trabalhar(f, g, h))
+    }
+
+    /// Com o corpo da thread que atende os pedidos.
+    pub(super) fn com(corpo: impl FnOnce(Fila, Arc<AtomicU64>) + Send + 'static) -> Carregador {
+        let filas: Fila = Arc::default();
         let ger = Arc::new(AtomicU64::new(0));
-        let (f, g, h) = (filas.clone(), ger.clone(), hwnd.0 as isize);
-        let _ = std::thread::Builder::new().name("explorer-icones".into()).spawn(move || trabalhar(f, g, h));
+        let (f, g) = (filas.clone(), ger.clone());
+        let _ = std::thread::Builder::new().name("explorer-icones".into()).spawn(move || corpo(f, g));
         Carregador { filas, ger, pendentes: HashSet::new() }
     }
 
@@ -88,7 +115,7 @@ impl Carregador {
             Pedido::Icone { .. } => f.icones.push_back((ger, chave.to_string(), p)),
             Pedido::Miniatura { .. } => f.miniaturas.push_back((ger, chave.to_string(), p)),
         }
-        cv.notify_one();
+        cv.notify_all(); // no Linux há uma thread só de ícones: acordar uma podia ser a errada
     }
 
     pub fn pendente(&self, chave: &str) -> bool {
@@ -126,30 +153,29 @@ impl Drop for Carregador {
     }
 }
 
-fn trabalhar(filas: Arc<(Mutex<Filas>, Condvar)>, ger: Arc<AtomicU64>, hwnd: isize) {
+/// Espera o próximo pedido da pasta atual; `None` = a janela fechou.
+pub(super) fn proximo(filas: &Fila, ger: &AtomicU64, so_icones: bool) -> Option<(u64, String, Pedido)> {
+    let (m, cv) = &**filas;
+    let mut f = m.lock().unwrap();
+    loop {
+        if f.fim {
+            return None;
+        }
+        match if so_icones { f.icones.pop_front() } else { f.proximo() } {
+            // trocou de pasta enquanto esperava
+            Some(x) if x.0 != ger.load(Ordering::Relaxed) => {}
+            Some(x) => return Some(x),
+            None => f = cv.wait(f).unwrap(),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn trabalhar(filas: Fila, ger: Arc<AtomicU64>, hwnd: isize) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
     }
-    let (m, cv) = &*filas;
-    loop {
-        let (g, chave, p) = {
-            let mut f = m.lock().unwrap();
-            loop {
-                if f.fim {
-                    unsafe {
-                        windows::Win32::System::Com::CoUninitialize();
-                    }
-                    return;
-                }
-                if let Some(x) = f.proximo() {
-                    break x;
-                }
-                f = cv.wait(f).unwrap();
-            }
-        };
-        if g != ger.load(Ordering::Relaxed) {
-            continue; // trocou de pasta enquanto esperava
-        }
+    while let Some((g, chave, p)) = proximo(&filas, &ger, false) {
         let r = match p {
             Pedido::Icone { path, is_dir, real, ext } => {
                 let (icone, tipo) = shell::icon_and_type(&path, is_dir, real);
@@ -167,6 +193,9 @@ fn trabalhar(filas: Arc<(Mutex<Filas>, Condvar)>, ger: Arc<AtomicU64>, hwnd: isi
             }
         }
     }
+    unsafe {
+        windows::Win32::System::Com::CoUninitialize();
+    }
 }
 
 #[cfg(test)]
@@ -177,7 +206,15 @@ mod tests {
     fn icones_antes_das_miniaturas() {
         let mut f = Filas::default();
         let mini = |n: &str| (0, n.to_string(), Pedido::Miniatura { path: PathBuf::new(), tam: 1, so_cache: true });
-        let ico = |n: &str| (0, n.to_string(), Pedido::Icone { path: PathBuf::new(), is_dir: false, real: false, ext: None });
+        let ico = |n: &str| (0, n.to_string(), Pedido::Icone {
+            path: PathBuf::new(),
+            is_dir: false,
+            #[cfg(windows)]
+            real: false,
+            ext: None,
+            #[cfg(target_os = "linux")]
+            px: 1,
+        });
         f.miniaturas.push_back(mini("m1"));
         f.miniaturas.push_back(mini("m2"));
         f.icones.push_back(ico("i1"));

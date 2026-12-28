@@ -92,6 +92,11 @@ fn open_shell(path: &Path) {
     }
 }
 
+/// Há arquivos (do disco ou de aparelho) copiados?
+pub fn pode_colar() -> bool {
+    (unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(15).is_ok() }) || clipboard_shell()
+}
+
 /// A área de transferência tem itens do shell (Copiar num celular não põe CF_HDROP).
 pub fn clipboard_shell() -> bool {
     use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};

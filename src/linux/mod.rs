@@ -47,6 +47,12 @@ pub fn main() {
             crate::conexoes::janela::abrir(cor());
             return janelas::esperar();
         }
+        Some("--explorer") => {
+            let pasta = args.get(2).map(|p| std::path::absolute(p).unwrap_or_else(|_| p.into())).or_else(|| std::env::var_os("HOME").map(Into::into)).unwrap_or_else(|| "/".into());
+            crate::explorer::set_defaults(true, cor());
+            crate::explorer::open_at(cor(), &pasta, None);
+            return janelas::esperar();
+        }
         Some("--paginas") => {
             crate::paginas::janela::abrir(cor());
             return janelas::esperar();

@@ -26,7 +26,7 @@ impl Explorer {
         self.sel = Some(i);
         self.anchor = Some(i);
         self.ensure_visible();
-        unsafe { SetTimer(self.hwnd, T_PREVIEW, 140, None) };
+        self.timer(T_PREVIEW, 140);
         self.invalidate();
     }
 
@@ -55,7 +55,7 @@ impl Explorer {
             return;
         }
         self.ensure_visible();
-        unsafe { SetTimer(self.hwnd, T_PREVIEW, 140, None) };
+        self.timer(T_PREVIEW, 140);
         self.invalidate();
     }
 
@@ -76,7 +76,7 @@ impl Explorer {
         if self.sel.is_none() && !self.view.is_empty() {
             self.sel = Some(0);
         }
-        unsafe { SetTimer(self.hwnd, T_PREVIEW, 140, None) };
+        self.timer(T_PREVIEW, 140);
         self.invalidate();
     }
 

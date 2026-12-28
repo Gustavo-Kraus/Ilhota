@@ -61,6 +61,7 @@ mod saidas;
 mod shelf;
 mod spotify;
 mod transfer;
+mod explorer;
 
 #[cfg(windows)]
 mod audio;
@@ -70,8 +71,6 @@ mod capture;
 mod corsair;
 #[cfg(windows)]
 mod dock_win;
-#[cfg(windows)]
-mod explorer;
 #[cfg(windows)]
 mod fps;
 #[cfg(windows)]
@@ -89,7 +88,7 @@ mod tray;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::{ainda::{dock_win, explorer, tarefas}, bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
+use linux::{ainda::{dock_win, tarefas}, bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
 
 include!("win_app.rs");
 

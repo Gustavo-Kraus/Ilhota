@@ -3,6 +3,9 @@
 //! OneDrive é baixado), e avisa a janela conforme vai terminando.
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 const MAX_ENTRIES: usize = 400_000;
 /// Depois disso a conta é refeita quando a pasta aparece de novo.
 const FRESH: Duration = Duration::from_secs(120);
+#[cfg(windows)]
 const ATTR_REPARSE: u32 = 0x400;
 
 #[derive(Clone, Copy)]
@@ -73,6 +77,12 @@ pub fn start(dirs: Vec<PathBuf>, notify: impl Fn() + Send + 'static) -> Arc<Atom
 
 /// Soma tudo dentro de `dir` (sem seguir atalhos de pasta/junções).
 pub fn measure(dir: &Path, cancel: &AtomicBool) -> Size {
+    // não sai do sistema de arquivos da pasta, e /proc e pastas da rede não são somados
+    #[cfg(target_os = "linux")]
+    let dev = match dir.metadata() {
+        Ok(m) if super::unidades::de(dir).is_none_or(|m| m.local()) => m.dev(),
+        _ => return Size { bytes: 0, complete: true },
+    };
     let mut stack = vec![dir.to_path_buf()];
     let (mut bytes, mut seen) = (0u64, 0usize);
     while let Some(d) = stack.pop() {
@@ -86,11 +96,20 @@ pub fn measure(dir: &Path, cancel: &AtomicBool) -> Size {
             // arquivo com o atributo (placeholder "somente online" do OneDrive) conta pelo tamanho;
             // pasta só não desce se for junção/atalho (senão laço), não placeholder
             if md.is_dir() {
+                #[cfg(target_os = "linux")]
+                if md.dev() == dev {
+                    stack.push(de.path());
+                }
+                #[cfg(windows)]
                 if md.file_attributes() & ATTR_REPARSE == 0 || std::fs::read_link(de.path()).is_err() {
                     stack.push(de.path());
                 }
             } else {
-                bytes += md.file_size();
+                #[cfg(target_os = "linux")]
+                let n = md.len();
+                #[cfg(windows)]
+                let n = md.file_size();
+                bytes += n;
             }
         }
     }
