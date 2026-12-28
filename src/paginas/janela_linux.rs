@@ -141,8 +141,15 @@ fn link_em(texto: &str, car: usize) -> Option<&str> {
     let fim = texto[b..].find(char::is_whitespace).map_or(texto.len(), |i| b + i);
     let palavra = &texto[ini..fim];
     let i = palavra.find("https://").or_else(|| palavra.find("http://"))?;
-    // a pontuação da frase não é do endereço
-    let l = palavra[i..].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '>']);
+    // a pontuação da frase não é do endereço; o parêntese que ele mesmo abriu, é
+    let mut l = &palavra[i..];
+    while let Some(c) = l.chars().last() {
+        let do_link = c == ')' && l.matches('(').count() >= l.matches(')').count();
+        if do_link || !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"' | '\'' | '>') {
+            break;
+        }
+        l = &l[..l.len() - c.len_utf8()];
+    }
     (l.split_once("://")?.1.len() > 1).then_some(l)
 }
 
@@ -489,5 +496,6 @@ mod testes {
         }
         assert_eq!(link_em(t, t.chars().count()), None);
         assert_eq!(link_em("", 0), None);
+        assert_eq!(link_em("(https://x.org/Ilha_(b)), e", 3), Some("https://x.org/Ilha_(b)"));
     }
 }

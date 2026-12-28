@@ -2221,4 +2221,78 @@ mod tests {
         assert!(!confirmado(Some((1, t0)), 2, t0));
         assert!(!confirmado(None, 1, t0));
     }
+
+    /// Arquivos como o Windows os grava: abrir, mexer, desfazer e salvar não muda um byte, em
+    /// nenhum dos dois sistemas (a pasta pode ser sincronizada entre eles).
+    #[test]
+    fn formato_do_arquivo_e_o_mesmo_nos_dois_sistemas() {
+        let texto = r#"{
+  "id": "a",
+  "titulo": "Ação 👍",
+  "blocos": [
+    {
+      "texto": "corpo é \\ \"aspas\""
+    },
+    {
+      "texto": "feito",
+      "tipo": "Tarefa",
+      "marcado": true,
+      "nivel": 1
+    },
+    {
+      "texto": "chamada",
+      "tipo": "Chamada",
+      "dado": "💡"
+    }
+  ],
+  "tipo": "Texto"
+}"#;
+        let desenho = r#"{
+  "id": "b",
+  "titulo": "Mapa",
+  "blocos": [],
+  "tipo": "Desenho",
+  "formas": [
+    {
+      "id": 1,
+      "figura": "Nota",
+      "pontos": [
+        [
+          208.3,
+          160.0
+        ],
+        [
+          368.0,
+          240.75
+        ]
+      ],
+      "cor": 1973790,
+      "fundo": null,
+      "espessura": 2.0,
+      "texto": "Início",
+      "rabisco": true,
+      "arredondado": true,
+      "traco": "Continuo",
+      "opacidade": 1.0,
+      "liga_a": null,
+      "liga_b": null,
+      "angulo": 0.1
+    }
+  ],
+  "pai": "a"
+}"#;
+        let t = tmp();
+        std::fs::create_dir_all(&t.0).unwrap();
+        std::fs::write(t.0.join("a.json"), texto).unwrap();
+        std::fs::write(t.0.join("b.json"), desenho).unwrap();
+        let mut d = Doc::novo(t.0.clone(), renderer());
+        for (i, arq, antes) in [(0, "a.json", texto), (1, "b.json", desenho)] {
+            d.abrir_pagina(i);
+            d.no_titulo = i == 1;
+            escrever(&mut d, "x");
+            assert!(d.salvar() && std::fs::read_to_string(t.0.join(arq)).unwrap() != antes);
+            assert!(d.executar(Comando::Desfazer) && d.salvar());
+            assert_eq!(std::fs::read_to_string(t.0.join(arq)).unwrap(), antes);
+        }
+    }
 }
