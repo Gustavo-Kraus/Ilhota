@@ -10,10 +10,11 @@ use std::net::TcpListener;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+#[cfg(windows)]
+use windows::Win32::Foundation::HWND;
+#[cfg(not(windows))]
+use crate::linux::w32::HWND;
+use crate::platform::WM_APP;
 
 pub const WM_SPOTIFY: u32 = WM_APP + 65;
 pub const REDIRECT: &str = "http://127.0.0.1:47823/callback";
@@ -85,9 +86,7 @@ struct Ctx {
 }
 
 fn run(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, id: String) {
-    let post = || unsafe {
-        let _ = PostMessageW(HWND(hwnd as _), WM_SPOTIFY, WPARAM(0), LPARAM(0));
-    };
+    let post = || crate::platform::post(hwnd, WM_SPOTIFY, 0, 0);
     let mut ctx = Ctx { id: id.trim().to_string(), refresh: crate::gcal::load_secret(TOKEN_FILE), access: None, track: None };
     while let Ok(cmd) = rx.recv() {
         // várias trocas de música seguidas: só a última importa
@@ -292,9 +291,8 @@ fn login(id: &str) -> Result<(String, String, u64), String> {
         challenge,
         st
     );
-    // valor <= 32 é erro (sem navegador padrão): não espera 5 min por um login que não abriu
-    let abriu = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
-    if (abriu.0 as usize) <= 32 {
+    // sem navegador padrão: não espera 5 min por um login que não abriu
+    if !crate::platform::abriu(&url) {
         return Err("Não consegui abrir o navegador para o login do Spotify".into());
     }
     listener.set_nonblocking(true).ok();

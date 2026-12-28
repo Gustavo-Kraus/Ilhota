@@ -5,7 +5,7 @@ use super::*;
 /// Pasta Downloads (guardada na primeira vez).
 fn downloads_dir() -> Option<std::path::PathBuf> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| explorer::fs::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)).clone()
+    DIR.get_or_init(transfer::pasta).clone()
 }
 
 impl App {
@@ -19,7 +19,14 @@ impl App {
         for p in &self.shelf_items {
             let key = format!("shelf:{}", p.display());
             if !self.r.has_image(&key) {
+                #[cfg(target_os = "linux")]
+                {
+                    let px = (48.0 * self.r.scale) as u32;
+                    launcher_sys::poe_icone(&mut self.r, &key, &p.to_string_lossy(), px);
+                }
+                #[cfg(windows)]
                 let (icon, _) = explorer::shell::icon_and_type(p, p.is_dir(), true);
+                #[cfg(windows)]
                 if let Some(h) = icon {
                     self.r.add_hicon(&key, h);
                     explorer::shell::destroy_icon(h);

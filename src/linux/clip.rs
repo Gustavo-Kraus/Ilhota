@@ -4,10 +4,11 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols::ext::idle_notify::v1::client::{ext_idle_notification_v1 as par, ext_idle_notifier_v1 as pard};
 use wayland_protocols::ext::data_control::v1::client::{ext_data_control_device_v1 as dev, ext_data_control_manager_v1 as man, ext_data_control_offer_v1 as ofe, ext_data_control_source_v1 as fon};
 
 const TEXTOS: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"];
@@ -70,6 +71,19 @@ pub fn texto() -> Option<String> {
     g.texto.clone()
 }
 
+/// O que está copiado pediu para não ser guardado (senha).
+pub fn secreto() -> bool {
+    clip().estado.lock().unwrap().secreto
+}
+
+/// O compositor avisa depois de um minuto sem mouse nem teclado; menos que isso conta como zero.
+const MINUTO: Duration = Duration::from_secs(60);
+static PARADO: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn parado_ha() -> Duration {
+    PARADO.lock().unwrap().map_or(Duration::ZERO, |t| t.elapsed() + MINUTO)
+}
+
 /// Copia `t`. Falso se o compositor não deixa.
 pub fn copiar(t: &str) -> bool {
     let c = clip();
@@ -97,6 +111,15 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
 }
 impl Dispatch<man::ExtDataControlManagerV1, ()> for App {
     fn event(_: &mut Self, _: &man::ExtDataControlManagerV1, _: man::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<pard::ExtIdleNotifierV1, ()> for App {
+    fn event(_: &mut Self, _: &pard::ExtIdleNotifierV1, _: pard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<par::ExtIdleNotificationV1, ()> for App {
+    fn event(_: &mut Self, _: &par::ExtIdleNotificationV1, e: par::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        *PARADO.lock().unwrap() = matches!(e, par::Event::Idled).then(Instant::now);
+    }
 }
 
 impl Dispatch<ofe::ExtDataControlOfferV1, Mutex<Vec<String>>> for App {
@@ -183,6 +206,9 @@ fn laco() -> Result<(), String> {
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(txt)?;
     let qh = queue.handle();
     let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ()).map_err(txt)?;
+    if let Ok(p) = globals.bind::<pard::ExtIdleNotifierV1, _, _>(&qh, 1..=1, ()) {
+        p.get_idle_notification(MINUTO.as_millis() as u32, &seat, &qh, ());
+    }
     let man: man::ExtDataControlManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(txt)?;
     let dev = man.get_data_device(&seat, &qh, ());
     // `clip()` pode ainda estar no get_or_init quando esta thread começa

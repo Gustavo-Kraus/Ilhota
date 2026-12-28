@@ -49,6 +49,10 @@ pub struct Batteries {
     aplicado: Arc<AtomicU64>,
 }
 
+#[cfg(target_os = "linux")]
+#[path = "linux/baterias.rs"]
+mod linux;
+
 #[cfg(windows)]
 impl Batteries {
     pub fn new(hwnd: isize) -> Batteries {

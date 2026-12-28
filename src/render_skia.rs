@@ -226,10 +226,24 @@ impl Renderer {
         Ok(())
     }
 
+    /// Só as medidas: os pixels vêm emprestados da janela (`troca_tela`).
+    pub fn mede(&mut self, w: i32, h: i32) -> (i32, i32) {
+        // do jeito que a janela arredonda: tamanho lógico inteiro vezes a escala
+        let px = |v: i32| ((v as f32 / self.scale).ceil() * self.scale).round() as i32;
+        (self.width, self.height) = (px(w), px(h));
+        (self.width, self.height)
+    }
+
+    /// Troca os pixels com `o` (os caches de texto e imagem ficam onde estão).
+    pub fn troca_tela(&mut self, o: &mut Renderer) {
+        std::mem::swap(&mut self.pix, &mut o.pix);
+        self.mask_ok = false;
+    }
+
     pub fn begin(&mut self) {
         self.pix.fill(tiny_skia::Color::TRANSPARENT);
         self.clips.clear();
-        self.mask = None;
+        self.mask = self.mask.take().filter(|m| (m.width(), m.height()) == (self.pix.width(), self.pix.height()));
         self.mask_ok = false;
         self.rot = Transform::identity();
     }
@@ -845,6 +859,8 @@ fn ler_imagem(path: &std::path::Path, lado: u32) -> Option<(Pixmap, (u32, u32))>
 // ---------- texto ----------
 
 fn diagrama(sis: &mut FontSystem, s: &str, size: f32, negrito: bool, familia: Family, quebra: Option<f32>, centro: bool) -> Buffer {
+    // o desenho foi medido com a Segoe UI, que é mais estreita: assim os textos cabem igual
+    let size = if familia == Family::Name("Noto Sans") { size * 0.93 } else { size };
     let mut buf = Buffer::new(sis, Metrics::new(size, size * 1.3));
     buf.set_wrap(sis, if quebra.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
     buf.set_size(sis, quebra, None);

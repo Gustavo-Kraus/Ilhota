@@ -103,6 +103,8 @@ features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-client = "0.31"
+# já vinha com o wayland-client; aqui gera o protocolo da lista de janelas do KWin (linux/plasma.rs)
+wayland-scanner = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 tiny-skia = "0.11"
 cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash", "fontconfig"] }
@@ -118,3 +120,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# o desenho em software fica dezenas de vezes mais lento sem otimizar: vale também para testar
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2

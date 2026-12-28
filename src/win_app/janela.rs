@@ -41,12 +41,10 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
-            let out = with_app(|a| {
-                a.mouse_move(x, y);
-                a.shelf_drag.take()
-            })
-            .flatten();
-            if let Some(items) = out {
+            with_app(|a| a.mouse_move(x, y));
+            // no Linux quem começa o arrasto é a janela (linux/ilha.rs)
+            #[cfg(windows)]
+            if let Some(items) = with_app(|a| a.shelf_drag.take()).flatten() {
                 // o Windows roda o laço do arrasto aqui dentro: fora do empréstimo do App
                 let folder = items[0].parent().map(|p| p.to_path_buf()).unwrap_or_default();
                 shelf::DRAGGING_OUT.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -485,6 +483,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             queda::saindo();
             dock_win::shutdown();
             HOOK_ON.store(false, Ordering::Relaxed);
+            #[cfg(windows)]
             with_app(|a| {
                 if !a.kb_hook.is_invalid() {
                     let _ = UnhookWindowsHookEx(a.kb_hook);
@@ -504,6 +503,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
     LRESULT(0)
 }
 
+#[cfg(windows)]
 pub(super) unsafe extern "system" fn shadow_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
