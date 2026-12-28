@@ -297,6 +297,11 @@ impl Explorer {
         let computer_view = self.path.is_none();
         // dentro de celular: sem recortar, excluir, renomear, nova pasta nem colar
         let aparelho = self.path.as_deref().is_some_and(fs::is_shell);
+        // nem criar, colar ou renomear dentro da Lixeira
+        #[cfg(windows)]
+        let fechada = aparelho;
+        #[cfg(target_os = "linux")]
+        let fechada = aparelho || self.path.as_deref().is_some_and(|p| lixeira::base_de(p).is_some());
         let has_sel = !self.multi.is_empty() && !computer_view;
         let only_files = has_sel && only_files(&self.multi, &self.view, &self.all);
         // o celular ligou/desligou: relê a lista (a trava só aqui, uma vez por mudança)
@@ -304,7 +309,7 @@ impl Explorer {
             self.phones_gen = PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed);
             self.phones = phones();
         }
-        let can_paste = !computer_view && !aparelho && shell::pode_colar();
+        let can_paste = !computer_view && !fechada && shell::pode_colar();
         let ch = 32.0 * s;
         let cy = l.cmd.y + (l.cmd.h - ch) / 2.0 - 2.0 * s;
         let mut x = 10.0 * s;
@@ -313,7 +318,7 @@ impl Explorer {
             let label = "Nova pasta";
             let w = self.r.text_width(label, 12.5 * s, false) + 40.0 * s;
             let r = Rect::new(x, cy, w, ch);
-            let on = !computer_view && !aparelho;
+            let on = !computer_view && !fechada;
             if on && self.hover == Some(Hit::Cmd(0)) {
                 self.r.round_rect(r, 8.0 * s, hover_c);
             }
@@ -326,7 +331,7 @@ impl Explorer {
         }
         self.r.vline(x, cy + 7.0 * s, ch - 14.0 * s, line);
         x += 9.0 * s;
-        let mut cmds: Vec<(u8, char, &str, bool)> = vec![(1, '\u{E8C6}', "Recortar (Ctrl+X)", has_sel && !aparelho), (2, '\u{E8C8}', "Copiar (Ctrl+C)", has_sel), (3, '\u{E77F}', "Colar (Ctrl+V)", can_paste), (4, '\u{E8AC}', "Renomear (F2)", self.multi.len() == 1 && !computer_view && !aparelho)];
+        let mut cmds: Vec<(u8, char, &str, bool)> = vec![(1, '\u{E8C6}', "Recortar (Ctrl+X)", has_sel && !aparelho), (2, '\u{E8C8}', "Copiar (Ctrl+C)", has_sel), (3, '\u{E77F}', "Colar (Ctrl+V)", can_paste), (4, '\u{E8AC}', "Renomear (F2)", self.multi.len() == 1 && !computer_view && !fechada)];
         if !self.phones.is_empty() {
             cmds.push((5, '\u{E8EA}', "Enviar para o celular", only_files));
         }
