@@ -590,7 +590,7 @@ impl Dock {
                 Kind::Trash => ViewItem::new(*k, "Lixeira", Some(self.imagem(r, &format!("trash:{}", self.trash_full as u8), self.trash_cur))),
                 Kind::Paginas => ViewItem::new(*k, "Páginas", None),
                 Kind::Tray => ViewItem::new(*k, "Bandeja", None),
-                Kind::Tasks => ViewItem::new(*k, "Monitor do sistema", None),
+                Kind::Tasks => ViewItem::new(*k, "Gerenciador de tarefas", None),
                 Kind::Desktop => ViewItem::new(*k, "Mostrar a área de trabalho", None),
                 Kind::Files => ViewItem::new(*k, "Arquivos", None),
                 _ => ViewItem::new(*k, "", None),
