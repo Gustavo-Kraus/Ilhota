@@ -40,6 +40,8 @@ pub struct Renderer {
     icons: Icons,
     /// Ícones já tingidos: (glifo, tamanho, cor em bits) → pixmap.
     tintados: HashMap<(char, u32, [u32; 4]), Pixmap>,
+    /// A última sombra, pronta: era quase todo o custo de um quadro da ilha parada.
+    sombra: Option<([u32; 11], i32, i32, Pixmap)>,
 }
 
 /// (texto, tamanho*10, estilo, largura de quebra)
@@ -181,6 +183,7 @@ impl Renderer {
             height,
             scale,
             pix,
+            sombra: None,
             clips: Vec::new(),
             mask: None,
             mask_ok: false,
@@ -465,8 +468,26 @@ impl Renderer {
 
     /// Sombra suave: camadas sobrepostas, cada uma um pouco maior e mais fraca.
     pub fn shadow(&mut self, sh: &Shape, size: f32, opacity: f32) {
-        for (s, a) in super::sombra_camadas(sh, size, opacity) {
-            self.fill_shape(&s, &Fill::Solid([0.0, 0.0, 0.0, a]));
+        let (q, w, h) = (sh.rect, self.pix.width(), self.pix.height());
+        let f = [q.x, q.y, q.w, q.h, sh.top_r, sh.bottom_r, sh.ear_r, size, opacity].map(f32::to_bits);
+        let chave = [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], w, h];
+        if self.sombra.as_ref().is_none_or(|s| s.0 != chave) {
+            // tudo que as camadas alcançam, dentro da tela
+            let (x0, y0) = ((q.x - size).max(0.0).floor(), (q.y - size).max(0.0).floor());
+            let (x1, y1) = ((q.x + q.w + size).min(w as f32).ceil(), (q.y + q.h + size * 1.5).min(h as f32).ceil());
+            let Some(mut px) = Pixmap::new((x1 - x0).max(0.0) as u32, (y1 - y0).max(0.0) as u32) else { return };
+            for (s, a) in super::sombra_camadas(sh, size, opacity) {
+                // camadas quase transparentes: o serrilhado não aparece e sai bem mais rápido
+                let p = Paint { anti_alias: false, ..solid([0.0, 0.0, 0.0, a]) };
+                if let Some(path) = shape_path(&s) {
+                    px.fill_path(&path, &p, FillRule::Winding, Transform::from_translate(-x0, -y0), None);
+                }
+            }
+            self.sombra = Some((chave, x0 as i32, y0 as i32, px));
+        }
+        if let Some(s) = self.sombra.take() {
+            self.carimba(&s.3, s.1, s.2, &tiny_skia::PixmapPaint::default(), Transform::identity());
+            self.sombra = Some(s);
         }
     }
 
@@ -1145,6 +1166,27 @@ impl Icons {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn sombra_guardada_igual_a_das_camadas() {
+        let mut r = Renderer::new(400, 200, 1.25, "").unwrap();
+        let sh = Shape { rect: Rect::new(100.3, 8.0, 200.0, 44.0), top_r: 22.0, bottom_r: 22.0, ear_r: 0.0 };
+        r.begin();
+        for (s, a) in super::super::sombra_camadas(&sh, 20.0, 0.5) {
+            r.fill_shape(&s, &Fill::Solid([0.0, 0.0, 0.0, a]));
+        }
+        let certo = r.pix.data().to_vec();
+        for _ in 0..2 {
+            r.begin();
+            r.shadow(&sh, 20.0, 0.5);
+            let pior = certo.iter().zip(r.pix.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(pior <= 12, "diferença {pior}");
+        }
+        // mudou a forma: não pode reaproveitar a de antes
+        r.begin();
+        r.shadow(&Shape { rect: Rect::new(20.0, 8.0, 60.0, 44.0), ..sh }, 20.0, 0.5);
+        assert!(r.pix.pixel(250, 30).unwrap().alpha() == 0 && r.pix.pixel(50, 30).unwrap().alpha() > 0);
+    }
 
     fn r() -> Renderer {
         Renderer::new(200, 100, 1.0, "Noto Sans").unwrap()
