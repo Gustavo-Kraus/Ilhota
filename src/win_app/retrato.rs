@@ -4,6 +4,7 @@ use super::*;
 
 /// `ilhota --snapshot <pasta>`: desenha alguns estados em PNG, sem janela.
 pub(super) fn snapshot(dir: &str) -> Result<()> {
+    #[cfg(windows)]
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _ = std::fs::create_dir_all(dir);
     let s = 1.5;
@@ -29,10 +30,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
     let mut sys_st = sys::State { bt: Some(true), wifi: None, notif_access: true, ..Default::default() };
     sys_st.bt_devices.push(("1".into(), "MX Master 3S".into()));
     sys_st.net = sys::Net { connected: true, internet: true, wlan: false, name: "Ethernet".into(), bars: None };
-    let now_ft = unsafe {
-        let f = GetSystemTimeAsFileTime();
-        ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
-    };
+    let now_ft = platform::filetime_now();
     for (i, (app, title, body)) in [("WhatsApp", "Maria", "Chego em 10 minutos, pode descer"), ("Segurança do Windows", "Resumo do Microsoft Defender", "Nenhuma ameaça encontrada"), ("Outlook", "Reunião às 15h", "Sala 3 · Planejamento")].iter().enumerate() {
         sys_st.notifs.push(sys::Notif { id: i as u32, app: app.to_string(), title: title.to_string(), body: body.to_string(), time: now_ft - (i as i64 * 7 + 2) * 600_000_000 });
     }
@@ -229,6 +227,9 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         if name.starts_with("23-") || name.starts_with("24-") {
             for p in &shelf_demo {
                 let key = format!("shelf:{}", p.display());
+                #[cfg(target_os = "linux")]
+                launcher_sys::poe_icone(&mut sr, &key, &p.to_string_lossy(), (48.0 * s) as u32);
+                #[cfg(windows)]
                 if let (Some(h), _) = explorer::shell::icon_and_type(p, p.is_dir(), true) {
                     sr.add_hicon(&key, h);
                     explorer::shell::destroy_icon(h);
@@ -471,17 +472,18 @@ BTC 275,5 mil  ▼7,9%"),
         }
     }
     // janela "Conexões" (dados falsos): 70-conexoes.png e 71-conexao-editar.png
-    conexoes::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    conexoes::janela::snapshot(dir).map_err(erro)?;
     // gerenciador de tarefas (dados falsos): 80 a 89
-    tarefas::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    tarefas::janela::snapshot(dir).map_err(erro)?;
     // Páginas (dados falsos): 90 e 91
-    paginas::desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
-    paginas::quadro_desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    paginas::desenho::snapshot(dir).map_err(erro)?;
+    paginas::quadro_desenho::snapshot(dir).map_err(erro)?;
     Ok(())
 }
 
 /// `ilhota --strip-snapshot <png>`: a faixa de FPS sobre um fundo.
 pub(super) fn strip_snapshot(out: &str) -> Result<()> {
+    #[cfg(windows)]
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let cfg = Config::default();
     let theme = Theme::from(&cfg);
@@ -493,4 +495,13 @@ pub(super) fn strip_snapshot(out: &str) -> Result<()> {
     let ex = ui::StripExtra { gpu_temp: Some(71), voice: Some(true), low: vec![("HS80".into(), 12)], msg: Some("Build terminou · 2:13".into()), gpu_util: None, vram: Some((6_550_000_000, 12_884_901_888)), low1: Some(58.0), frames, ping: Some(crate::ping::Medida { ms: 38, jitter: 4, perda: 0 }) };
     ui::draw_strip(&mut r, &cfg, &theme, Some("144 FPS"), &st, &ex);
     r.save_png(out)
+}
+
+#[cfg(windows)]
+fn erro(e: String) -> windows::core::Error {
+    windows::core::Error::new(windows::core::HRESULT(-2147467259), e)
+}
+#[cfg(target_os = "linux")]
+fn erro(e: String) -> String {
+    e
 }

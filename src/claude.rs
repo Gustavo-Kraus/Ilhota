@@ -207,7 +207,7 @@ fn last_reply(path: &str) -> Option<String> {
 /// Linux: ainda não traz a janela para a frente.
 #[cfg(not(windows))]
 pub fn focus_window() -> bool {
-    false
+    crate::linux::ilha::ativar(|j| j.app_id.to_lowercase().contains("claude"))
 }
 
 /// Traz a janela do Claude (app de desktop) para a frente.

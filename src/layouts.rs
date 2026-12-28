@@ -6,8 +6,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use crate::linux::w32::RECT;
+#[cfg(windows)]
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,6 +28,7 @@ pub struct Win {
 }
 
 /// Janela aberta agora.
+#[cfg(windows)]
 pub struct Live {
     pub hwnd: HWND,
     pub exe: String,
@@ -61,6 +67,7 @@ fn key_of(m: &BTreeMap<String, Vec<Win>>, name: &str) -> Option<String> {
     m.keys().find(|k| crate::launcher::fold(k) == f).cloned()
 }
 
+#[cfg(windows)]
 fn exe_of(hwnd: HWND) -> String {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
@@ -78,6 +85,7 @@ fn exe_of(hwnd: HWND) -> String {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
     let out = &mut *(lp.0 as *mut Vec<Live>);
     if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
@@ -111,6 +119,7 @@ unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
     true.into()
 }
 
+#[cfg(windows)]
 /// Janelas "de verdade" abertas (as da barra de tarefas), em ordem de cima para baixo.
 pub fn live_windows() -> Vec<Live> {
     let mut v: Vec<Live> = Vec::new();
@@ -120,8 +129,9 @@ pub fn live_windows() -> Vec<Live> {
     v
 }
 
-/// Guarda as janelas abertas como `name`. Devolve quantas.
-pub fn save(name: &str) -> usize {
+/// Onde cada janela aberta está.
+#[cfg(windows)]
+fn agora() -> Vec<Win> {
     let mut list = Vec::new();
     for l in live_windows() {
         let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -136,6 +146,22 @@ pub fn save(name: &str) -> usize {
         };
         list.push(Win { exe: l.exe, title: l.title, x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top, show });
     }
+    list
+}
+
+#[cfg(target_os = "linux")]
+fn agora() -> Vec<Win> {
+    abertas().iter().map(|j| Win { exe: j.app_id.clone(), title: j.titulo.clone(), x: j.geo.0, y: j.geo.1, w: j.geo.2, h: j.geo.3, show: if j.minimizada() { 2 } else if j.maximizada() { 3 } else { 1 } }).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn abertas() -> Vec<crate::linux::plasma::Aberta> {
+    crate::linux::ilha::abertas().iter().filter(|j| !j.fora_da_barra() && !j.app_id.is_empty() && j.app_id != "ilhota" && j.mae == 0).cloned().collect()
+}
+
+/// Guarda as janelas abertas como `name`. Devolve quantas.
+pub fn save(name: &str) -> usize {
+    let list = agora();
     let n = list.len();
     let mut m = load_all();
     let key = key_of(&m, name).unwrap_or_else(|| name.trim().to_string());
@@ -191,6 +217,7 @@ fn pair(saved: &[Win], live: &[(String, String)]) -> Vec<Option<usize>> {
     out
 }
 
+#[cfg(windows)]
 /// Programas que não dá (ou não faz sentido) abrir de novo pelo .exe.
 /// Só caminho absoluto de .exe: o caminho vem de um JSON editável.
 fn can_launch(exe: &str) -> bool {
@@ -202,6 +229,7 @@ fn can_launch(exe: &str) -> bool {
         && !exe.to_lowercase().contains("\\windowsapps\\")
 }
 
+#[cfg(any(windows, test))]
 /// Leva o retângulo para dentro da área de trabalho `t`, mantendo o tamanho (o que couber).
 fn encaixa(r: RECT, t: RECT) -> RECT {
     let w = (r.right - r.left).min(t.right - t.left);
@@ -211,6 +239,7 @@ fn encaixa(r: RECT, t: RECT) -> RECT {
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
+#[cfg(windows)]
 /// Se o retângulo salvo não cai em nenhum monitor (monitor desligado, DPI mudado),
 /// devolve para a área de trabalho do primário.
 fn na_tela(r: RECT) -> RECT {
@@ -244,6 +273,7 @@ mod tests_encaixa {
 
 /// Devolve as janelas para o lugar. Com `launch`, abre os programas que
 /// faltam. (arrumadas, abertas agora, nome não achado)
+#[cfg(windows)]
 pub fn restore(name: &str, launch: bool) -> Option<(usize, usize)> {
     let m = load_all();
     let saved = m.get(&key_of(&m, name)?)?;
@@ -280,6 +310,78 @@ pub fn restore(name: &str, launch: bool) -> Option<(usize, usize)> {
     Some((moved, started.len()))
 }
 
+/// No Wayland só o compositor move janelas: um script de uma vez só, rodado pelo KWin.
+/// Ele mesmo traz para a tela o que ficou num monitor desligado.
+#[cfg(target_os = "linux")]
+pub fn restore(name: &str, launch: bool) -> Option<(usize, usize)> {
+    use crate::linux::programas;
+    let m = load_all();
+    let saved = m.get(&key_of(&m, name)?)?;
+    let live = abertas();
+    let keys: Vec<(String, String)> = live.iter().map(|l| (l.app_id.clone(), l.titulo.clone())).collect();
+    let (mut lugar, mut abriu) = (Vec::new(), Vec::<&str>::new());
+    for (w, p) in saved.iter().zip(pair(saved, &keys)) {
+        match p {
+            Some(j) => lugar.push(serde_json::json!({"id": live[j].uuid, "x": w.x, "y": w.y, "w": w.w, "h": w.h, "s": w.show})),
+            None if launch && !abriu.contains(&w.exe.as_str()) && !keys.iter().any(|k| k.0 == w.exe) => {
+                if programas::da_janela(&w.exe).is_some_and(|p| programas::abrir(&p, &[]).is_ok()) {
+                    abriu.push(&w.exe);
+                }
+            }
+            None => {}
+        }
+    }
+    let n = lugar.len();
+    if n > 0 {
+        let js = script(&lugar);
+        std::thread::spawn(move || {
+            if let Err(e) = roda_no_kwin(&js) {
+                crate::log(&format!("layout: {e}"));
+            }
+        });
+    }
+    Some((n, abriu.len()))
+}
+
+#[cfg(target_os = "linux")]
+fn script(lugar: &[serde_json::Value]) -> String {
+    // JSON é JavaScript válido: títulos nem entram, só ids e números
+    format!(
+        r#"const L = {};
+for (const w of workspace.windowList()) {{
+    const l = L.find(l => l.id === w.internalId.toString());
+    if (!l) continue;
+    w.minimized = false;
+    w.setMaximize(false, false);
+    const t = workspace.virtualScreenGeometry;
+    const x = Math.max(t.x, Math.min(l.x, t.x + t.width - l.w)), y = Math.max(t.y, Math.min(l.y, t.y + t.height - l.h));
+    w.frameGeometry = {{x: x, y: y, width: l.w, height: l.h}};
+    if (l.s === 3) w.setMaximize(true, true);
+    if (l.s === 2) w.minimized = true;
+}}
+"#,
+        serde_json::Value::from(lugar.to_vec())
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn roda_no_kwin(js: &str) -> Result<(), String> {
+    let e = |e: zbus::Error| e.to_string();
+    let arq = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("ilhota-layout.js");
+    std::fs::write(&arq, js).map_err(|e| e.to_string())?;
+    let c = zbus::blocking::Connection::session().map_err(e)?;
+    let s = zbus::blocking::Proxy::new(&c, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting").map_err(e)?;
+    let _ = s.call_method("unloadScript", &("ilhota-layout",));
+    let id: i32 = s.call("loadScript", &(arq.to_string_lossy().as_ref(), "ilhota-layout")).map_err(e)?;
+    if id < 0 {
+        return Err("o KWin não aceitou o script".into());
+    }
+    c.call_method(Some("org.kde.KWin"), format!("/Scripting/Script{id}"), Some("org.kde.kwin.Script"), "run", &()).map_err(e)?;
+    let _ = s.call_method("unloadScript", &("ilhota-layout",));
+    let _ = std::fs::remove_file(arq);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,7 +396,7 @@ mod tests {
             (r"C:\c\chrome.exe".to_string(), "Nova guia - Google Chrome".to_string()),
         ];
         assert_eq!(pair(&saved, &live), vec![Some(2), Some(0), Some(1), None]);
-        assert!(can_launch(r"C:\x\pbi.exe"));
-        assert!(!can_launch(r"C:\Windows\explorer.exe"));
+        #[cfg(windows)]
+        assert!(can_launch(r"C:\x\pbi.exe") && !can_launch(r"C:\Windows\explorer.exe"));
     }
 }

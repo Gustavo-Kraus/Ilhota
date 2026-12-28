@@ -614,29 +614,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// Parte do `--snapshot`: 80 a 82 (Processos, Desempenho e núcleos) e 83 a 89 (as outras abas).
 pub fn snapshot(dir: &str) -> Result<(), String> {
-    let _ = std::fs::create_dir_all(dir);
-    let s = 1.25;
-    let mut r = Renderer::new((LARGURA * s) as i32, (ALTURA * s) as i32, s, "Segoe UI Variable Text").map_err(|e| format!("{e:?}"))?;
-    carregar_icone(&mut r);
-    let mut ui = Ui::new(r);
-    let mut c = Casca::nova(dados_falsos());
-    for p in &mut c.paginas {
-        p.dados_falsos();
-    }
-    let outras = ["83-tarefas-servicos", "84-tarefas-inicializacao", "85-tarefas-conexoes", "86-tarefas-historico", "87-tarefas-componentes", "88-tarefas-ajustes", "89-tarefas-sobre"];
-    let mut casos = vec![(0, "80-tarefas-processos"), (1, "81-tarefas-desempenho"), (1, "82-tarefas-nucleos")];
-    casos.extend(outras.into_iter().enumerate().map(|(i, n)| (i + 2, n)));
-    for (aba, nome) in casos {
-        c.aba = aba;
-        if nome == "82-tarefas-nucleos" {
-            let _ = c.paginas[aba].clicar(Id::Botao(1), &c.dados);
-        }
-        // cada quadro termina no save_png; o primeiro aquece as fontes
-        for _ in 0..2 {
-            ui.r.begin();
-            desenhar(&mut ui, &mut c);
-            ui.r.save_png(&format!("{dir}/{nome}.png")).map_err(|e| format!("{e:?}"))?;
-        }
-    }
-    Ok(())
+    super::casca::snapshot(dir, "Segoe UI Variable Text", carregar_icone)
 }

@@ -48,53 +48,48 @@ mod tema;
 mod tour;
 mod stats;
 mod tarefas;
-#[cfg(windows)]
-mod paginas;
 mod sys;
 mod ui;
 mod update;
 mod weather;
+
+mod paginas;
+mod games;
+mod github;
+mod icon;
+mod layouts;
+mod saidas;
+mod shelf;
+mod spotify;
+mod transfer;
 
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
-mod ocr;
-#[cfg(windows)]
-mod layouts;
-#[cfg(windows)]
-mod games;
+mod corsair;
 #[cfg(windows)]
 mod dock_win;
-#[cfg(windows)]
-mod corsair;
 #[cfg(windows)]
 mod explorer;
 #[cfg(windows)]
 mod fps;
 #[cfg(windows)]
-mod github;
-#[cfg(windows)]
-mod spotify;
-#[cfg(windows)]
 mod frames;
 #[cfg(windows)]
-mod privacy;
-#[cfg(windows)]
-mod shelf;
-#[cfg(windows)]
-mod transfer;
-#[cfg(windows)]
-mod icon;
-#[cfg(windows)]
 mod install;
+#[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
+mod privacy;
 #[cfg(windows)]
 mod tray;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+use linux::{ainda::{dock_win, explorer}, bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
 
-#[cfg(windows)]
 include!("win_app.rs");
 
 #[cfg(target_os = "linux")]

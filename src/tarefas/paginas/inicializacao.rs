@@ -384,6 +384,28 @@ impl Pagina for Inicializacao {
         ];
         self.carregado = true;
     }
+
+    #[cfg(target_os = "linux")]
+    fn dados_falsos(&mut self) {
+        let it = |nome: &str, editor: &str, ligado: bool, todos: bool, exe: &str| Item {
+            nome: nome.into(),
+            entrada: format!("{nome}.desktop"),
+            editor: editor.into(),
+            comando: exe.into(),
+            exe: exe.into(),
+            ligado,
+            travado: false,
+            ausente: false,
+            origem: Origem { todos, arquivo: format!("{nome}.desktop") },
+        };
+        self.lista = vec![
+            Item { ausente: true, ..it("Atualizador antigo", "", true, false, "/opt/sumiu/atualizador") },
+            it("Conta de exemplo", "Sincroniza a agenda", true, true, "/usr/lib/exemplo-conta"),
+            it("Steam", "Loja e biblioteca de jogos", true, false, "/usr/bin/steam -silent"),
+            it("Sincronizador", "Arquivos na nuvem", false, false, "/usr/bin/sincronizador --fundo"),
+        ];
+        self.carregado = true;
+    }
 }
 
 #[cfg(test)]

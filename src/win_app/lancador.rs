@@ -107,6 +107,9 @@ impl App {
         for t in targets {
             let key = ui::launcher_icon_key(&t);
             if !self.r.has_image(&key) {
+                #[cfg(target_os = "linux")]
+                launcher_sys::poe_icone(&mut self.r, &key, &t, size.max(16) as u32);
+                #[cfg(windows)]
                 match launcher_sys::icon(&t, size.max(16)) {
                     Some(bmp) => {
                         self.r.add_hbitmap(&key, bmp);
@@ -211,7 +214,7 @@ impl App {
     fn launcher_extra(&mut self, what: LaunchExtra) {
         use launcher::Kind;
         let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
-        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with("shell:");
+        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with(launcher_sys::APP);
         if !is_path {
             return;
         }
@@ -251,11 +254,14 @@ impl App {
     fn launcher_copy(&mut self) {
         use launcher::Kind;
         let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
-        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with("shell:");
+        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with(launcher_sys::APP);
         if is_path {
             let path = std::path::PathBuf::from(launcher_sys::resolve(&item.target));
-            let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            if crate::explorer::shell::invoke_verb(self.hwnd, &dir, &[path.clone()], "copy") {
+            #[cfg(target_os = "linux")]
+            let ok = crate::linux::ilha::copiar_arquivos(vec![path.clone()]);
+            #[cfg(windows)]
+            let ok = crate::explorer::shell::invoke_verb(self.hwnd, &path.parent().map(|p| p.to_path_buf()).unwrap_or_default(), &[path.clone()], "copy");
+            if ok {
                 self.close_launcher();
                 self.show_notice(ui::G_COPY, "Arquivo copiado".into(), item.title.chars().take(60).collect(), self.tab);
                 return;
@@ -624,6 +630,7 @@ enum LaunchExtra {
 }
 
 /// O que foi copiado pediu para ficar fora de históricos (senhas etc.).
+#[cfg(windows)]
 fn clipboard_private() -> bool {
     use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
     unsafe {

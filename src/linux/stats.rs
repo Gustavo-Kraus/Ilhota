@@ -6,10 +6,11 @@ use crate::stats::{Battery, Snapshot};
 pub struct Sampler {
     last: Option<(u64, u64)>, // (ocioso, total)
     pub current: Snapshot,
+    gpu: Option<Option<crate::gputemp::Gpu>>,
 }
 
 impl Sampler {
-    pub fn sample(&mut self) {
+    pub fn sample(&mut self) -> Snapshot {
         if let Some((idle, total)) = cpu_times() {
             if let Some((li, lt)) = self.last {
                 let dt = total.saturating_sub(lt);
@@ -26,6 +27,8 @@ impl Sampler {
             self.current.ram_total_gb = total_kb as f32 / 1048576.0;
         }
         self.current.battery = battery();
+        self.current.gpu = self.gpu.get_or_insert_with(crate::gputemp::Gpu::open).as_ref().and_then(|g| g.util());
+        self.current
     }
 }
 
@@ -61,4 +64,11 @@ fn battery() -> Option<Battery> {
         return Some(Battery { percent: pct.min(100), charging: st == "Charging" || st == "Full" || st == "Not charging" });
     }
     None
+}
+
+/// (carga da bateria, na tomada).
+pub fn energia() -> (Option<u8>, bool) {
+    let b = battery();
+    let tomada = std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|e| std::fs::read_to_string(e.path().join("online")).is_ok_and(|s| s.trim() == "1"));
+    (b.map(|b| b.percent), tomada)
 }

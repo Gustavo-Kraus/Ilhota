@@ -26,6 +26,9 @@ pub struct Snapshot {
     pub gpu: Option<f32>,
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::linux::stats::Sampler;
+
 #[cfg(windows)]
 #[derive(Default)]
 pub struct Sampler {

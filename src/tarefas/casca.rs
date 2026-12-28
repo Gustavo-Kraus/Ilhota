@@ -8,7 +8,7 @@ use super::pagina::{series, Dados, Efeito, Pagina, VK_ESCAPE, VK_TAB};
 use super::paginas;
 use super::tipos::{Bateria, Composicao, Disco, Ficha, Gpu, Proc, Rede, Totais};
 use crate::platform::por_sistema;
-use crate::render::{Align, Rect};
+use crate::render::{Align, Rect, Renderer};
 
 pub const LARGURA: f32 = 1280.0;
 pub const ALTURA: f32 = 800.0;
@@ -373,4 +373,33 @@ pub fn dados_falsos() -> Dados {
     }
     d.hist_nucleos = (0..16).map(|n| (0..PONTOS).map(|i| (0.2 + 0.18 * ((i as f32 * 0.29 + n as f32 * 1.7).sin() + (i as f32 * 0.77 + n as f32).sin() * 0.4)).clamp(0.0, 1.0)).collect()).collect();
     d
+}
+
+/// Fotos das páginas com dados de mentira (80 a 89).
+pub fn snapshot(dir: &str, fonte: &str, icone: fn(&mut Renderer)) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(dir);
+    let s = 1.25;
+    let mut r = Renderer::new((LARGURA * s) as i32, (ALTURA * s) as i32, s, fonte).map_err(|e| format!("{e:?}"))?;
+    icone(&mut r);
+    let mut ui = Ui::new(r);
+    let mut c = Casca::nova(dados_falsos());
+    for p in &mut c.paginas {
+        p.dados_falsos();
+    }
+    let outras = ["83-tarefas-servicos", "84-tarefas-inicializacao", "85-tarefas-conexoes", "86-tarefas-historico", "87-tarefas-componentes", "88-tarefas-ajustes", "89-tarefas-sobre"];
+    let mut casos = vec![(0, "80-tarefas-processos"), (1, "81-tarefas-desempenho"), (1, "82-tarefas-nucleos")];
+    casos.extend(outras.into_iter().enumerate().map(|(i, n)| (i + 2, n)));
+    for (aba, nome) in casos {
+        c.aba = aba;
+        if nome == "82-tarefas-nucleos" {
+            let _ = c.paginas[aba].clicar(Id::Botao(1), &c.dados);
+        }
+        // cada quadro termina no save_png; o primeiro aquece as fontes
+        for _ in 0..2 {
+            ui.r.begin();
+            desenhar(&mut ui, &mut c);
+            ui.r.save_png(&format!("{dir}/{nome}.png")).map_err(|e| format!("{e:?}"))?;
+        }
+    }
+    Ok(())
 }

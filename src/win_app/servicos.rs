@@ -100,7 +100,7 @@ impl App {
             load_secret: Box::new(|k| gcal::load_secret(k)),
             save_secret: Box::new(|k, v| gcal::save_secret(k, v)),
         };
-        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Ilhota".into());
+        let name = platform::nome_do_pc();
         let notify = Box::new(move || unsafe {
             let _ = PostMessageW(HWND(hwnd as _), WM_PHONE, WPARAM(0), LPARAM(0));
         });

@@ -1,6 +1,7 @@
 //! Placas de vídeo pelo DRM: uso, memória e temperatura do /sys e, por processo, o
 //! `fdinfo` de quem tem a placa aberta (amdgpu, i915 e xe).
-//! shortcut: NVIDIA com o driver próprio não publica nada disso; para mostrar, carregar a NVML.
+//! NVIDIA com o driver próprio: uso, memória e temperatura pela NVML de `gputemp`.
+//! shortcut: a NVML não dá o uso por processo aqui; `nvmlDeviceGetProcessUtilization` daria.
 
 use super::{ler_curto, texto, Fixo, Gpu, Totais};
 use std::collections::{HashMap, HashSet};
@@ -14,6 +15,24 @@ struct Placa {
     dedicada: Fixo,
     compartilhada: Fixo,
     temp: Fixo,
+}
+
+/// Placa com o driver da NVIDIA: (dados fixos, se está acordada, leitura).
+struct Nvidia(Gpu, Fixo, crate::gputemp::Gpu);
+
+fn nvidia() -> Option<Nvidia> {
+    let e = std::fs::read_dir("/proc/driver/nvidia/gpus").ok()?.flatten().next()?;
+    let nome = e.file_name().to_string_lossy().into_owned();
+    let d = Path::new("/sys/bus/pci/devices").join(&nome);
+    let g = crate::gputemp::Gpu::open().filter(|g| matches!(g, crate::gputemp::Gpu::Nvidia(_)))?;
+    let base = Gpu {
+        id: endereco(&nome)?,
+        nome: super::aparelhos::nome_pci(&d).unwrap_or_else(|| "NVIDIA".into()),
+        dedicada_total: g.vram().map_or(0, |v| v.1),
+        driver: format!("nvidia {}", texto("/sys/module/nvidia/version").unwrap_or_default()),
+        ..Default::default()
+    };
+    Some(Nvidia(base, Fixo::novo(d.join("power/runtime_status")), g))
 }
 
 /// Contadores de um cliente da placa, por tipo de motor (a ordem de `MOTORES`).
@@ -116,6 +135,7 @@ pub fn hwmon(aparelho: &Path) -> Option<PathBuf> {
 
 pub struct Amostrador {
     placas: Vec<Placa>,
+    nvidia: Option<Nvidia>,
     /// Descritores da placa abertos por cada processo.
     abertos: HashMap<u32, Vec<u32>>,
     vivos: HashSet<u32>,
@@ -124,7 +144,7 @@ pub struct Amostrador {
 
 impl Amostrador {
     pub fn novo() -> Amostrador {
-        Amostrador { placas: placas(), abertos: HashMap::new(), vivos: HashSet::new(), antes: HashMap::new() }
+        Amostrador { placas: placas(), nvidia: nvidia(), abertos: HashMap::new(), vivos: HashSet::new(), antes: HashMap::new() }
     }
 
     /// Chamar para cada processo da amostra: de vez em quando (cada um na sua vez) procura
@@ -194,9 +214,18 @@ impl Amostrador {
             }
             t.gpus.push(g);
         }
+        if let Some(Nvidia(base, energia, placa)) = &self.nvidia {
+            let mut g = base.clone();
+            if energia.ler(buf).trim() != "suspended" {
+                g.uso = placa.util().unwrap_or(0.0);
+                g.dedicada = placa.vram().map_or(0, |v| v.0);
+                g.temp = placa.temp();
+            }
+            t.gpus.push(g);
+        }
         if let Some(g) = super::gpu_principal(&t.gpus) {
             // sem o contador da placa, só dá para somar os processos
-            let sabe = self.placas.iter().any(|p| p.base.id == g.id && p.uso.0.is_some()) || !self.abertos.is_empty();
+            let sabe = self.nvidia.as_ref().is_some_and(|n| n.0.id == g.id) || self.placas.iter().any(|p| p.base.id == g.id && p.uso.0.is_some()) || !self.abertos.is_empty();
             (t.gpu, t.gpu_temp) = (sabe.then_some(g.uso), g.temp);
             t.vram = Some((g.dedicada, g.dedicada_total));
         }

@@ -365,6 +365,14 @@ fn epic_installed(guid: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn steam_root() -> Option<PathBuf> {
+    let c = crate::linux::pastas::casa();
+    // nativo e Flatpak
+    [".steam/steam", ".local/share/Steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"].iter().map(|p| c.join(p)).find(|p| p.join("steamapps").is_dir())
+}
+
+#[cfg(windows)]
 fn steam_root() -> Option<PathBuf> {
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     let mut buf = [0u16; 512];

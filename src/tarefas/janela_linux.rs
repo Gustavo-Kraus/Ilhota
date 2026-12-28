@@ -61,6 +61,17 @@ pub fn rodar() {
     janelas::esperar();
 }
 
+fn carregar_icone(r: &mut Renderer) {
+    if let Some(i) = crate::linux::programas::icone("utilities-system-monitor", 48) {
+        r.add_icone(ICONE, &i, 128);
+    }
+}
+
+/// Parte do `--snapshot`: as abas com dados de mentira.
+pub fn snapshot(dir: &str) -> Result<(), String> {
+    super::casca::snapshot(dir, "", carregar_icone)
+}
+
 impl Drop for Tela {
     fn drop(&mut self) {
         AVISAR.store(0, Ordering::Relaxed);
@@ -215,9 +226,7 @@ impl Tela {
 impl Janela for Tela {
     fn desenhar(&mut self, r: &mut Renderer, cx: &mut Cx) {
         if !r.has_image(ICONE) {
-            if let Some(i) = crate::linux::programas::icone("utilities-system-monitor", 48) {
-                r.add_icone(ICONE, &i, (64.0 * cx.s) as u32);
-            }
+            carregar_icone(r);
         }
         self.casca.maximizada = cx.maximizada;
         // a `Ui` é dona do renderizador dela: empresta o da janela durante o quadro

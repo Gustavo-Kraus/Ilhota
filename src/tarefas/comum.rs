@@ -106,12 +106,7 @@ pub fn abrir_local(arquivo: &std::path::Path, selecionar: bool) -> Option<String
 
 #[cfg(not(windows))]
 pub fn abrir_local(arquivo: &std::path::Path, _selecionar: bool) -> Option<String> {
-    let uri = crate::linux::janelas::uri(arquivo);
-    let mostrou = zbus::blocking::Connection::session().and_then(|c| c.call_method(Some("org.freedesktop.FileManager1"), "/org/freedesktop/FileManager1", Some("org.freedesktop.FileManager1"), "ShowItems", &(vec![uri.as_str()], "")));
-    if mostrou.is_err() {
-        // sem gerenciador de arquivos no D-Bus: só a pasta
-        crate::platform::open(&arquivo.parent()?.to_string_lossy());
-    }
+    crate::launcher_sys::reveal(&arquivo.to_string_lossy());
     None
 }
 
