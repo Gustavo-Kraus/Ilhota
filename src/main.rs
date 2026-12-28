@@ -52,6 +52,7 @@ mod ui;
 mod update;
 mod weather;
 
+mod paginas;
 mod games;
 mod github;
 mod icon;
@@ -80,8 +81,6 @@ mod install;
 #[cfg(windows)]
 mod ocr;
 #[cfg(windows)]
-mod paginas;
-#[cfg(windows)]
 mod privacy;
 #[cfg(windows)]
 mod tarefas;
@@ -90,7 +89,7 @@ mod tray;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::{ainda::{dock_win, explorer, paginas, tarefas}, bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
+use linux::{ainda::{dock_win, explorer, tarefas}, bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
 
 include!("win_app.rs");
 

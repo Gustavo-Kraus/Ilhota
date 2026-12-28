@@ -399,7 +399,8 @@ pub fn aberta(chave: &str) -> bool {
 /// Roteiro de teste (`ILHOTA_ROTEIRO=arquivo`), uma ação por linha, coordenadas em pixels:
 /// `janela chave` · `espera ms` · `mover x y` · `clicar x y` · `duplo x y` · `direito x y` ·
 /// `apertar x y` · `soltar x y` · `roda x y dentes` · `tecla ctrl+shift+F5` · `texto olá` ·
-/// `aviso msg wp lp` · `meio x y` · `sair` · `largar x y caminho` · `foto nome` (grava o quadro atual em $ILHOTA_FOTOS/nome.png) · `fechar`.
+/// `aviso msg wp lp` · `meio x y` · `sair` · `largar x y caminho` · `foto nome` (grava o quadro atual em $ILHOTA_FOTOS/nome.png) · `fechar` ·
+/// `mods ctrl+shift` · `png arquivo` (como se colasse a imagem).
 #[cfg(debug_assertions)]
 fn roteiro() {
     static UMA: std::sync::Once = std::sync::Once::new();
@@ -436,6 +437,9 @@ fn roteiro() {
                 "sair" => m(Evento::Sair),
                 // largar x y caminho
                 "largar" => m(Evento::Largou { x, y, dados: Conteudo { arquivos: vec![resto.splitn(3, ' ').nth(2).unwrap_or("").into()], ..Default::default() } }),
+                "png" => m(Evento::Colou(Conteudo { png: std::fs::read(resto).ok(), ..Default::default() })),
+                // valem para os cliques seguintes, até outro `mods` (vazio solta)
+                "mods" => pedir(porta(&chave), Pedido::Mods(Mods { ctrl: resto.contains("ctrl"), shift: resto.contains("shift"), alt: resto.contains("alt"), logo: false })),
                 "roda" => m(Evento::Roda { x, y, dx: 0.0, dy: n.get(2).copied().unwrap_or(-1.0) }),
                 "texto" => resto.chars().for_each(|c| m(Evento::Letra(c))),
                 "tecla" => {

@@ -36,8 +36,3 @@ pub mod tarefas {
     pub mod janela { pub fn abrir(_: crate::render::Color) {} pub fn snapshot(_: &str) -> Result<(), String> { Ok(()) } }
     pub mod monitor { pub fn restaurar() {} }
 }
-pub mod paginas {
-    pub mod janela { pub fn abrir(_: crate::render::Color) {} pub fn salvar_tudo() {} }
-    pub mod desenho { pub fn snapshot(_: &str) -> Result<(), String> { Ok(()) } }
-    pub mod quadro_desenho { pub fn snapshot(_: &str) -> Result<(), String> { Ok(()) } }
-}

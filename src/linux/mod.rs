@@ -47,6 +47,10 @@ pub fn main() {
             crate::conexoes::janela::abrir(cor());
             return janelas::esperar();
         }
+        Some("--paginas") => {
+            crate::paginas::janela::abrir(cor());
+            return janelas::esperar();
+        }
         Some("--icones") => {
             if let Err(e) = icones(args.get(2).map(|s| s.as_str()).unwrap_or("icones.png")) {
                 eprintln!("{e}");
