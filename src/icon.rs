@@ -2,7 +2,9 @@
 //! arredondado em degradê com a "ilha" preta no topo. Serve para a bandeja, a
 //! janela do explorador e o .ico do atalho do menu Iniciar.
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
 use crate::render::{Fill, Rect, Renderer, Shape};
@@ -33,7 +35,24 @@ fn paint(r: &mut Renderer, size: i32) {
     }
 }
 
+/// Pixels ARGB em ordem de rede, com alfa reto (bandeja do Plasma).
+#[cfg(target_os = "linux")]
+pub fn argb(size: i32) -> Option<Vec<u8>> {
+    let mut r = Renderer::new(size, size, 1.0, "Noto Sans").ok()?;
+    paint(&mut r, size);
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    r.copy_bgra(&mut px);
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        let f = |v: u8| if a == 0 { 0 } else { (v as u32 * 255 / a).min(255) as u8 };
+        let (b, g, r) = (f(p[0]), f(p[1]), f(p[2]));
+        p.copy_from_slice(&[a as u8, r, g, b]);
+    }
+    Some(px)
+}
+
 /// HICON para a bandeja/janela.
+#[cfg(windows)]
 pub fn hicon(size: i32) -> Option<HICON> {
     let mut r = Renderer::new(size, size, 1.0, "Segoe UI").ok()?;
     paint(&mut r, size);

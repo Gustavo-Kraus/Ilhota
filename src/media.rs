@@ -61,6 +61,9 @@ pub enum Cmd {
     Seek(f64),
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::linux::mpris::Media;
+
 #[cfg(windows)]
 #[derive(Clone)]
 pub struct Media {

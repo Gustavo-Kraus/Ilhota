@@ -283,10 +283,11 @@ pub enum Action {
 impl Action {
     /// Página das Configurações do Windows para o clique com o botão direito.
     pub fn settings_page(&self) -> Option<&'static str> {
+        use crate::platform::por_sistema;
         match self {
-            Action::ToggleBt => Some("ms-settings:bluetooth"),
-            Action::ToggleWifi | Action::OpenNet => Some("ms-settings:network-status"),
-            Action::Tab(Tab::Notifs) | Action::OpenNotifSettings | Action::NotifRemove(_) | Action::NotifClear => Some("ms-settings:notifications"),
+            Action::ToggleBt => Some(por_sistema("ms-settings:bluetooth", "systemsettings:kcm_bluetooth")),
+            Action::ToggleWifi | Action::OpenNet => Some(por_sistema("ms-settings:network-status", "systemsettings:kcm_networkmanagement")),
+            Action::Tab(Tab::Notifs) | Action::OpenNotifSettings | Action::NotifRemove(_) | Action::NotifClear => Some(por_sistema("ms-settings:notifications", "systemsettings:kcm_notifications")),
             _ => None,
         }
     }
@@ -2680,7 +2681,7 @@ pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
         (Tab::Phone, G_PHONE, cfg.phone),
         (Tab::Notes, G_NOTES, cfg.notes),
         (Tab::Discord, G_HEADSET, cfg.discord),
-        (Tab::Ssh, G_SSH, cfg!(windows) && cfg.ssh),
+        (Tab::Ssh, G_SSH, cfg.ssh),
         (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()

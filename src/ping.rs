@@ -1,6 +1,5 @@
 //! Ping do jogo na faixa: acha o servidor (conexão TCP pública do processo do jogo) e mede com ICMP.
-//! Nada é injetado no jogo: só lê a tabela de conexões do Windows e manda eco ao IP do servidor.
-#![cfg_attr(not(windows), allow(dead_code))]
+//! Nada é injetado no jogo: só lê a tabela de conexões do sistema e manda eco ao IP do servidor.
 
 use std::net::Ipv4Addr;
 
@@ -59,6 +58,11 @@ pub fn estatistica(amostras: &[Option<u32>]) -> Option<Medida> {
 
 #[cfg(windows)]
 pub use win::Ping;
+#[cfg(target_os = "linux")]
+pub use linux::Ping;
+#[cfg(target_os = "linux")]
+#[path = "linux/ping.rs"]
+mod linux;
 
 #[cfg(windows)]
 mod win {

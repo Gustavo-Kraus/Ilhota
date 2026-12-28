@@ -245,21 +245,99 @@ mod imp {
     }
 }
 
+/// Linux: AMD e Intel pelo sysfs; NVIDIA pela mesma NVML do Windows.
 #[cfg(not(windows))]
 mod imp {
-    pub struct Gpu;
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+
+    pub enum Gpu {
+        Sys { dev: PathBuf, temp: Option<PathBuf> },
+        Nvidia(Nvml),
+    }
+
+    pub struct Nvml {
+        lib: *mut c_void,
+        dev: *mut c_void,
+    }
+
+    fn numero(p: PathBuf) -> Option<u64> {
+        std::fs::read_to_string(p).ok()?.trim().parse().ok()
+    }
+
+    impl Nvml {
+        fn open() -> Option<Nvml> {
+            unsafe {
+                let lib = libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_LAZY);
+                if lib.is_null() {
+                    return None;
+                }
+                let mut n = Nvml { lib, dev: std::ptr::null_mut() };
+                let init: extern "C" fn() -> i32 = std::mem::transmute(n.f(c"nvmlInit_v2")?);
+                let pega: extern "C" fn(u32, *mut *mut c_void) -> i32 = std::mem::transmute(n.f(c"nvmlDeviceGetHandleByIndex_v2")?);
+                (init() == 0 && pega(0, &mut n.dev) == 0 && !n.dev.is_null()).then_some(n)
+            }
+        }
+        fn f(&self, nome: &std::ffi::CStr) -> Option<*mut c_void> {
+            let p = unsafe { libc::dlsym(self.lib, nome.as_ptr()) };
+            (!p.is_null()).then_some(p)
+        }
+    }
+
+    impl Drop for Nvml {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(f) = self.f(c"nvmlShutdown") {
+                    std::mem::transmute::<_, extern "C" fn() -> i32>(f)();
+                }
+                libc::dlclose(self.lib);
+            }
+        }
+    }
+
     impl Gpu {
         pub fn open() -> Option<Gpu> {
-            None // Linux: dlopen("libnvidia-ml.so.1"), mesmas funções
+            if let Some(n) = Nvml::open() {
+                return Some(Gpu::Nvidia(n));
+            }
+            // com duas placas, a de mais memória (a dedicada)
+            let dev = std::fs::read_dir("/sys/class/drm").ok()?.flatten().map(|e| e.path().join("device")).filter(|d| d.join("gpu_busy_percent").exists()).max_by_key(|d| numero(d.join("mem_info_vram_total")))?;
+            let temp = std::fs::read_dir(dev.join("hwmon")).ok().and_then(|r| r.flatten().map(|e| e.path().join("temp1_input")).find(|p| p.exists()));
+            Some(Gpu::Sys { dev, temp })
         }
         pub fn temp(&self) -> Option<u32> {
-            None
+            let t = match self {
+                Gpu::Sys { temp, .. } => numero(temp.clone()?)? as u32 / 1000,
+                Gpu::Nvidia(n) => {
+                    let mut t = 0;
+                    let f: extern "C" fn(*mut c_void, i32, *mut u32) -> i32 = unsafe { std::mem::transmute(n.f(c"nvmlDeviceGetTemperature")?) };
+                    (f(n.dev, 0, &mut t) == 0).then_some(t)?
+                }
+            };
+            (t > 0 && t < 130).then_some(t)
         }
+        /// 0..1
         pub fn util(&self) -> Option<f32> {
-            None
+            let u = match self {
+                Gpu::Sys { dev, .. } => numero(dev.join("gpu_busy_percent"))? as u32,
+                Gpu::Nvidia(n) => {
+                    let mut u = [0u32; 2];
+                    let f: extern "C" fn(*mut c_void, *mut [u32; 2]) -> i32 = unsafe { std::mem::transmute(n.f(c"nvmlDeviceGetUtilizationRates")?) };
+                    (f(n.dev, &mut u) == 0).then_some(u[0])?
+                }
+            };
+            (u <= 100).then_some(u as f32 / 100.0)
         }
+        /// (usada, total) em bytes
         pub fn vram(&self) -> Option<(u64, u64)> {
-            None
+            match self {
+                Gpu::Sys { dev, .. } => Some((numero(dev.join("mem_info_vram_used"))?, numero(dev.join("mem_info_vram_total")).filter(|t| *t > 0)?)),
+                Gpu::Nvidia(n) => {
+                    let mut m = [0u64; 3];
+                    let f: extern "C" fn(*mut c_void, *mut [u64; 3]) -> i32 = unsafe { std::mem::transmute(n.f(c"nvmlDeviceGetMemoryInfo")?) };
+                    (f(n.dev, &mut m) == 0 && m[0] > 0).then_some((m[2], m[0]))
+                }
+            }
         }
     }
 }

@@ -10,8 +10,11 @@ use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+#[cfg(windows)]
+use windows::Win32::Foundation::HWND;
+#[cfg(not(windows))]
+use crate::linux::w32::HWND;
+use crate::platform::WM_APP;
 
 pub const WM_GITHUB: u32 = WM_APP + 66;
 
@@ -85,9 +88,7 @@ struct Repo {
 }
 
 fn run(rx: Receiver<Cmd>, state: Arc<Mutex<State>>, hwnd: isize, mut repos: Vec<String>, mut token: String, mut on: bool) {
-    let post = || unsafe {
-        let _ = PostMessageW(HWND(hwnd as _), WM_GITHUB, WPARAM(0), LPARAM(0));
-    };
+    let post = || crate::platform::post(hwnd, WM_GITHUB, 0, 0);
     let mut known: HashMap<String, Repo> = HashMap::new();
     let mut wait = Duration::from_secs(3);
     loop {

@@ -106,6 +106,27 @@ pub fn open(target: &str) {
     }
 }
 
+/// Nome do computador na rede.
+pub fn nome_do_pc() -> String {
+    #[cfg(windows)]
+    let n = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(windows))]
+    let n = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    n.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Ilhota".into())
+}
+
+/// Abre um link e diz se deu (falso = sem navegador padrão).
+pub fn abriu(url: &str) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{w, HSTRING};
+        let r = windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL);
+        r.0 as usize > 32 // até 32 é erro
+    }
+    #[cfg(not(windows))]
+    std::process::Command::new("xdg-open").arg(url).status().is_ok_and(|s| s.success())
+}
+
 /// Pasta do usuário dada por uma variável (APPDATA, LOCALAPPDATA). Sem ela, sai com
 /// erro em vez de gravar no diretório atual.
 #[cfg(windows)]

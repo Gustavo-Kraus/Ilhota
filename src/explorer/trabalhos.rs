@@ -319,7 +319,7 @@ impl Explorer {
             return self.aviso("A Lixeira não recebe cópias", "Use Excluir para mandar um item para a Lixeira.".into());
         }
         let titulo = format!("{} {} para {}", if mover { "Movendo" } else { "Copiando" }, plural(itens.len(), "item", "itens"), shell::display_name(&dest));
-        let para = if self.path.as_ref() == Some(&dest) { "para cá".to_string() } else { format!("para {}", shell::display_name(&dest)) };
+        let para = format!("para {}", shell::display_name(&dest));
         self.rodar(
             titulo,
             move |c, avisa| operacoes::transferir(&itens, &dest, mover, c, &mut |k| c.perguntar(k, avisa)),
@@ -361,10 +361,10 @@ impl Explorer {
             return;
         }
         let quem = match &itens[..] {
-            [p] => format!("\"{}\"", lixeira::origem(p).as_deref().map(shell::display_name).unwrap_or_else(|_| shell::display_name(p))),
-            _ => plural(itens.len(), "item", "itens"),
+            [p] => format!("\"{}\" não vai", lixeira::origem(p).as_deref().map(shell::display_name).unwrap_or_else(|_| shell::display_name(p))),
+            _ => format!("{} itens não vão", itens.len()),
         };
-        self.confirmar("Apagar de vez?", format!("{quem} não vai para a Lixeira e não dá para desfazer."), "Apagar", move |e| e.apagar_ja(itens));
+        self.confirmar("Apagar de vez?", format!("{quem} para a Lixeira e não dá para desfazer."), "Apagar", move |e| e.apagar_ja(itens));
     }
 
     fn apagar_ja(&mut self, itens: Vec<PathBuf>) {
@@ -386,7 +386,7 @@ impl Explorer {
         if itens.is_empty() {
             return self.aviso("A Lixeira já está vazia", "Não há nada para apagar.".into());
         }
-        self.confirmar("Esvaziar a Lixeira?", format!("{} de todas as unidades serão apagados de vez. Não dá para desfazer.", plural(itens.len(), "item", "itens")), "Esvaziar", move |e| e.apagar_ja(itens));
+        self.confirmar("Esvaziar a Lixeira?", format!("{} de todas as unidades. Não dá para desfazer.", plural(itens.len(), "item será apagado de vez", "itens serão apagados de vez")), "Esvaziar", move |e| e.apagar_ja(itens));
     }
 
     pub(super) fn restaurar(&mut self, itens: Vec<PathBuf>) {
@@ -547,7 +547,7 @@ impl Explorer {
                 let n = batch::rename_pairs(&pares).len();
                 self.refresh();
                 if n != pares.len() {
-                    self.aviso("Não deu para desfazer tudo", format!("{} ficaram com o nome novo.", plural(pares.len() - n, "item", "itens")));
+                    self.aviso("Não deu para desfazer tudo", format!("{} com o nome novo.", plural(pares.len() - n, "item ficou", "itens ficaram")));
                 }
                 return;
             }

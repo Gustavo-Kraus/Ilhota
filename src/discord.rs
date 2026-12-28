@@ -157,14 +157,13 @@ pub fn hue(id: &str) -> [f32; 4] {
     COLS[(h % COLS.len() as u32) as usize]
 }
 
-#[cfg(windows)]
-pub use win::*;
+pub use ligacao::*;
 
-#[cfg(windows)]
-mod win {
+mod ligacao {
     use super::*;
     use std::collections::HashMap;
     use std::io::{Read, Write};
+    #[cfg(windows)]
     use std::os::windows::io::AsRawHandle;
     use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
     use std::sync::{Arc, Mutex};
@@ -222,13 +221,27 @@ mod win {
         }
     }
 
+    /// Pipe com nome no Windows, socket Unix no Linux.
     struct Pipe {
+        #[cfg(windows)]
         f: std::fs::File,
+        #[cfg(not(windows))]
+        f: std::os::unix::net::UnixStream,
     }
 
     impl Pipe {
+        #[cfg(windows)]
         fn open() -> Option<Pipe> {
             (0..10).find_map(|i| std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\discord-ipc-{i}")).ok()).map(|f| Pipe { f })
+        }
+
+        #[cfg(not(windows))]
+        fn open() -> Option<Pipe> {
+            let dir = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+            // direto, Flatpak e Snap
+            let f = ["", "app/com.discordapp.Discord", "snap.discord"].iter().flat_map(|s| { let dir = &dir; (0..10).map(move |i| dir.join(s).join(format!("discord-ipc-{i}"))) }).find_map(|p| std::os::unix::net::UnixStream::connect(p).ok())?;
+            f.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+            Some(Pipe { f })
         }
 
         fn send(&mut self, op: u32, v: &Value) -> std::io::Result<()> {
@@ -240,31 +253,49 @@ mod win {
             self.f.write_all(&buf)
         }
 
-        /// Bytes esperando no pipe (sem bloquear).
-        fn avail(&self) -> std::io::Result<u32> {
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::System::Pipes::PeekNamedPipe;
+        /// Bytes esperando (sem bloquear); os primeiros 8 vêm em `head`, sem consumir.
+        #[cfg(windows)]
+        fn espia(&self, head: &mut [u8; 8]) -> std::io::Result<usize> {
             let mut n = 0u32;
-            unsafe { PeekNamedPipe(HANDLE(self.f.as_raw_handle() as _), None, 0, None, Some(&mut n), None) }.map_err(|e| std::io::Error::other(e.to_string()))?;
-            Ok(n)
+            unsafe { windows::Win32::System::Pipes::PeekNamedPipe(windows::Win32::Foundation::HANDLE(self.f.as_raw_handle() as _), Some(head.as_mut_ptr().cast()), 8, None, Some(&mut n), None) }.map_err(|e| std::io::Error::other(e.to_string()))?;
+            Ok(n as usize)
+        }
+
+        #[cfg(not(windows))]
+        fn espia(&self, head: &mut [u8; 8]) -> std::io::Result<usize> {
+            use std::os::fd::AsRawFd;
+            let fd = self.f.as_raw_fd();
+            let mut n: libc::c_int = 0;
+            unsafe {
+                let r = libc::recv(fd, head.as_mut_ptr().cast(), 8, libc::MSG_PEEK | libc::MSG_DONTWAIT);
+                if r == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into()); // o Discord fechou
+                }
+                if r < 0 {
+                    let e = std::io::Error::last_os_error();
+                    return if e.kind() == std::io::ErrorKind::WouldBlock { Ok(0) } else { Err(e) };
+                }
+                if libc::ioctl(fd, libc::FIONREAD, &mut n) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(n as usize)
         }
 
         /// Próximo quadro, se já chegou.
         fn recv(&mut self) -> std::io::Result<Option<(u32, Value)>> {
-            if self.avail()? < 8 {
+            // espia o cabeçalho sem consumir: o quadro só é lido inteiro, senão a thread trava
+            let mut head = [0u8; 8];
+            let tem = self.espia(&mut head)?;
+            if tem < 8 {
                 return Ok(None);
             }
-            // espia o cabeçalho sem consumir: o quadro só é lido inteiro, senão a thread trava no pipe
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::System::Pipes::PeekNamedPipe;
-            let mut head = [0u8; 8];
-            unsafe { PeekNamedPipe(HANDLE(self.f.as_raw_handle() as _), Some(head.as_mut_ptr().cast()), 8, None, None, None) }.map_err(|e| std::io::Error::other(e.to_string()))?;
             let op = u32::from_le_bytes(head[..4].try_into().unwrap());
             let len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
             if len > 4 << 20 {
                 return Err(std::io::Error::other("quadro grande demais"));
             }
-            if (self.avail()? as usize) < 8 + len {
+            if tem < 8 + len {
                 return Ok(None);
             }
             self.f.read_exact(&mut head)?;

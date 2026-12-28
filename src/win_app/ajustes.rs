@@ -673,7 +673,7 @@ impl App {
         self.launcher_key_text = got.clone().unwrap_or_default();
         match got {
             Some(k) if k != wanted => {
-                log(&format!("lançador: {wanted} já está em uso (PowerToys?); usando {k}"));
+                log(&format!("lançador: {wanted} já está em uso; usando {k}"));
                 self.show_notice(ui::G_INFO, format!("Lançador: {}", key_label(&k)), format!("{} já é de outro programa", key_label(&wanted)), self.tab);
             }
             Some(k) => log(&format!("lançador: atalho {k}")),
@@ -705,10 +705,14 @@ impl App {
     pub(super) fn update_hook(&mut self) {
         let vol = self.cfg.replace_volume_keys && self.audio.is_some();
         let keys = self.cfg.dock && self.cfg.dock_hotkeys;
+        #[cfg(target_os = "linux")]
+        crate::linux::ilha::teclas(vol, keys, self.cfg.own_explorer);
         HOOK_ON.store(vol, Ordering::Relaxed);
         HOOK_DOCK.store(keys, Ordering::Relaxed);
         HOOK_EXPLORER.store(self.cfg.own_explorer, Ordering::Relaxed);
+        #[cfg(windows)]
         let want = vol || keys || self.cfg.own_explorer;
+        #[cfg(windows)]
         unsafe {
             if want && self.kb_hook.is_invalid() {
                 let hinst = GetModuleHandleW(None).unwrap_or_default();

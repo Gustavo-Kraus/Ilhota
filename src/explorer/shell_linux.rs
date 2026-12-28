@@ -78,7 +78,7 @@ pub fn nome_do_tipo(p: &Path) -> String {
     let m = programas::mime(p);
     let xml = programas::pastas_dados().iter().find_map(|d| std::fs::read_to_string(d.join("mime").join(format!("{m}.xml"))).ok()).unwrap_or_default();
     let achar = |marca: &str| xml.split_once(marca).and_then(|(_, r)| r.split_once("</comment>")).map(|(t, _)| t.replace("&amp;", "&"));
-    let t = achar("<comment xml:lang=\"pt_BR\">").or_else(|| achar("<comment xml:lang=\"pt\">")).or_else(|| achar("<comment>")).unwrap_or_default();
+    let t = achar("<comment xml:lang=\"pt_BR\">").or_else(|| achar("<comment xml:lang=\"pt-BR\">")).or_else(|| achar("<comment xml:lang=\"pt\">")).or_else(|| achar("<comment>")).unwrap_or_default();
     let mut c = t.chars();
     c.next().map(|i| i.to_uppercase().chain(c).collect()).unwrap_or_default()
 }

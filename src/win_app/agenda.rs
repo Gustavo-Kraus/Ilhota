@@ -138,6 +138,7 @@ impl App {
     // ---------- teclado (campos de texto) ----------
 
     /// A ilha nunca rouba o foco, exceto enquanto um campo de texto está ativo.
+    #[cfg(windows)]
     pub(super) fn begin_keyboard(&self) {
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
@@ -147,11 +148,22 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn end_keyboard(&self) {
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn begin_keyboard(&self) {
+        crate::linux::ilha::teclado(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn end_keyboard(&self) {
+        crate::linux::ilha::teclado(false);
     }
 
     pub(super) fn typing(&self) -> bool {

@@ -63,7 +63,13 @@ fn fontes() -> Rc<RefCell<Fontes>> {
         if let Some(v) = f.borrow().upgrade() {
             return v;
         }
-        let v = Rc::new(RefCell::new(Fontes { sis: FontSystem::new(), glifos: SwashCache::new() }));
+        let mut sis = FontSystem::new();
+        // a de largura fixa que o sistema indica costuma ser uma Courier fininha: prefere as boas
+        let tem = |n: &&str| sis.db().faces().any(|f| f.families.iter().any(|(x, _)| x == n));
+        if let Some(n) = ["Hack", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"].into_iter().find(tem) {
+            sis.db_mut().set_monospace_family(n);
+        }
+        let v = Rc::new(RefCell::new(Fontes { sis, glifos: SwashCache::new() }));
         *f.borrow_mut() = Rc::downgrade(&v);
         v
     })
@@ -226,21 +232,24 @@ impl Renderer {
         Ok(())
     }
 
-    /// Troca a tela com a de `o` (cada um fica com as suas imagens): quem tem renderizador
-    /// próprio desenha direto na tela da janela, sem gastar outra.
+    /// Só as medidas: os pixels vêm emprestados da janela (`troca_tela`).
+    pub fn mede(&mut self, w: i32, h: i32) -> (i32, i32) {
+        // do jeito que a janela arredonda: tamanho lógico inteiro vezes a escala
+        let px = |v: i32| ((v as f32 / self.scale).ceil() * self.scale).round() as i32;
+        (self.width, self.height) = (px(w), px(h));
+        (self.width, self.height)
+    }
+
+    /// Troca os pixels com `o` (os caches de texto e imagem ficam onde estão).
     pub fn troca_tela(&mut self, o: &mut Renderer) {
         std::mem::swap(&mut self.pix, &mut o.pix);
-        for r in [self, o] {
-            r.clips.clear();
-            r.mask = None;
-            r.mask_ok = false;
-        }
+        self.mask_ok = false;
     }
 
     pub fn begin(&mut self) {
         self.pix.fill(tiny_skia::Color::TRANSPARENT);
         self.clips.clear();
-        self.mask = None;
+        self.mask = self.mask.take().filter(|m| (m.width(), m.height()) == (self.pix.width(), self.pix.height()));
         self.mask_ok = false;
         self.rot = Transform::identity();
     }
@@ -569,7 +578,10 @@ impl Renderer {
             return;
         }
         let mut shown = s.to_string();
-        if self.width_of(s, size, bold) > r.w + 0.5 {
+        let larg = self.width_of(s, size, bold);
+        // passou por pouco (fonte mais larga que a do Windows): encolhe em vez de cortar
+        let size = if larg > r.w + 0.5 && larg <= r.w * 1.15 { size * (r.w / larg) * 0.995 } else { size };
+        if larg > r.w * 1.15 {
             // corta por caractere até caber com as reticências
             let chars: Vec<char> = s.chars().collect();
             let (mut lo, mut hi) = (0usize, chars.len());
@@ -867,7 +879,11 @@ fn ler_imagem(path: &std::path::Path, lado: u32) -> Option<(Pixmap, (u32, u32))>
 // ---------- texto ----------
 
 fn diagrama(sis: &mut FontSystem, s: &str, size: f32, negrito: bool, familia: Family, quebra: Option<f32>, centro: bool) -> Buffer {
-    let mut buf = Buffer::new(sis, Metrics::new(size, size * 1.3));
+    // o desenho foi medido com a Segoe UI, que é mais estreita: assim os textos cabem igual
+    // (a altura da linha continua a do desenho)
+    let altura = size * 1.3;
+    let size = if familia == Family::Name("Noto Sans") { size * 0.93 } else { size };
+    let mut buf = Buffer::new(sis, Metrics::new(size, altura));
     buf.set_wrap(sis, if quebra.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
     buf.set_size(sis, quebra, None);
     let attrs = Attrs::new().family(familia).weight(if negrito { Weight::BOLD } else { Weight::NORMAL });
@@ -958,8 +974,16 @@ impl Renderer {
 
     /// Como `layout_texto`, mas com outra família e, se pedido, cada linha centralizada em `largura`.
     pub fn layout_texto_fonte(&mut self, s: &str, largura: f32, tamanho: f32, fonte: &str, centralizado: bool) -> Option<TextoLayout> {
-        let existe = self.fonts.borrow().sis.db().faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(fonte)));
-        let fam = if existe { Some(fonte.to_string()) } else { self.family.clone() };
+        let fam = {
+            let f = self.fonts.borrow();
+            let db = f.sis.db();
+            match fonte {
+                _ if db.faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(fonte))) => Some(fonte.to_string()),
+                // a do código só existe no Windows: vale a de largura fixa daqui
+                "Consolas" => Some(db.family_name(&Family::Monospace).to_string()),
+                _ => self.family.clone(),
+            }
+        };
         self.texto_layout(s, largura, tamanho, false, fam.as_deref(), centralizado)
     }
 

@@ -1,7 +1,7 @@
 //! Parte do lançador que depende do sistema: lista de programas, pastas a
 //! indexar, abrir resultados e ícones. No Windows os programas vêm de
 //! `shell:AppsFolder` (a mesma lista do menu Iniciar: atalhos e apps da Loja).
-//! No Linux vai ler os `.desktop` (a interface é a mesma).
+//! No Linux eles vêm dos `.desktop` (`linux/processos.rs`).
 
 use crate::launcher::{Entry, Index};
 use std::path::PathBuf;
@@ -41,6 +41,16 @@ impl Indexer {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "linux/processos.rs"]
+mod processos;
+#[cfg(target_os = "linux")]
+pub use processos::*;
+
+/// Como começa o alvo de um programa (o resto são caminhos).
+#[cfg(windows)]
+pub const APP: &str = "shell:";
+
 #[cfg(windows)]
 pub fn apps() -> Vec<Entry> {
     use windows::core::{w, PWSTR};
@@ -75,11 +85,6 @@ pub fn apps() -> Vec<Entry> {
         }
     }
     out
-}
-
-#[cfg(not(windows))]
-pub fn apps() -> Vec<Entry> {
-    Vec::new() // Linux: ler /usr/share/applications e ~/.local/share/applications
 }
 
 /// Pastas pessoais onde procurar arquivos.
@@ -178,15 +183,15 @@ pub fn recent_files(n: usize) -> Vec<crate::launcher::Item> {
         .collect()
 }
 
-#[cfg(not(windows))]
-pub fn recent_files(_n: usize) -> Vec<crate::launcher::Item> {
-    Vec::new()
+#[cfg(target_os = "linux")]
+pub fn file_roots() -> Vec<PathBuf> {
+    ["DESKTOP", "DOCUMENTS", "DOWNLOAD", "PICTURES", "VIDEOS", "MUSIC"].iter().filter_map(|n| crate::linux::pastas::de(n)).collect()
 }
 
+#[cfg(windows)]
 pub fn file_roots() -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default());
     let mut roots: Vec<PathBuf> = ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Área de Trabalho", "Documentos", "Imagens", "Vídeos", "Músicas"].iter().map(|d| home.join(d)).filter(|p| p.is_dir()).collect();
-    #[cfg(windows)]
     for (_, p) in crate::explorer::fs::onedrive_roots() {
         for d in ["Desktop", "Documents", "Área de Trabalho", "Documentos", "Imagens", "Pictures"] {
             let q = p.join(d);
@@ -201,6 +206,7 @@ pub fn file_roots() -> Vec<PathBuf> {
 /// Abre um programa, arquivo, pasta ou URL.
 /// Abre numa thread própria: o ShellExecute pode demorar (navegador acordando)
 /// e, na thread da janela, congelava a animação da ilha.
+#[cfg(windows)]
 pub fn open(target: &str) {
     #[cfg(windows)]
     {
@@ -214,22 +220,12 @@ pub fn open(target: &str) {
             ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
         });
     }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-    }
 }
 
 /// Mostra o arquivo selecionado na pasta (Ctrl+Enter).
+#[cfg(windows)]
 pub fn reveal(path: &str) {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{path}")).spawn();
-    }
-    #[cfg(not(windows))]
-    if let Some(p) = std::path::Path::new(path).parent() {
-        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
-    }
+    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{path}")).spawn();
 }
 
 /// Ícone de um resultado (programa ou arquivo), já no tamanho pedido.
@@ -356,19 +352,6 @@ pub fn port_users(port: u16) -> Vec<PortUse> {
         }
     }
     out
-}
-
-#[cfg(not(windows))]
-pub fn processes() -> Vec<Proc> {
-    Vec::new()
-}
-#[cfg(not(windows))]
-pub fn kill(_pid: u32, _name: &str) -> Result<(), String> {
-    Err("Só no Windows".into())
-}
-#[cfg(not(windows))]
-pub fn port_users(_port: u16) -> Vec<PortUse> {
-    Vec::new()
 }
 
 #[cfg(test)]

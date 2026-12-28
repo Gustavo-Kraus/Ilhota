@@ -595,20 +595,20 @@ pub fn sobrepor(r: &mut Renderer, v: &Vista, hover: Option<Acao>, hits: &mut Vec
 /// Ícone do tipo na barra lateral, numa grade de 14×14 a partir de (x, y).
 fn icone(r: &mut Renderer, tipo: Tipo, x: f32, y: f32) {
     let s = r.scale;
-    let risco = |fechado: bool, pontos: &[(f32, f32)]| {
+    let risco = |r: &mut Renderer, fechado: bool, pontos: &[(f32, f32)]| {
         let p: Vec<(f32, f32)> = pontos.iter().map(|&(a, b)| (x + a * s, y + b * s)).collect();
         r.stroke_poly(&p, fechado, 1.2 * s, APAGADO, 0);
     };
     match tipo {
         Tipo::Texto => {
-            risco(true, &[(2.5, 1.0), (11.5, 1.0), (11.5, 13.0), (2.5, 13.0)]);
-            risco(false, &[(5.0, 5.0), (9.0, 5.0)]);
-            risco(false, &[(5.0, 8.5), (9.0, 8.5)]);
+            risco(r, true, &[(2.5, 1.0), (11.5, 1.0), (11.5, 13.0), (2.5, 13.0)]);
+            risco(r, false, &[(5.0, 5.0), (9.0, 5.0)]);
+            risco(r, false, &[(5.0, 8.5), (9.0, 8.5)]);
         }
         // lápis
         Tipo::Desenho => {
-            risco(true, &[(1.5, 12.5), (2.5, 9.0), (9.5, 2.0), (12.0, 4.5), (5.0, 11.5)]);
-            risco(false, &[(8.0, 3.5), (10.5, 6.0)]);
+            risco(r, true, &[(1.5, 12.5), (2.5, 9.0), (9.5, 2.0), (12.0, 4.5), (5.0, 11.5)]);
+            risco(r, false, &[(8.0, 3.5), (10.5, 6.0)]);
         }
     }
 }
@@ -1056,11 +1056,10 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     fn renderer(s: f32) -> Renderer {
         // a fábrica WIC precisa de COM na thread do teste
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        crate::paginas::com();
         Renderer::new((LARGURA * s) as i32, (ALTURA * s) as i32, s, "Segoe UI Variable Text").unwrap()
     }
 

@@ -8,11 +8,9 @@ mod imp;
 #[cfg(not(windows))]
 #[path = "render_skia.rs"]
 mod imp;
-pub use imp::Renderer;
+pub use imp::{Renderer, TextoLayout};
 #[cfg(not(windows))]
 pub use imp::{carregar_icone, premultiplica};
-#[cfg(windows)]
-pub use imp::TextoLayout;
 
 pub type Color = [f32; 4];
 

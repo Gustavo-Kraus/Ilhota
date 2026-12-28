@@ -81,31 +81,15 @@ pub fn renomear(de: &Path, para: &Path) -> std::io::Result<()> {
 
 /// Pastas do usuário (user-dirs.dirs): (nome, pasta, ícone, ícone do tema).
 fn pastas() -> Vec<(&'static str, PathBuf, char, &'static str)> {
-    const L: [(&str, &str, &str, char, &str); 7] = [
-        ("DESKTOP", "Área de Trabalho", "Desktop", '\u{E7F4}', "user-desktop"),
-        ("DOWNLOAD", "Downloads", "Downloads", '\u{E896}', "folder-download"),
-        ("DOCUMENTS", "Documentos", "Documents", '\u{E8A5}', "folder-documents"),
-        ("PICTURES", "Imagens", "Pictures", '\u{EB9F}', "folder-pictures"),
-        ("MUSIC", "Músicas", "Music", '\u{EC4F}', "folder-music"),
-        ("VIDEOS", "Vídeos", "Videos", '\u{E714}', "folder-videos"),
-        ("PUBLICSHARE", "Público", "Public", '\u{E8B7}', "folder-publicshare"),
+    const L: [(&str, &str, char, &str); 6] = [
+        ("DESKTOP", "Área de Trabalho", '\u{E7F4}', "user-desktop"),
+        ("DOWNLOAD", "Downloads", '\u{E896}', "folder-download"),
+        ("DOCUMENTS", "Documentos", '\u{E8A5}', "folder-documents"),
+        ("PICTURES", "Imagens", '\u{EB9F}', "folder-pictures"),
+        ("MUSIC", "Músicas", '\u{EC4F}', "folder-music"),
+        ("VIDEOS", "Vídeos", '\u{E714}', "folder-videos"),
     ];
-    let Some(casa) = casa() else { return Vec::new() };
-    let conf = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| casa.join(".config"));
-    let txt = std::fs::read_to_string(conf.join("user-dirs.dirs")).unwrap_or_default();
-    L.iter()
-        .map(|(chave, nome, padrao, g, ic)| (*nome, pasta_xdg(&txt, chave, &casa).unwrap_or_else(|| casa.join(padrao)), *g, *ic))
-        // apontar para a própria pasta pessoal é o jeito de dizer "não uso"
-        .filter(|(_, p, ..)| *p != casa && p.is_dir())
-        .collect()
-}
-
-fn pasta_xdg(txt: &str, chave: &str, casa: &Path) -> Option<PathBuf> {
-    let v = txt.lines().find_map(|l| l.trim().strip_prefix("XDG_")?.strip_prefix(chave)?.strip_prefix("_DIR=")).map(|v| v.trim().trim_matches('"'))?;
-    match v.strip_prefix("$HOME") {
-        Some(r) => Some(casa.join(r.trim_start_matches('/'))),
-        None => Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
-    }
+    L.iter().filter_map(|(chave, nome, g, ic)| Some((*nome, crate::linux::pastas::de(chave)?, *g, *ic))).collect()
 }
 
 pub fn downloads() -> Option<PathBuf> {
@@ -114,7 +98,7 @@ pub fn downloads() -> Option<PathBuf> {
 
 pub fn quick_access() -> Vec<(String, PathBuf, char)> {
     let mut v: Vec<_> = casa().map(|c| ("Pasta pessoal".to_string(), c, '\u{E80F}')).into_iter().collect();
-    v.extend(pastas().into_iter().filter(|p| p.3 != "folder-publicshare").map(|(n, p, g, _)| (n.to_string(), p, g)));
+    v.extend(pastas().into_iter().map(|(n, p, g, _)| (n.to_string(), p, g)));
     v
 }
 
@@ -214,15 +198,6 @@ pub fn date_text(ft: u64) -> String {
 mod testes {
     use super::super::operacoes::testes::{ler, Temp};
     use super::*;
-
-    #[test]
-    fn user_dirs() {
-        let t = "# x\nXDG_DOWNLOAD_DIR=\"$HOME/Baixados\"\nXDG_MUSIC_DIR=\"/dados/som\"\nXDG_VIDEOS_DIR=\"rel\"\n";
-        let c = Path::new("/home/x");
-        assert_eq!(pasta_xdg(t, "DOWNLOAD", c), Some("/home/x/Baixados".into()));
-        assert_eq!(pasta_xdg(t, "MUSIC", c), Some("/dados/som".into()));
-        assert_eq!((pasta_xdg(t, "VIDEOS", c), pasta_xdg(t, "DESKTOP", c)), (None, None));
-    }
 
     #[test]
     fn lista_e_renomeia_sem_sobrescrever() {

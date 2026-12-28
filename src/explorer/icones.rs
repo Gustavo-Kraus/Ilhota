@@ -115,7 +115,7 @@ impl Carregador {
             Pedido::Icone { .. } => f.icones.push_back((ger, chave.to_string(), p)),
             Pedido::Miniatura { .. } => f.miniaturas.push_back((ger, chave.to_string(), p)),
         }
-        cv.notify_one();
+        cv.notify_all(); // no Linux há uma thread só de ícones: acordar uma podia ser a errada
     }
 
     pub fn pendente(&self, chave: &str) -> bool {
@@ -154,14 +154,14 @@ impl Drop for Carregador {
 }
 
 /// Espera o próximo pedido da pasta atual; `None` = a janela fechou.
-pub(super) fn proximo(filas: &Fila, ger: &AtomicU64) -> Option<(u64, String, Pedido)> {
+pub(super) fn proximo(filas: &Fila, ger: &AtomicU64, so_icones: bool) -> Option<(u64, String, Pedido)> {
     let (m, cv) = &**filas;
     let mut f = m.lock().unwrap();
     loop {
         if f.fim {
             return None;
         }
-        match f.proximo() {
+        match if so_icones { f.icones.pop_front() } else { f.proximo() } {
             // trocou de pasta enquanto esperava
             Some(x) if x.0 != ger.load(Ordering::Relaxed) => {}
             Some(x) => return Some(x),
@@ -175,7 +175,7 @@ fn trabalhar(filas: Fila, ger: Arc<AtomicU64>, hwnd: isize) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
     }
-    while let Some((g, chave, p)) = proximo(&filas, &ger) {
+    while let Some((g, chave, p)) = proximo(&filas, &ger, false) {
         let r = match p {
             Pedido::Icone { path, is_dir, real, ext } => {
                 let (icone, tipo) = shell::icon_and_type(&path, is_dir, real);

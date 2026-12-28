@@ -1,10 +1,11 @@
 //! Ícones (do tema) e miniaturas do Linux, carregados na thread do `Carregador`.
 
-use super::icones::{proximo, Carregador, Pedido};
+use super::icones::{proximo, Carregador, Fila, Pedido};
 use super::{fs, miniaturas, shell};
 use crate::linux::programas;
 use crate::render::carregar_icone;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use tiny_skia::Pixmap;
 
@@ -19,15 +20,22 @@ pub struct Resposta {
 /// O que chegou e a janela ainda não pegou.
 pub type Entrega = Arc<Mutex<Vec<Resposta>>>;
 
-pub fn carregador(entrega: Entrega, avisa: impl Fn() + Send + 'static) -> Carregador {
+pub fn carregador(entrega: Entrega, avisa: impl Fn() + Send + Clone + 'static) -> Carregador {
     Carregador::com(move |filas, ger| {
-        while let Some((g, chave, p)) = proximo(&filas, &ger) {
-            // um arquivo estranho que derrube o leitor não pode deixar a janela esperando
-            let r = std::panic::catch_unwind(|| carregar(&chave, p)).unwrap_or_default();
-            entrega.lock().unwrap().push(Resposta { chave, ger: g, img: r.0, tipo: r.1 });
-            avisa();
-        }
+        // a miniatura de um vídeo leva segundos: os ícones têm uma thread só deles
+        let (f, g, e, a) = (filas.clone(), ger.clone(), entrega.clone(), avisa.clone());
+        let _ = std::thread::Builder::new().name("explorer-icones-2".into()).spawn(move || atender(f, g, true, e, a));
+        atender(filas, ger, false, entrega, avisa);
     })
+}
+
+fn atender(filas: Fila, ger: Arc<AtomicU64>, so_icones: bool, entrega: Entrega, avisa: impl Fn()) {
+    while let Some((g, chave, p)) = proximo(&filas, &ger, so_icones) {
+        // um arquivo estranho que derrube o leitor não pode deixar a janela esperando
+        let r = std::panic::catch_unwind(|| carregar(&chave, p)).unwrap_or_default();
+        entrega.lock().unwrap().push(Resposta { chave, ger: g, img: r.0, tipo: r.1 });
+        avisa();
+    }
 }
 
 fn carregar(chave: &str, p: Pedido) -> (Option<Pixmap>, Option<(String, String)>) {

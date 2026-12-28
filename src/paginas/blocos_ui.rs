@@ -100,7 +100,7 @@ pub fn tirar_do_escondido(ed: &Editor, p: Pos, para_frente: bool) -> Pos {
 }
 
 /// A seta do `Alternar`: ▸ fechado, ▾ aberto, centrada em (cx, cy).
-pub fn seta(r: &Renderer, cx: f32, cy: f32, aberto: bool, cor: Color) {
+pub fn seta(r: &mut Renderer, cx: f32, cy: f32, aberto: bool, cor: Color) {
     let s = r.scale;
     let p = |dx: f32, dy: f32| (cx + dx * s, cy + dy * s);
     if aberto {

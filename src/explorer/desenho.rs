@@ -491,7 +491,9 @@ impl Explorer {
                     hits.push((hr, Hit::Header(key)));
                 }
             }
-            self.r.hline(l.content.x, l.header.y + l.header.h - 1.0, l.content.w, line);
+            if cfg!(windows) || l.header.h > 0.0 {
+                self.r.hline(l.content.x, l.header.y + l.header.h - 1.0, l.content.w, line);
+            }
         }
 
         if let Some((items, bytes)) = &self.cleanup {
