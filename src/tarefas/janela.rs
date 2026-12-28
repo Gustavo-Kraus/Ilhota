@@ -5,7 +5,7 @@
 use super::ajustes::{self, Ajustes, INTERVALOS};
 use super::base::*;
 pub(super) use super::casca::ICONE;
-use super::casca::{area_busca, botoes_janela, dados_falsos, desenhar, Casca, ALTURA, LARGURA, MIN_A, MIN_L, TITULO_H};
+use super::casca::{area_busca, botoes_janela, desenhar, Casca, ALTURA, LARGURA, MIN_A, MIN_L, TITULO_H};
 use super::coleta::Coleta;
 use super::gravacao::{self, Gravador};
 use super::pagina::{Dados, Efeito, ItemMenu, Pagina, AVISAR, WM_PAGINA};

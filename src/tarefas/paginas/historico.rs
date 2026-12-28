@@ -273,10 +273,15 @@ impl Historico {
             }
             let Some(&(ux, uy)) = pts.last() else { continue };
             pts.push((ux + balde as f32 / dur as f32 * g.w, uy));
-            let mut area = pts.clone();
-            area.push((pts[pts.len() - 1].0, g.y + g.h));
-            area.push((pts[0].0, g.y + g.h));
-            ui.r.fill_poly(&area, with_alpha(c, 0.13));
+            #[cfg(windows)]
+            {
+                let mut area = pts.clone();
+                area.push((pts[pts.len() - 1].0, g.y + g.h));
+                area.push((pts[0].0, g.y + g.h));
+                ui.r.fill_poly(&area, with_alpha(c, 0.13));
+            }
+            #[cfg(not(windows))]
+            ui.r.sob_curva(&pts, g.y + g.h, with_alpha(c, 0.13));
             ui.r.stroke_poly(&pts, false, 1.4 * ui.r.scale, c, 0);
         }
         if let Some(t) = self.momento.filter(|t| (a..=b).contains(t)) {

@@ -403,3 +403,47 @@ pub fn snapshot(dir: &str, fonte: &str, icone: fn(&mut Renderer)) -> Result<(), 
     }
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Quanto custa cada quadro: `cargo test --release custo_do_quadro -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn custo_do_quadro() {
+        let s = 1.25;
+        let mut ui = Ui::new(Renderer::new((LARGURA * s) as i32, (ALTURA * s) as i32, s, "").unwrap());
+        let mut c = Casca::nova(dados_falsos());
+        c.paginas.iter_mut().for_each(|p| p.dados_falsos());
+        let mut tela = vec![0u8; ui.r.width as usize * ui.r.height as usize * 4];
+        let mut medir = |nome: &str, f: &mut dyn FnMut()| {
+            (0..3).for_each(|_| f());
+            let t = std::time::Instant::now();
+            (0..30).for_each(|_| f());
+            println!("{nome:<16} {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 30.0);
+        };
+        medir("limpar", &mut || ui.r.begin());
+        medir("fundo", &mut || ui.r.round_rect(Rect::new(0.0, 0.0, 1600.0, 1000.0), 0.0, cor::FUNDO));
+        medir("copiar", &mut || ui.r.copy_bgra(&mut tela));
+        let pts: Vec<(f32, f32)> = (0..237).map(|i| (300.0 + i as f32 * 5.0, 400.0 + (i as f32 * 0.2).sin() * 150.0)).collect();
+        let mut area = pts.clone();
+        area.extend([(1480.0, 620.0), (300.0, 620.0)]);
+        medir("area", &mut || ui.r.fill_poly(&area, crate::render::with_alpha(cor::CPU, 0.13)));
+        medir("traco", &mut || ui.r.stroke_poly(&pts, false, 1.75, cor::CPU, 0));
+        medir("tracejado", &mut || ui.r.stroke_poly(&pts, false, 1.75, cor::CPU, 1));
+        ui.r.push_clip(Rect::new(310.0, 200.0, 1160.0, 420.0));
+        medir("area cortada", &mut || ui.r.fill_poly(&area, crate::render::with_alpha(cor::CPU, 0.13)));
+        medir("traco cortado", &mut || ui.r.stroke_poly(&pts, false, 1.75, cor::CPU, 0));
+        ui.r.pop_clip();
+        medir("sob a curva", &mut || ui.r.sob_curva(&pts, 620.0, crate::render::with_alpha(cor::CPU, 0.13)));
+        medir("risca a curva", &mut || ui.r.risca_curva(&pts, 1.75, cor::CPU, true));
+        for (i, nome) in paginas::ABAS.iter().enumerate() {
+            c.aba = i;
+            medir(nome, &mut || {
+                ui.r.begin();
+                desenhar(&mut ui, &mut c);
+            });
+        }
+    }
+}

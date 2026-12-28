@@ -80,6 +80,24 @@ fn cruza(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, ((a.x + a.w).min(b.x + b.w) - x).max(0.0), ((a.y + a.h).min(b.y + b.h) - y).max(0.0))
 }
 
+/// Altura e inclinação da curva `pts` em `x`; `i` guarda o trecho atual e só avança.
+fn no_x(pts: &[(f32, f32)], i: &mut usize, x: f32) -> (f32, f32) {
+    while *i + 2 < pts.len() && pts[*i + 1].0 < x {
+        *i += 1;
+    }
+    let (a, b) = (pts[*i], pts[(*i + 1).min(pts.len() - 1)]);
+    let m = if b.0 > a.0 { (b.1 - a.1) / (b.0 - a.0) } else { 0.0 };
+    (a.1 + (x.clamp(a.0, b.0.max(a.0)) - a.0) * m, m)
+}
+
+/// Põe a cor `c`, com cobertura `k` (0..1), sobre um pixel RGBA pré-multiplicado.
+fn mistura(p: &mut [u8], c: Color, k: f32) {
+    let a = c[3] * k.min(1.0);
+    for (d, s) in p.iter_mut().zip([c[0], c[1], c[2], 1.0]) {
+        *d = (s * a * 255.0 + *d as f32 * (1.0 - a)).round() as u8;
+    }
+}
+
 /// Como uma forma fica em relação ao recorte.
 #[derive(PartialEq)]
 enum Corte {
@@ -354,7 +372,14 @@ impl Renderer {
     }
 
     fn pinta(&mut self, path: &Path, paint: &Paint) {
-        let corte = self.corte(path.bounds().transform(self.rot));
+        let b = path.bounds().transform(self.rot);
+        // o preenchimento não passa dos pixels que os limites tocam: o cartão que ocupa a área
+        // inteira do recorte fica sem a máscara, que custa dez vezes mais
+        let cabe = match (self.clip_rect(), b) {
+            (Some(c), Some(b)) => b.left().floor() >= c.x.round() && b.top().floor() >= c.y.round() && b.right().ceil() <= (c.x + c.w).round() && b.bottom().ceil() <= (c.y + c.h).round(),
+            _ => false,
+        };
+        let corte = if cabe { Corte::Dentro } else { self.corte(b) };
         if corte != Corte::Fora {
             let m = if corte == Corte::Borda { self.mask.as_ref() } else { None };
             self.pix.fill_path(path, paint, FillRule::Winding, self.rot, m);
@@ -464,6 +489,88 @@ impl Renderer {
         };
         let stroke = tiny_skia::Stroke { width: largura, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, dash, ..Default::default() };
         self.risca(&path, &solid(cor), &stroke);
+    }
+
+    /// Colunas da tela que a curva `pts` (x crescente) cruza, dentro do recorte: (x0, x1, y0, y1).
+    fn janela_da_curva(&self, pts: &[(f32, f32)]) -> Option<(usize, usize, usize, usize)> {
+        let (w, h) = (self.pix.width() as f32, self.pix.height() as f32);
+        let c = self.clip_rect().unwrap_or(Rect::new(0.0, 0.0, w, h));
+        let (a, b) = (pts.first()?.0, pts.last()?.0);
+        let lim = |v: f32, max: f32| v.clamp(0.0, max) as usize;
+        let r = (lim(a.floor().max(c.x.round()), w), lim(b.ceil().min((c.x + c.w).round()), w), lim(c.y.round(), h), lim((c.y + c.h).round(), h));
+        (r.0 < r.1 && r.2 < r.3).then_some(r)
+    }
+
+    /// Pinta o que fica entre a curva `pts` (x crescente) e a linha `base`. Faz o que o
+    /// `fill_poly` faria, coluna a coluna: num gráfico grande custa um vigésimo.
+    pub fn sob_curva(&mut self, pts: &[(f32, f32)], base: f32, c: Color) {
+        let Some((x0, x1, y0, y1)) = self.janela_da_curva(pts) else { return };
+        let y1 = y1.min(base.round().max(0.0) as usize);
+        let (larg, mut i) = (self.pix.width() as usize, 0);
+        let dados = self.pix.data_mut();
+        // primeira linha toda coberta de cada coluna
+        let mut cheia = vec![0u32; x1 - x0];
+        for x in x0..x1 {
+            let topos: [f32; 4] = std::array::from_fn(|s| no_x(pts, &mut i, x as f32 + (s as f32 + 0.5) / 4.0).0);
+            let (min, max) = topos.iter().fold((f32::MAX, f32::MIN), |(a, b), t| (a.min(*t), b.max(*t)));
+            let fim = (max.ceil().max(0.0) as usize).clamp(y0, y1.max(y0));
+            cheia[x - x0] = fim as u32;
+            for y in (min.floor().max(0.0) as usize).max(y0)..fim {
+                let k = topos.iter().map(|t| (y as f32 + 1.0 - t).clamp(0.0, 1.0)).sum::<f32>() / 4.0;
+                mistura(&mut dados[(y * larg + x) * 4..][..4], c, k);
+            }
+        }
+        let a = (c[3] * 255.0).round() as u32;
+        let cor = [c[0], c[1], c[2], 1.0].map(|v| (v * a as f32).round() as u32);
+        let primeira = cheia.iter().min().map_or(y1, |v| *v as usize);
+        for y in primeira..y1 {
+            let linha = &mut dados[(y * larg + x0) * 4..(y * larg + x1) * 4];
+            for (p, f) in linha.chunks_exact_mut(4).zip(&cheia) {
+                if *f <= y as u32 {
+                    for (d, s) in p.iter_mut().zip(cor) {
+                        *d = (s + (*d as u32 * (255 - a) + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Traço de um gráfico: `stroke_poly` para uma curva de x crescente, coluna a coluna.
+    pub fn risca_curva(&mut self, pts: &[(f32, f32)], largura: f32, c: Color, tracejada: bool) {
+        let Some((x0, x1, y0, y1)) = self.janela_da_curva(pts) else { return };
+        let (larg, meia, mut i, mut andado, mut visto) = (self.pix.width() as usize, largura / 2.0, 0, 0.0, 0);
+        let fim = pts[pts.len() - 1].0;
+        let dados = self.pix.data_mut();
+        for x in x0..x1 {
+            let mut faixas = [(0.0f32, 0.0f32); 4];
+            for (s, f) in faixas.iter_mut().enumerate() {
+                let px = x as f32 + (s as f32 + 0.5) / 4.0;
+                if px < pts[0].0 || px > fim {
+                    continue;
+                }
+                let (y, m) = no_x(pts, &mut i, px);
+                let esticada = (1.0 + m * m).sqrt();
+                if tracejada {
+                    while visto < i {
+                        andado += (pts[visto + 1].0 - pts[visto].0).hypot(pts[visto + 1].1 - pts[visto].1);
+                        visto += 1;
+                    }
+                    if (andado + (px - pts[i].0) * esticada) % (largura * 5.5) > largura * 3.5 {
+                        continue;
+                    }
+                }
+                // na subida íngreme a faixa é alta, mas não passa dos picos vizinhos
+                let perto = &pts[i.saturating_sub(1)..(i + 3).min(pts.len())];
+                let (min, max) = perto.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+                *f = ((y - meia * esticada).max(min - meia), (y + meia * esticada).min(max + meia));
+            }
+            let vivas = || faixas.iter().filter(|f| f.1 > f.0);
+            let (min, max) = vivas().fold((f32::MAX, 0.0f32), |(a, b), f| (a.min(f.0), b.max(f.1)));
+            for y in (min.max(0.0) as usize).max(y0)..(max.ceil() as usize).min(y1) {
+                let k = vivas().map(|f| (f.1.min(y as f32 + 1.0) - f.0.max(y as f32)).max(0.0)).sum::<f32>() / 4.0;
+                mistura(&mut dados[(y * larg + x) * 4..][..4], c, k);
+            }
+        }
     }
 
     /// Sombra suave: camadas sobrepostas, cada uma um pouco maior e mais fraca.
@@ -1138,6 +1245,29 @@ mod testes {
 
     fn r() -> Renderer {
         Renderer::new(200, 100, 1.0, "Noto Sans").unwrap()
+    }
+
+    #[test]
+    fn curva_igual_ao_preenchedor_de_formas() {
+        let pts: Vec<(f32, f32)> = (0..37).map(|i| (10.0 + i as f32 * 5.0, 50.0 + (i as f32 * 0.4).sin() * 30.0)).collect();
+        let c = [0.3, 0.8, 0.9, 0.5];
+        let (mut a, mut b) = (r(), r());
+        for x in [&mut a, &mut b] {
+            x.fill([0.1, 0.1, 0.1, 1.0]);
+            x.push_clip(Rect::new(20.0, 0.0, 150.0, 90.0));
+        }
+        let mut area = pts.clone();
+        area.extend([(190.0, 95.0), (10.0, 95.0)]);
+        a.fill_poly(&area, c);
+        a.stroke_poly(&pts, false, 2.0, c, 0);
+        b.sob_curva(&pts, 95.0, c);
+        b.risca_curva(&pts, 2.0, c, false);
+        let dif: Vec<u8> = a.pix.data().iter().zip(b.pix.data()).map(|(a, b)| a.abs_diff(*b)).collect();
+        assert!(dif.iter().filter(|d| **d > 24).count() < 40, "{}", dif.iter().filter(|d| **d > 24).count());
+        // fora do recorte ninguém pinta; ponta sem coluna nenhuma não quebra
+        b.sob_curva(&[(500.0, 1.0), (600.0, 2.0)], 95.0, c);
+        b.risca_curva(&[(5.0, 5.0)], 2.0, c, true);
+        assert_eq!(a.pix.data()[..80], b.pix.data()[..80]);
     }
 
     #[test]

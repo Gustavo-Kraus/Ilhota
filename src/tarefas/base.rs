@@ -480,16 +480,27 @@ impl Ui {
         let traco = 1.4 * self.r.scale;
         let pts = curva(rc, g.dados, g.max);
         if let (Some(&a), Some(&b)) = (pts.first(), pts.last()) {
-            let mut area = pts.clone();
-            area.push((b.0, rc.y + rc.h));
-            area.push((a.0, rc.y + rc.h));
-            self.r.fill_poly(&area, with_alpha(g.cor, 0.13));
-            self.r.stroke_poly(&pts, false, traco, g.cor, 0);
+            #[cfg(windows)]
+            {
+                let mut area = pts.clone();
+                area.push((b.0, rc.y + rc.h));
+                area.push((a.0, rc.y + rc.h));
+                self.r.fill_poly(&area, with_alpha(g.cor, 0.13));
+                self.r.stroke_poly(&pts, false, traco, g.cor, 0);
+            }
+            #[cfg(not(windows))]
+            if a.0 < b.0 {
+                self.r.sob_curva(&pts, rc.y + rc.h, with_alpha(g.cor, 0.13));
+                self.r.risca_curva(&pts, traco, g.cor, false);
+            }
         }
         if let Some(t) = g.tracejado {
             let pts = curva(rc, t, g.max);
             if pts.len() > 1 {
+                #[cfg(windows)]
                 self.r.stroke_poly(&pts, false, traco, g.cor, 1);
+                #[cfg(not(windows))]
+                self.r.risca_curva(&pts, traco, g.cor, true);
             }
         }
     }
