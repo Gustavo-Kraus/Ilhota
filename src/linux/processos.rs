@@ -64,7 +64,7 @@ pub fn recent_files(n: usize) -> Vec<Item> {
     let dados = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| crate::linux::pastas::casa().join(".local/share"));
     recentes(&std::fs::read_to_string(dados.join("recently-used.xbel")).unwrap_or_default())
         .into_iter()
-        .filter(|p| p.exists())
+        .filter(|p| p.file_name().is_some() && p.exists())
         .take(n)
         .map(|p| Item { kind: if p.is_dir() { Kind::Folder } else { Kind::File }, title: p.file_name().unwrap_or_default().to_string_lossy().into(), sub: "Recente".into(), target: p.display().to_string() })
         .collect()

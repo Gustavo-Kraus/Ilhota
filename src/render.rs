@@ -78,7 +78,8 @@ pub(crate) fn sombra_camadas(sh: &Shape, size: f32, opacity: f32) -> impl Iterat
         let d = size * k;
         let mut s = sh;
         s.rect = sh.rect.inflate(d * 0.6);
-        s.rect.y += size * 0.25;
+        // desce aos poucos: deslocada inteira, sobrava uma faixa dura embaixo da ilha
+        s.rect.y += size * 0.25 * k;
         s.rect.h += d * 0.4;
         s.top_r += d * 0.6;
         s.bottom_r += d * 0.6;

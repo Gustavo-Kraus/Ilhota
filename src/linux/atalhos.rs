@@ -41,10 +41,14 @@ pub fn registrar(hid: i32, nome: &str, mods: u32, vk: u16) -> bool {
     let k = qt(mods, vk);
     let r = (|| -> zbus::Result<bool> {
         p.call_method("doRegister", &(id(nome),))?;
-        // devolve sem a tecla quando ela já é de outro (isGlobalShortcutAvailable não serve:
-        // conta como ocupada a que nós mesmos deixamos da vez passada)
-        let ficou: Vec<i32> = p.call("setShortcut", &(id(nome), vec![k], PRESENTE | SEM_SALVOS))?;
-        let ok = ficou.first() == Some(&k);
+        // o KDE deixa dois programas com a mesma tecla, e só um atende: não disputa. Olha o
+        // dono porque isGlobalShortcutAvailable conta como ocupada a que nós mesmos deixamos
+        type Dono = (String, String, String, String, String, String, Vec<i32>, Vec<i32>);
+        let donos: Vec<Dono> = p.call("getGlobalShortcutsByKey", &(k,))?;
+        let ok = donos.iter().all(|d| d.2 == "ilhota") && {
+            let ficou: Vec<i32> = p.call("setShortcut", &(id(nome), vec![k], PRESENTE | SEM_SALVOS))?;
+            ficou.first() == Some(&k)
+        };
         if !ok {
             p.call_method("setInactive", &(id(nome),))?;
         }

@@ -15,7 +15,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(windows)]
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 #[cfg(windows)]
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
 #[cfg(windows)]

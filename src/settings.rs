@@ -580,6 +580,11 @@ fn dobra(s: &str) -> String {
         .collect()
 }
 
+/// Opções sem equivalente no Linux: o Wayland não deixa ler o FPS dos outros nem esconder o aviso do Plasma.
+fn so_no_windows(it: &Item) -> bool {
+    cfg!(not(windows)) && (it.key == "replace_volume_keys" || matches!(it.kind, Kind::Button(Btn::FpsPermission)))
+}
+
 /// O que aparece no conteúdo: a aba atual (sem as opções que dependem de outra
 /// desligada) ou, com busca, as opções de todas as abas que batem com o texto.
 fn rows(j: &Value, v: &View) -> Vec<Row> {
@@ -597,7 +602,7 @@ fn rows(j: &Value, v: &View) -> Vec<Row> {
                 }
                 continue;
             }
-            if !dep_ok(j, it.dep) {
+            if !dep_ok(j, it.dep) || so_no_windows(it) {
                 continue;
             }
             if !q.is_empty() {
