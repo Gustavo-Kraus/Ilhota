@@ -256,11 +256,16 @@ impl Renderer {
 
     /// Pixels em BGRA pré-multiplicado (o formato ARGB8888 do Wayland).
     pub fn copy_bgra(&self, out: &mut [u8]) {
-        // em u32 o compilador vetoriza: troca vermelho e azul, mantém verde e alfa
-        for (o, p) in out.chunks_exact_mut(4).zip(self.pix.data().chunks_exact(4)) {
-            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-            o.copy_from_slice(&((v & 0xff00_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)).to_le_bytes());
-        }
+        copia_bgra(self.pix.data(), out);
+    }
+
+    /// Como `copy_bgra`, mas só estas linhas têm desenho; as outras saem transparentes.
+    pub fn copy_bgra_linhas(&self, out: &mut [u8], linhas: Option<(usize, usize)>) {
+        let Some((y0, y1)) = linhas else { return self.copy_bgra(out) };
+        let passo = self.pix.width() as usize * 4;
+        out[..y0 * passo].fill(0);
+        out[y1 * passo..].fill(0);
+        copia_bgra(&self.pix.data()[y0 * passo..y1 * passo], &mut out[y0 * passo..y1 * passo]);
     }
 
     /// Apaga o que passa dos cantos redondos (janela sem barra do sistema).
@@ -863,6 +868,14 @@ fn ler_imagem(path: &std::path::Path, lado: u32) -> Option<(Pixmap, (u32, u32))>
     let img = image::load_from_memory(&bytes).ok()?;
     let img = if w.max(h) > lado { img.thumbnail(lado, lado) } else { img };
     Some((premultiplica(img.width(), img.height(), img.to_rgba8().as_raw())?, (w, h)))
+}
+
+fn copia_bgra(de: &[u8], para: &mut [u8]) {
+    // em u32 o compilador vetoriza: troca vermelho e azul, mantém verde e alfa
+    for (o, p) in para.chunks_exact_mut(4).zip(de.chunks_exact(4)) {
+        let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        o.copy_from_slice(&((v & 0xff00_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)).to_le_bytes());
+    }
 }
 
 // ---------- texto ----------

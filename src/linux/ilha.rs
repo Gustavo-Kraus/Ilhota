@@ -258,18 +258,21 @@ impl Ilha {
         }
     }
 
+    /// A forma da ilha agora, em pixels da superfície.
+    fn forma() -> Option<Rect> {
+        with_app(|a| ui::island_shape(&a.cfg, a.r.scale, a.r.width as f32, a.open.value, a.mix.value.max(a.claude_mix.value), a.fit_w.value, a.osd.value, a.osd_kind == OsdKind::Notice, a.lyrics_mix.value, a.set_mix.value, a.size_mix.value).rect)
+    }
+
     /// Só a ilha recebe o mouse; a sombra e a folga deixam o clique passar.
-    fn area(&self) -> Option<Rect> {
+    fn area(r: Rect) -> Option<Rect> {
         with_app(|a| {
             if a.hidden || a.game.is_some() {
                 return None;
             }
-            let s = a.r.scale;
-            let r = ui::island_shape(&a.cfg, s, a.r.width as f32, a.open.value, a.mix.value.max(a.claude_mix.value), a.fit_w.value, a.osd.value, a.osd_kind == OsdKind::Notice, a.lyrics_mix.value, a.set_mix.value, a.size_mix.value).rect;
             let escondida = a.cfg.auto_hide && !a.hovering && a.open.value <= 0.001 && a.osd.value <= 0.001;
             // escondida: uma tirinha no topo chama de volta. Aberta: até a borda da tela, para
             // o mouse encostado no topo contar
-            Some(if escondida { Rect::new(r.x, 0.0, r.w, 2.0 * s) } else { Rect::new(r.x, 0.0, r.w, r.y + r.h) })
+            Some(if escondida { Rect::new(r.x, 0.0, r.w, 2.0 * a.r.scale) } else { Rect::new(r.x, 0.0, r.w, r.y + r.h) })
         })
         .flatten()
     }
@@ -294,7 +297,10 @@ impl Janela for Ilha {
             a.pinta_agora();
             a.r.troca_tela(r);
         });
-        let area = self.area();
+        let Some(forma) = Self::forma() else { return };
+        // fechada e parada, só um pedacinho da superfície tem desenho: a sombra vai até aqui
+        cx.so_em = with_app(|a| (a.open.value <= 0.001 && a.osd.value <= 0.001 && a.game.is_none() && a.confete.is_none()).then(|| forma.inflate((a.cfg.shadow_size * 1.3 + 14.0) * cx.s))).flatten();
+        let area = Self::area(forma);
         if area != self.entrada || self.quadro.is_none() {
             self.entrada = area;
             self.quadro.get_or_insert_with(Instant::now);

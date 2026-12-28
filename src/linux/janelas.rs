@@ -215,6 +215,9 @@ pub struct Cx {
     pub alfa: f32,
     /// O compositor sabe desfocar o que está atrás (`desfoque`).
     pub sabe_desfocar: bool,
+    /// Neste quadro só há desenho aqui dentro (pixels); o resto é transparente. Volta a `None` a
+    /// cada quadro. Copia menos e o compositor só refaz esse pedaço da tela.
+    pub so_em: Option<Rect>,
     cmds: Vec<Cmd>,
 }
 
@@ -520,6 +523,17 @@ impl Surf {
     }
 }
 
+/// `a` em pixels inteiros, dentro de `b`.
+fn cabe(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.floor().clamp(0.0, b.w), a.y.floor().clamp(0.0, b.h));
+    Rect::new(x, y, (a.x + a.w).ceil().clamp(x, b.w) - x, (a.y + a.h).ceil().clamp(y, b.h) - y)
+}
+
+fn uniao(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+}
+
 struct Item {
     id: u64,
     surf: Surf,
@@ -541,6 +555,9 @@ struct Item {
     vigia: bool,
     pronta: bool,
     suja: bool,
+    /// Onde o quadro que está na tela tem desenho (`None` = nele todo) e o tamanho dele.
+    cheio: Option<Rect>,
+    pintado: (i32, i32),
     quadro: Option<Instant>,
     timers: Vec<(u32, Duration, Instant)>,
     borda: Option<Borda>,
@@ -780,7 +797,7 @@ impl Host {
             crate::log("janelas: sem memória para abrir");
             return;
         };
-        let mut cx = Cx { w: w as f32, h: h as f32, s: 1.0, mods: self.mods, maximizada: false, ativa: false, chave: o.chave.clone(), tela: self.tela(saida.as_ref()), alfa: 1.0, sabe_desfocar: self.sabe_desfocar, cmds: Vec::new() };
+        let mut cx = Cx { w: w as f32, h: h as f32, s: 1.0, mods: self.mods, maximizada: false, ativa: false, chave: o.chave.clone(), tela: self.tela(saida.as_ref()), alfa: 1.0, sabe_desfocar: self.sabe_desfocar, so_em: None, cmds: Vec::new() };
         let corpo = criar(&mut cx);
         self.itens.push(Item {
             id,
@@ -801,6 +818,8 @@ impl Host {
             vigia: false,
             pronta: false,
             suja: true,
+            cheio: None,
+            pintado: (0, 0),
             quadro: None,
             timers: Vec::new(),
             borda: None,
@@ -1083,7 +1102,15 @@ impl Host {
                 i.quadro = Some(Instant::now());
                 continue;
             };
-            i.r.copy_bgra(tela);
+            let todo = Rect::new(0.0, 0.0, bw as f32, bh as f32);
+            let area = i.cx.so_em.take().map(|a| cabe(a, todo));
+            i.r.copy_bgra_linhas(tela, area.map(|a| (a.y as usize, (a.y + a.h) as usize)));
+            // o que muda na tela: onde há desenho agora e onde havia antes
+            let dano = match (area, i.cheio) {
+                (Some(a), Some(b)) if i.pintado == (bw, bh) => uniao(a, b),
+                _ => todo,
+            };
+            (i.cheio, i.pintado) = (area, (bw, bh));
             if i.cx.alfa < 1.0 {
                 // premultiplicado: a opacidade vale para os quatro canais
                 let a = (i.cx.alfa.max(0.0) * 256.0) as u16;
@@ -1103,7 +1130,7 @@ impl Host {
                 }
                 w.xdg_surface().set_window_geometry(0, 0, i.lw as i32, i.lh as i32);
             }
-            s.damage_buffer(0, 0, bw, bh);
+            s.damage_buffer(dano.x as i32, dano.y as i32, dano.w as i32, dano.h as i32);
             s.frame(&self.qh, s.clone());
             i.quadro = Some(Instant::now());
             let _ = buffer.attach_to(s);
