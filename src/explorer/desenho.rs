@@ -2,8 +2,8 @@
 //! status e "Desfazer") e o teste de clique no que foi desenhado.
 
 use super::*;
-use super::janela::caption_buttons;
 use crate::render::{with_alpha, Align};
+#[cfg(windows)]
 use icones::Resposta;
 
 impl Explorer {
@@ -39,7 +39,7 @@ impl Explorer {
         Layout { tabs, tool, cmd, side, card, content, banner, header, list, preview, status }
     }
 
-    fn columns(&self, l: &Layout) -> Cols {
+    pub(super) fn columns(&self, l: &Layout) -> Cols {
         let s = self.s;
         let x0 = l.content.x + 12.0 * s;
         let right = l.content.x + l.content.w - 12.0 * s;
@@ -63,8 +63,14 @@ impl Explorer {
     /// `ext`: guardar também o nome do tipo desta extensão.
     pub(super) fn pedir_icone(&mut self, key: &str, path: &Path, is_dir: bool, ext: Option<String>) {
         if !self.r.has_image(key) {
-            let real = key.starts_with("p:") || key.starts_with("d:");
-            self.icones.pedir(key, icones::Pedido::Icone { path: path.to_path_buf(), is_dir, real, ext });
+            #[cfg(windows)]
+            let p = icones::Pedido::Icone { path: path.to_path_buf(), is_dir, real: key.starts_with("p:") || key.starts_with("d:"), ext };
+            #[cfg(target_os = "linux")]
+            let p = {
+                let lado = if key.starts_with("G:") { 64.0 } else if key.starts_with("d:") { 36.0 } else if self.grid() { 56.0 } else { 20.0 };
+                icones::Pedido::Icone { path: path.to_path_buf(), is_dir, ext, px: (lado * self.s) as u32 }
+            };
+            self.icones.pedir(key, p);
         }
     }
 
@@ -78,7 +84,18 @@ impl Explorer {
         }
     }
 
+    /// Miniatura ou prévia dentro de `r`. No Linux imagem pequena não é esticada.
+    fn desenhar_mini(&mut self, key: &str, r: Rect) {
+        #[cfg(target_os = "linux")]
+        let r = match self.r.tamanho_imagem(key) {
+            Some((w, h)) if w < r.w && h < r.h => Rect::new((r.x + (r.w - w) / 2.0).round(), (r.y + (r.h - h) / 2.0).round(), w, h),
+            _ => r,
+        };
+        self.r.draw_image(key, r, 1.0);
+    }
+
     /// Chegou um ícone ou miniatura da linha de fundo.
+    #[cfg(windows)]
     pub(super) fn icone_chegou(&mut self, resp: icones::Resposta) {
         if !self.icones.chegou(&resp) {
             resp.descartar(); // de uma pasta anterior
@@ -107,6 +124,7 @@ impl Explorer {
 
     // ---------- desenho ----------
 
+    #[cfg(windows)]
     pub(super) fn paint(&mut self, hdc: HDC) {
         self.draw();
         if let Err(e) = self.r.present_dc(hdc) {
@@ -122,7 +140,7 @@ impl Explorer {
         let (bar_c, raised_c) = (p.bar, p.raised);
         let mut hits: Vec<(Rect, Hit)> = Vec::new();
         let mut drop_map: Vec<(Rect, PathBuf)> = Vec::new();
-        let drop_hover = dnd::DROP_HOVER.with(|h| h.borrow().clone());
+        let drop_hover = self.alvo_do_arrasto();
         // pastas com milhares de tipos: limita o cache de ícones
         if self.r.image_count() > 900 {
             self.r.clear_images();
@@ -140,7 +158,7 @@ impl Explorer {
         let plus_w = 34.0 * s;
         // botões da janela (minimizar, maximizar, fechar) no canto
         let cap_w = 46.0 * s;
-        let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let zoomed = self.maximizada();
         let glyphs = ['\u{E921}', if zoomed { '\u{E923}' } else { '\u{E922}' }, '\u{E8BB}'];
         for ((r, h), g) in caption_buttons(l.tabs.w, s).iter().zip(glyphs.iter()) {
             let r = *r;
@@ -286,7 +304,7 @@ impl Explorer {
             self.phones_gen = PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed);
             self.phones = phones();
         }
-        let can_paste = !computer_view && !aparelho && (unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(15).is_ok() } || shell::clipboard_shell());
+        let can_paste = !computer_view && !aparelho && shell::pode_colar();
         let ch = 32.0 * s;
         let cy = l.cmd.y + (l.cmd.h - ch) / 2.0 - 2.0 * s;
         let mut x = 10.0 * s;
@@ -451,7 +469,7 @@ impl Explorer {
             } else {
                 vec![
                     (SortKey::Name, "Nome", cols.name_x, cols.name_w, Align::Left),
-                    (SortKey::Modified, "Data de modificação", cols.date_x, cols.date_w, Align::Left),
+                    (SortKey::Modified, crate::platform::por_sistema("Data de modificação", "Modificado"), cols.date_x, cols.date_w, Align::Left),
                     (SortKey::Type, if self.deep.is_some() { "Local" } else { "Tipo" }, cols.type_x, cols.type_w, Align::Left),
                     (SortKey::Size, "Tamanho", cols.size_x, cols.size_w, Align::Right),
                 ]
@@ -582,6 +600,11 @@ impl Explorer {
                     let txt = format!("{} livres de {}", fs::size_text(d.free), fs::size_text(d.total));
                     self.r.text(&txt, Rect::new(tx, byy + 10.0 * s, tw, 18.0 * s), 11.5 * s, dim, Align::Left, false);
                 }
+                #[cfg(target_os = "linux")]
+                if d.total == 0 && d.free > 0 {
+                    let txt = format!("{}, não montada", fs::size_text(d.free));
+                    self.r.text(&txt, Rect::new(tx, card.y + 38.0 * s, tw, 18.0 * s), 11.5 * s, dim, Align::Left, false);
+                }
                 hits.push((card, Hit::Drive(i)));
                 // celular não recebe arquivos soltos (ainda não é suportado)
                 if !fs::is_shell(&d.root) {
@@ -605,6 +628,8 @@ impl Explorer {
                 Cloud::Online => Some((G_CLOUD, dim)),
                 Cloud::Local => Some((G_CHECK, [0.4, 0.8, 0.5, 1.0])),
                 Cloud::Pinned => Some((G_CHECK, accent)),
+                #[cfg(target_os = "linux")]
+                Cloud::None if e.attrs & fs::ATTR_LINK != 0 => Some(('\u{E71B}', dim)),
                 Cloud::None => None,
             };
             if self.grid() {
@@ -631,10 +656,15 @@ impl Explorer {
                 let gkey = format!("g:{}", e.path.display());
                 let mut drawn = false;
                 if !e.is_dir {
-                    if self.r.has_image(&gkey) {
-                        self.r.draw_image(&gkey, thumb_r, 1.0);
+                    // no Linux, sem miniatura fica o ícone
+                    #[cfg(windows)]
+                    let tem = self.r.has_image(&gkey);
+                    #[cfg(target_os = "linux")]
+                    let tem = self.r.tem_bitmap(&gkey);
+                    if tem {
+                        self.desenhar_mini(&gkey, thumb_r);
                         drawn = true;
-                    } else if wants_thumb(&e.ext) {
+                    } else if wants_thumb(&e.ext) && !self.r.has_image(&gkey) {
                         // só na nuvem: usa só a miniatura que já existe, sem baixar
                         self.icones.pedir(&gkey, icones::Pedido::Miniatura { path: e.path.clone(), tam: (THUMB * s) as i32, so_cache: e.cloud == Cloud::Online });
                     }
@@ -731,7 +761,7 @@ impl Explorer {
         }
         self.r.pop_clip();
         if self.icones.ocupado() {
-            unsafe { SetTimer(self.hwnd, T_GIRAR, 80, None) };
+            self.timer(T_GIRAR, 80);
         }
         // barra de rolagem
         let total = self.content_h(&l, rh, per);
@@ -836,7 +866,7 @@ impl Explorer {
                     // enquanto a miniatura não chega, a área fica vazia
                     let k = k.clone();
                     if self.r.has_image(&k) {
-                        self.r.draw_image(&k, area, 1.0);
+                        self.desenhar_mini(&k, area);
                     }
                 }
                 PreviewKind::Text(lines) => {
@@ -906,8 +936,12 @@ impl Explorer {
                     self.r.pop_clip();
                 }
                 PreviewKind::None => {
-                    if let Some(e) = self.focused() {
-                        let key = icon_key(e);
+                    if let Some(e) = self.focused().cloned() {
+                        let key = icon_key(&e);
+                        #[cfg(target_os = "linux")]
+                        let key = format!("G:{key}");
+                        #[cfg(target_os = "linux")]
+                        self.pedir_icone(&key, &e.path, e.is_dir, None);
                         self.r.draw_image(&key, Rect::new(area.x + area.w / 2.0 - 32.0 * s, area.y + area.h * 0.3, 64.0 * s, 64.0 * s), 1.0);
                     }
                     if matches!(self.preview_kind, PreviewKind::None) {
@@ -930,6 +964,8 @@ impl Explorer {
                         lines.push(format!("Tamanho: {}", fs::size_text(e.size)));
                     }
                     lines.push(format!("Modificado em {}", fs::date_text(e.modified)));
+                    #[cfg(target_os = "linux")]
+                    lines.extend(std::fs::read_link(&e.path).ok().map(|p| format!("Atalho para {}", p.display())));
                     match e.cloud {
                         Cloud::Online => lines.push("OneDrive: disponível quando estiver online".into()),
                         Cloud::Local => lines.push("OneDrive: disponível neste dispositivo".into()),
@@ -984,7 +1020,7 @@ impl Explorer {
             hits.push((close, Hit::UndoClose));
         }
 
-        dnd::publish(self.hwnd, drop_map, self.path.clone().map(|p| (l.content, p)));
+        self.publicar_alvos(drop_map, self.path.clone().map(|p| (l.content, p)));
         self.hits = hits;
     }
 
@@ -997,6 +1033,15 @@ impl Explorer {
             .map(|(_, h)| *h)
             .or_else(|| self.hits.iter().find(|(r, h)| r.contains(x, y) && *h == Hit::Content).map(|(_, h)| *h))
     }
+}
+
+/// Botões da janela (minimizar, maximizar, fechar) no canto da faixa das abas,
+/// para uma janela de `w` px de largura na escala `s`.
+pub(super) fn caption_buttons(w: f32, s: f32) -> [(Rect, Hit); 3] {
+    let cap_w = 46.0 * s;
+    let h = (TABS_H - 4.0) * s;
+    let at = |k: usize| Rect::new(w - cap_w * (3 - k) as f32, 0.0, cap_w, h);
+    [(at(0), Hit::WinMin), (at(1), Hit::WinMax), (at(2), Hit::WinClose)]
 }
 
 fn icon_key(e: &Entry) -> String {
@@ -1033,7 +1078,7 @@ fn draw_edit(r: &mut Renderer, text: &str, caret: usize, rect: Rect, size: f32, 
 
 /// Oito pontinhos em roda, um mais forte girando: o "carregando" do explorador.
 fn girando(r: &mut Renderer, cx: f32, cy: f32, raio: f32, col: Color) {
-    let passo = (unsafe { windows::Win32::System::SystemInformation::GetTickCount() } / 90) as usize;
+    let passo = (crate::platform::filetime_now() / 900_000) as usize;
     for i in 0..8 {
         let ang = i as f32 * std::f32::consts::FRAC_PI_4;
         let fase = (i + 8 - passo % 8) % 8;

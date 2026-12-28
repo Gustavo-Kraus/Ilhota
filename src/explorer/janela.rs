@@ -1,6 +1,7 @@
 //! A janela do Windows: criar, pôr duas lado a lado (F3), moldura e barra de título
 //! próprias (botões, hit test) e o wndproc.
 
+use super::desenho::caption_buttons;
 use super::*;
 use windows::core::w;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -24,7 +25,7 @@ fn reler_dispositivos(e: &mut Explorer) {
 fn split(from: HWND) {
     let path = with_win(from, |e| e.path.clone()).flatten();
     if all_hwnds().len() < 2 {
-        LAST_PATH.with(|l| *l.borrow_mut() = path);
+        *LAST_PATH.lock().unwrap() = path;
         let accent = *ACCENT.lock().unwrap();
         if let Err(e) = create(accent) {
             crate::log(&format!("explorador: segunda janela não abriu: {e:?}"));
@@ -122,10 +123,10 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             all: Vec::new(),
             view: Vec::new(),
             drives: Vec::new(),
-            sort: LAST_SORT.with(|m| m.borrow().map_or(SortKey::Modified, |s| s.0)),
-            desc: LAST_SORT.with(|m| m.borrow().map_or(true, |s| s.1)),
+            sort: LAST_SORT.lock().unwrap().map_or(SortKey::Modified, |s| s.0),
+            desc: LAST_SORT.lock().unwrap().map_or(true, |s| s.1),
             show_hidden: false,
-            mode: LAST_MODE.with(|m| m.borrow().unwrap_or(ViewMode::List)),
+            mode: LAST_MODE.lock().unwrap().unwrap_or(ViewMode::List),
             types: HashMap::new(),
             sel: None,
             multi: BTreeSet::new(),
@@ -172,7 +173,7 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
         };
         e.build_side(&onedrive);
         e.load_quick_async();
-        let start = LAST_PATH.with(|l| l.borrow().clone());
+        let start = LAST_PATH.lock().unwrap().clone();
         e.navigate(start, false);
         EXPS.with(|x| x.borrow_mut().push((hwnd.0 as isize, std::rc::Rc::new(RefCell::new(e)))));
         FRONT.with(|f| f.set(hwnd.0 as isize));
@@ -189,15 +190,6 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
 unsafe fn frame_thickness(hwnd: HWND) -> i32 {
     let dpi = GetDpiForWindow(hwnd);
     windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYFRAME, dpi) + windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
-}
-
-/// Botões da janela (minimizar, maximizar, fechar) no canto da faixa das abas,
-/// para uma janela de `w` px de largura na escala `s`.
-pub(super) fn caption_buttons(w: f32, s: f32) -> [(Rect, Hit); 3] {
-    let cap_w = 46.0 * s;
-    let h = (TABS_H - 4.0) * s;
-    let at = |k: usize| Rect::new(w - cap_w * (3 - k) as f32, 0.0, cap_w, h);
-    [(at(0), Hit::WinMin), (at(1), Hit::WinMax), (at(2), Hit::WinClose)]
 }
 
 /// O que o WM_NCHITTEST devolve num ponto (x, y) da área do cliente. `border` é
@@ -622,6 +614,75 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// O que a parte comum do explorador pede à janela.
+impl Explorer {
+    /// Avisa daqui a `ms` (uma vez).
+    pub(super) fn timer(&self, id: usize, ms: u32) {
+        unsafe {
+            SetTimer(self.hwnd, id, ms, None);
+        }
+    }
+
+    pub(super) fn parar_timer(&self, id: usize) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, id);
+        }
+    }
+
+    /// Ctrl e Shift apertados agora.
+    pub(super) fn ctrl_shift(&self) -> (bool, bool) {
+        unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) }
+    }
+
+    pub(super) fn propriedades(&mut self, p: &Path) {
+        shell::show_properties(self.hwnd, p);
+    }
+
+    pub(super) fn previa_do_sistema(&self, e: &Entry) -> Option<shell::Preview> {
+        shell::Preview::open(self.hwnd, &e.path, &e.ext, self.preview_host_rect())
+    }
+
+    pub(super) fn maximizada(&self) -> bool {
+        unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
+    pub(super) fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    pub(super) fn pedir_fechar(&self) {
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Manda (mensagem, wparam) para esta janela, de qualquer thread. Se ela já fechou, se perde.
+    pub(super) fn avisador(&self) -> impl Fn(u32, usize) + Send + 'static {
+        let hwnd = self.hwnd.0 as isize;
+        move |msg, wp| unsafe {
+            let _ = PostMessageW(HWND(hwnd as _), msg, WPARAM(wp), LPARAM(0));
+        }
+    }
+
+    pub(super) fn texto_da_barra(&self, t: &str) {
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(t));
+        }
+    }
+
+    /// Onde soltar cai: (área, pasta), e a pasta do vazio da lista.
+    pub(super) fn publicar_alvos(&mut self, mapa: Vec<(Rect, PathBuf)>, vazio: Option<(Rect, PathBuf)>) {
+        dnd::publish(self.hwnd, mapa, vazio);
+    }
+
+    /// Pasta sob o arrasto.
+    pub(super) fn alvo_do_arrasto(&self) -> Option<PathBuf> {
+        dnd::DROP_HOVER.with(|h| h.borrow().clone())
+    }
 }
 
 thread_local! {

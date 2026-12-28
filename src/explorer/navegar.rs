@@ -2,6 +2,7 @@
 //! barra de endereço, botões da janela, ordenar e reler a pasta.
 
 use super::*;
+#[cfg(windows)]
 use super::janela::caption_ht;
 use std::collections::HashSet;
 
@@ -50,9 +51,7 @@ impl Explorer {
 
     pub(super) fn close_tab(&mut self, i: usize) {
         if self.tabs.len() <= 1 {
-            unsafe {
-                let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+            self.pedir_fechar();
             return;
         }
         self.save_tab();
@@ -92,6 +91,10 @@ impl Explorer {
             out.extend(partes.into_iter().rev());
             return out;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(v) = lixeira::migalhas(p) {
+            return v;
+        }
         let mut out: Vec<(String, Option<PathBuf>)> = Vec::new();
         let mut rest: Option<(PathBuf, &Path)> = None;
         for (label, root) in &self.side_od {
@@ -102,7 +105,7 @@ impl Explorer {
             }
         }
         if rest.is_none() {
-            if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            if let Some(home) = fs::casa() {
                 if let Ok(rel) = p.strip_prefix(&home) {
                     let name = home.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Usuário".into());
                     out.push((name, Some(home.clone())));
@@ -137,12 +140,14 @@ impl Explorer {
     }
 
     /// Para o WM_NCHITTEST (ponto na área do cliente): ver `caption_ht`.
+    #[cfg(windows)]
     pub(super) fn nc_hit(&self, x: f32, y: f32, border: f32) -> u32 {
         let on_tab = matches!(self.hit(x, y), Some(Hit::Tab(_) | Hit::TabClose(_) | Hit::NewTab));
         caption_ht(x, y, self.r.width as f32, self.s, border, on_tab)
     }
 
     /// Mouse andou na área "não cliente": só o maximizar acende ali.
+    #[cfg(windows)]
     pub(super) fn nc_hover(&mut self, over_max: bool) {
         let h = over_max.then_some(Hit::WinMax);
         if self.hover != h {
@@ -161,6 +166,7 @@ impl Explorer {
     }
 
     /// Apertou o maximizar (área não cliente): age ao soltar, como os outros.
+    #[cfg(windows)]
     pub(super) fn press_max(&mut self) {
         self.win_press = Some(Hit::WinMax);
         self.hover = Some(Hit::WinMax);
@@ -168,6 +174,7 @@ impl Explorer {
     }
 
     /// Minimizar, maximizar/restaurar ou fechar a janela.
+    #[cfg(windows)]
     pub(super) fn win_action(&mut self, h: Hit) {
         unsafe {
             match h {
@@ -191,7 +198,7 @@ impl Explorer {
     pub(super) fn sort_by(&mut self, key: SortKey, desc: bool) {
         self.sort = key;
         self.desc = desc;
-        LAST_SORT.with(|m| *m.borrow_mut() = Some((self.sort, self.desc)));
+        *LAST_SORT.lock().unwrap() = Some((self.sort, self.desc));
         let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
         let focus = self.focused().map(|e| e.path.clone());
         self.resort();
@@ -202,6 +209,11 @@ impl Explorer {
 
     pub(super) fn navigate(&mut self, to: Option<PathBuf>, push: bool) {
         let to = to.map(|p| normalize(&p));
+        // unidade ainda não montada: monta e volta aqui com a pasta dela
+        #[cfg(target_os = "linux")]
+        if to.as_deref().is_some_and(|p| self.montar(p)) {
+            return;
+        }
         let (list, err) = match &to {
             Some(p) => match fs::list(p, &self.onedrive_roots) {
                 Ok(l) => (l, None),
@@ -240,7 +252,7 @@ impl Explorer {
         self.check_cleanup();
         self.watch();
         self.close_preview();
-        LAST_PATH.with(|l| *l.borrow_mut() = self.path.clone());
+        *LAST_PATH.lock().unwrap() = self.path.clone();
         self.refresh_caches();
         if let Some(p) = &self.path {
             // dentro de celular não vai para "Recentes" (o caminho some quando o aparelho sai)
@@ -256,9 +268,7 @@ impl Explorer {
 
     fn set_title(&self) {
         let name = Self::tab_title(&self.path);
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{name} · Explorador")));
-        }
+        self.texto_da_barra(&format!("{name} · Explorador"));
     }
 
     pub(super) fn go_back(&mut self) {
@@ -278,6 +288,10 @@ impl Explorer {
     pub(super) fn go_up(&mut self) {
         let Some(cur) = self.path.clone() else { return };
         // dentro de celular o "pai" vem do shell (Path::parent não entende o caminho)
+        #[cfg(target_os = "linux")]
+        if lixeira::e_raiz(&cur) {
+            return self.navigate(None, true);
+        }
         let parent = if fs::is_shell(&cur) { fs::shell_parent(&cur) } else { cur.parent().map(|q| q.to_path_buf()) };
         match parent {
             Some(p) => {
@@ -295,7 +309,7 @@ impl Explorer {
         self.refresh_caches();
         if self.deep.is_some() {
             // na busca nas subpastas a lista é de resultados: só tira o que foi apagado daqui
-            self.all.retain(|e| fs::is_shell(&e.path) || e.path.exists());
+            self.all.retain(|e| fs::is_shell(&e.path) || fs::existe(&e.path));
             self.resort();
             self.invalidate();
             return;
@@ -306,7 +320,11 @@ impl Explorer {
             match fs::list(&p, &self.onedrive_roots) {
                 Ok(l) => {
                     self.all = l;
-                    self.error = None;
+                    // no Linux o aviso sai pelo prazo dele (janela_linux.rs), não pela releitura
+                    #[cfg(windows)]
+                    {
+                        self.error = None;
+                    }
                 }
                 Err(e) => self.error = Some(e),
             }
@@ -331,8 +349,8 @@ impl Explorer {
         if self.deep.is_some() || batch::cleanup_snoozed() {
             return;
         }
-        let downloads = fs::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads);
-        if downloads.as_ref().is_none_or(|d| !d.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
+        let downloads = fs::downloads();
+        if downloads.as_ref().is_none_or(|d| fs::chave(d) != fs::chave(p)) {
             return;
         }
         let list = batch::cleanup_candidates(&self.all, fs::now_ft());
@@ -342,6 +360,7 @@ impl Explorer {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn cleanup_now(&mut self) {
         let Some((items, _)) = self.cleanup.take() else { return };
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
@@ -380,10 +399,8 @@ impl Explorer {
         if dirs.is_empty() {
             return;
         }
-        let hwnd = self.hwnd.0 as isize;
-        self.sizes_job = Some(sizes::start(dirs, move || unsafe {
-            let _ = PostMessageW(HWND(hwnd as _), WM_SIZES, WPARAM(0), LPARAM(0));
-        }));
+        let avisa = self.avisador();
+        self.sizes_job = Some(sizes::start(dirs, move || avisa(WM_SIZES, 0)));
     }
 }
 

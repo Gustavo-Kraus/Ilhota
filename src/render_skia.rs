@@ -226,6 +226,17 @@ impl Renderer {
         Ok(())
     }
 
+    /// Troca a tela com a de `o` (cada um fica com as suas imagens): quem tem renderizador
+    /// próprio desenha direto na tela da janela, sem gastar outra.
+    pub fn troca_tela(&mut self, o: &mut Renderer) {
+        std::mem::swap(&mut self.pix, &mut o.pix);
+        for r in [self, o] {
+            r.clips.clear();
+            r.mask = None;
+            r.mask_ok = false;
+        }
+    }
+
     pub fn begin(&mut self) {
         self.pix.fill(tiny_skia::Color::TRANSPARENT);
         self.clips.clear();
@@ -753,6 +764,16 @@ impl Renderer {
         self.images.insert(nome, img);
     }
 
+    /// Largura e altura da imagem guardada em `key`.
+    pub fn tamanho_imagem(&self, key: &str) -> Option<(f32, f32)> {
+        self.images.get(key).map(|p| (p.width() as f32, p.height() as f32))
+    }
+
+    pub fn add_pixmap(&mut self, key: &str, px: Pixmap) {
+        self.markers.remove(key);
+        self.images.insert(key.to_string(), px);
+    }
+
     pub fn remove_image(&mut self, key: &str) {
         self.images.remove(key);
         self.markers.remove(key);
@@ -782,18 +803,8 @@ impl Renderer {
 
     /// Ícone de um arquivo SVG ou PNG, já no tamanho `px`.
     pub fn add_icone(&mut self, key: &str, path: &std::path::Path, px: u32) -> bool {
-        let img = std::fs::read(path).ok().and_then(|b| {
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")) {
-                svg_pixmap(&b, px)
-            } else {
-                let i = image::load_from_memory(&b).ok()?;
-                let i = if i.width().max(i.height()) > px { i.resize(px, px, image::imageops::FilterType::CatmullRom) } else { i };
-                premultiplica(i.width(), i.height(), i.to_rgba8().as_raw())
-            }
-        });
-        let Some(img) = img else { return false };
-        self.markers.remove(key);
-        self.images.insert(key.to_string(), img);
+        let Some(img) = carregar_icone(path, px) else { return false };
+        self.add_pixmap(key, img);
         true
     }
 
@@ -811,7 +822,18 @@ pub const BYTES_MAX_IMAGEM: u64 = 20 * 1024 * 1024;
 const PIXELS_MAX_IMAGEM: u64 = 40_000_000;
 const LADO_CACHE: u32 = 2048;
 
-fn premultiplica(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
+/// Ícone SVG ou PNG no tamanho `px` (de qualquer thread).
+pub fn carregar_icone(path: &std::path::Path, px: u32) -> Option<Pixmap> {
+    let b = std::fs::read(path).ok()?;
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")) {
+        return svg_pixmap(&b, px);
+    }
+    let i = image::load_from_memory(&b).ok()?;
+    let i = if i.width().max(i.height()) > px { i.resize(px, px, image::imageops::FilterType::CatmullRom) } else { i };
+    premultiplica(i.width(), i.height(), i.to_rgba8().as_raw())
+}
+
+pub fn premultiplica(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     let mut px = Pixmap::new(w, h)?;
     if rgba.len() != px.data().len() {
         return None;

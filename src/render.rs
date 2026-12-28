@@ -9,6 +9,8 @@ mod imp;
 #[path = "render_skia.rs"]
 mod imp;
 pub use imp::Renderer;
+#[cfg(not(windows))]
+pub use imp::{carregar_icone, premultiplica};
 #[cfg(windows)]
 pub use imp::TextoLayout;
 

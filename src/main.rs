@@ -70,7 +70,6 @@ mod games;
 mod dock_win;
 #[cfg(windows)]
 mod corsair;
-#[cfg(windows)]
 mod explorer;
 #[cfg(windows)]
 mod fps;
