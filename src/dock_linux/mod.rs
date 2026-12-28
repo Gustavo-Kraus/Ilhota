@@ -1367,6 +1367,9 @@ impl Janela for Dock {
         self.pintar(r, cx);
         if anda {
             cx.redesenhar();
+        } else if let Some((x, y)) = self.mouse.filter(|(x, y)| self.em(*x, *y) != self.hover_slot) {
+            // a lupa assentou e outro ícone parou embaixo do mouse
+            self.moveu(x, y, cx);
         }
     }
 
