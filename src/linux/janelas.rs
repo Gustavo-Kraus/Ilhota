@@ -218,6 +218,8 @@ pub struct Cx {
     /// Neste quadro só há desenho aqui dentro (pixels); o resto é transparente. Volta a `None` a
     /// cada quadro. Copia menos e o compositor só refaz esse pedaço da tela.
     pub so_em: Option<Rect>,
+    /// Posto no `antes`: o próximo desenho parte do quadro anterior e só mexe nesta área.
+    pub so: Option<Rect>,
     cmds: Vec<Cmd>,
 }
 
@@ -797,7 +799,7 @@ impl Host {
             crate::log("janelas: sem memória para abrir");
             return;
         };
-        let mut cx = Cx { w: w as f32, h: h as f32, s: 1.0, mods: self.mods, maximizada: false, ativa: false, chave: o.chave.clone(), tela: self.tela(saida.as_ref()), alfa: 1.0, sabe_desfocar: self.sabe_desfocar, so_em: None, cmds: Vec::new() };
+        let mut cx = Cx { w: w as f32, h: h as f32, s: 1.0, mods: self.mods, maximizada: false, ativa: false, chave: o.chave.clone(), tela: self.tela(saida.as_ref()), alfa: 1.0, sabe_desfocar: self.sabe_desfocar, so_em: None, so: None, cmds: Vec::new() };
         let corpo = criar(&mut cx);
         self.itens.push(Item {
             id,
@@ -1080,7 +1082,8 @@ impl Host {
 
     fn pinta(&mut self) {
         for p in 0..self.itens.len() {
-            let i = &mut self.itens[p];
+            // uma janela pode ter fechado ao desenhar a anterior; quem sobrou suja vem na volta seguinte
+            let Some(i) = self.itens.get_mut(p) else { break };
             if !i.pronta || !i.suja || i.quadro.is_some_and(|q| q.elapsed() < Duration::from_secs(1)) {
                 continue;
             }
@@ -1090,7 +1093,9 @@ impl Host {
             let Some(p) = self.pos(id) else { break };
             let i = &mut self.itens[p];
             i.suja = false;
-            i.r.begin();
+            if i.cx.so.is_none() {
+                i.r.begin();
+            }
             i.cx.mods = self.mods;
             i.corpo.desenhar(&mut i.r, &mut i.cx);
             if i.sem_borda && !i.cx.maximizada {
@@ -1106,8 +1111,9 @@ impl Host {
             let area = i.cx.so_em.take().map(|a| cabe(a, todo));
             i.r.copy_bgra_linhas(tela, area.map(|a| (a.y as usize, (a.y + a.h) as usize)));
             // o que muda na tela: onde há desenho agora e onde havia antes
-            let dano = match (area, i.cheio) {
-                (Some(a), Some(b)) if i.pintado == (bw, bh) => uniao(a, b),
+            let dano = match (i.cx.so.take(), area, i.cheio) {
+                (Some(a), ..) => cabe(a.inflate(1.0), todo),
+                (_, Some(a), Some(b)) if i.pintado == (bw, bh) => uniao(a, b),
                 _ => todo,
             };
             (i.cheio, i.pintado) = (area, (bw, bh));

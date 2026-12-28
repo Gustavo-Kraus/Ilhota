@@ -309,13 +309,13 @@ pub const ITEMS: &[Item] = &[
     it(DK, "dock_genie", "Animação de abrir saindo do ícone", T).se("dock"),
     it(DK, "dock_load", "Anel nos apps pesando", T).se("dock").h("Mostra quem está usando muita CPU ou memória"),
     sec(DK, "Comportamento"),
-    it(DK, "dock_hide_taskbar", crate::platform::por_sistema("Esconder a barra de tarefas do Windows", "Esconder o painel do Plasma"), T).se("dock"),
+    it(DK, "dock_hide_taskbar", "Esconder a barra de tarefas do Windows", T).se("dock"),
     it(DK, "dock_autohide", "Esconder sozinha", T).se("dock").h("Aparece quando o mouse encosta embaixo"),
     it(DK, "dock_focus_hide", "Esconder durante o timer de foco", T).se("dock"),
     it(DK, "dock_reserve", "Janelas maximizadas param em cima da dock", T).se("dock"),
     it(DK, "dock_running", "Mostrar apps abertos não fixados", T).se("dock"),
     it(DK, "dock_labels", "Nome do app ao passar o mouse", T).se("dock"),
-    it(DK, "dock_peek", "Miniaturas das janelas ao parar o mouse", T).se("dock"),
+    it(DK, "dock_peek", crate::platform::por_sistema("Miniaturas das janelas ao parar o mouse", "Lista das janelas ao parar o mouse"), T).se("dock"),
     it(DK, "dock_badges", "Número de notificações no ícone", T).se("dock"),
     it(DK, "dock_progress", "Barra de progresso no ícone", T).se("dock").h("Downloads, cópias e jogos baixando"),
     it(DK, "dock_hotkeys", "Win+1…9 abre o app da dock", T).se("dock"),
@@ -536,7 +536,7 @@ impl View {
 }
 
 pub fn items_in(cat: usize) -> impl Iterator<Item = (usize, &'static Item)> {
-    ITEMS.iter().enumerate().filter(move |(_, it)| it.cat == cat)
+    ITEMS.iter().enumerate().filter(move |(_, it)| it.cat == cat && !so_no_windows(it))
 }
 
 /// Linha do conteúdo: subtítulo, nome da aba (nos resultados da busca) ou opção.
@@ -580,9 +580,10 @@ fn dobra(s: &str) -> String {
         .collect()
 }
 
-/// Opções sem equivalente no Linux: o Wayland não deixa ler o FPS dos outros nem esconder o aviso do Plasma.
+/// Opções sem equivalente no Linux: o Wayland não deixa ler o FPS dos outros nem esconder
+/// o aviso de volume e o painel do Plasma.
 fn so_no_windows(it: &Item) -> bool {
-    cfg!(not(windows)) && (it.key == "replace_volume_keys" || matches!(it.kind, Kind::Button(Btn::FpsPermission)))
+    cfg!(not(windows)) && (["replace_volume_keys", "dock_hide_taskbar"].contains(&it.key) || matches!(it.kind, Kind::Button(Btn::FpsPermission)))
 }
 
 /// O que aparece no conteúdo: a aba atual (sem as opções que dependem de outra

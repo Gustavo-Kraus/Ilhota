@@ -178,8 +178,10 @@ impl Ilha {
         }
         let r = Renderer::new(1, 1, cx.s, &cfg.font_family)?;
         let h = HWND(1 as _);
+        let cfg_dock = cfg.clone();
         let app = inicio::novo_app(h, h, cfg, r)?;
         APP.with(|a| *a.borrow_mut() = Some(app));
+        dock_win::configure(h, &cfg_dock);
         with_app(inicio::preparar);
         inicio::boas_vindas();
         tray::add(h);

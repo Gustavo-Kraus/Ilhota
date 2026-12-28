@@ -72,24 +72,6 @@ pub(super) fn appx_shell_path(exe: &str) -> Option<String> {
     Some(format!("shell:AppsFolder\\{fam}!{id}"))
 }
 
-/// Pasta de apps na lista de fixados: "@Nome>app1>app2".
-pub(super) fn folder_parse(p: &str) -> Option<(String, Vec<String>)> {
-    let rest = p.strip_prefix('@')?;
-    let mut it = rest.split('>');
-    let name = it.next()?.trim().to_string();
-    let items: Vec<String> = it.map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-    (!name.is_empty()).then_some((name, items))
-}
-
-pub(super) fn folder_pin(name: &str, items: &[String]) -> String {
-    let mut s = format!("@{}", name.replace(['>', '|', '@'], " "));
-    for i in items {
-        s.push('>');
-        s.push_str(i);
-    }
-    s
-}
-
 /// Como guardar um fixado: apps da loja pelo id do pacote, o resto como está.
 pub(super) fn pin_form(p: &str) -> String {
     if p.starts_with('@') {
@@ -125,11 +107,6 @@ pub(super) fn repair_path(p: &str) -> Option<String> {
         }
     }
     best.map(|b| b.1.display().to_string())
-}
-
-/// Fixados da config ("C:\...\app.exe|C:\...\atalho.lnk").
-pub fn pins(s: &str) -> Vec<String> {
-    s.split('|').map(|p| p.trim().trim_matches('"').to_string()).filter(|p| !p.is_empty()).collect()
 }
 
 /// Liga/desliga o fixado `path` na lista.
@@ -375,29 +352,4 @@ fn copy_now(dir: &Path, files: &[PathBuf]) {
             }
         }
     }
-}
-
-/// Arquivos mais recentes da pasta (para a pilha).
-pub(super) fn recent_files(dir: &Path, n: usize) -> Vec<(PathBuf, String)> {
-    const TEMP: &[&str] = &["crdownload", "part", "partial", "download", "opdownload", "tmp"];
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if name.starts_with('.') || name.starts_with('~') || name == "desktop.ini" || name == "thumbs.db" {
-                return None;
-            }
-            let ext = Path::new(&name).extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            if TEMP.contains(&ext.as_str()) {
-                return None;
-            }
-            let md = e.metadata().ok()?;
-            let t = md.modified().or_else(|_| md.created()).ok()?;
-            Some((t, e.path()))
-        })
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
-    v.into_iter().take(n).map(|(_, p)| (p.clone(), p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())).collect()
 }

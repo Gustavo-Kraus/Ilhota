@@ -4,7 +4,6 @@
 //! desenhada com o mesmo `ui::draw` via tiny-skia. As janelas (explorador, dock, páginas…)
 //! usam o kit de `janelas.rs`. O resto daqui conversa com o sistema: D-Bus, PipeWire, /proc.
 
-pub mod ainda;
 pub mod atalhos;
 pub mod bandeja;
 pub mod capturas;
@@ -58,6 +57,7 @@ pub fn main() {
             crate::paginas::janela::abrir(cor());
             return janelas::esperar();
         }
+        Some("--dock") => return crate::dock_win::sozinha(crate::config::load().0),
         Some("--icones") => {
             if let Err(e) = icones(args.get(2).map(|s| s.as_str()).unwrap_or("icones.png")) {
                 eprintln!("{e}");

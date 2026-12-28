@@ -49,7 +49,7 @@ fn mem() -> Option<(u64, u64)> {
     Some((field("MemTotal:")?, field("MemAvailable:")?))
 }
 
-fn battery() -> Option<Battery> {
+pub fn battery() -> Option<Battery> {
     for e in std::fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
         let p = e.path();
         let kind = std::fs::read_to_string(p.join("type")).unwrap_or_default();

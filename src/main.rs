@@ -72,6 +72,9 @@ mod capture;
 mod corsair;
 #[cfg(windows)]
 mod dock_win;
+#[cfg(target_os = "linux")]
+#[path = "dock_linux/mod.rs"]
+mod dock_win;
 #[cfg(windows)]
 mod fps;
 #[cfg(windows)]
@@ -87,7 +90,7 @@ mod tray;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::{ainda::dock_win, bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
+use linux::{bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
 
 include!("win_app.rs");
 
