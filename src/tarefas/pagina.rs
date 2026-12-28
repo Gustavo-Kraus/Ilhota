@@ -8,9 +8,28 @@
 
 use super::ajustes::Ajustes;
 use super::base::{BotaoBarra, Id, Ui, PONTOS};
-use super::coleta::{Proc, Totais};
+use super::tipos::{Proc, Totais};
 use crate::render::Rect;
 use std::collections::{HashMap, VecDeque};
+
+#[cfg(windows)]
+pub use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP};
+/// As mesmas teclas no Linux (a janela já traduz para os códigos do Windows).
+#[cfg(not(windows))]
+mod teclas {
+    pub struct Vk(pub u16);
+    pub const VK_TAB: Vk = Vk(0x09);
+    pub const VK_RETURN: Vk = Vk(0x0D);
+    pub const VK_ESCAPE: Vk = Vk(0x1B);
+    pub const VK_SPACE: Vk = Vk(0x20);
+    pub const VK_LEFT: Vk = Vk(0x25);
+    pub const VK_UP: Vk = Vk(0x26);
+    pub const VK_RIGHT: Vk = Vk(0x27);
+    pub const VK_DOWN: Vk = Vk(0x28);
+    pub const VK_DELETE: Vk = Vk(0x2E);
+}
+#[cfg(not(windows))]
+pub use teclas::*;
 
 /// A janela do gerenciador, para as threads das páginas avisarem (0 = sem janela).
 pub static AVISAR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -132,9 +151,9 @@ pub enum Efeito {
     Menu(Vec<ItemMenu>),
     /// Pergunta Sim/Não (padrão: Não). "Sim" volta em `Pagina::confirmado(codigo)`.
     Confirmar { titulo: String, texto: String, codigo: u32 },
-    /// Ação no sistema (na thread da janela); o erro volta em `Pagina::concluido(codigo)`.
-    // shortcut: bloqueia a janela enquanto roda; para ação demorada, use uma thread na página
-    Executar { codigo: u32, acao: Box<dyn FnOnce() -> Option<String>> },
+    /// Ação no sistema; o erro volta em `Pagina::concluido(codigo)`.
+    // shortcut: no Windows roda na thread da janela e a bloqueia; para ação demorada, use uma thread (como no Linux)
+    Executar { codigo: u32, acao: Box<dyn FnOnce() -> Option<String> + Send> },
     /// Troca de aba (índice em `paginas::ABAS`).
     Aba(usize),
     /// Troca de aba e entrega `item` em `Pagina::receber`.

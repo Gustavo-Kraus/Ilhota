@@ -47,7 +47,6 @@ mod settings;
 mod tema;
 mod tour;
 mod stats;
-#[cfg(windows)]
 mod tarefas;
 #[cfg(windows)]
 mod paginas;

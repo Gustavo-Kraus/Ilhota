@@ -267,6 +267,14 @@ impl Renderer {
         }
     }
 
+    /// O quadro inteiro mais transparente.
+    pub fn opacidade(&mut self, k: f32) {
+        if k < 1.0 {
+            let k = (k.max(0.0) * 256.0) as u32;
+            self.pix.data_mut().iter_mut().for_each(|c| *c = ((*c as u32 * k) >> 8) as u8);
+        }
+    }
+
     pub fn end_pixels(&mut self) -> Option<Vec<u8>> {
         let mut v = vec![0u8; self.pix.data().len()];
         self.copy_bgra(&mut v);

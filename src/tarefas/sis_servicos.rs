@@ -45,6 +45,16 @@ pub struct Servico {
     pub binario: String,
 }
 
+/// Todo serviço aceita qualquer tipo.
+pub fn muda_para(_atual: Tipo, _novo: Tipo) -> bool {
+    true
+}
+
+/// Aviso a mais na pergunta (só o Linux tem).
+pub fn risco(_nome: &str) -> &'static str {
+    ""
+}
+
 struct Alca(SC_HANDLE);
 
 impl Drop for Alca {

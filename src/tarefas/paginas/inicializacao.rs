@@ -1,16 +1,17 @@
-//! Página "Inicialização": o que abre junto com o Windows, com chave liga/desliga
+//! Página "Inicialização": o que abre junto com o sistema, com chave liga/desliga
 //! compatível com o Gerenciador de Tarefas e exclusão, sempre com confirmação.
 
-#[path = "../sis_inicializacao.rs"]
+#[cfg_attr(windows, path = "../sis_inicializacao.rs")]
+#[cfg_attr(not(windows), path = "../sis_inicializacao_linux.rs")]
 mod sis;
 
 use super::servicos::comum::{self, Vigia};
 use crate::render::{with_alpha, Align, Rect};
+use crate::platform::por_sistema;
 use crate::tarefas::base::*;
-use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina};
+use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina, VK_DELETE, VK_DOWN, VK_SPACE, VK_UP};
 use sis::{Item, Origem};
 use std::time::Duration;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_DOWN, VK_SPACE, VK_UP};
 
 const FILTRO: u16 = 1;
 const ALTERNAR: u32 = 2;
@@ -18,9 +19,35 @@ const EXCLUIR: u32 = 3;
 const LOCAL: u32 = 4;
 /// Menu do filtro: `FILTRADO + índice em FILTROS`.
 const FILTRADO: u32 = 10;
+#[cfg(not(windows))]
+const FILTROS: [&str; 3] = ["Todos", "Do usuário", "Do sistema"];
+#[cfg(windows)]
 const FILTROS: [&str; 5] = ["Todos", "Registro", "Pasta Inicializar", "Aplicativo empacotado", "Tarefa agendada"];
 
 /// Índice em `FILTROS`.
+#[cfg(not(windows))]
+fn categoria(o: &Origem) -> usize {
+    1 + o.todos as usize
+}
+
+#[cfg(not(windows))]
+fn local(o: &Origem) -> &'static str {
+    if o.todos { "Sistema (todos os usuários)" } else { "Usuário atual" }
+}
+
+/// Dá para excluir (o do sistema só se desliga).
+#[cfg(not(windows))]
+fn excluivel(o: &Origem) -> bool {
+    !o.todos
+}
+
+#[cfg(windows)]
+fn excluivel(o: &Origem) -> bool {
+    !matches!(o, Origem::Pacote { .. })
+}
+
+/// Índice em `FILTROS`.
+#[cfg(windows)]
 fn categoria(o: &Origem) -> usize {
     match o {
         Origem::Registro { .. } => 1,
@@ -30,6 +57,7 @@ fn categoria(o: &Origem) -> usize {
     }
 }
 
+#[cfg(windows)]
 fn local(o: &Origem) -> &'static str {
     match o {
         Origem::Registro { todos: false, .. } => "Registro (usuário atual)",
@@ -42,6 +70,8 @@ fn local(o: &Origem) -> &'static str {
     }
 }
 
+const SISTEMA: &str = por_sistema("o Windows", "o sistema");
+
 enum Pedido {
     Alternar(Origem, bool),
     Excluir(Box<Item>),
@@ -53,7 +83,7 @@ pub struct Inicializacao {
     carregado: bool,
     vigia: Vigia<sis::Lista>,
     /// Ícones esperando o próximo desenho.
-    icones: Vec<(String, isize)>,
+    icones: Vec<(String, crate::tarefas::tipos::Icone)>,
     col: usize,
     inverte: bool,
     filtro: usize,
@@ -100,9 +130,9 @@ impl Inicializacao {
         let Some(it) = self.selecionado().filter(|i| !i.travado) else { return Efeito::Nada };
         let ligar = !it.ligado;
         let (titulo, texto) = if ligar {
-            ("Ativar na inicialização", format!("\"{}\" voltará a abrir junto com o Windows. Ativar?", it.nome))
+            ("Ativar na inicialização", format!("\"{}\" voltará a abrir junto com {SISTEMA}. Ativar?", it.nome))
         } else {
-            ("Desativar na inicialização", format!("\"{}\" deixará de abrir junto com o Windows. Desativar?", it.nome))
+            ("Desativar na inicialização", format!("\"{}\" deixará de abrir junto com {SISTEMA}.{} Desativar?", it.nome, if cfg!(not(windows)) && categoria(&it.origem) == 2 { " Ele veio com o sistema: algum recurso da área de trabalho pode parar." } else { "" }))
         };
         self.pendente = Some(Pedido::Alternar(it.origem.clone(), ligar));
         Efeito::Confirmar { titulo: titulo.into(), texto, codigo: 0 }
@@ -115,7 +145,10 @@ impl Inicializacao {
     }
 
     fn pedir_excluir(&mut self) -> Efeito {
-        let Some(it) = self.selecionado().filter(|i| !matches!(i.origem, Origem::Pacote { .. })) else { return Efeito::Nada };
+        let Some(it) = self.selecionado().filter(|i| excluivel(&i.origem)) else { return Efeito::Nada };
+        #[cfg(not(windows))]
+        let onde = "O atalho vai para a Lixeira";
+        #[cfg(windows)]
         let onde = match &it.origem {
             Origem::Registro { .. } => "O valor é apagado do registro",
             Origem::Pasta { .. } => "O atalho vai para a Lixeira",
@@ -141,9 +174,7 @@ impl Inicializacao {
 fn desenhar_linha(ui: &mut Ui, i: usize, linha: Rect, cel: &[Rect], it: &Item) {
     let lado = ui.px(16.0);
     let ir = Rect::new(cel[0].x, linha.y + ((linha.h - lado) / 2.0).round(), lado, lado);
-    if ui.r.has_image(&it.exe) {
-        ui.r.draw_image(&it.exe, ir, 1.0);
-    } else {
+    if !ui.icone_de(if cfg!(windows) { &it.exe } else { &it.entrada }, ir) {
         // janela genérica
         ui.icone('\u{E737}', ir, 13.0, cor::TEXTO3);
     }
@@ -184,17 +215,15 @@ impl Pagina for Inicializacao {
         if let Some(l) = self.vigia.pronto() {
             self.receber_lista(l);
         }
-        for (chave, h) in self.icones.drain(..) {
-            let h = windows::Win32::UI::WindowsAndMessaging::HICON(h as _);
-            ui.r.add_hicon(&chave, h);
-            crate::explorer::shell::destroy_icon(h);
+        for (chave, i) in self.icones.drain(..) {
+            ui.por_icone(&chave, i);
         }
         let v = self.visiveis();
         let ligados = self.lista.iter().filter(|i| i.ligado).count();
         let contagem = if self.carregado { format!("{ligados} de {} ativados", self.lista.len()) } else { "Carregando…".into() };
-        let dentro = comum::cartao_com_rodape(ui, area, &contagem, "O que for desativado pode ser ativado de novo. Itens de todos os usuários exigem administrador.", self.aviso.as_deref());
+        let dentro = comum::cartao_com_rodape(ui, area, &contagem, por_sistema("O que for desativado pode ser ativado de novo. Itens de todos os usuários exigem administrador.", "O que for desativado pode ser ativado de novo. Vale a partir da próxima vez que você entrar."), self.aviso.as_deref());
         let col = |titulo, largura| Coluna { titulo, total: None, largura, alinhar: Align::Left };
-        let colunas = [col("Nome", 272.0), col("Editor", 172.0), col("Status", 136.0), col("Local", 234.0), col("Comando", 0.0)];
+        let colunas = [col("Nome", 272.0), col(por_sistema("Editor", "Descrição"), 172.0), col("Status", 136.0), col("Local", 234.0), col("Comando", 0.0)];
         let (lista, sel) = (&self.lista, &self.sel);
         ui.tabela(
             dentro,
@@ -249,7 +278,7 @@ impl Pagina for Inicializacao {
             ItemMenu { ativo: !it.travado, ..ItemMenu::novo(ALTERNAR, if it.ligado { "Desativar" } else { "Ativar" }) },
             ItemMenu { ativo: !it.ausente && !it.exe.is_empty(), ..ItemMenu::novo(LOCAL, "Abrir local do arquivo") },
         ];
-        if !matches!(it.origem, Origem::Pacote { .. }) {
+        if excluivel(&it.origem) {
             v.push(ItemMenu::novo(0, ""));
             v.push(ItemMenu::novo(EXCLUIR, "Excluir"));
         }
@@ -264,12 +293,7 @@ impl Pagina for Inicializacao {
                 let Some(exe) = self.selecionado().map(|i| i.exe.clone()) else { return Efeito::Nada };
                 Efeito::Executar {
                     codigo: LOCAL,
-                    acao: Box::new(move || {
-                        if let Some(pasta) = std::path::Path::new(&exe).parent() {
-                            crate::explorer::open_folder(pasta, None);
-                        }
-                        None
-                    }),
+                    acao: Box::new(move || comum::abrir_local(std::path::Path::new(&exe), false)),
                 }
             }
             i if (FILTRADO..FILTRADO + FILTROS.len() as u32).contains(&i) => {
@@ -282,7 +306,7 @@ impl Pagina for Inicializacao {
     }
 
     fn confirmado(&mut self, _codigo: u32, _d: &Dados) -> Efeito {
-        let acao: Box<dyn FnOnce() -> Option<String>> = match self.pendente.take() {
+        let acao: Box<dyn FnOnce() -> Option<String> + Send> = match self.pendente.take() {
             Some(Pedido::Alternar(o, ligar)) => Box::new(move || sis::alternar(&o, ligar)),
             Some(Pedido::Excluir(it)) => Box::new(move || sis::excluir(&it)),
             None => return Efeito::Nada,
@@ -316,7 +340,7 @@ impl Pagina for Inicializacao {
     }
 
     fn dica_busca(&self) -> Option<&'static str> {
-        Some("Pesquisar por nome, editor ou comando")
+        Some(por_sistema("Pesquisar por nome, editor ou comando", "Pesquisar por nome, descrição ou comando"))
     }
 
     fn busca(&mut self) -> Option<&mut String> {
@@ -333,6 +357,7 @@ impl Pagina for Inicializacao {
         }
     }
 
+    #[cfg(windows)]
     fn dados_falsos(&mut self) {
         let it = |nome: &str, editor: &str, ligado: bool, origem: Origem, comando: &str| Item {
             nome: nome.into(),
@@ -365,6 +390,7 @@ impl Pagina for Inicializacao {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn filtro_por_local_e_confirmacao() {
         let mut p = Inicializacao::default();

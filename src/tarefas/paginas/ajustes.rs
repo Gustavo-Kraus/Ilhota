@@ -3,6 +3,7 @@
 
 use super::servicos::comum::ordem;
 use crate::render::{Align, Rect};
+use crate::platform::por_sistema;
 use crate::tarefas::ajustes::{self, Ajustes as Salvos, INTERVALOS, RETENCOES};
 use crate::tarefas::base::*;
 use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina};
@@ -28,7 +29,7 @@ const OPCOES: [(Opcao, usize, char, &str, &str); 9] = [
     (Opcao::PaginaInicial, 0, '\u{E80F}', "Página inicial", "A aba que aparece ao abrir o gerenciador."),
     (Opcao::NoTopo, 0, '\u{E718}', "Sempre no topo", "A janela fica por cima das outras."),
     (Opcao::Visao, 1, '\u{E8FD}', "Visão padrão dos processos", "Por aplicativo, em árvore ou em lista. Vale também o botão escolhido na barra."),
-    (Opcao::Ocultar, 1, '\u{ED1A}', "Ocultar processos do sistema", "Esconde os componentes do Windows na lista de processos."),
+    (Opcao::Ocultar, 1, '\u{ED1A}', "Ocultar processos do sistema", por_sistema("Esconde os componentes do Windows na lista de processos.", "Esconde o kernel, os serviços do sistema e as peças internas do ambiente.")),
     (Opcao::Painel, 1, '\u{E90D}', "Painel lateral de detalhes", "Ficha do processo selecionado, ao lado da lista."),
     (Opcao::Gravar, 2, '\u{E81C}', "Gravar histórico", "Um ponto a cada 5 s enquanto o gerenciador estiver aberto."),
     (Opcao::Retencao, 2, '\u{E787}', "Guardar o histórico por", "Os dias mais velhos que isso são apagados."),
@@ -67,7 +68,8 @@ impl Ajustes {
     /// Sem busca, as da categoria; com busca, todas as que casam (sem acento).
     fn visiveis(&self) -> Vec<usize> {
         let b = ordem(&self.busca);
-        (0..OPCOES.len()).filter(|&i| if b.is_empty() { OPCOES[i].1 == self.categoria } else { ordem(OPCOES[i].3).contains(&b) || ordem(OPCOES[i].4).contains(&b) }).collect()
+        // o Wayland não deixa a janela se pôr por cima das outras
+        (0..OPCOES.len()).filter(|&i| cfg!(windows) || OPCOES[i].0 != Opcao::NoTopo).filter(|&i| if b.is_empty() { OPCOES[i].1 == self.categoria } else { ordem(OPCOES[i].3).contains(&b) || ordem(OPCOES[i].4).contains(&b) }).collect()
     }
 
     fn controle(&self, ui: &mut Ui, o: Opcao, rc: Rect, d: &Dados) {
@@ -275,7 +277,7 @@ mod tests {
     #[test]
     fn busca_sem_acento_e_retencao_menor_pergunta() {
         let mut p = Ajustes::default();
-        assert_eq!(p.visiveis().len(), 3);
+        assert_eq!(p.visiveis().len(), if cfg!(windows) { 3 } else { 2 });
         p.busca = "historico".into();
         assert!(p.visiveis().iter().any(|&i| OPCOES[i].0 == Opcao::Gravar));
         let d = Dados::default();

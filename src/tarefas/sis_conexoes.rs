@@ -59,6 +59,10 @@ fn tabela<T: Copy>(ler: impl Fn(*mut core::ffi::c_void, &mut u32) -> u32) -> Vec
     Vec::new()
 }
 
+pub fn coletor() -> impl FnMut(bool) -> Vec<Conexao> {
+    |_| listar()
+}
+
 pub fn listar() -> Vec<Conexao> {
     const AF4: u32 = 2;
     const AF6: u32 = 23;

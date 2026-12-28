@@ -659,6 +659,7 @@ pub fn main() {
             crate::conexoes::janela::abrir(cor());
             return janelas::esperar();
         }
+        Some("--tarefas") => return crate::tarefas::janela::rodar(),
         Some("--icones") => {
             if let Err(e) = snapshot::icones(args.get(2).map(|s| s.as_str()).unwrap_or("icones.png")) {
                 eprintln!("{e}");
