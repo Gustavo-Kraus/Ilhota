@@ -27,7 +27,7 @@ mod janela;
 #[path = "janela_linux.rs"]
 mod janela;
 #[cfg(target_os = "linux")]
-mod lixeira;
+pub(crate) mod lixeira;
 #[cfg(target_os = "linux")]
 mod miniaturas;
 mod navegar;

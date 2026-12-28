@@ -2,7 +2,7 @@
 //! `<config>/tarefas/historico/AAAA-MM-DD.jsonl`, uma linha JSON por ponto.
 //! Linha cortada ou estragada é pulada; a retenção só apaga arquivos com esse nome.
 
-use super::coleta::{Proc, Totais};
+use super::tipos::{Proc, Totais};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};

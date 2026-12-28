@@ -1,18 +1,19 @@
 //! Página "Conexões": pontos TCP e UDP com o processo dono, em lista ou agrupados
 //! por programa, com filtros, busca por porta e encerramento de conexão TCP IPv4.
 
-#[path = "../sis_conexoes.rs"]
+#[cfg_attr(windows, path = "../sis_conexoes.rs")]
+#[cfg_attr(not(windows), path = "../sis_conexoes_linux.rs")]
 mod sis;
 
 use super::servicos::comum::{self, Vigia};
 use crate::render::{Align, Rect};
+use crate::platform::por_sistema;
 use crate::tarefas::base::*;
 use crate::tarefas::coleta::Proc;
-use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina};
+use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina, VK_DELETE, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
 use sis::{encerravel, Conexao};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
 
 const AGRUPADO: u16 = 1;
 const LISTA: u16 = 2;
@@ -44,11 +45,11 @@ fn estado_nome(e: u32) -> &'static str {
     }
 }
 
-/// Nome, caminho (para o ícone) e a chave do grupo do dono.
+/// Nome, chave do ícone e a chave do grupo do dono.
 fn dono(pid: u32, procs: &HashMap<u32, &Proc>) -> (String, String, String) {
     match procs.get(&pid) {
-        _ if pid == 0 => ("Sem processo".into(), String::new(), "\0sem".into()),
-        Some(p) => (p.titulo.clone(), p.caminho.clone(), if p.caminho.is_empty() { p.exe.to_lowercase() } else { p.caminho.to_lowercase() }),
+        _ if pid == 0 => (por_sistema("Sem processo", "Do sistema").into(), String::new(), "\0sem".into()),
+        Some(p) => (p.titulo.clone(), p.chave_icone().into(), if !p.app.is_empty() || p.caminho.is_empty() { p.grupo() } else { p.caminho.to_lowercase() }),
         None => ("Processo encerrado".into(), String::new(), "\0fim".into()),
     }
 }
@@ -159,7 +160,8 @@ impl Conexoes {
             })
             .filter(|(c, titulo, caminho, _)| {
                 // do sistema: sem dono, System ou programa da pasta do Windows
-                if self.ocultar && (c.pid <= 4 || caminho.to_lowercase().starts_with("c:\\windows\\")) {
+                let sistema = if cfg!(windows) { c.pid <= 4 || caminho.to_lowercase().starts_with("c:\\windows\\") } else { c.pid <= 1 };
+                if self.ocultar && sistema {
                     return false;
                 }
                 if let Some(p) = porta {
@@ -269,9 +271,7 @@ fn mapa_tem(procs: &[Proc], pid: u32) -> bool {
 fn icone(ui: &mut Ui, linha: Rect, x: f32, caminho: &str) {
     let lado = ui.px(16.0);
     let ir = Rect::new(x, linha.y + ((linha.h - lado) / 2.0).round(), lado, lado);
-    if ui.r.has_image(caminho) {
-        ui.r.draw_image(caminho, ir, 1.0);
-    } else {
+    if !ui.icone_de(caminho, ir) {
         ui.icone('\u{E737}', ir, 13.0, cor::TEXTO3);
     }
 }
@@ -291,7 +291,8 @@ fn desenhar_linha(ui: &mut Ui, i: usize, linha: Rect, cel: &[Rect], l: &Linha) {
             icone(ui, linha, x, caminho);
             let tx = x + ui.px(28.0);
             ui.texto(titulo, Rect::new(tx, linha.y, (cel[0].x + cel[0].w - tx).max(0.0), linha.h), 13.0, cor::TEXTO, Align::Left);
-            ui.texto(&c.pid.to_string(), cel[1], 12.5, cor::TEXTO3, Align::Right);
+            let pid = if cfg!(not(windows)) && c.pid == 0 { "—".to_string() } else { c.pid.to_string() };
+            ui.texto(&pid, cel[1], 12.5, cor::TEXTO3, Align::Right);
             let proto = if c.udp { "UDP" } else { "TCP" };
             ui.texto(proto, cel[2], 13.0, cor::TEXTO, Align::Left);
             if c.v6() {
@@ -397,7 +398,8 @@ impl Pagina for Conexoes {
         let (Id::Linha(i) | Id::Abrir(i)) = id else { return Vec::new() };
         self.sel = self.pintadas.get(i).map(sel_de);
         let mut v = vec![ItemMenu { ativo: self.pid_selecionado(&d.procs).is_some(), ..ItemMenu::novo(IR, "Ir para o processo") }];
-        if let Some(c) = self.selecionada() {
+        // no Linux só o administrador derruba a conexão de um programa
+        if let Some(c) = self.selecionada().filter(|_| cfg!(windows)) {
             v.push(ItemMenu { ativo: encerravel(&c), ..ItemMenu::novo(ENCERRAR, "Encerrar conexão") });
         }
         v
@@ -478,7 +480,7 @@ impl Pagina for Conexoes {
     }
 
     fn amostra(&mut self, _d: &Dados) {
-        if let Some(l) = self.vigia.passo(Duration::from_secs(2), || |_| sis::listar()) {
+        if let Some(l) = self.vigia.passo(Duration::from_secs(2), sis::coletor) {
             self.lista = l;
             self.carregado = true;
         }
@@ -540,6 +542,7 @@ mod tests {
         assert!(p.linhas(&procs).len() > 1, "a busca abre o grupo");
     }
 
+    #[cfg(windows)]
     #[test]
     fn so_encerra_tcp_v4_depois_de_perguntar() {
         let mut p = Conexoes::default();

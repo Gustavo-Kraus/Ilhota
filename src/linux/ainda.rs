@@ -22,7 +22,3 @@ pub mod dock_win {
     pub fn open_nth(_: usize) {}
     pub fn folder_key(p: &std::path::Path) -> String { p.display().to_string() }
 }
-pub mod tarefas {
-    pub mod janela { pub fn abrir(_: crate::render::Color) {} pub fn snapshot(_: &str) -> Result<(), String> { Ok(()) } }
-    pub mod monitor { pub fn restaurar() {} }
-}

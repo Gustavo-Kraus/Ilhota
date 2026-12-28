@@ -2,6 +2,7 @@
 //! (finalizar fica em `coleta::encerrar`). Toda ação confere o nome do exe antes,
 //! porque o PID pode ter sido reaproveitado.
 
+use crate::tarefas::tipos::{Alvo, Detalhes, Proc};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, TRUE};
 use windows::Win32::Security::*;
@@ -13,27 +14,6 @@ extern "system" {
     fn NtQueryInformationProcess(h: HANDLE, classe: u32, info: *mut core::ffi::c_void, tam: u32, usado: *mut u32) -> i32;
     fn NtSuspendProcess(h: HANDLE) -> i32;
     fn NtResumeProcess(h: HANDLE) -> i32;
-}
-
-/// O que o painel lateral mostra além da amostra. `None`/vazio = sem permissão.
-#[derive(Clone, Debug, Default)]
-pub struct Detalhes {
-    /// Do arquivo; quem chama lê uma vez por processo (`empresa`).
-    pub empresa: String,
-    /// FILETIME da criação: com o PID, diz de quem é a ficha.
-    pub criado: i64,
-    /// Data e hora locais em que começou.
-    pub inicio: String,
-    pub rodando_s: u64,
-    pub usuario: String,
-    pub integridade: Option<&'static str>,
-    pub arquitetura: Option<&'static str>,
-    /// Classe de prioridade do Windows.
-    pub prioridade: Option<u32>,
-    pub prio_es: Option<u32>,
-    pub prio_memoria: Option<u32>,
-    pub eficiencia: bool,
-    pub linha: String,
 }
 
 /// Classes de prioridade, da maior para a menor, com o nome.
@@ -123,7 +103,8 @@ unsafe fn do_token(h: HANDLE, d: &mut Detalhes) {
 }
 
 /// CompanyName da versão do arquivo.
-pub fn empresa(caminho: &str) -> String {
+pub fn empresa(p: &Proc) -> String {
+    let caminho = &p.caminho;
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     if caminho.is_empty() {
         return String::new();
@@ -248,9 +229,9 @@ fn uma(pid: u32, exe: &str, acao: Acao) -> bool {
 }
 
 /// Aplica a ação a todos; devolve o aviso do primeiro que recusou.
-pub fn agir(alvos: &[(u32, String)], acao: Acao) -> Option<String> {
+pub fn agir(alvos: &[Alvo], acao: Acao) -> Option<String> {
     let mut falha = None;
-    for (pid, exe) in alvos {
+    for (pid, exe, _) in alvos {
         if !uma(*pid, exe, acao) && falha.is_none() {
             falha = Some(format!("{exe}: não deu (precisa de administrador ou já fechou)"));
         }
@@ -295,9 +276,9 @@ mod tests {
     fn suspende_e_muda_prioridade_de_um_processo_do_teste() {
         let mut filho = std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
         let pid = filho.id();
-        let alvo = vec![(pid, "ping.exe".to_string())];
+        let alvo = vec![(pid, "ping.exe".to_string(), 0)];
         // nome diferente: nada acontece
-        assert!(agir(&[(pid, "outro.exe".into())], Acao::Suspender).is_some());
+        assert!(agir(&[(pid, "outro.exe".into(), 0)], Acao::Suspender).is_some());
         let suspendeu = agir(&alvo, Acao::Suspender);
         let suspenso = super::super::suspenso(pid);
         let retomado = agir(&alvo, Acao::Retomar);

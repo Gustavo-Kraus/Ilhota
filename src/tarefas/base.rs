@@ -161,6 +161,9 @@ pub const PONTOS: usize = 60;
 
 pub struct Ui {
     pub r: Renderer,
+    /// Linux: arquivo do tema de cada ícone; é lido na primeira vez que aparece.
+    #[cfg(not(windows))]
+    icones: std::collections::HashMap<String, std::path::PathBuf>,
     /// Áreas clicáveis do quadro; a última pintada ganha.
     pub hits: Vec<(Rect, Id)>,
     pub hover: Option<Id>,
@@ -168,7 +171,47 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(r: Renderer) -> Ui {
-        Ui { r, hits: Vec::new(), hover: None }
+        Ui {
+            #[cfg(not(windows))]
+            icones: Default::default(),
+            r,
+            hits: Vec::new(),
+            hover: None,
+        }
+    }
+
+    /// Guarda um ícone de programa para o `draw_image` com a mesma chave.
+    #[cfg(windows)]
+    pub fn por_icone(&mut self, chave: &str, i: super::tipos::Icone) {
+        let h = windows::Win32::UI::WindowsAndMessaging::HICON(i as _);
+        self.r.add_hicon(chave, h);
+        crate::explorer::shell::destroy_icon(h);
+    }
+
+    #[cfg(not(windows))]
+    pub fn por_icone(&mut self, chave: &str, i: super::tipos::Icone) {
+        self.icones.insert(chave.into(), i);
+    }
+
+    /// Ícone de programa em `rc`, no tamanho exato (sem borrar). Falso = não tem.
+    pub fn icone_de(&mut self, chave: &str, rc: Rect) -> bool {
+        #[cfg(windows)]
+        let k = chave;
+        #[cfg(not(windows))]
+        let k = &format!("{chave}\0{}", rc.w);
+        #[cfg(not(windows))]
+        if !self.r.has_image(k) {
+            let Some(i) = self.icones.get(chave) else { return false };
+            if !self.r.add_icone(k, i, rc.w as u32) {
+                self.icones.remove(chave);
+                return false;
+            }
+        }
+        if !self.r.has_image(k) {
+            return false;
+        }
+        self.r.draw_image(k, rc, 1.0);
+        true
     }
 
     /// Lógico → pixels, em valor inteiro (para traço não borrar).
@@ -437,16 +480,27 @@ impl Ui {
         let traco = 1.4 * self.r.scale;
         let pts = curva(rc, g.dados, g.max);
         if let (Some(&a), Some(&b)) = (pts.first(), pts.last()) {
-            let mut area = pts.clone();
-            area.push((b.0, rc.y + rc.h));
-            area.push((a.0, rc.y + rc.h));
-            self.r.fill_poly(&area, with_alpha(g.cor, 0.13));
-            self.r.stroke_poly(&pts, false, traco, g.cor, 0);
+            #[cfg(windows)]
+            {
+                let mut area = pts.clone();
+                area.push((b.0, rc.y + rc.h));
+                area.push((a.0, rc.y + rc.h));
+                self.r.fill_poly(&area, with_alpha(g.cor, 0.13));
+                self.r.stroke_poly(&pts, false, traco, g.cor, 0);
+            }
+            #[cfg(not(windows))]
+            if a.0 < b.0 {
+                self.r.sob_curva(&pts, rc.y + rc.h, with_alpha(g.cor, 0.13));
+                self.r.risca_curva(&pts, traco, g.cor, false);
+            }
         }
         if let Some(t) = g.tracejado {
             let pts = curva(rc, t, g.max);
             if pts.len() > 1 {
+                #[cfg(windows)]
                 self.r.stroke_poly(&pts, false, traco, g.cor, 1);
+                #[cfg(not(windows))]
+                self.r.risca_curva(&pts, traco, g.cor, true);
             }
         }
     }
@@ -475,6 +529,9 @@ impl Ui {
         self.texto("Em construção", Rect::new(area.x, meio, area.w, self.px(20.0)), 13.0, cor::TEXTO2, Align::Center);
     }
 }
+
+/// Quebra de linha dos textos copiados.
+pub const NL: &str = crate::platform::por_sistema("\r\n", "\n");
 
 /// Pontos da curva suave (Catmull-Rom) de um histórico, o mais novo à direita.
 fn curva(rc: Rect, h: &VecDeque<f32>, max: f32) -> Vec<(f32, f32)> {

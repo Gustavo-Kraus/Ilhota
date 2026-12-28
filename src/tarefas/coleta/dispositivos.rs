@@ -2,108 +2,13 @@
 //! fixa do computador. Tudo com o que um usuário comum pode ler: PDH, DXGI,
 //! IOCTLs de consulta, tabela SMBIOS e IpHelper. O que não vier fica `None`.
 
+use crate::tarefas::tipos::*;
 use std::collections::HashMap;
 use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::SystemInformation::*;
-
-#[derive(Clone, Debug, Default)]
-pub struct Disco {
-    pub num: u32,
-    /// "C:" ou "D: E:".
-    pub letras: String,
-    pub modelo: String,
-    /// "SSD (NVMe)", "HD (SATA)"...
-    pub tipo: String,
-    pub capacidade: u64,
-    /// 0..1 do tempo ocupado.
-    pub ativo: f32,
-    pub ler: f64,
-    pub gravar: f64,
-    pub resposta_ms: f32,
-    pub fila: f32,
-    pub temp: Option<u32>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Rede {
-    pub id: u64,
-    /// "Ethernet", "Wi-Fi".
-    pub nome: String,
-    pub adaptador: String,
-    pub tipo: String,
-    pub baixar: f64,
-    pub enviar: f64,
-    /// bits por segundo.
-    pub velocidade: u64,
-    pub mac: String,
-    pub ipv4: Vec<String>,
-    pub ipv6: Vec<String>,
-}
-
-/// Motores mostrados na página, na ordem de `Gpu::motores`.
-pub const MOTORES: [(&str, &str); 4] = [("3D", "3D"), ("Copy", "Cópia"), ("VideoDecode", "Decodificação de vídeo"), ("VideoEncode", "Codificação de vídeo")];
-
-#[derive(Clone, Debug, Default)]
-pub struct Gpu {
-    /// LUID do adaptador.
-    pub id: u64,
-    pub nome: String,
-    pub uso: f32,
-    pub motores: [f32; 4],
-    pub dedicada: u64,
-    pub dedicada_total: u64,
-    pub compartilhada: u64,
-    pub compartilhada_total: u64,
-    pub temp: Option<u32>,
-    pub driver: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Bateria {
-    /// 0..1.
-    pub carga: f32,
-    pub na_tomada: bool,
-    pub restante_s: Option<u32>,
-    pub cheia_mwh: Option<u32>,
-    pub projeto_mwh: Option<u32>,
-    /// Positivo carregando, negativo descarregando.
-    pub taxa_mw: Option<i32>,
-}
-
-/// Composição da memória física (bytes).
-#[derive(Clone, Debug, Default)]
-pub struct Composicao {
-    pub modificada: u64,
-    pub reserva: u64,
-    pub livre: u64,
-    /// Memória física do processo "Memory Compression".
-    pub comprimida: u64,
-}
-
-/// O que não muda com o computador ligado.
-#[derive(Clone, Debug, Default)]
-pub struct Ficha {
-    pub cpu_base_ghz: f64,
-    pub soquetes: u32,
-    pub nucleos: u32,
-    /// (P, E) em processadores híbridos.
-    pub hibrido: Option<(u32, u32)>,
-    pub l1: u64,
-    pub l2: u64,
-    pub l3: u64,
-    pub virtualizacao: bool,
-    pub mem_mhz: Option<u32>,
-    /// (usados, total).
-    pub slots: Option<(u32, u32)>,
-    pub formato: Option<&'static str>,
-    /// Memória instalada que o Windows não usa (reservada pelo hardware).
-    pub reservada: Option<u64>,
-    pub sistema: String,
-    pub computador: String,
-}
 
 // ---------- PDH com várias instâncias ----------
 
@@ -251,11 +156,6 @@ fn placas() -> Vec<Gpu> {
         }
     }
     out
-}
-
-/// A de mais memória própria; no empate, a que mais a usa.
-pub fn principal(g: &[Gpu]) -> Option<&Gpu> {
-    g.iter().max_by_key(|x| (x.dedicada_total, x.dedicada))
 }
 
 /// O DXGI pode listar a mesma placa duas vezes (driver de tela virtual): sai a
@@ -709,7 +609,7 @@ impl Amostrador {
             .collect();
         sem_fantasmas(&mut a.gpus);
         // a temperatura lida é a da placa principal
-        if let Some(id) = principal(&a.gpus).map(|g| g.id) {
+        if let Some(id) = gpu_principal(&a.gpus).map(|g| g.id) {
             a.gpus.iter_mut().filter(|g| g.id == id).for_each(|g| g.temp = temp_gpu);
         }
 

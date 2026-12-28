@@ -47,6 +47,7 @@ mod settings;
 mod tema;
 mod tour;
 mod stats;
+mod tarefas;
 mod sys;
 mod ui;
 mod update;
@@ -82,13 +83,11 @@ mod ocr;
 #[cfg(windows)]
 mod privacy;
 #[cfg(windows)]
-mod tarefas;
-#[cfg(windows)]
 mod tray;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::{ainda::{dock_win, tarefas}, bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
+use linux::{ainda::dock_win, bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
 
 include!("win_app.rs");
 

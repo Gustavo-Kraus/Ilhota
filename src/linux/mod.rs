@@ -53,6 +53,7 @@ pub fn main() {
             crate::explorer::open_at(cor(), &pasta, None);
             return janelas::esperar();
         }
+        Some("--tarefas") => return crate::tarefas::janela::rodar(),
         Some("--paginas") => {
             crate::paginas::janela::abrir(cor());
             return janelas::esperar();
