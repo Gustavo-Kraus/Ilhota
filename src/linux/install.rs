@@ -54,7 +54,7 @@ fn exec_quote(p: &Path) -> String {
 
 fn desktop_entry(exe: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Ilhota\nComment=Ilha dinâmica no topo da tela\nExec={}\nIcon=media-playback-start\nTerminal=false\nCategories=Utility;\nX-KDE-autostart-after=panel\n",
+        "[Desktop Entry]\nType=Application\nName=Ilhota\nComment=Ilha dinâmica no topo da tela\nExec={}\nIcon=media-playback-start\nTerminal=false\nCategories=Utility;\nX-KDE-autostart-after=panel\nX-KDE-Wayland-Interfaces=org_kde_plasma_window_management\n",
         exec_quote(exe)
     )
 }
@@ -65,7 +65,17 @@ pub const WM_QUIT_APP: u32 = crate::platform::WM_APP + 99;
 /// Abrir junto com a sessão. Só a cópia instalada mexe nisso.
 pub fn set_autostart(on: bool) {
     let p = autostart_path();
-    if !crate::update::is_installed_copy() || on == p.exists() {
+    if !crate::update::is_installed_copy() {
+        return;
+    }
+    // a atualização só troca o executável: um atalho antigo não tem a permissão que o KWin
+    // exige para mostrar a lista de janelas
+    for a in [menu_path(), p.clone()] {
+        if std::fs::read_to_string(&a).is_ok_and(|t| !t.contains("X-KDE-Wayland-Interfaces")) {
+            let _ = std::fs::write(&a, desktop_entry(&bin_path()));
+        }
+    }
+    if on == p.exists() {
         return;
     }
     let r = if on { std::fs::write(&p, desktop_entry(&bin_path())) } else { std::fs::remove_file(&p) };

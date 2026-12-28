@@ -8,10 +8,14 @@ pkgdesc="Ilha dinâmica leve no topo da tela (KDE Plasma / Wayland)"
 arch=('x86_64')
 url="https://github.com/Gustavo-Kraus/Ilhota"
 license=('LicenseRef-unknown')
-depends=('gcc-libs' 'glibc')
+depends=('gcc-libs' 'glibc' 'libxkbcommon')
 makedepends=('cargo')
-optdepends=('wl-clipboard: colar texto da área de transferência'
-            'xdg-utils: abrir links e o config.toml')
+optdepends=('xdg-utils: abrir links e arquivos'
+            'libpulse: volume, saídas de som e equalizador'
+            'spectacle: captura de tela'
+            'tesseract-data-por: copiar texto da tela'
+            'kdeconnect: aba do celular'
+            'freerdp: conexões de área de trabalho remota')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('a9feee126180cc83ad546df3d2a553c523a6e701f60e075025fee7b2634f2f0c')
 
