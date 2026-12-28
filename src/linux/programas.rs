@@ -293,13 +293,19 @@ pub fn icone(nome: &str, px: u32) -> Option<PathBuf> {
     r
 }
 
+/// Nome do tema de uma pasta de ícones. Pelo nome, não pelo caminho: o mesmo tema costuma
+/// estar em mais de uma raiz (sistema e Flatpak).
+fn tema_de(d: &Path) -> Option<&std::ffi::OsStr> {
+    d.ancestors().find(|a| a.parent().is_some_and(|p| p.ends_with("icons") || p.ends_with(".icons")))?.file_name()
+}
+
 fn achar(nome: &str, px: u32) -> Option<PathBuf> {
     // alguns .desktop trazem a extensão, que a especificação proíbe
     let nome = [".png", ".svg", ".xpm"].iter().fold(nome, |n, e| n.strip_suffix(e).unwrap_or(n));
     let mut melhor: Option<(PathBuf, u32)> = None;
-    let mut raiz: Option<&Path> = None;
+    let mut raiz = None;
     for (d, tam, esc) in &temas().pastas {
-        let tema = d.ancestors().find(|a| a.parent().is_some_and(|p| p.ends_with("icons") || p.ends_with(".icons")));
+        let tema = tema_de(d);
         if melhor.is_some() && tema != raiz {
             break; // achou no tema mais próximo: não desce para o herdado
         }
@@ -432,5 +438,12 @@ mod testes {
         }
         println!("pasta: {:?}", icone_de_arquivo(Path::new("/"), true, 64));
         println!("konsole: {:?}", da_janela("org.kde.konsole").map(|p| p.nome));
+    }
+
+    #[test]
+    fn mesmo_tema_em_duas_raizes() {
+        let t = |p: &str| tema_de(Path::new(p)).map(|n| n.to_owned());
+        assert_eq!(t("/usr/share/icons/hicolor/16x16/apps"), t("/var/lib/flatpak/exports/share/icons/hicolor/256x256/apps"));
+        assert_ne!(t("/usr/share/icons/hicolor/16x16/apps"), t("/usr/share/icons/breeze/apps/48"));
     }
 }
