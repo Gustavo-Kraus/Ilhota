@@ -44,6 +44,8 @@ pub enum Cursor {
     Lo,
     NeSo,
     NoSe,
+    /// A barra de escrever.
+    Texto,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]

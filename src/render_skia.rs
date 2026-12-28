@@ -63,7 +63,13 @@ fn fontes() -> Rc<RefCell<Fontes>> {
         if let Some(v) = f.borrow().upgrade() {
             return v;
         }
-        let v = Rc::new(RefCell::new(Fontes { sis: FontSystem::new(), glifos: SwashCache::new() }));
+        let mut sis = FontSystem::new();
+        // a de largura fixa que o sistema indica costuma ser uma Courier fininha: prefere as boas
+        let tem = |n: &&str| sis.db().faces().any(|f| f.families.iter().any(|(x, _)| x == n));
+        if let Some(n) = ["Hack", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"].into_iter().find(tem) {
+            sis.db_mut().set_monospace_family(n);
+        }
+        let v = Rc::new(RefCell::new(Fontes { sis, glifos: SwashCache::new() }));
         *f.borrow_mut() = Rc::downgrade(&v);
         v
     })
@@ -224,6 +230,12 @@ impl Renderer {
         self.mask_ok = false;
         self.rot = Transform::identity();
         Ok(())
+    }
+
+    /// Troca a tela com `o`: quem guarda o seu `Renderer` (medir texto e imagens entre um quadro
+    /// e outro) pinta na tela da janela sem ter uma segunda do mesmo tamanho.
+    pub fn troca_tela(&mut self, o: &mut Renderer) {
+        std::mem::swap(&mut self.pix, &mut o.pix);
     }
 
     pub fn begin(&mut self) {
@@ -936,8 +948,16 @@ impl Renderer {
 
     /// Como `layout_texto`, mas com outra família e, se pedido, cada linha centralizada em `largura`.
     pub fn layout_texto_fonte(&mut self, s: &str, largura: f32, tamanho: f32, fonte: &str, centralizado: bool) -> Option<TextoLayout> {
-        let existe = self.fonts.borrow().sis.db().faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(fonte)));
-        let fam = if existe { Some(fonte.to_string()) } else { self.family.clone() };
+        let fam = {
+            let f = self.fonts.borrow();
+            let db = f.sis.db();
+            match fonte {
+                _ if db.faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(fonte))) => Some(fonte.to_string()),
+                // a do código só existe no Windows: vale a de largura fixa daqui
+                "Consolas" => Some(db.family_name(&Family::Monospace).to_string()),
+                _ => self.family.clone(),
+            }
+        };
         self.texto_layout(s, largura, tamanho, false, fam.as_deref(), centralizado)
     }
 

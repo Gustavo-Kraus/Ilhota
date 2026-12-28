@@ -659,6 +659,10 @@ pub fn main() {
             crate::conexoes::janela::abrir(cor());
             return janelas::esperar();
         }
+        Some("--paginas") => {
+            crate::paginas::janela::abrir(cor());
+            return janelas::esperar();
+        }
         Some("--icones") => {
             if let Err(e) = snapshot::icones(args.get(2).map(|s| s.as_str()).unwrap_or("icones.png")) {
                 eprintln!("{e}");
@@ -807,6 +811,7 @@ pub fn main() {
         }
         app.update(&qh);
     }
+    crate::paginas::janela::salvar_tudo();
     crate::queda::saindo();
 }
 

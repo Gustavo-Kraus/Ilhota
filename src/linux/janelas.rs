@@ -353,7 +353,7 @@ pub fn aberta(chave: &str) -> bool {
 
 /// Roteiro de teste (`ILHOTA_ROTEIRO=arquivo`), uma ação por linha, coordenadas em pixels:
 /// `janela chave` · `espera ms` · `mover x y` · `clicar x y` · `duplo x y` · `direito x y` ·
-/// `apertar x y` · `soltar x y` · `roda x y dentes` · `tecla ctrl+shift+F5` · `texto olá` ·
+/// `apertar x y` · `soltar x y` · `roda x y dentes` · `mods ctrl+shift` · `tecla ctrl+shift+F5` · `texto olá` ·
 /// `foto nome` (grava o quadro atual em $ILHOTA_FOTOS/nome.png) · `fechar`.
 #[cfg(debug_assertions)]
 fn roteiro() {
@@ -381,6 +381,8 @@ fn roteiro() {
                 "direito" => clique(Botao::Dir, 1),
                 "apertar" => m(Evento::Apertar { x, y, botao: Botao::Esq, cliques: 1 }),
                 "soltar" => m(Evento::Soltar { x, y, botao: Botao::Esq }),
+                // valem para os cliques seguintes, até outro `mods` (vazio solta)
+                "mods" => pedir(Pedido::Mods(Mods { ctrl: resto.contains("ctrl"), shift: resto.contains("shift"), alt: resto.contains("alt"), logo: false })),
                 "roda" => m(Evento::Roda { x, y, dx: 0.0, dy: n.get(2).copied().unwrap_or(-1.0) }),
                 "texto" => resto.chars().for_each(|c| m(Evento::Letra(c))),
                 "tecla" => {
