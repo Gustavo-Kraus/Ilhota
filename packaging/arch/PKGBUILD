@@ -2,7 +2,7 @@
 #   cd packaging/arch && makepkg -si
 # Atualizar: suba pkgver, rode `updpkgsums` e `makepkg --printsrcinfo > .SRCINFO`.
 pkgname=ilhota
-pkgver=0.2.1
+pkgver=0.10.0
 pkgrel=1
 pkgdesc="Ilha dinâmica leve no topo da tela (KDE Plasma / Wayland)"
 arch=('x86_64')
@@ -13,7 +13,7 @@ makedepends=('cargo')
 optdepends=('wl-clipboard: colar texto da área de transferência'
             'xdg-utils: abrir links e o config.toml')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('7b290c24a929a4f20fadd0e2c8d364a8c53d8330004c120727356ab17fd0df7f')
+sha256sums=('a9feee126180cc83ad546df3d2a553c523a6e701f60e075025fee7b2634f2f0c')
 
 prepare() {
   cd "Ilhota-$pkgver"
