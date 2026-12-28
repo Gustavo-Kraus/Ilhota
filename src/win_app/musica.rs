@@ -70,7 +70,7 @@ impl App {
         }
     }
 
-    fn refresh_spotify_label(&mut self) {
+    pub(super) fn refresh_spotify_label(&mut self) {
         self.set_view.spotify_label = if self.spot.connected {
             "Desconectar".into()
         } else if self.cfg.spotify_client_id.trim().is_empty() {

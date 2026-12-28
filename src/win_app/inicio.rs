@@ -384,6 +384,7 @@ pub(crate) fn preparar(a: &mut App) {
     explorer::set_defaults(a.cfg.own_explorer, a.theme.accent);
     a.update_hook();
     a.hotkey_text = hotkeys_key(&a.cfg);
+    a.refresh_spotify_label();
     a.update_phone();
     a.update_obs();
     unsafe { SetTimer(a.hwnd, T_FACE, 1000, None) };
