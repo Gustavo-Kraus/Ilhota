@@ -1,6 +1,8 @@
 //! Desenho puro da galeria de papéis (nada daqui mexe no sistema) e as imagens de teste 95–98.
 
+use super::catalogo::Item;
 use super::guarda::SituacaoMotor;
+use super::steam::DaSteam;
 use super::modelo::{Acao, Ajuste, Alinhamento, Estado, Papel, Tipo, TipoProp, Valor};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer};
 use crate::tarefas::base::{cor, Id, Rolagem, Ui};
@@ -21,6 +23,10 @@ pub const PAUSAR: u16 = 8;
 pub const MUDO: u16 = 9;
 pub const LIGAR: u16 = 10;
 pub const TENTAR: u16 = 11;
+pub const STEAM: u16 = 12;
+pub const CANCELAR: u16 = 13;
+/// Botão da linha `n` das listas (Wallpaper Engine ou catálogo, nunca as duas na tela).
+pub const DA_LISTA: u16 = 1000;
 
 // Partes de um controle: `Id::Item(linha * 32 + parte)`; `Id::Coluna(linha)` é a linha (foco do teclado).
 pub const TRILHO: u16 = 0;
@@ -32,15 +38,6 @@ pub struct Cartao {
     pub papel: Papel,
     /// O arquivo sumiu ou foi movido.
     pub falta: bool,
-}
-
-/// Uma linha do catálogo (quem lista e baixa é outro módulo).
-pub struct ItemCatalogo {
-    pub titulo: String,
-    pub autor: String,
-    pub licenca: String,
-    pub tamanho: u64,
-    pub estado: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,7 +65,13 @@ pub struct Vista {
     pub seguir: bool,
     pub grade: Rolagem,
     pub lado: Rolagem,
-    pub catalogo: Vec<ItemCatalogo>,
+    /// `None` = ainda carregando.
+    pub catalogo: Option<Result<Vec<Item>, String>>,
+    /// Id e porcentagem do download em andamento.
+    pub baixando: Option<(String, u64)>,
+    /// O que há na oficina do Wallpaper Engine (vazio = sem botão).
+    pub steam: Vec<DaSteam>,
+    pub na_steam: bool,
     pub aviso: Option<String>,
     pub previa: Previa,
     /// Preenchido pelo desenho: onde vai a janela da prévia.
@@ -93,7 +96,10 @@ impl Default for Vista {
             seguir: false,
             grade: Rolagem::default(),
             lado: Rolagem::default(),
-            catalogo: Vec::new(),
+            catalogo: None,
+            baixando: None,
+            steam: Vec::new(),
+            na_steam: false,
             aviso: None,
             previa: Previa::Carregando,
             area_previa: Rect::default(),
@@ -106,6 +112,15 @@ impl Vista {
     /// Os que passam pela busca (índices de `papeis`).
     pub fn visiveis(&self) -> Vec<usize> {
         (0..self.papeis.len()).filter(|&i| super::acervo::casa(&self.papeis[i].papel, &self.busca)).collect()
+    }
+
+    /// A grade dos instalados está na tela (é onde valem busca, setas, Enter e Delete).
+    pub fn na_grade(&self) -> bool {
+        self.aba == 0 && !self.config && !self.na_steam
+    }
+
+    pub fn tem(&self, id: &str) -> bool {
+        self.papeis.iter().any(|c| c.papel.id == id)
     }
 
     pub fn atual(&self) -> Option<&Cartao> {
@@ -279,7 +294,7 @@ pub fn linhas(v: &Vista) -> Vec<Linha> {
         return linhas_gerais(&v.estado);
     }
     match v.atual() {
-        Some(c) if v.aba == 0 => linhas_do_papel(&c.papel, &v.estado.ajustes.get(&c.papel.id).cloned().unwrap_or_default()),
+        Some(c) if v.na_grade() => linhas_do_papel(&c.papel, &v.estado.ajustes.get(&c.papel.id).cloned().unwrap_or_default()),
         _ => Vec::new(),
     }
 }
@@ -647,27 +662,99 @@ fn lado(ui: &mut Ui, v: &mut Vista, area: Rect) {
     }
 }
 
+/// Uma linha de lista: nome, detalhe e, à direita, um botão e/ou um texto.
+struct Fila {
+    titulo: String,
+    sub: String,
+    apagada: bool,
+    botao: Option<(&'static str, u16)>,
+    texto: String,
+}
+
+fn lista(ui: &mut Ui, v: &mut Vista, area: Rect, filas: Vec<Fila>) {
+    let (h, vao) = (ui.px(56.0), ui.px(8.0));
+    v.grade.medir(filas.len() as f32 * (h + vao) - vao, area, h + vao);
+    if let (true, Some(Id::Botao(n))) = (v.seguir, v.foco) {
+        if n >= DA_LISTA {
+            v.grade.mostrar((n - DA_LISTA) as usize);
+        }
+    }
+    ui.r.push_clip(area);
+    let desde = ui.hits.len();
+    for (n, f) in filas.iter().enumerate() {
+        let rc = Rect::new(area.x, (area.y + n as f32 * (h + vao) - v.grade.pos).round(), area.w - ui.px(12.0), h);
+        ui.cartao(rc);
+        let (x, w) = (rc.x + ui.px(16.0), rc.w - ui.px(300.0));
+        ui.forte(&f.titulo, Rect::new(x, rc.y + ui.px(8.0), w, ui.px(20.0)), 13.5, if f.apagada { cor::TEXTO3 } else { cor::TEXTO }, Align::Left);
+        ui.texto(&f.sub, Rect::new(x, rc.y + ui.px(30.0), w, ui.px(18.0)), 12.0, if f.apagada { cor::TEXTO3 } else { cor::TEXTO2 }, Align::Left);
+        let mut fim = rc.x + rc.w - ui.px(12.0);
+        if let Some((t, id)) = f.botao {
+            let bw = largura_botao(ui, t);
+            fim -= bw;
+            botao(ui, Rect::new(fim, rc.y + ui.px(12.0), bw, ui.px(32.0)), None, t, Id::Botao(id), false);
+            fim -= ui.px(12.0);
+        }
+        ui.texto(&f.texto, Rect::new(fim - ui.px(160.0), rc.y, ui.px(160.0), h), 12.5, cor::TEXTO2, Align::Right);
+    }
+    cortar(ui, desde, area);
+    ui.r.pop_clip();
+    ui.barra_rolagem(&v.grade, 0);
+}
+
+fn da_steam(ui: &mut Ui, v: &mut Vista, area: Rect) {
+    let bw = largura_botao(ui, "Voltar");
+    botao(ui, Rect::new(area.x, area.y, bw, ui.px(32.0)), Some('\u{E72B}'), "Voltar", Id::Botao(VOLTAR), false);
+    ui.forte("Trazer do Wallpaper Engine", Rect::new(area.x + bw + ui.px(14.0), area.y, ui.px(300.0), ui.px(32.0)), 18.0, cor::TEXTO, Align::Left);
+    ui.texto("Só para uso neste PC. Os termos da Steam não deixam claro o uso fora dela.", Rect::new(area.x, area.y + ui.px(36.0), area.w, ui.px(20.0)), 12.0, cor::TEXTO2, Align::Left);
+    let filas = v
+        .steam
+        .iter()
+        .enumerate()
+        .map(|(n, d)| {
+            let trazido = v.tem(&format!("steam-{}", d.id));
+            let pode = d.motivo.is_none() && !trazido;
+            Fila {
+                titulo: d.titulo.clone(),
+                sub: d.motivo.clone().unwrap_or_else(|| "Vídeo · usado de onde está, nada é copiado".into()),
+                apagada: d.motivo.is_some(),
+                botao: pode.then_some(("Trazer", DA_LISTA + n as u16)),
+                texto: if trazido { "Já trazido".into() } else { String::new() },
+            }
+        })
+        .collect();
+    let topo = ui.px(64.0);
+    lista(ui, v, Rect::new(area.x, area.y + topo, area.w, (area.h - topo).max(0.0)), filas);
+}
+
 fn catalogo(ui: &mut Ui, v: &mut Vista, area: Rect) {
-    if v.catalogo.is_empty() {
+    let vazio = match &v.catalogo {
+        None => Some("Carregando o catálogo…"),
+        Some(Err(e)) => Some(e.as_str()),
+        Some(Ok(itens)) => itens.is_empty().then_some("O catálogo está vazio."),
+    };
+    if let Some(t) = vazio {
         ui.cartao(area);
         let meio = area.y + area.h / 2.0;
         ui.icone('\u{E753}', Rect::new(area.x, meio - ui.px(70.0), area.w, ui.px(48.0)), 36.0, cor::TEXTO3);
-        ui.forte("O catálogo ainda não está no ar.", Rect::new(area.x, meio - ui.px(10.0), area.w, ui.px(26.0)), 17.0, cor::TEXTO, Align::Center);
+        ui.forte(t, Rect::new(area.x, meio - ui.px(10.0), area.w, ui.px(26.0)), 17.0, cor::TEXTO, Align::Center);
         ui.texto("Enquanto isso, use os que vêm prontos ou adicione um arquivo seu na aba Instalados.", Rect::new(area.x, meio + ui.px(20.0), area.w, ui.px(20.0)), 13.0, cor::TEXTO2, Align::Center);
         return;
     }
-    ui.r.push_clip(area);
-    let (h, vao) = (ui.px(56.0), ui.px(8.0));
-    for (n, it) in v.catalogo.iter().enumerate() {
-        let rc = Rect::new(area.x, area.y + n as f32 * (h + vao), area.w, h);
-        ui.cartao(rc);
-        let (x, w) = (rc.x + ui.px(16.0), rc.w - ui.px(176.0));
-        ui.forte(&it.titulo, Rect::new(x, rc.y + ui.px(8.0), w, ui.px(20.0)), 13.5, cor::TEXTO, Align::Left);
-        let sub = format!("{} · {} · {}", it.autor, it.licenca, crate::tarefas::base::bytes(it.tamanho as f64));
-        ui.texto(&sub, Rect::new(x, rc.y + ui.px(30.0), w, ui.px(18.0)), 12.0, cor::TEXTO2, Align::Left);
-        ui.texto(&it.estado, Rect::new(rc.x + rc.w - ui.px(156.0), rc.y, ui.px(140.0), h), 12.5, cor::TEXTO2, Align::Right);
-    }
-    ui.r.pop_clip();
+    let Some(Ok(itens)) = &v.catalogo else { return };
+    let filas = itens
+        .iter()
+        .enumerate()
+        .map(|(n, it)| {
+            let (botao, texto) = match &v.baixando {
+                _ if v.tem(&it.id) => (None, "Instalado".to_string()),
+                Some((id, pct)) if *id == it.id => (Some(("Cancelar", CANCELAR)), format!("Baixando… {pct}%")),
+                _ => (Some(("Instalar", DA_LISTA + n as u16)), String::new()),
+            };
+            let sub = format!("{} · {} · {}", it.autor, it.licenca, crate::tarefas::base::bytes(it.bytes as f64));
+            Fila { titulo: it.titulo.clone(), sub, apagada: false, botao, texto }
+        })
+        .collect();
+    lista(ui, v, area, filas);
 }
 
 fn configuracoes(ui: &mut Ui, v: &mut Vista, area: Rect) {
@@ -715,7 +802,7 @@ fn titulo(ui: &mut Ui, v: &mut Vista, w: f32) {
     let cw = largura_botao(ui, "Configurações");
     let cx = w - 2.0 * lado - cw - ui.px(12.0);
     botao(ui, Rect::new(cx, y, cw, h), Some('\u{E713}'), "Configurações", Id::Botao(CONFIG), false);
-    if v.config || v.aba != 0 {
+    if !v.na_grade() {
         return;
     }
     let bw = ui.px(300.0).min(cx - ui.px(250.0));
@@ -820,9 +907,14 @@ pub fn desenhar(ui: &mut Ui, v: &mut Vista) {
             ui.hit(rc, id);
             x += tw;
         }
-        if v.aba == 0 {
+        if v.na_grade() {
             let bw = largura_botao(ui, "Adicionar arquivo");
             botao(ui, Rect::new(w - margem - bw, y, bw, ui.px(32.0)), Some('\u{E710}'), "Adicionar arquivo", Id::Botao(ADICIONAR), false);
+            if !v.steam.is_empty() {
+                let texto = "Trazer do Wallpaper Engine";
+                let sw = largura_botao(ui, texto);
+                botao(ui, Rect::new(w - margem - bw - ui.px(8.0) - sw, y, sw, ui.px(32.0)), Some('\u{E896}'), texto, Id::Botao(STEAM), false);
+            }
         }
         y += ui.px(44.0);
     }
@@ -830,6 +922,8 @@ pub fn desenhar(ui: &mut Ui, v: &mut Vista) {
     let area = Rect::new(margem, y, w - 2.0 * margem, (fim - y).max(0.0));
     if v.config {
         configuracoes(ui, v, area);
+    } else if v.aba == 0 && v.na_steam {
+        da_steam(ui, v, area);
     } else if v.aba == 0 {
         let lw = ui.px(LADO_W);
         // o painel primeiro: a grade decide por último o que fica por cima
@@ -907,7 +1001,7 @@ fn vista_falsa(ui: &mut Ui) -> Result<Vista, String> {
     }
     let _ = std::fs::remove_dir_all(&tmp);
     let estado = Estado { ligado: true, monitores: [("A".to_string(), "aurora".to_string())].into(), ..Default::default() };
-    Ok(Vista { papeis, estado, situacao: SituacaoMotor::Rodando, sel: "chuva".into(), ..Default::default() })
+    Ok(Vista { papeis, estado, catalogo: Some(Err("O catálogo ainda não está no ar.".into())), situacao: SituacaoMotor::Rodando, sel: "chuva".into(), ..Default::default() })
 }
 
 /// Parte do `--snapshot`: 95 (instalados), 96 (catálogo), 97 (configurações) e 98 (motor ocupado).

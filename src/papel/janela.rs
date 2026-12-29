@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING};
@@ -25,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::desenho::{self, Cartao, Ctl, Novo, Previa, Vista};
 use super::guarda;
 use super::modelo::{Estado, Tipo};
-use super::{acervo, camada, motor};
+use super::{acervo, camada, catalogo, motor, steam};
 use crate::render::{Color, Renderer};
 use crate::tarefas::base::{Id, Ui};
 
@@ -49,6 +50,11 @@ static ABERTA: AtomicIsize = AtomicIsize::new(0);
 enum Chegou {
     Foto(String),
     Somados(Vec<Result<String, String>>),
+    Steam(Vec<steam::DaSteam>),
+    Catalogo(Result<Vec<catalogo::Item>, String>),
+    /// Porcentagem do download.
+    Progresso(u64),
+    Baixado(Result<String, String>),
 }
 
 struct Viva {
@@ -85,6 +91,8 @@ struct Janela {
     avisar: Sender<Chegou>,
     chegou: Receiver<Chegou>,
     copiando: bool,
+    pedindo_catalogo: bool,
+    cancelar: Arc<AtomicBool>,
     aviso_ate: Instant,
 }
 
@@ -361,7 +369,7 @@ impl Janela {
                     let (bons, ruins): (Vec<_>, Vec<_>) = r.into_iter().partition(Result::is_ok);
                     falhas.extend(ruins.into_iter().filter_map(Result::err));
                     let bons: Vec<String> = bons.into_iter().flatten().collect();
-                    self.v.aviso = None;
+                    (self.v.aviso, self.v.na_steam) = (None, false);
                     if let Some(id) = bons.last() {
                         self.v.busca.clear();
                         self.v.aba = 0;
@@ -372,10 +380,82 @@ impl Janela {
                         self.avisar(if bons.len() == 1 { "Adicionado. Aperte Enter ou clique em Aplicar para usar.".to_string() } else { format!("{} papéis adicionados.", bons.len()) });
                     }
                 }
+                Chegou::Steam(s) => self.v.steam = s,
+                Chegou::Catalogo(r) => {
+                    self.pedindo_catalogo = false;
+                    self.v.catalogo = Some(r);
+                }
+                Chegou::Progresso(p) => {
+                    if let Some(b) = &mut self.v.baixando {
+                        b.1 = p;
+                    }
+                }
+                Chegou::Baixado(r) => {
+                    self.v.baixando = None;
+                    match r {
+                        Ok(id) => {
+                            let _ = std::fs::remove_file(acervo::miniatura(&id));
+                            self.listar();
+                            self.avisar("Instalado. Ele está na aba Instalados.");
+                        }
+                        Err(_) if self.cancelar.load(Ordering::SeqCst) => self.avisar("Download cancelado."),
+                        Err(e) => self.avisar(format!("Não consegui instalar: {e}")),
+                    }
+                }
             }
         }
         self.invalidar();
         falhas
+    }
+
+    /// Abre a aba do catálogo e, se ainda não há lista, carrega fora da interface.
+    fn ver_catalogo(&mut self) {
+        if self.pedindo_catalogo || matches!(self.v.catalogo, Some(Ok(_))) {
+            return;
+        }
+        (self.pedindo_catalogo, self.v.catalogo) = (true, None);
+        let (avisar, hwnd) = (self.avisar.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let _ = avisar.send(Chegou::Catalogo(catalogo::carregar()));
+            acordar(hwnd, WM_CHEGOU);
+        });
+    }
+
+    fn baixar(&mut self, n: usize) {
+        if self.v.baixando.is_some() {
+            return self.avisar("Espere o download anterior terminar.");
+        }
+        let Some(item) = self.v.catalogo.as_ref().and_then(|c| c.as_ref().ok()).and_then(|c| c.get(n)).cloned() else { return };
+        self.v.baixando = Some((item.id.clone(), 0));
+        self.cancelar = Default::default();
+        let (avisar, hwnd, cancelar) = (self.avisar.clone(), self.hwnd.0 as isize, self.cancelar.clone());
+        std::thread::spawn(move || {
+            let mut visto = 0;
+            let r = catalogo::instalar(&item, &mut |feito, _| {
+                let p = feito * 100 / item.bytes.max(1);
+                if p != visto {
+                    visto = p;
+                    let _ = avisar.send(Chegou::Progresso(p));
+                    acordar(hwnd, WM_CHEGOU);
+                }
+                !cancelar.load(Ordering::SeqCst)
+            });
+            let _ = avisar.send(Chegou::Baixado(r.map(|p| p.id)));
+            acordar(hwnd, WM_CHEGOU);
+        });
+    }
+
+    fn trazer(&mut self, n: usize) {
+        let Some(p) = self.v.steam.get(n).and_then(steam::papel_de) else { return };
+        if let Err(e) = acervo::trazer(&p) {
+            return self.avisar(e);
+        }
+        self.v.na_steam = false;
+        self.v.busca.clear();
+        self.listar();
+        self.escolher(p.id);
+        (self.v.foco, self.v.seguir) = (Some(Id::Linha(0)), true);
+        self.avisar("Trazido. Aperte Enter ou clique em Aplicar para usar.");
     }
 
     /// Copia os arquivos numa thread (um vídeo pode ter mais de 1 GB).
@@ -434,8 +514,9 @@ fn adicionar(hwnd: HWND, mut arquivos: Vec<PathBuf>) {
 }
 
 fn remover(hwnd: HWND) {
-    let Some(Some((id, titulo))) = com(|j| j.v.atual().filter(|c| !acervo::embutido(&c.papel.id)).map(|c| (c.papel.id.clone(), c.papel.titulo.clone()))) else { return };
-    if mensagem(hwnd, &format!("Remover “{titulo}”?\n\nA cópia guardada pela Ilhota vai para a Lixeira. Seu arquivo original não é tocado."), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+    let Some(Some((id, titulo, origem))) = com(|j| j.v.atual().filter(|c| !acervo::embutido(&c.papel.id)).map(|c| (c.papel.id.clone(), c.papel.titulo.clone(), c.papel.origem.clone()))) else { return };
+    let resto = if origem.starts_with("steam:") { "O papel sai da lista; o vídeo continua na pasta da Steam." } else { "A cópia guardada pela Ilhota vai para a Lixeira. Seu arquivo original não é tocado." };
+    if mensagem(hwnd, &format!("Remover “{titulo}”?\n\n{resto}"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
         return;
     }
     com(|j| {
@@ -498,10 +579,29 @@ fn acionar(hwnd: HWND, id: Id) {
         _ => {
             com(|j| {
                 match id {
-                    Id::Aba(i) => (j.v.aba, j.v.config) = (i, false),
+                    Id::Aba(i) => {
+                        (j.v.aba, j.v.config, j.v.na_steam) = (i, false, false);
+                        j.v.grade.pos = 0.0;
+                        if i == 1 {
+                            j.ver_catalogo();
+                        }
+                    }
+                    Id::Botao(desenho::STEAM) => {
+                        (j.v.na_steam, j.v.buscando, j.v.foco) = (true, false, None);
+                        j.v.grade.pos = 0.0;
+                    }
+                    Id::Botao(desenho::CANCELAR) => j.cancelar.store(true, Ordering::SeqCst),
+                    Id::Botao(n) if n >= desenho::DA_LISTA => {
+                        let n = (n - desenho::DA_LISTA) as usize;
+                        if j.v.na_steam { j.trazer(n) } else { j.baixar(n) }
+                    }
                     Id::Busca => j.v.buscando = true,
                     Id::Botao(desenho::CONFIG) => j.v.config = !j.v.config,
-                    Id::Botao(desenho::VOLTAR) => j.v.config = false,
+                    Id::Botao(desenho::VOLTAR) => {
+                        if !std::mem::take(&mut j.v.config) {
+                            j.v.na_steam = false;
+                        }
+                    }
                     Id::Botao(desenho::APLICAR) => j.aplicar(),
                     Id::Botao(desenho::RESTAURAR) => {
                         let sel = j.v.sel.clone();
@@ -639,7 +739,7 @@ fn tecla(hwnd: HWND, vk: VIRTUAL_KEY) {
                 if !j.v.busca.is_empty() {
                     j.v.busca.clear();
                 } else if std::mem::take(&mut j.v.buscando) {
-                } else if std::mem::take(&mut j.v.config) {
+                } else if std::mem::take(&mut j.v.config) || std::mem::take(&mut j.v.na_steam) {
                     j.v.foco = None;
                 } else {
                     return Some(Id::Fechar);
@@ -647,7 +747,7 @@ fn tecla(hwnd: HWND, vk: VIRTUAL_KEY) {
                 None
             }
             VIRTUAL_KEY(0x46) if ctrl => {
-                (j.v.config, j.v.aba, j.v.buscando, j.v.foco) = (false, 0, true, Some(Id::Busca));
+                (j.v.config, j.v.na_steam, j.v.aba, j.v.buscando, j.v.foco) = (false, false, 0, true, Some(Id::Busca));
                 None
             }
             VK_TAB => {
@@ -662,10 +762,10 @@ fn tecla(hwnd: HWND, vk: VIRTUAL_KEY) {
                     None
                 }
                 // Enter ou Espaço na grade (ou sem foco) aplica
-                None | Some(Id::Linha(_) | Id::Busca) if j.v.aba == 0 && !j.v.config => Some(Id::Botao(desenho::APLICAR)),
+                None | Some(Id::Linha(_) | Id::Busca) if j.v.na_grade() => Some(Id::Botao(desenho::APLICAR)),
                 f => f,
             },
-            VK_DELETE if j.v.aba == 0 && !j.v.config && !j.v.buscando => Some(Id::Botao(desenho::REMOVER)),
+            VK_DELETE if j.v.na_grade() && !j.v.buscando => Some(Id::Botao(desenho::REMOVER)),
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
                 if let Some(Id::Coluna(i)) = j.v.foco {
                     match vk {
@@ -677,7 +777,7 @@ fn tecla(hwnd: HWND, vk: VIRTUAL_KEY) {
                             j.v.seguir = true;
                         }
                     }
-                } else if j.v.aba == 0 && !j.v.config {
+                } else if j.v.na_grade() {
                     let lista = j.v.visiveis();
                     if !lista.is_empty() {
                         let i = lista.iter().position(|&i| j.v.papeis[i].papel.id == j.v.sel);
@@ -699,8 +799,6 @@ fn tecla(hwnd: HWND, vk: VIRTUAL_KEY) {
 }
 
 /// Mostra a galeria; abre a thread dela se ainda não existe.
-// quem chama (dock, bandeja, lançador) é de outra tarefa
-#[allow(dead_code)]
 pub fn abrir(_accent: Color) {
     match ABERTA.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst) {
         Ok(_) => {
@@ -802,8 +900,14 @@ fn criar() -> windows::core::Result<()> {
 
         let agora = Instant::now();
         let v = Vista { estado: guarda::estado(), situacao: guarda::situacao(), ..Default::default() };
-        let mut j = Janela { hwnd, palco, ui: Ui::new(r), v, previa: None, previa_falhou: String::new(), reler: 0, arrasto: None, gravado: agora, apertado: None, fotos, pedidas: BTreeSet::new(), avisar, chegou, copiando: false, aviso_ate: agora };
+        let mut j = Janela { hwnd, palco, ui: Ui::new(r), v, previa: None, previa_falhou: String::new(), reler: 0, arrasto: None, gravado: agora, apertado: None, fotos, pedidas: BTreeSet::new(), avisar, chegou, copiando: false, pedindo_catalogo: false, cancelar: Default::default(), aviso_ate: agora };
         j.listar();
+        // procurar na Steam lê muitas pastas: fora da interface
+        let (avisar, alvo) = (j.avisar.clone(), hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let _ = avisar.send(Chegou::Steam(steam::da_steam(&crate::games::steam_libraries())));
+            acordar(alvo, WM_CHEGOU);
+        });
         JANELA.with(|x| *x.borrow_mut() = Some(Rc::new(RefCell::new(j))));
         ABERTA.store(hwnd.0 as isize, Ordering::SeqCst);
         DragAcceptFiles(hwnd, true);
@@ -970,7 +1074,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (x, _) = da_tela();
             com(|j| {
                 let passo = -d / 120.0 * 70.0 * j.ui.r.scale;
-                if x > j.ui.r.width as f32 - 356.0 * j.ui.r.scale { j.v.lado.rolar(passo) } else { j.v.grade.rolar(passo) }
+                if j.v.na_grade() && x > j.ui.r.width as f32 - 356.0 * j.ui.r.scale { j.v.lado.rolar(passo) } else { j.v.grade.rolar(passo) }
                 j.invalidar();
             });
         }
@@ -978,7 +1082,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ch = wp.0 as u32;
             com(|j| {
                 // digitar em qualquer lugar da aba Instalados já procura
-                if j.v.aba != 0 || j.v.config || !(ch > 0x20 || j.v.buscando && (ch == 0x20 || ch == 0x08 || ch == 0x16)) {
+                if !j.v.na_grade() || !(ch > 0x20 || j.v.buscando && (ch == 0x20 || ch == 0x08 || ch == 0x16)) {
                     return;
                 }
                 let mut caret = j.v.busca.chars().count();
@@ -997,7 +1101,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN => tecla(hwnd, VIRTUAL_KEY(wp.0 as u16)),
         WM_CLOSE => {
-            com(|j| j.parar_previa());
+            com(|j| {
+                j.cancelar.store(true, Ordering::SeqCst);
+                j.parar_previa();
+            });
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }

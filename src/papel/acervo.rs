@@ -96,6 +96,22 @@ fn adicionar_em(dir: &Path, origem: &Path) -> Result<Papel, String> {
     modelo::ler_papel(&dir.join(&id))
 }
 
+/// Guarda só o `papel.json` de um papel cujo arquivo fica onde está (vídeo da Steam).
+pub fn trazer(p: &Papel) -> Result<(), String> {
+    trazer_em(&modelo::pasta(), p)?;
+    let _ = fs::remove_file(miniatura(&p.id));
+    Ok(())
+}
+
+fn trazer_em(dir: &Path, p: &Papel) -> Result<(), String> {
+    let pasta = dir.join(&p.id);
+    let json = serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?;
+    modelo::gravar_atomico(&pasta, "papel.json", &json).map_err(|e| format!("não consegui gravar: {e}"))?;
+    modelo::ler_papel(&pasta).map(|_| ()).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&pasta);
+    })
+}
+
 /// Manda a pasta do papel para a Lixeira.
 pub fn remover(id: &str) -> Result<(), String> {
     if embutido(id) {
@@ -124,6 +140,16 @@ mod tests {
         let p = d.join(nome);
         fs::write(&p, b"conteudo").unwrap();
         p
+    }
+
+    #[test]
+    fn trazer_nao_copia_o_video() {
+        let d = pasta_de("trazer");
+        let video = arquivo(&d, "v.mp4");
+        let p = Papel { id: "steam-1".into(), titulo: "Mar".into(), tipo: Tipo::Video, arquivo: video.clone(), autor: String::new(), licenca: String::new(), origem: "steam:1".into(), propriedades: Vec::new() };
+        trazer_em(&d, &p).unwrap();
+        assert_eq!(modelo::ler_papel(&d.join("steam-1")).unwrap().arquivo, video);
+        assert_eq!(fs::read_dir(d.join("steam-1")).unwrap().count(), 1);
     }
 
     #[test]

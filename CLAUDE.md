@@ -119,7 +119,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `janela.rs` janela Win32: `Doc` (páginas, gravação), `Aberta` (texto ou desenho, que usa `Gesto`), menu do tipo, teclado, mouse, caret, edição de texto nas formas (`editar`/`terminar_edicao`: um passo de desfazer); `ilhota --paginas` abre só ela (testes, sem o mutex)
 
 ## Papel de parede (`src/papel/`)
-- `guarda.rs` lado da ilha: `Estado` em memória (`mudar`, `estado`, `situacao`), abre, vigia e fecha o `--papel`; duas quedas em 1 min desligam
+- `guarda.rs` lado da ilha: `Estado` em memória (`mudar`, `estado`, `situacao`), abre, vigia e fecha o `--papel` (`tentar_de_novo` reabre um motor novo); duas quedas em 1 min desligam; `iniciar` limpa downloads pela metade
 - Entradas: botão da dock (`dock_papeis`), bandeja e lançador (`win_app/lancador.rs`: `proximo_papel`); `WM_DOCK` 12 abre a galeria
 - `mod.rs` módulos | `modelo.rs` tipos (`Papel`, `Estado`, `Ajuste`, `Regras`), ler e gravar `papel.json`/`estado.json`, `encaixe` (puro)
 - `catalogo.rs` lista assinada de papéis para baixar (`ler`, `carregar` com última cópia boa em `catalogo.copia`, `instalar`, `limpar_sobras`; `CHAVE_CATALOGO_HEX` vazia até o repositório existir)
@@ -129,8 +129,8 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `motor.rs` processo `--papel`, `--papel-previa`, `--papel-foto`: thread de janelas e thread de desenho, `Fonte`/`Quadro`, abertura fora da thread do desenho (`Abrindo`), passo final, `motor.json`, `WM_RELER` e `WM_PAPEL`
 - `efeito.rs` compilar HLSL e os prontos (`embutidos`, `papel(id)`) | `efeitos/`: `comum.hlsl` (colado antes), `final.hlsl` (encaixe e cores), um `.hlsl` por efeito
 - `imagem.rs` imagem e GIF pelo WIC (`compor`, descarte, EXIF) e `Pintor` (mídia → alvo, `efeitos/midia.hlsl`: dissolver e `movimento`)
-- `acervo.rs` instalados (embutidos + `papeis/<id>/`), adicionar (copia), remover (Lixeira), busca; miniaturas em `papeis/_previas/`
-- `janela.rs` galeria (`ilhota --papeis`, testes): thread própria, teclado, arrastar arquivos, prévia `--papel-previa` numa janela filha, miniaturas por `--papel-foto`
+- `acervo.rs` instalados (embutidos + `papeis/<id>/`), adicionar (copia), trazer (só o `papel.json`, vídeo da Steam), remover (Lixeira), busca; miniaturas em `papeis/_previas/`
+- `janela.rs` galeria (`ilhota --papeis`, testes): thread própria, teclado, arrastar arquivos, prévia `--papel-previa` numa janela filha, miniaturas por `--papel-foto`; lista do Wallpaper Engine e aba Catálogo (carregar, baixar, cancelar) em threads
 - `desenho.rs` desenho puro da galeria, a lista de controles (`linhas_do_papel`, `linhas_gerais`, `mexer`) e as imagens 95–98
 - `video.rs` vídeo em laço com duas cópias do `IMFMediaEngine` (troca, dissolução, volume, velocidade)
 
