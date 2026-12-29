@@ -73,5 +73,32 @@ pub fn energia() -> (Option<u8>, bool) {
 }
 
 fn na_tomada() -> bool {
-    std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|e| std::fs::read_to_string(e.path().join("online")).is_ok_and(|s| s.trim() == "1"))
+    tomada_em("/sys/class/power_supply".as_ref())
+}
+
+/// Alguma fonte que alimenta o PC está ligada. Mouse e fone sem fio também dizem `online`.
+fn tomada_em(dir: &std::path::Path) -> bool {
+    let le = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| le(e.path().join("online")).trim() == "1" && le(e.path().join("scope")).trim() != "Device")
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn mouse_ligado_nao_e_tomada() {
+        let d = std::env::temp_dir().join(format!("ilhota-tomada-{}", std::process::id()));
+        let poe = |n: &str, a: &str, v: &str| {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+            std::fs::write(d.join(n).join(a), v).unwrap();
+        };
+        poe("AC", "online", "0\n");
+        poe("mouse", "online", "1\n");
+        poe("mouse", "scope", "Device\n");
+        assert!(!tomada_em(&d));
+        poe("AC", "online", "1\n");
+        assert!(tomada_em(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
