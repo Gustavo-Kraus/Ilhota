@@ -92,7 +92,8 @@ fn validar_efeito(origem: &Path) -> Result<(), String> {
     }
     let mut dito = String::new();
     let _ = c.stdout.take().map(|mut s| s.read_to_string(&mut dito));
-    Err(nao(if dito.is_empty() { "o compilador falhou" } else { dito.trim() }))
+    // o filho já manda a frase pronta, com a linha do erro
+    Err(if dito.trim().is_empty() { nao("o compilador falhou") } else { dito.trim().to_string() })
 }
 
 fn adicionar_em(dir: &Path, origem: &Path, validar: &dyn Fn(&Path) -> Result<(), String>) -> Result<Papel, String> {
