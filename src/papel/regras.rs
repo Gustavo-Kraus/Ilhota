@@ -3,8 +3,8 @@
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use super::modelo::{Acao, Regras};
@@ -33,6 +33,7 @@ pub fn decidir(r: &Regras, s: &Situacao) -> Acao {
 struct Janela {
     rect: RECT,
     maximizada: bool,
+    barra_de_titulo: bool,
     foco: bool,
 }
 
@@ -42,7 +43,8 @@ fn situacao_de(janelas: &[Janela], (_, mon): (isize, RECT)) -> Situacao {
         foco: janelas.iter().any(|j| j.foco),
         // pelo centro: a borda invisível da maximizada passa 8 px para o monitor vizinho
         maximizado: janelas.iter().any(|j| j.maximizada && center_in(&j.rect, &mon)),
-        tela_cheia: janelas.iter().any(|j| covers_monitor(&j.rect, &mon)),
+        // maximizada com a barra do Windows escondida cobre a tela, mas tem barra de título (como em `win_app/jogo.rs`)
+        tela_cheia: janelas.iter().any(|j| !j.barra_de_titulo && covers_monitor(&j.rect, &mon)),
         ..Default::default()
     }
 }
@@ -79,7 +81,8 @@ unsafe extern "system" fn cada(h: HWND, lp: LPARAM) -> BOOL {
     let mut pid = 0u32;
     GetWindowThreadProcessId(h, Some(&mut pid));
     if !crate::audio::e_da_ilhota(pid) {
-        b.achadas.push(Janela { rect, maximizada, foco });
+        let barra_de_titulo = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+        b.achadas.push(Janela { rect, maximizada, barra_de_titulo, foco });
     }
     true.into()
 }
@@ -125,13 +128,20 @@ mod tests {
     #[test]
     fn maximizada_so_vale_no_monitor_dela() {
         // maximizada no monitor 1: a borda invisível passa 8 px para o 2
-        let j = [Janela { rect: RECT { left: -8, top: -8, right: 1928, bottom: 1048 }, maximizada: true, foco: true }];
+        let j = [Janela { rect: RECT { left: -8, top: -8, right: 1928, bottom: 1048 }, maximizada: true, barra_de_titulo: true, foco: true }];
         let (a, b) = (situacao_de(&j, MON1), situacao_de(&j, MON2));
         assert!(a.maximizado && !a.tela_cheia);
         assert!(!b.maximizado && !b.tela_cheia);
         assert!(a.foco && b.foco, "foco vale para todos os monitores");
-        let cheia = [Janela { rect: MON2.1, maximizada: false, foco: false }];
+        let cheia = [Janela { rect: MON2.1, maximizada: false, barra_de_titulo: false, foco: false }];
         assert!(situacao_de(&cheia, MON2).tela_cheia && !situacao_de(&cheia, MON1).tela_cheia);
+    }
+
+    #[test]
+    fn maximizada_com_barra_escondida_nao_e_tela_cheia() {
+        let de = |barra_de_titulo| situacao_de(&[Janela { rect: RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, maximizada: true, barra_de_titulo, foco: false }], MON1);
+        assert!(de(true).maximizado && !de(true).tela_cheia);
+        assert!(de(false).tela_cheia);
     }
 
     #[test]
