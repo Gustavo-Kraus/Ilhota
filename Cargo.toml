@@ -15,6 +15,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-rustcrypto = "=0.1.0-pre.0"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 sha2 = "0.10"
+# PC remoto: aperto de mão e cifra (Noise). Só as partes em Rust puro: no Windows não há compilador C
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-aes-gcm", "use-sha2", "use-getrandom"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"

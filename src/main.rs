@@ -40,6 +40,7 @@ mod netspeed;
 mod notes;
 mod obs;
 mod phone;
+mod remoto;
 mod ping;
 #[allow(dead_code)]
 mod platform;

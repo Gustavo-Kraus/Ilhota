@@ -1427,7 +1427,7 @@ mod testes {
         // uma tela com muito texto guarda todos entre um quadro e outro
         for _ in 0..5 {
             r.begin();
-            (0..600).for_each(|i| drop(r.text_width(&format!("linha {i}"), 12.0, false)));
+            (0..600).for_each(|i| { r.text_width(&format!("linha {i}"), 12.0, false); });
         }
         r.begin();
         assert!(r.layouts.len() >= 600);
