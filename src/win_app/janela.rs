@@ -323,9 +323,6 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                     a.temp_check();
                     a.weather_peek();
                     a.bat_minutes += 1;
-                    if a.cfg.modules.battery {
-                        a.sampler.sample(); // a carga aparece na ilha fechada
-                    }
                     if a.bat_minutes % 5 == 0 {
                         a.batteries.refresh(0);
                     }

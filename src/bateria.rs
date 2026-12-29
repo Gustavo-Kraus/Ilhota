@@ -188,21 +188,24 @@ fn cor(pct: f32, carregando: bool, fg: Color) -> Color {
     }
 }
 
-/// A pilha deitada, cheia até `pct`; com raio na tomada. `c` tem o dobro da largura da altura.
+/// A pilha, cheia até `pct`; com raio na tomada. Deitada se `c` é mais largo que alto, senão em pé.
 pub fn icone(r: &mut Renderer, c: Rect, pct: f32, carregando: bool, fg: Color) {
-    let bico = c.w * 0.07;
-    let corpo = Rect::new(c.x, c.y, c.w - bico * 1.5, c.h);
-    let raio = c.h * 0.3;
-    let cheio = with_alpha(cor(pct, carregando, fg), fg[3]);
+    let em_pe = c.h > c.w;
+    let (comprido, curto) = if em_pe { (c.h, c.w) } else { (c.w, c.h) };
+    let bico = comprido * 0.07;
+    let corpo = if em_pe { Rect::new(c.x, c.y + bico * 1.5, c.w, c.h - bico * 1.5) } else { Rect::new(c.x, c.y, c.w - bico * 1.5, c.h) };
+    let ponta = if em_pe { Rect::new(c.x + c.w * 0.28, c.y, c.w * 0.44, bico) } else { Rect::new(c.x + c.w - bico, c.y + c.h * 0.32, bico, c.h * 0.36) };
+    let raio = curto * 0.3;
     r.round_rect(corpo, raio, with_alpha(fg, fg[3] * 0.28));
-    r.round_rect(Rect::new(c.x + c.w - bico, c.y + c.h * 0.32, bico, c.h * 0.36), bico / 2.0, with_alpha(fg, fg[3] * 0.45));
+    r.round_rect(ponta, bico / 2.0, with_alpha(fg, fg[3] * 0.45));
     if pct > 0.0 {
-        r.push_clip(Rect::new(corpo.x, corpo.y, corpo.w * (pct / 100.0).clamp(0.06, 1.0), corpo.h));
-        r.round_rect(corpo, raio, cheio);
+        let k = (pct / 100.0).clamp(0.06, 1.0);
+        r.push_clip(if em_pe { Rect::new(corpo.x, corpo.y + corpo.h * (1.0 - k), corpo.w, corpo.h * k) } else { Rect::new(corpo.x, corpo.y, corpo.w * k, corpo.h) });
+        r.round_rect(corpo, raio, with_alpha(cor(pct, carregando, fg), fg[3]));
         r.pop_clip();
     }
     if carregando {
-        let (cx, cy, k) = (corpo.x + corpo.w / 2.0, corpo.y + corpo.h / 2.0, c.h * 0.40);
+        let (cx, cy, k) = (corpo.x + corpo.w / 2.0, corpo.y + corpo.h / 2.0, curto * 0.40);
         let raio: Vec<(f32, f32)> = [(0.25, -1.0), (-0.75, 0.15), (-0.08, 0.15), (-0.25, 1.0), (0.75, -0.15), (0.08, -0.15)].iter().map(|p| (cx + p.0 * k, cy + p.1 * k)).collect();
         r.fill_poly(&raio, [1.0, 1.0, 1.0, fg[3]]);
     }

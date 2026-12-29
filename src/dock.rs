@@ -127,7 +127,7 @@ impl Metrics {
         match k {
             Kind::Sep => self.sep,
             Kind::Clock => self.icon * 1.75,
-            Kind::Battery => self.icon * 0.9,
+            Kind::Battery => self.icon * 1.3,
             Kind::Tray => self.icon * 0.5,
             Kind::Tasks | Kind::Paginas => self.icon * 0.6,
             Kind::Space => self.icon * 0.5,
@@ -490,11 +490,14 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
                 r.text(day, Rect::new(rc.x, top.y + top.h, rc.w, rc.h * 0.32), m.icon * 0.22, with_alpha(p.fg, 0.75 * a), Align::Center, false);
             }
             Kind::Battery => {
-                // pilha com a carga, porcentagem embaixo; `load` traz a carga e `focused` a tomada
+                // pilha em pé e a porcentagem ao lado; `load` traz a carga e `focused` a tomada
                 let fg = with_alpha(p.fg, if p.hover == Some(i) { 1.0 } else { 0.92 } * a);
-                let (bw, bh) = (m.icon * 0.60, m.icon * 0.30);
-                crate::bateria::icone(r, Rect::new(rc.x + (rc.w - bw) / 2.0, rc.y + rc.h * 0.19, bw, bh), it.load * 100.0, it.focused, fg);
-                r.text(&it.text, Rect::new(rc.x, rc.y + rc.h * 0.55, rc.w, rc.h * 0.34), m.icon * 0.26, fg, Align::Center, true);
+                let (bw, bh, fs) = (m.icon * 0.30, m.icon * 0.56, m.icon * 0.29);
+                let vao = m.icon * 0.11;
+                let tw = r.text_width(&it.text, fs, true);
+                let x = rc.x + (rc.w - bw - vao - tw) / 2.0;
+                crate::bateria::icone(r, Rect::new(x, rc.y + (rc.h - bh) / 2.0, bw, bh), it.load * 100.0, it.focused, fg);
+                r.text(&it.text, Rect::new(x + bw + vao, rc.y, tw + 2.0 * s, rc.h), fs, fg, Align::Left, true);
             }
             Kind::Tray => {
                 // setinha para cima

@@ -1126,28 +1126,17 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             None if cfg.modules.clock => {
                 let (hh, mm, ..) = f.clock;
                 let txt = format!("{hh:02}:{mm:02}");
-                // rostinho, relógio e bateria juntos, centralizados; a bateria sai se não couber
-                let tw = r.text_width(&txt, 13.0 * s, true);
-                let (fw, gap) = (FACE_W * 1.15 * s, 8.0 * s);
-                let base = f.face.map_or(0.0, |_| fw + gap) + tw;
-                let (iw, bgap) = (22.0 * s, 14.0 * s);
-                let bat = f.stats.battery.filter(|_| cfg.modules.battery).map(|b| {
-                    let t = format!("{}%", b.percent);
-                    let w = r.text_width(&t, 12.0 * s, true);
-                    (b, t, w)
-                });
-                let bat = bat.filter(|b| base + bgap + iw + 5.0 * s + b.2 <= isl.w - 24.0 * s);
-                let mut x = isl.x + (isl.w - base - bat.as_ref().map_or(0.0, |b| bgap + iw + 5.0 * s + b.2)) / 2.0;
-                let fg = with_alpha(t.fg, a_small);
-                if let Some(v) = f.face {
-                    draw_face(r, t, x + fw / 2.0, isl.y + isl.h / 2.0 - 0.8 * s, s * 1.15, a_small, &v);
-                    x += fw + gap;
-                }
-                r.text(&txt, Rect::new(x, isl.y, tw + 2.0 * s, isl.h), 13.0 * s, fg, Align::Left, true);
-                if let Some((b, txt, w)) = bat {
-                    x += tw + bgap;
-                    crate::bateria::icone(r, Rect::new(x, isl.y + (isl.h - 11.0 * s) / 2.0, iw, 11.0 * s), b.percent as f32, b.charging, fg);
-                    r.text(&txt, Rect::new(x + iw + 5.0 * s, isl.y, w + 2.0 * s, isl.h), 12.0 * s, fg, Align::Left, true);
+                match f.face {
+                    Some(v) => {
+                        // rostinho e relógio juntos, centralizados
+                        let tw = r.text_width(&txt, 13.0 * s, true);
+                        let fw = FACE_W * 1.15 * s;
+                        let gap = 8.0 * s;
+                        let x0 = isl.x + (isl.w - fw - gap - tw) / 2.0;
+                        draw_face(r, t, x0 + fw / 2.0, isl.y + isl.h / 2.0 - 0.8 * s, s * 1.15, a_small, &v);
+                        r.text(&txt, Rect::new(x0 + fw + gap, isl.y, tw + 2.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
+                    }
+                    None => r.text(&txt, isl, 13.0 * s, with_alpha(t.fg, a_small), Align::Center, true),
                 }
             }
             None => {
@@ -1315,26 +1304,12 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let tx0 = body.x + body.w - tabs_w;
         // tudo que fica à esquerda termina antes deste ponto
         let limit = tx0 - if tabs_w > 0.0 { 10.0 * s } else { 0.0 };
-        // a bateria vem antes dos medidores: é a última a sumir por falta de espaço
-        if let Some(b) = f.stats.battery.filter(|_| cfg.modules.battery) {
-            let (iw, txt) = (24.0 * s, format!("{}%", b.percent));
-            let w = iw + 5.0 * s + r.text_width(&txt, 11.5 * s, true) + 2.0 * s;
-            if x + w <= limit {
-                let br = Rect::new(x - 5.0 * s, fy + (fh - 24.0 * s) / 2.0, w + 10.0 * s, 24.0 * s);
-                let act = Action::Tab(Tab::Battery);
-                // no Windows ainda não há histórico para mostrar
-                let abre = cfg!(target_os = "linux");
-                if abre && (f.tab == Tab::Battery || f.hovered == Some(act)) {
-                    r.round_rect(br, br.h / 2.0, with_alpha(t.track, a_big * if f.tab == Tab::Battery { 1.6 } else { 1.0 }));
-                }
-                crate::bateria::icone(r, Rect::new(x, fy + (fh - 12.0 * s) / 2.0, iw, 12.0 * s), b.percent as f32, b.charging, fg);
-                r.text(&txt, Rect::new(x + iw + 5.0 * s, fy, w, fh), 11.5 * s, fg, Align::Left, true);
-                if abre && a_big > 0.9 {
-                    hits.push((br, act));
-                }
-                x += w + 12.0 * s;
-            }
-        }
+        // bateria: logo depois dos medidores, que lhe guardam o lugar
+        let bat = f.stats.battery.filter(|_| cfg.modules.battery).map(|b| {
+            let txt = format!("{}%", b.percent);
+            let w = 14.0 * s + r.text_width(&txt, 11.5 * s, true) + 1.0 * s;
+            (b, txt, w)
+        });
         if let Some(cv) = f.call {
             // em chamada: app e tempo, botão do microfone, câmera
             r.circle(x + 4.0 * s, fy + fh / 2.0, 4.0 * s, with_alpha(RED, a_big));
@@ -1364,16 +1339,46 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             if let Some(g) = f.stats.gpu {
                 meters.push(("GPU", g));
             }
-            // com barra se couber; senão só "CPU 23%"; o que não cabe some
-            let full = meters.len() as f32 * (104.0 + 10.0) * s <= limit - x;
-            let mw = if full { 104.0 * s } else { 66.0 * s };
-            for (label, val) in meters {
-                if x + mw > limit {
-                    break;
+            // com barra se couber; senão só "CPU 23%"; senão um em cima do outro
+            let limite = limit - bat.as_ref().map_or(0.0, |b| b.2 + 5.0 * s);
+            let n = meters.len() as f32;
+            let full = n * (104.0 + 10.0) * s <= limite - x;
+            if full || n * (66.0 + 10.0) * s <= limite - x {
+                for (label, val) in meters {
+                    x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, a_big, x, fy, fh, label, val) };
+                    x += 10.0 * s;
                 }
-                x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, a_big, x, fy, fh, label, val) };
-                x += 10.0 * s;
+            } else {
+                let lw = 47.0 * s;
+                for par in meters.chunks(2) {
+                    if x + lw > limite {
+                        break;
+                    }
+                    let lh = 14.0 * s;
+                    let y0 = fy + (fh - lh * par.len() as f32) / 2.0;
+                    for (i, (label, val)) in par.iter().enumerate() {
+                        let y = y0 + i as f32 * lh;
+                        r.text(label, Rect::new(x, y, 26.0 * s, lh), 10.0 * s, dim, Align::Left, true);
+                        r.text(&format!("{:.0}%", val * 100.0), Rect::new(x + 25.0 * s, y, 28.0 * s, lh), 10.5 * s, if *val > CARGA_ALTA { with_alpha(RED, a_big) } else { fg }, Align::Left, false);
+                    }
+                    x += lw + 5.0 * s;
+                }
             }
+        }
+        if let Some((b, txt, w)) = bat.filter(|b| x + b.2 <= limit) {
+            let br = Rect::new(x - 5.0 * s, fy + (fh - 24.0 * s) / 2.0, w + 8.0 * s, 24.0 * s);
+            let act = Action::Tab(Tab::Battery);
+            // no Windows ainda não há histórico para mostrar
+            let abre = cfg!(target_os = "linux");
+            if abre && (f.tab == Tab::Battery || f.hovered == Some(act)) {
+                r.round_rect(br, 9.0 * s, with_alpha(t.track, a_big * if f.tab == Tab::Battery { 1.6 } else { 1.0 }));
+            }
+            crate::bateria::icone(r, Rect::new(x, fy + (fh - 18.0 * s) / 2.0, 10.0 * s, 18.0 * s), b.percent as f32, b.charging, fg);
+            r.text(&txt, Rect::new(x + 14.0 * s, fy, w, fh), 11.5 * s, fg, Align::Left, true);
+            if abre && a_big > 0.9 {
+                hits.push((br, act));
+            }
+            x += w + 12.0 * s;
         }
         if let (Some((down, up)), None) = (f.net, f.call) {
             let txt = format!("↓{} ↑{}", rate_short(down), rate_short(up));
