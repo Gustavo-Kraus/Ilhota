@@ -24,7 +24,7 @@ Nos apertos não há contador: `tipo u8 | sessão u32 | mensagem Noise`. Inteiro
 | 1º byte | Conteúdo | Perda |
 |---|---|---|
 | 1 Vídeo | `quadro u32, parte u16, partes u16, chave u8, captura_us u32, bytes` | pede de novo (4) ou quadro-chave |
-| 2 Som | `seq u32, bytes` (Opus, 48 kHz estéreo, 5 ms) | o Opus disfarça |
+| 2 Som | `seq u32, s16le` (48 kHz estéreo, 5 ms = 960 bytes, sem compressão: 1,5 Mbps e nenhum atraso) | silêncio |
 | 3 Confiável | `confirmado u32, primeiro u32, (tamanho u16, bytes)*` | reenviado até confirmar, em ordem |
 | 4 Faltou | `quadro u32, parte u16*` | a próxima verificação pede outra vez |
 | 5 Ping / 6 Pong | `t_us u64` (o pong devolve o mesmo) | tanto faz |
@@ -37,22 +37,29 @@ Cada item é `Item` em JSON (controle) ou binário curto (entrada); ver `mensage
 - Captura: DXGI Desktop Duplication (textura fica na GPU). Só captura quando a tela muda.
 - NVENC direto na textura: HEVC (H.264 se o visitante não tiver), preset P3, `ULTRA_LOW_LATENCY`, CBR,
   VBV de 1 quadro, sem B-frames, GOP infinito, quadro-chave só quando pedido.
+- Cores: BT.709, faixa limitada (é como o compositor do visitante lê NV12). A NVENC converte ARGB em BT.601 se não for avisada:
+  converta para NV12 antes, ou marque `colourMatrix` = BT.709 no VUI, e confira o vermelho puro.
+- Fluxo aceito: HEVC Main 8 bits 4:2:0, só I e P, sem listas de escala, sem pesos, sem referências longas, sem tiles nem WPP;
+  VPS, SPS e PPS junto de cada quadro-chave (`repeatSPSPPS`).
+- Teclas e botões chegam com o código do evdev, pela posição física; a repetição já vem do visitante. O mouse vem sem aceleração.
 - Cursor: enviado à parte seria melhor; na primeira versão vai desenhado no quadro.
 
 ## Vídeo no visitante
 - VA-API decodifica para dmabuf; o quadro vai para o compositor sem passar pela CPU (`zwp_linux_dmabuf_v1`).
 - `wp_tearing_control` em assíncrono: não espera o V-Sync.
 - Mouse relativo e preso (`zwp_relative_pointer`, `zwp_pointer_constraints`), teclas do sistema
-  (`zwp_keyboard_shortcuts_inhibit`). Ctrl+Alt+Shift+Q sai.
+  (`zwp_keyboard_shortcuts_inhibit`). Ctrl+Alt+Shift+Q sai; Ctrl+Alt+Shift+S solta o mouse e o teclado.
 
 ## Pela internet
 1. IPv6 direto, se os dois lados tiverem. 2. UPnP abre a porta no roteador. 3. Endereço de VPN funciona sem nada a mais.
 Taxa: 50 Mbps em casa e 20 Mbps fora a 1080p60, ajustada pela perda e pelo atraso medidos.
 
 ## Quem faz o quê
-- Comum (`src/remoto/{cifra,confiavel,mensagens,video}.rs`): pronto e testado, sem dependência de sistema.
+- Comum (`src/remoto/{cifra,confiavel,mensagens,video,enlace,servidor,cliente}.rs`): sem dependência de sistema.
+  `servidor::Servidor` é a rede inteira do anfitrião (escuta, pareamento, sessão, reenvio); quem captura só chama
+  `quadro()` e `som()` e recebe `Evento`.
 - Visitante (`src/remoto/visitante*.rs`, Linux): conexão, VA-API, janela, entrada e som.
-- Anfitrião (`src/remoto/anfitriao*.rs`, Windows): escuta e pareamento, captura, NVENC, `SendInput` e som (WASAPI loopback).
+- Anfitrião (`src/remoto/anfitriao*.rs`, Windows): captura, NVENC, `SendInput` e som (WASAPI loopback).
   Só crates em Rust puro: a máquina não tem compilador C nem dlltool; `nvEncodeAPI64.dll` é carregada em tempo de execução.
 - Máquinas: anfitrião RTX 3050, 1920x1080 a 180 Hz; visitante Radeon Vega 8 (HEVC e H.264), 1920x1080 a 60 Hz.
   O anfitrião captura na frequência do visitante, pegando sempre o quadro mais novo.

@@ -63,6 +63,11 @@ impl Chaves {
     }
 }
 
+/// Número de sessão, imprevisível.
+pub fn sorteio() -> Res<u32> {
+    Ok(u32::from_le_bytes(Chaves::novas()?.secreta[4..8].try_into().unwrap()))
+}
+
 /// Código novo para mostrar no anfitrião, já com os hífens: "K7QF-2MXP-9TWA".
 pub fn codigo_novo() -> Res<String> {
     // 256 é múltiplo de 32: o resto não favorece nenhum símbolo

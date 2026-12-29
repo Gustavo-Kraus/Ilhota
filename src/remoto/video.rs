@@ -63,6 +63,8 @@ pub struct Quadro {
     pub dados: Vec<u8>,
     pub chave: bool,
     pub captura_us: u32,
+    /// Chegada da primeira parte (µs, relógio deste lado).
+    pub desde: u64,
 }
 
 struct Montando {
@@ -125,7 +127,7 @@ impl Montador {
         }
         self.quadros = self.quadros.split_off(&q);
         self.esperado = Some(q.wrapping_add(1));
-        Some(Quadro { dados: m.partes.into_iter().flatten().flatten().collect(), chave: m.chave, captura_us: m.captura_us })
+        Some(Quadro { dados: m.partes.into_iter().flatten().flatten().collect(), chave: m.chave, captura_us: m.captura_us, desde: m.desde })
     }
 
     fn desistir(&mut self) {
@@ -185,7 +187,7 @@ mod testes {
             assert!(p.len() <= CONTEUDO);
             v.parte(p, 0);
         }
-        assert_eq!(v.pronto(), Some(Quadro { dados: dados(5000, 1), chave: true, captura_us: 9 }));
+        assert_eq!(v.pronto(), Some(Quadro { dados: dados(5000, 1), chave: true, captura_us: 9, desde: 0 }));
         for (i, p) in a.quadro(&dados(9000, 2), false, 10).iter().enumerate().rev() {
             if i != 1 && i != 4 {
                 v.parte(p, 1000);

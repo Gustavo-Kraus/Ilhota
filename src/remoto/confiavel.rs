@@ -36,6 +36,10 @@ impl Canal {
         self.confirmar || !self.fila.is_empty()
     }
 
+    pub fn deve_confirmar(&self) -> bool {
+        self.confirmar
+    }
+
     /// Conteúdo do próximo pacote (`tipo` = byte da mensagem).
     pub fn escrever(&mut self, tipo: u8, o: &mut Vec<u8>) {
         o.clear();
