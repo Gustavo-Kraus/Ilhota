@@ -100,6 +100,11 @@ impl App {
             l.results.insert(0, it);
             l.results.truncate(launcher::MAX_RESULTS);
         }
+        if let Some(it) = l.results.iter_mut().find(|i| i.kind == launcher::Kind::Command(launcher::Cmd::PausarPapel)) {
+            if crate::papel::guarda::estado().geral.pausado {
+                it.title = "Continuar papel".into();
+            }
+        }
         l.sel = l.sel.min(l.results.len().saturating_sub(1));
         // ícones dos programas e arquivos que vão aparecer
         let targets: Vec<String> = l.results.iter().filter(|i| matches!(i.kind, launcher::Kind::App | launcher::Kind::File | launcher::Kind::Folder)).map(|i| i.target.clone()).collect();
@@ -275,6 +280,23 @@ impl App {
         self.show_notice(ui::G_COPY, "Copiado".into(), text.chars().take(60).collect(), self.tab);
     }
 
+    fn proximo_papel_no_monitor(&mut self) {
+        use windows::Win32::Graphics::Gdi::PtInRect;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = Default::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let monitores = crate::papel::camada::monitores();
+        let Some((monitor, _)) = monitores.iter().find(|(_, r)| unsafe { PtInRect(r, pt) }.as_bool()).or_else(|| monitores.first()) else { return };
+        let ids: Vec<String> = crate::papel::acervo::instalados().into_iter().map(|p| p.id).collect();
+        crate::papel::guarda::mudar(|e| {
+            if let Some(novo) = proximo_papel(&ids, e.monitores.get(monitor).map(String::as_str), &e.problemas) {
+                e.monitores.insert(monitor.clone(), novo);
+                e.ligado = true;
+                e.geral.pausado = false;
+            }
+        });
+    }
+
     /// Enter: abre/roda o resultado escolhido. `alt` (Ctrl+Enter): mostra na pasta.
     pub(super) fn launcher_run(&mut self, alt: bool) {
         use launcher::{Cmd, Kind};
@@ -344,6 +366,12 @@ impl App {
                     self.show_notice(ui::G_EYE, t.into(), s.into(), self.tab);
                 }
                 Cmd::Explorer => explorer::toggle(self.theme.accent),
+                // criar a janela manda mensagens para a ilha: abre depois, fora deste &mut
+                Cmd::Papeis => unsafe {
+                    let _ = PostMessageW(self.hwnd, dock_win::WM_DOCK, WPARAM(12), LPARAM(0));
+                },
+                Cmd::ProximoPapel => self.proximo_papel_no_monitor(),
+                Cmd::PausarPapel => crate::papel::guarda::mudar(|e| e.geral.pausado = !e.geral.pausado),
                 Cmd::Shelf => {
                     self.tab = Tab::Shelf;
                     self.animate_to(1.0);
@@ -631,5 +659,30 @@ fn clipboard_private() -> bool {
         let no_hist = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
         let no_cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
         (ex != 0 && IsClipboardFormatAvailable(ex).is_ok()) || (no_hist != 0 && IsClipboardFormatAvailable(no_hist).is_ok()) || (no_cloud != 0 && IsClipboardFormatAvailable(no_cloud).is_ok())
+    }
+}
+
+/// O seguinte na ordem da galeria, dando a volta e pulando os que derrubaram o motor.
+fn proximo_papel(ids: &[String], atual: Option<&str>, problemas: &std::collections::BTreeSet<String>) -> Option<String> {
+    let inicio = ids.iter().position(|i| Some(i.as_str()) == atual).map_or(0, |n| n + 1);
+    ids.iter().cycle().skip(inicio).take(ids.len()).find(|i| !problemas.contains(*i)).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proximo_papel;
+
+    #[test]
+    fn proximo_papel_da_a_volta_e_pula_problemas() {
+        let ids: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let p = |atual: Option<&str>, ruins: &[&str]| proximo_papel(&ids, atual, &ruins.iter().map(|s| s.to_string()).collect());
+        assert_eq!(p(None, &[]), Some("a".into()));
+        assert_eq!(p(Some("a"), &[]), Some("b".into()));
+        assert_eq!(p(Some("c"), &[]), Some("a".into()));
+        assert_eq!(p(Some("sumiu"), &[]), Some("a".into()));
+        assert_eq!(p(Some("a"), &["b"]), Some("c".into()));
+        assert_eq!(p(Some("a"), &["b", "c"]), Some("a".into()));
+        assert_eq!(p(Some("a"), &["a", "b", "c"]), None);
+        assert_eq!(proximo_papel(&[], None, &Default::default()), None);
     }
 }

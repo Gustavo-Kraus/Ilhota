@@ -2254,6 +2254,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Kill(..) => G_POWER,
                     Cmd::Ext(..) | Cmd::Extensoes => G_STAR,
                     Cmd::Discreto => G_EYE,
+                    Cmd::Papeis | Cmd::ProximoPapel | Cmd::PausarPapel => '\u{E91B}',
                 },
             };
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });

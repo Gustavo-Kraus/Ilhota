@@ -120,6 +120,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 
 ## Papel de parede (`src/papel/`)
 - `guarda.rs` lado da ilha: `Estado` em memória (`mudar`, `estado`, `situacao`), abre, vigia e fecha o `--papel`; duas quedas em 1 min desligam
+- Entradas: botão da dock (`dock_papeis`), bandeja e lançador (`win_app/lancador.rs`: `proximo_papel`); `WM_DOCK` 12 abre a galeria
 - `mod.rs` módulos | `modelo.rs` tipos (`Papel`, `Estado`, `Ajuste`, `Regras`), ler e gravar `papel.json`/`estado.json`, `encaixe` (puro)
 - `catalogo.rs` lista assinada de papéis para baixar (`ler`, `carregar` com última cópia boa em `catalogo.copia`, `instalar`, `limpar_sobras`; `CHAVE_CATALOGO_HEX` vazia até o repositório existir)
 - `steam.rs` vídeos do Wallpaper Engine já baixados (`da_steam`, `papel_de`), só leitura

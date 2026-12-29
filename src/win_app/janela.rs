@@ -125,6 +125,11 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
             crate::paginas::janela::abrir(accent);
         }
+        // botão dos Papéis de parede e comando do lançador: idem
+        dock_win::WM_DOCK if wp.0 == 12 => {
+            let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
+            crate::papel::janela::abrir(accent);
+        }
         dock_win::WM_DOCK => {
             with_app(|a| match wp.0 {
                 1 => a.open_launcher(),
@@ -460,6 +465,10 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                     tray::CMD_CONNECTIONS => {
                         let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
                         crate::conexoes::janela::abrir(accent);
+                    }
+                    tray::CMD_PAPEIS => {
+                        let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
+                        crate::papel::janela::abrir(accent);
                     }
                     tray::CMD_SETTINGS => {
                         with_app(|a| a.open_settings());

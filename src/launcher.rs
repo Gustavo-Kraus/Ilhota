@@ -63,6 +63,12 @@ pub enum Cmd {
     Extensoes,
     /// Liga/desliga à mão o modo seguro (o mesmo do OBS ao vivo).
     Discreto,
+    /// Abre a galeria de papéis de parede (Windows).
+    Papeis,
+    /// Próximo papel no monitor do mouse (Windows).
+    ProximoPapel,
+    /// Pausa ou continua o papel (Windows).
+    PausarPapel,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -938,7 +944,7 @@ fn proc_items(q: &str) -> Option<Vec<Item>> {
 
 /// Comandos da ilha: (palavras, título, comando).
 fn builtin() -> Vec<(&'static [&'static str], &'static str, &'static str, Cmd)> {
-    vec![
+    let mut v: Vec<(&'static [&'static str], &'static str, &'static str, Cmd)> = vec![
         (&["timer", "temporizador"], "Timer", "Começa o timer rápido (timer 10 = 10 min)", Cmd::Timer(0)),
         (&["foco", "focus", "pomodoro"], "Foco", "Liga ou pausa o timer de foco", Cmd::Focus),
         (&["cronometro", "stopwatch"], "Cronômetro", "Começa ou pausa", Cmd::Stopwatch),
@@ -957,7 +963,13 @@ fn builtin() -> Vec<(&'static [&'static str], &'static str, &'static str, Cmd)> 
         (&["entrar", "reuniao", "join", "chamada"], "Entrar na reunião", "A que está começando (Meet, Teams, Zoom)", Cmd::Join),
         (&["ocr", "texto", "extrair"], "Copiar texto da tela", "Selecione uma área: o texto vai para a área de transferência", Cmd::Ocr),
         (&["cor", "conta-gotas", "contagotas", "picker", "eyedropper"], "Conta-gotas de cor", "Clique num ponto da tela: copia o #HEX", Cmd::ColorPick),
-    ]
+    ];
+    if cfg!(windows) {
+        v.push((&["papel", "wallpaper", "papel de parede"], "Papéis de parede", "Abre a galeria", Cmd::Papeis));
+        v.push((&["proximo papel"], "Próximo papel", "Troca o papel de parede do monitor do mouse", Cmd::ProximoPapel));
+        v.push((&["pausar papel", "continuar papel"], "Pausar papel", "Papel de parede", Cmd::PausarPapel));
+    }
+    v
 }
 
 /// Palavras que já são comando interno (exatas): extensão com o mesmo nome não esconde o interno.
@@ -1010,7 +1022,9 @@ fn commands(q: &str) -> Vec<Item> {
         if *cmd == Cmd::Timer(0) && !out.is_empty() {
             continue;
         }
-        if words.iter().any(|w| w.starts_with(first) && first.len() >= 2 || *w == first) && q.split_whitespace().count() <= 1 {
+        // com mais de uma palavra, só vale o começo de uma frase ("proximo papel")
+        let casa = if q.split_whitespace().count() <= 1 { words.iter().any(|w| w.starts_with(first) && first.len() >= 2 || *w == first) } else { words.iter().any(|w| w.contains(' ') && w.starts_with(q)) };
+        if casa {
             out.push(Item { kind: Kind::Command(cmd.clone()), title: title.to_string(), sub: sub.to_string(), target: String::new() });
         }
     }
@@ -1419,6 +1433,20 @@ pub fn walk(roots: &[PathBuf], depth: usize, max: usize) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn lancador_acha_papel() {
+        let k = |q: &str| super::search(q, &Default::default(), &[]).into_iter().map(|i| i.kind).find(|k| matches!(k, super::Kind::Command(_)));
+        let cmd = |c| Some(super::Kind::Command(c));
+        assert_eq!(k("papel"), cmd(super::Cmd::Papeis));
+        assert_eq!(k("wallpaper"), cmd(super::Cmd::Papeis));
+        assert_eq!(k("papel de parede"), cmd(super::Cmd::Papeis));
+        assert_eq!(k("próximo papel"), cmd(super::Cmd::ProximoPapel));
+        assert_eq!(k("proximo papel"), cmd(super::Cmd::ProximoPapel));
+        assert_eq!(k("pausar papel"), cmd(super::Cmd::PausarPapel));
+        assert_eq!(k("continuar papel"), cmd(super::Cmd::PausarPapel));
+    }
+
     use super::*;
 
     #[test]

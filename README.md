@@ -111,6 +111,19 @@ Quem está falando na call (mutar/ensurdecer dali) e o que o Claude Code está f
 
 **Escolher arquivos (opcional, desligado):** em Configurações → "Usar o explorador da Ilhota para escolher arquivos" (`own_file_dialog = true`), as janelas Abrir/Salvar de outros programas e o "Mostrar na pasta" do navegador abrem no explorador da Ilhota. Esc ou Cancelar volta para a janela do Windows. Programas como administrador continuam com a do Windows.
 
+## Papel de parede
+
+Papéis de parede animados atrás dos ícones, sem precisar de outro programa. Só no Windows; o
+papel de parede do Windows não é alterado. Nesta fase há:
+
+- efeitos prontos, seus vídeos, imagens e GIFs;
+- uma galeria para escolher o papel de cada monitor;
+- pausa sozinho quando há janela maximizada ou em tela cheia e na bateria, e para com a tela
+  apagada.
+
+No lançador, "próximo papel" troca o do monitor onde está o mouse e "pausar papel" pausa ou
+continua.
+
 ## Instalar
 
 1. Baixe o [`ilhota.exe`](https://github.com/Gustavo-Kraus/Ilhota/releases/latest/download/ilhota.exe).
@@ -241,6 +254,9 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
     `%APPDATA%\Ilhota\paginas` (um arquivo por página), e tem blocos (títulos, listas, tarefas, citação, subpáginas; menu pelo "/" ou "+"), lixeira com
     restauração, desfazer (Ctrl+Z), refazer
     (Ctrl+Y ou Ctrl+Shift+Z) e copiar/colar. Só no Windows.
+  - Papéis de parede animados, no botão ao lado das Páginas (`dock_papeis`), no menu da
+    bandeja ou no lançador ("papel de parede", "próximo papel", "pausar papel"): detalhes em
+    [Papel de parede](#papel-de-parede). Só no Windows.
   - Ações rápidas no botão direito (janela anônima nos navegadores, pastas no Explorer,
     tocar/pular na música, abrir local do arquivo) e grupos de apps (`dock_groups`:
     "Trabalho = code, chrome") que abrem juntos.
