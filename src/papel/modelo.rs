@@ -214,15 +214,20 @@ fn sem_bom(b: &[u8]) -> &[u8] {
 
 /// Nunca falha: sem arquivo (ou ilegível) é o padrão; o estragado fica em `estado.json.ruim`.
 pub fn ler_estado(dir: &Path) -> Estado {
+    tentar_ler_estado(dir).unwrap_or_else(|erro| {
+        crate::log(&format!("papel: não consegui ler estado.json ({erro})"));
+        Estado::default()
+    })
+}
+
+/// Como `ler_estado`, mas uma leitura que falhou (arquivo preso por instantes) é erro:
+/// o motor fica com o que tinha e tenta de novo, em vez de desligar tudo.
+pub fn tentar_ler_estado(dir: &Path) -> io::Result<Estado> {
     let caminho = dir.join("estado.json");
     let bytes = match fs::read(&caminho) {
         Ok(b) => b,
-        Err(erro) => {
-            if erro.kind() != io::ErrorKind::NotFound {
-                crate::log(&format!("papel: não consegui ler estado.json ({erro})"));
-            }
-            return Estado::default();
-        }
+        Err(erro) if erro.kind() == io::ErrorKind::NotFound => return Ok(Estado::default()),
+        Err(erro) => return Err(erro),
     };
     let mut e = serde_json::from_slice(sem_bom(&bytes)).unwrap_or_else(|erro| {
         crate::log(&format!("papel: estado.json ilegível ({erro}); guardado em estado.json.ruim"));
@@ -230,7 +235,7 @@ pub fn ler_estado(dir: &Path) -> Estado {
         Estado::default()
     });
     corrigir(&mut e);
-    e
+    Ok(e)
 }
 
 pub fn gravar_estado(dir: &Path, e: &Estado) -> io::Result<()> {
@@ -358,6 +363,14 @@ mod tests {
         gravar_estado(&d, &e).unwrap(); // por cima de um que já existe
         assert_eq!(ler_estado(&d), e);
         assert!(!d.join("estado.json.tmp").exists());
+    }
+
+    #[test]
+    fn leitura_que_falha_nao_vira_padrao() {
+        let d = pasta_de("preso");
+        assert_eq!(tentar_ler_estado(&d).unwrap(), Estado::default()); // sem arquivo
+        fs::create_dir(d.join("estado.json")).unwrap(); // existe, mas não dá para ler
+        assert!(tentar_ler_estado(&d).is_err());
     }
 
     #[test]

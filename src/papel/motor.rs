@@ -1,12 +1,12 @@
 //! Processo `--papel`: só desenha atrás dos ícones. A thread principal cria janelas e trata mensagens e nunca espera
 //! (o `SetParent` ligou a nossa fila à do Explorer); a outra desenha, compila e abre mídia.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFact
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
-use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
+use windows::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx, NOTIFY_FOR_THIS_SESSION, WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION};
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -233,7 +233,8 @@ pub fn rodar(args: &[String]) -> i32 {
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     let numero = |i: usize| arg(i).parse::<isize>().unwrap_or(0);
     let r = match arg(1) {
-        "--papel" => janelas(Modo::Papel { pid: numero(2) as u32, ilha: numero(3) }),
+        // o pid 0 ("sem ilha") só vale escrito: um argumento esquecido não vira um motor que nunca sai
+        "--papel" if arg(2).parse::<u32>().is_ok() => janelas(Modo::Papel { pid: arg(2).parse().unwrap_or(0), ilha: numero(3) }),
         "--papel-previa" if numero(2) != 0 => janelas(Modo::Previa { pai: numero(2), id: arg(3).to_string() }),
         "--papel-foto" if args.len() > 3 => gravar_foto(arg(2), arg(3)).map(|()| 0),
         _ => Err("uso: --papel <pid> <hwnd> | --papel-previa <hwnd> <id> | --papel-foto <id> <png>".into()),
@@ -275,6 +276,8 @@ fn avisar(ilha: isize, o_que: usize, monitor: usize) {
 
 unsafe extern "system" fn controle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
+        // fechada de fora, o motor seguiria desenhando sem cão de guarda: sair
+        WM_DESTROY => PostQuitMessage(0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => MUDOU.store(true, Ordering::SeqCst),
         WM_RELER => RELER.store(true, Ordering::SeqCst),
         WM_WTSSESSION_CHANGE if w.0 as u32 == WTS_SESSION_LOCK => BLOQUEADA.store(true, Ordering::SeqCst),
@@ -295,6 +298,23 @@ unsafe extern "system" fn simples(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
     DefWindowProcW(h, m, w, l)
 }
 
+/// Pede os avisos de bloqueio e lê como a sessão está agora: o motor pode nascer com ela bloqueada.
+unsafe fn vigiar_sessao(ctl: HWND) -> windows::core::Result<()> {
+    WTSRegisterSessionNotification(ctl, NOTIFY_FOR_THIS_SESSION)?;
+    let (mut dados, mut bytes) = (PWSTR::null(), 0);
+    if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut dados, &mut bytes).is_ok() {
+        if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*(dados.0 as *const WTSINFOEXW);
+            if info.Level == 1 {
+                // 0 = WTS_SESSIONSTATE_LOCK
+                BLOQUEADA.store(info.Data.WTSInfoExLevel1.SessionFlags == 0, Ordering::SeqCst);
+            }
+        }
+        WTSFreeMemory(dados.0 as _);
+    }
+    Ok(())
+}
+
 struct Janelas {
     modo: Modo,
     telas: Vec<Tela>,
@@ -302,6 +322,8 @@ struct Janelas {
     acordar: HANDLE,
     /// Desde quando um motor antigo ocupa a camada.
     antigo: Option<Instant>,
+    /// Erros já registrados: a tentativa se repete a cada tique, o log não.
+    ditos: BTreeSet<String>,
     /// Falta alguma janela: tentar de novo no próximo tique.
     falta: bool,
 }
@@ -311,6 +333,26 @@ impl Janelas {
         let _ = self.pedidos.send(p);
         unsafe {
             let _ = SetEvent(self.acordar);
+        }
+    }
+
+    fn registrar(&mut self, erro: String) {
+        if !self.ditos.contains(&erro) {
+            crate::log(&erro);
+            self.ditos.insert(erro);
+        }
+    }
+
+    /// Janela fora do lugar (o Explorer ajusta a camada depois da troca de tela) volta para a área do monitor.
+    fn ajeitar(&self) {
+        if matches!(self.modo, Modo::Previa { .. }) {
+            return;
+        }
+        for t in &self.telas {
+            let (h, mut r) = (HWND(t.hwnd as _), RECT::default());
+            if unsafe { GetWindowRect(h, &mut r) }.is_ok() && r != t.area {
+                camada::reposicionar(h, &t.area);
+            }
         }
     }
 
@@ -348,7 +390,7 @@ impl Janelas {
         } else if area.right > 0 && area.bottom > 0 {
             match camada::encaixar(&Lugar::Janela(pai)) {
                 Ok(h) => self.telas.push(Tela { id: id.to_string(), hwnd: h.0 as isize, area, indice: 0 }),
-                Err(e) => crate::log(&format!("papel: prévia sem janela ({e:?})")),
+                Err(e) => self.registrar(format!("papel: prévia sem janela ({e:?})")),
             }
         }
         self.falta = self.telas.is_empty();
@@ -359,7 +401,14 @@ impl Janelas {
     }
 
     fn nos_monitores(&mut self, ilha: isize) -> Result<(), i32> {
-        let estado = modelo::ler_estado(&modelo::pasta());
+        let estado = match modelo::tentar_ler_estado(&modelo::pasta()) {
+            Ok(e) => e,
+            Err(e) => {
+                self.registrar(format!("papel: não consegui ler estado.json ({e})"));
+                self.falta = true; // fica como está e tenta no próximo tique
+                return Ok(());
+            }
+        };
         let quer = |id: &str| estado.ligado && estado.monitores.get(id).is_some_and(|p| !estado.problemas.contains(p));
         let monitores = camada::monitores();
         let pai = camada::atual();
@@ -378,7 +427,10 @@ impl Janelas {
                 continue;
             }
             match camada::encaixar(&Lugar::Monitor { id: id.clone(), area: *area }) {
-                Ok(h) => self.telas.push(Tela { id: id.clone(), hwnd: h.0 as isize, area: *area, indice: i }),
+                Ok(h) => {
+                    (self.antigo, self.ditos) = (None, BTreeSet::new());
+                    self.telas.push(Tela { id: id.clone(), hwnd: h.0 as isize, area: *area, indice: i });
+                }
                 Err(Falha::Ocupada) => {
                     // um motor antigo nosso ainda saindo tem 5 s; outro programa, nenhum
                     let (outro, _) = camada::ocupantes();
@@ -391,7 +443,7 @@ impl Janelas {
                 }
                 Err(e) => {
                     if !matches!(e, Falha::SemCamada) {
-                        crate::log(&format!("papel: não encaixei a janela ({e:?})"));
+                        self.registrar(format!("papel: não encaixei a janela ({e:?})"));
                     }
                     self.falta = true;
                 }
@@ -421,8 +473,12 @@ fn janelas(modo: Modo) -> Result<i32, String> {
         TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
         // solta, e não "message-only": precisa receber os avisos para todas as janelas
         let ctl = CreateWindowExW(WS_EX_TOOLWINDOW, classe, None, WS_POPUP, 0, 0, 0, 0, None, None, inst, None).map_err(erro)?;
+        let mut sessao = previa; // a prévia não precisa
         if !previa {
-            let _ = WTSRegisterSessionNotification(ctl, NOTIFY_FOR_THIS_SESSION);
+            match vigiar_sessao(ctl) {
+                Ok(()) => sessao = true,
+                Err(e) => crate::log(&format!("papel: sem avisos de bloqueio por enquanto ({e})")),
+            }
             let _ = RegisterPowerSettingNotification(HANDLE(ctl.0), &GUID_CONSOLE_DISPLAY_STATE, REGISTER_NOTIFICATION_FLAGS(0));
         }
         let acordar = CreateEventW(None, false, false, None).map_err(erro)?;
@@ -430,7 +486,7 @@ fn janelas(modo: Modo) -> Result<i32, String> {
         let (m, a, c) = (modo.clone(), acordar.0 as isize, ctl.0 as isize);
         std::thread::Builder::new().name("papel-desenho".into()).spawn(move || desenho(m, recebidos, HANDLE(a as _), c)).map_err(|e| e.to_string())?;
 
-        let mut j = Janelas { modo, telas: Vec::new(), pedidos, acordar, antigo: None, falta: false };
+        let mut j = Janelas { modo, telas: Vec::new(), pedidos, acordar, antigo: None, ditos: BTreeSet::new(), falta: false };
         SetTimer(ctl, 1, TIQUE_MS, None);
         let (mut vista, mut parada, mut repetir) = (0, 0, 0u8);
         if let Err(c) = j.sincronizar() {
@@ -451,8 +507,11 @@ fn janelas(modo: Modo) -> Result<i32, String> {
                 vista = b;
                 if parada > 10_000 / TIQUE_MS {
                     crate::log("papel: o desenho parou de responder");
-                    return Ok(SAIDA_TRAVADO);
+                    // com o driver preso, o `ExitProcess` esperaria por ele para sempre
+                    let _ = TerminateProcess(GetCurrentProcess(), SAIDA_TRAVADO as u32);
                 }
+                sessao = sessao || vigiar_sessao(ctl).is_ok();
+                j.ajeitar();
             }
             let reler = RELER.swap(false, Ordering::SeqCst);
             // depois de mudar a tela o Explorer ainda ajusta a camada: conferir mais umas vezes
@@ -474,6 +533,34 @@ fn janelas(modo: Modo) -> Result<i32, String> {
     }
 }
 
+/// Cadeia de troca que falha: espera 1 s entre as tentativas e desiste na terceira.
+#[derive(Default)]
+struct Recuo {
+    falhas: u8,
+    ate: Option<Instant>,
+}
+
+impl Recuo {
+    fn pode(&self, agora: Instant) -> bool {
+        self.ate.is_none_or(|a| agora >= a)
+    }
+
+    /// `true` quando é hora de desistir.
+    fn falhou(&mut self, agora: Instant) -> bool {
+        self.falhas = self.falhas.saturating_add(1);
+        self.ate = Some(agora + Duration::from_secs(1));
+        self.falhas >= 3
+    }
+}
+
+/// Datas do `papel.json` e da fonte; os prontos (dentro do exe) não têm.
+type Assinatura = [Option<SystemTime>; 2];
+
+fn assinatura(id: &str) -> Assinatura {
+    let data = |c: &std::path::Path| std::fs::metadata(c).and_then(|m| m.modified()).ok();
+    [data(&modelo::pasta().join(id).join("papel.json")), efeito::papel(id).ok().and_then(|p| data(&p.arquivo))]
+}
+
 /// Uma janela do ponto de vista do desenho.
 struct Superficie {
     tela: Tela,
@@ -484,15 +571,16 @@ struct Superficie {
     /// Quadros a desenhar mesmo em pausa (janela nova, ajuste mudado).
     sujo: u8,
     visivel: bool,
-    falhou: bool,
-    /// Já registrou que a cadeia de troca não abriu.
-    avisou: bool,
+    /// O papel que falhou aqui e como estavam os arquivos dele: só tenta de novo se algo disso mudar.
+    falha: Option<(String, Assinatura)>,
+    /// Falhas seguidas da cadeia de troca.
+    recuo: Recuo,
     acao: Acao,
 }
 
 impl Superficie {
     fn nova(tela: Tela) -> Self {
-        Superficie { tela, cadeia: None, cena: None, t: 0.0, sujo: 2, visivel: false, falhou: false, avisou: false, acao: Acao::Continuar }
+        Superficie { tela, cadeia: None, cena: None, t: 0.0, sujo: 2, visivel: false, falha: None, recuo: Recuo::default(), acao: Acao::Continuar }
     }
 
     fn tam(&self) -> (u32, u32) {
@@ -510,7 +598,7 @@ impl Superficie {
     }
 
     fn soltar(&mut self, ctx: &ID3D11DeviceContext) {
-        (self.cadeia, self.cena, self.sujo, self.avisou) = (None, None, 2, false);
+        (self.cadeia, self.cena, self.sujo) = (None, None, 2);
         // o D3D11 destrói a cadeia com atraso; sem isto, criar outra na mesma janela é recusado
         unsafe {
             ctx.ClearState();
@@ -545,7 +633,8 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
     let relogio = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.unwrap_or_else(|e| sem_video(&e.to_string()));
     let mut gpu = Gpu::nova(D3D_DRIVER_TYPE_HARDWARE).unwrap_or_else(|e| sem_video(&e));
     let mut recriado = false;
-    let mut estado: Estado = modelo::ler_estado(&modelo::pasta());
+    // leitura que falhou: fica com o que tem e tenta de novo na próxima olhada
+    let (mut estado, mut reler): (Estado, bool) = modelo::tentar_ler_estado(&modelo::pasta()).map_or_else(|_| (Estado::default(), true), |e| (e, false));
     let mut telas: Vec<Superficie> = Vec::new();
     let mut problemas = BTreeMap::new();
     if previa.is_none() {
@@ -583,28 +672,40 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                     }
                     observar_em = Instant::now();
                 }
-                Pedido::Reler => {
-                    let novo = modelo::ler_estado(&modelo::pasta());
-                    for s in &mut telas {
-                        if novo.monitores.get(&s.tela.id) != estado.monitores.get(&s.tela.id) || novo.geral.escala != estado.geral.escala || s.falhou {
-                            s.cena = None;
-                        }
-                        (s.falhou, s.sujo) = (false, 2);
-                    }
-                    // o que continuar quebrado é registrado de novo; o que saiu não fica para trás
-                    if !problemas.is_empty() {
-                        problemas.clear();
-                        gravar_problemas(&problemas);
-                    }
-                    estado = novo;
-                    observar_em = Instant::now();
-                }
+                Pedido::Reler => reler = true,
             }
         }
 
         let agora = Instant::now();
+        if reler {
+            if let Ok(novo) = modelo::tentar_ler_estado(&modelo::pasta()) {
+                for s in &mut telas {
+                    let id = previa.as_ref().or_else(|| novo.monitores.get(&s.tela.id));
+                    if let Some((falhou, datas)) = &s.falha {
+                        // a galeria manda reler a cada passo de um controle: o que falhou igual continua falhado
+                        if id != Some(falhou) || assinatura(falhou) != *datas {
+                            (s.falha, s.cena, s.recuo) = (None, None, Recuo::default());
+                        }
+                    } else if novo.monitores.get(&s.tela.id) != estado.monitores.get(&s.tela.id) || novo.geral.escala != estado.geral.escala {
+                        (s.cena, s.recuo) = (None, Recuo::default());
+                    }
+                    s.sujo = 2;
+                }
+                // só ficam os problemas de quem continua falhado
+                let antes = problemas.len();
+                problemas.retain(|m, _| telas.iter().any(|s| &s.tela.id == m && s.falha.is_some()));
+                if problemas.len() != antes {
+                    gravar_problemas(&problemas);
+                }
+                (estado, reler) = (novo, false);
+                observar_em = agora;
+            }
+        }
+        // perder a placa em pausa também precisa ser notado
+        let mut perdido = false;
         if agora >= observar_em {
             observar_em = agora + Duration::from_millis(500);
+            perdido = gpu.perdido();
             if previa.is_none() && !telas.is_empty() {
                 let areas: Vec<(isize, RECT)> = telas.iter().map(|s| (0, s.tela.area)).collect();
                 let apagada = BLOQUEADA.load(Ordering::SeqCst) || APAGADA.load(Ordering::SeqCst);
@@ -626,17 +727,16 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
             anterior = agora;
             proximo = (proximo + periodo).max(agora);
         }
-        let mut perdido = false;
         for s in &mut telas {
             let Some(id) = previa.as_ref().or_else(|| estado.monitores.get(&s.tela.id)) else { continue };
             if s.acao == Acao::Parar {
-                if s.cadeia.is_some() {
+                if s.visivel || s.cadeia.is_some() || s.cena.is_some() {
                     s.mostrar(false);
                     s.soltar(&gpu.ctx);
                 }
                 continue;
             }
-            if s.falhou {
+            if s.falha.is_some() || (s.cadeia.is_none() && !s.recuo.pode(agora)) {
                 continue;
             }
             let ajuste = estado.ajustes.get(id).cloned().unwrap_or_default();
@@ -667,12 +767,14 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                     Ok(c) => s.cadeia = Some(c),
                     // janela que acabou de morrer (Explorer reiniciado): a thread das janelas troca
                     Err(e) => {
-                        perdido |= gpu.perdido();
-                        if !s.avisou && unsafe { IsWindow(HWND(s.tela.hwnd as _)).as_bool() } {
-                            s.avisou = true;
-                            crate::log(&format!("papel: não abri a cadeia de troca ({e})"));
+                        if gpu.perdido() {
+                            perdido = true;
+                            continue;
                         }
-                        continue;
+                        if unsafe { !IsWindow(HWND(s.tela.hwnd as _)).as_bool() } || !s.recuo.falhou(agora) {
+                            continue;
+                        }
+                        problema = Some(format!("não abri a cadeia de troca: {e}"));
                     }
                 }
             }
@@ -684,14 +786,22 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                 match desenhou {
                     Ok(()) => {
                         // sem esperar o vsync: com dois monitores um não atrasa o outro
-                        if unsafe { cadeia.Present(0, DXGI_PRESENT(0)) }.is_err() && gpu.perdido() {
+                        let mostrado = unsafe { cadeia.Present(0, DXGI_PRESENT(0)) };
+                        if mostrado.is_ok() {
+                            s.recuo = Recuo::default();
+                            s.sujo = s.sujo.saturating_sub(1);
+                            if !s.visivel {
+                                s.mostrar(true);
+                                avisar(ilha, 3, s.tela.indice);
+                            }
+                        } else if gpu.perdido() {
                             perdido = true;
-                            continue;
-                        }
-                        s.sujo = s.sujo.saturating_sub(1);
-                        if !s.visivel {
-                            s.mostrar(true);
-                            avisar(ilha, 3, s.tela.indice);
+                        } else {
+                            // nada apareceu: cadeia nova daqui a pouco
+                            s.cadeia = None;
+                            if s.recuo.falhou(agora) {
+                                problema = Some(format!("não mostrei o quadro: {mostrado:?}"));
+                            }
                         }
                     }
                     Err(e) if !gpu.perdido() => problema = Some(e.to_string()),
@@ -704,7 +814,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                     continue;
                 }
                 crate::log(&format!("papel: {id}: {e}"));
-                s.falhou = true;
+                s.falha = Some((id.clone(), assinatura(id)));
                 s.mostrar(false);
                 s.soltar(&gpu.ctx);
                 if previa.is_none() {
@@ -725,7 +835,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
         }
 
         // dorme até o próximo quadro (ou a próxima olhada nas janelas), um pedido ou o fim da ilha
-        let desenhando = telas.iter().any(|s| !s.falhou && s.acao != Acao::Parar && (s.acao < Acao::Pausar || s.sujo > 0));
+        let desenhando = telas.iter().any(|s| s.falha.is_none() && s.acao != Acao::Parar && (s.acao < Acao::Pausar || s.sujo > 0));
         let ate = if desenhando { proximo.min(observar_em) } else { observar_em };
         let falta = ate.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         unsafe {
@@ -743,6 +853,36 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadeia_que_falha_espera_e_desiste() {
+        let (mut r, t) = (Recuo::default(), Instant::now());
+        assert!(r.pode(t) && !r.falhou(t));
+        assert!(!r.pode(t) && r.pode(t + Duration::from_secs(1)));
+        assert!(!r.falhou(t) && r.falhou(t));
+    }
+
+    #[test]
+    fn papel_sem_pid_e_erro_de_uso() {
+        for args in [&["x", "--papel"][..], &["x", "--papel", "abc"]] {
+            assert_eq!(rodar(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()), 1);
+        }
+    }
+
+    #[test]
+    fn assinatura_muda_com_o_arquivo() {
+        assert_eq!(assinatura("chuva"), [None, None]); // dentro do exe
+        let d = modelo::pasta().join("assinado");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("papel.json"), r#"{"tipo":"efeito","arquivo":"e.hlsl"}"#).unwrap();
+        std::fs::write(d.join("e.hlsl"), "a").unwrap();
+        let antes = assinatura("assinado");
+        assert!(antes.iter().all(Option::is_some));
+        assert_eq!(antes, assinatura("assinado"));
+        let f = std::fs::File::options().write(true).open(d.join("e.hlsl")).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert_ne!(antes, assinatura("assinado"));
+    }
 
     /// Para olhar movimento e precisão: grava quadros dos prontos em `target/testes/quadros`.
     #[test]

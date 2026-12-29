@@ -98,6 +98,8 @@ pub fn ocupantes() -> (bool, bool) {
     let (mut outro, mut velho) = (false, false);
     let Some(c) = atual() else { return (false, false) };
     unsafe {
+        let mut dono = 0;
+        GetWindowThreadProcessId(c, Some(&mut dono));
         let mut h = HWND::default();
         while let Some(x) = filha(c, h, PCWSTR::null()) {
             h = x;
@@ -108,14 +110,23 @@ pub fn ocupantes() -> (bool, bool) {
             let n = GetClassNameW(x, &mut classe);
             let mut pid = 0;
             GetWindowThreadProcessId(x, Some(&mut pid));
-            if texto(&classe[..n.max(0) as usize]) != "IlhotaPapel" {
-                outro = true;
-            } else if pid != GetCurrentProcessId() {
-                velho = true;
-            }
+            let (o, v) = ocupante(&texto(&classe[..n.max(0) as usize]), pid, dono, GetCurrentProcessId());
+            (outro, velho) = (outro || o, velho || v);
         }
     }
     (outro, velho)
+}
+
+/// Uma filha visível da camada é `(outro programa, motor nosso antigo)`? As do próprio dono da camada
+/// (o Explorer) e as nossas não contam.
+fn ocupante(classe: &str, pid: u32, dono: u32, eu: u32) -> (bool, bool) {
+    if pid == dono || pid == eu {
+        (false, false)
+    } else if classe == "IlhotaPapel" {
+        (false, true)
+    } else {
+        (true, false)
+    }
 }
 
 /// Retângulo da tela nas coordenadas do pai.
@@ -188,6 +199,14 @@ mod tests {
         let novos = [("B".to_string(), r(0)), ("C".to_string(), r(1920)), ("A".to_string(), r(-1920))];
         assert_eq!(casar(&["A", "B", "Z"], &novos), [Some(2), Some(0), None]);
         assert_eq!(novos[casar(&["A"], &novos)[0].unwrap()].1.left, -1920);
+    }
+
+    #[test]
+    fn explorer_nao_ocupa_a_camada() {
+        assert_eq!(ocupante("Qualquer", 10, 10, 99), (false, false));
+        assert_eq!(ocupante("WPEDesktopDX11Window", 20, 10, 99), (true, false));
+        assert_eq!(ocupante("IlhotaPapel", 20, 10, 99), (false, true));
+        assert_eq!(ocupante("IlhotaPapel", 99, 10, 99), (false, false));
     }
 
     #[test]
