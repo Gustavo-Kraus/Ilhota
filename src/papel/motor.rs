@@ -485,12 +485,14 @@ struct Superficie {
     sujo: u8,
     visivel: bool,
     falhou: bool,
+    /// Já registrou que a cadeia de troca não abriu.
+    avisou: bool,
     acao: Acao,
 }
 
 impl Superficie {
     fn nova(tela: Tela) -> Self {
-        Superficie { tela, cadeia: None, cena: None, t: 0.0, sujo: 2, visivel: false, falhou: false, acao: Acao::Continuar }
+        Superficie { tela, cadeia: None, cena: None, t: 0.0, sujo: 2, visivel: false, falhou: false, avisou: false, acao: Acao::Continuar }
     }
 
     fn tam(&self) -> (u32, u32) {
@@ -507,8 +509,13 @@ impl Superficie {
         }
     }
 
-    fn soltar(&mut self) {
-        (self.cadeia, self.cena, self.sujo) = (None, None, 2);
+    fn soltar(&mut self, ctx: &ID3D11DeviceContext) {
+        (self.cadeia, self.cena, self.sujo, self.avisou) = (None, None, 2, false);
+        // o D3D11 destrói a cadeia com atraso; sem isto, criar outra na mesma janela é recusado
+        unsafe {
+            ctx.ClearState();
+            ctx.Flush();
+        }
     }
 }
 
@@ -554,10 +561,8 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                     telas.retain_mut(|s| {
                         let fica = novas.iter().any(|n| n.hwnd == s.tela.hwnd);
                         if !fica {
-                            s.soltar();
+                            s.soltar(&gpu.ctx);
                             unsafe {
-                                gpu.ctx.ClearState();
-                                gpu.ctx.Flush();
                                 let _ = PostMessageW(HWND(ctl as _), WM_SOLTA, WPARAM(s.tela.hwnd as usize), LPARAM(0));
                             }
                         }
@@ -569,7 +574,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                                 let antes = s.tam();
                                 s.tela = n;
                                 if s.tam() != antes {
-                                    s.soltar();
+                                    s.soltar(&gpu.ctx);
                                 }
                                 s.sujo = 2;
                             }
@@ -585,6 +590,11 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                             s.cena = None;
                         }
                         (s.falhou, s.sujo) = (false, 2);
+                    }
+                    // o que continuar quebrado é registrado de novo; o que saiu não fica para trás
+                    if !problemas.is_empty() {
+                        problemas.clear();
+                        gravar_problemas(&problemas);
                     }
                     estado = novo;
                     observar_em = Instant::now();
@@ -622,11 +632,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
             if s.acao == Acao::Parar {
                 if s.cadeia.is_some() {
                     s.mostrar(false);
-                    s.soltar();
-                    unsafe {
-                        gpu.ctx.ClearState();
-                        gpu.ctx.Flush();
-                    }
+                    s.soltar(&gpu.ctx);
                 }
                 continue;
             }
@@ -660,8 +666,12 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                 match gpu.cadeia(HWND(s.tela.hwnd as _), tam) {
                     Ok(c) => s.cadeia = Some(c),
                     // janela que acabou de morrer (Explorer reiniciado): a thread das janelas troca
-                    Err(_) => {
+                    Err(e) => {
                         perdido |= gpu.perdido();
+                        if !s.avisou && unsafe { IsWindow(HWND(s.tela.hwnd as _)).as_bool() } {
+                            s.avisou = true;
+                            crate::log(&format!("papel: não abri a cadeia de troca ({e})"));
+                        }
                         continue;
                     }
                 }
@@ -696,7 +706,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                 crate::log(&format!("papel: {id}: {e}"));
                 s.falhou = true;
                 s.mostrar(false);
-                s.soltar();
+                s.soltar(&gpu.ctx);
                 if previa.is_none() {
                     problemas.insert(s.tela.id.clone(), e);
                     gravar_problemas(&problemas); // antes do aviso: a ilha lê ao recebê-lo
@@ -710,7 +720,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
             }
             recriado = true;
             crate::log("papel: dispositivo de vídeo perdido; recriando");
-            telas.iter_mut().for_each(Superficie::soltar);
+            telas.iter_mut().for_each(|s| s.soltar(&gpu.ctx));
             gpu = Gpu::nova(D3D_DRIVER_TYPE_HARDWARE).unwrap_or_else(|e| sem_video(&e));
         }
 
