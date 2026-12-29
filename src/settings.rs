@@ -775,7 +775,7 @@ pub fn draw(r: &mut Renderer, cfg: &Config, t: &Theme, isl: Rect, alpha: f32, v:
                 let gap = 4.0 * s;
                 // cresce para a esquerda quando os nomes não cabem
                 let widest = opts.iter().map(|(_, l)| r.text_width(l, 11.5 * s, true)).fold(0.0, f32::max) + 20.0 * s;
-                let cw = (widest * n + gap * (n - 1.0)).clamp(ctl.w, row.w * 0.6);
+                let cw = (widest * n + gap * (n - 1.0)).min(row.w * 0.6).max(ctl.w);
                 let ctl = Rect::new(ctl.x + ctl.w - cw, ctl.y, cw, ctl.h);
                 let w = (ctl.w - gap * (n - 1.0)) / n;
                 for (k, (value, label)) in opts.iter().enumerate() {
@@ -962,6 +962,21 @@ fn preview(r: &mut Renderer, cfg: &Config, t: &Theme, area: Rect, a: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ao fechar, a página ainda é desenhada enquanto o painel encolhe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desenha_em_painel_estreito() {
+        let cfg = Config::default();
+        let mut r = Renderer::new(1000, 700, 1.25, "").unwrap();
+        let t = Theme::from(&cfg);
+        for cat in 0..CATS.len() {
+            let v = View { cat, ..Default::default() };
+            for w in (100..1000).step_by(20) {
+                draw(&mut r, &cfg, &t, Rect::new(0.0, 0.0, w as f32, 690.0), 1.0, &v, None, true);
+            }
+        }
+    }
 
     #[test]
     fn get_set_roundtrip() {
