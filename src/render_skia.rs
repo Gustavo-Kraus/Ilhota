@@ -17,6 +17,10 @@ struct Art {
     color: Option<Color>,
 }
 
+const TETO_LAYOUTS: usize = 150;
+/// Bem mais que uma tela cheia de texto usa.
+const TETO_GLIFOS: usize = 6000;
+
 pub struct Renderer {
     pub width: i32,
     pub height: i32,
@@ -31,7 +35,11 @@ pub struct Renderer {
     fonts: Rc<RefCell<Fontes>>,
     family: Option<String>,
     /// Texto já diagramado: (texto, tamanho*10, estilo, largura de quebra) → buffer.
-    layouts: HashMap<Chave, Buffer>,
+    /// Textos montados e o quadro em que cada um apareceu por último.
+    layouts: HashMap<Chave, (Buffer, u32)>,
+    quadro: u32,
+    /// Passando disto, os que saíram da tela são soltos (cada um pesa de 4 a 18 KB).
+    teto: usize,
     art: Option<Art>,
     /// Capa que já falhou ao decodificar: não tenta de novo a cada quadro.
     falhou: Option<u64>,
@@ -209,6 +217,8 @@ impl Renderer {
             fonts: fontes(),
             family: None,
             layouts: HashMap::new(),
+            quadro: 0,
+            teto: TETO_LAYOUTS,
             art: None,
             falhou: None,
             images: HashMap::new(),
@@ -268,11 +278,28 @@ impl Renderer {
     }
 
     pub fn begin(&mut self) {
+        self.solta_layouts();
         self.pix.fill(tiny_skia::Color::TRANSPARENT);
         self.clips.clear();
         self.mask = self.mask.take().filter(|m| (m.width(), m.height()) == (self.pix.width(), self.pix.height()));
         self.mask_ok = false;
         self.rot = Transform::identity();
+    }
+
+    /// Quadro novo: com o cache cheio, fica só o que apareceu nos últimos quadros. O teto
+    /// acompanha o que a janela usa, para uma tela cheia de texto não refazer isto sempre.
+    fn solta_layouts(&mut self) {
+        self.quadro = self.quadro.wrapping_add(1);
+        if self.layouts.len() > self.teto {
+            let q = self.quadro;
+            self.layouts.retain(|_, l| q.wrapping_sub(l.1) <= 30);
+            self.teto = (self.layouts.len() * 2).max(TETO_LAYOUTS);
+        }
+        // a cosmic-text guarda cada letra em cada tamanho e fração de pixel, sem limite
+        let glifos = &mut self.fonts.borrow_mut().glifos.image_cache;
+        if glifos.len() > TETO_GLIFOS {
+            *glifos = Default::default();
+        }
     }
 
     /// Cópia dos pixels de `a`, para repor depois com `repoe`.
@@ -678,10 +705,9 @@ impl Renderer {
     /// Diagrama (com cache) e devolve a chave.
     fn layout(&mut self, s: &str, size: f32, estilo: u8, wrap_w: Option<f32>) -> Chave {
         let key = (s.to_string(), (size * 10.0) as u32, estilo, wrap_w.map(|w| w as u32).unwrap_or(0));
-        if !self.layouts.contains_key(&key) {
-            if self.layouts.len() > 800 {
-                self.layouts.clear();
-            }
+        if let Some(l) = self.layouts.get_mut(&key) {
+            l.1 = self.quadro;
+        } else {
             let fam = self.family.clone();
             let familia = match &fam {
                 _ if estilo == FIXA => Family::Monospace,
@@ -689,14 +715,14 @@ impl Renderer {
                 None => Family::SansSerif,
             };
             let buf = diagrama(&mut self.fonts.borrow_mut().sis, s, size, estilo == NEGRITO, familia, wrap_w, false);
-            self.layouts.insert(key.clone(), buf);
+            self.layouts.insert(key.clone(), (buf, self.quadro));
         }
         key
     }
 
     fn width_of(&mut self, s: &str, size: f32, bold: bool) -> f32 {
         let key = self.layout(s, size, bold as u8, None);
-        self.layouts[&key].layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
+        self.layouts[&key].0.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
     }
 
     pub fn text_width(&mut self, s: &str, size: f32, bold: bool) -> f32 {
@@ -712,7 +738,7 @@ impl Renderer {
             (Some(a), Some(b)) => Some(cruza(a, b)),
             (a, b) => a.or(b),
         };
-        let Some(buf) = self.layouts.get(key) else { return };
+        let Some((buf, _)) = self.layouts.get(key) else { return };
         letras(&mut self.pix, &mut self.fonts.borrow_mut(), self.rot, buf, x, y, w, c, clip);
     }
 
@@ -722,7 +748,7 @@ impl Renderer {
             return;
         }
         let mut key = self.layout(s, size, FIXA, None);
-        let larg = self.layouts[&key].layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
+        let larg = self.layouts[&key].0.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
         if larg > r.w + 0.5 {
             // todas as letras têm a mesma largura: dá para contar quantas cabem com as reticências
             let n = (r.w / larg * s.chars().count() as f32) as usize;
@@ -1387,5 +1413,41 @@ mod testes {
                 assert_eq!(px[(y * 200 + x) * 4 + 3] > 0, dentro, "pixel {x},{y}");
             }
         }
+    }
+
+    #[test]
+    fn cache_de_textos_solta_o_que_saiu_da_tela() {
+        let mut r = Renderer::new(300, 60, 1.0, "").unwrap();
+        for i in 0..2000 {
+            r.begin();
+            r.text_width("fixo", 12.0, false);
+            r.text_width(&format!("{i}%"), 12.0, false);
+        }
+        assert!(r.layouts.len() <= TETO_LAYOUTS + 2, "{}", r.layouts.len());
+        // uma tela com muito texto guarda todos entre um quadro e outro
+        for _ in 0..5 {
+            r.begin();
+            (0..600).for_each(|i| drop(r.text_width(&format!("linha {i}"), 12.0, false)));
+        }
+        r.begin();
+        assert!(r.layouts.len() >= 600);
+    }
+
+    #[test]
+    fn cache_de_letras_tem_limite() {
+        let mut r = Renderer::new(400, 60, 1.0, "").unwrap();
+        #[cfg(target_env = "gnu")]
+        let uso = || unsafe { libc::mallinfo2().uordblks } / 1024;
+        #[cfg(target_env = "gnu")]
+        let antes = uso();
+        let mut maior = 0;
+        for i in 0..1200 {
+            r.begin();
+            r.text("abcdefghijklmnopqrstuvwxyz", Rect::new(i as f32 * 0.13, 0.0, 400.0, 60.0), 9.0 + (i % 150) as f32 * 0.1, [1.0; 4], Align::Left, false);
+            maior = maior.max(r.fonts.borrow().glifos.image_cache.len());
+        }
+        #[cfg(target_env = "gnu")]
+        eprintln!("letras: {maior} no máximo, {} KB a mais", uso() as i64 - antes as i64);
+        assert!(maior > 1000 && maior <= TETO_GLIFOS + 100, "{maior}");
     }
 }

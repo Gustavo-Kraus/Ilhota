@@ -31,6 +31,13 @@ pub mod terminal;
 pub mod w32;
 
 pub fn main() {
+    // As telas do lançador e as sombras têm uns 4 MB cada. Sem isto a glibc passa a guardá-las
+    // no meio da memória miúda depois do primeiro uso, e ela não encolhe mais (até 40 MB a mais).
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 20);
+    }
     let args: Vec<String> = std::env::args().collect();
     match crate::inicio::comandos(&args) {
         Ok(true) => return,

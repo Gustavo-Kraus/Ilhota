@@ -405,7 +405,7 @@ pub fn aberta(chave: &str) -> bool {
 /// `janela chave` · `espera ms` · `mover x y` · `clicar x y` · `duplo x y` · `direito x y` ·
 /// `apertar x y` · `soltar x y` · `roda x y dentes` · `tecla ctrl+shift+F5` · `texto olá` ·
 /// `aviso msg wp lp` · `meio x y` · `sair` · `largar x y caminho` · `foto nome` (grava o quadro atual em $ILHOTA_FOTOS/nome.png) · `fechar` ·
-/// `mods ctrl+shift` · `png arquivo` (como se colasse a imagem).
+/// `memoria nome` · `mods ctrl+shift` · `png arquivo` (como se colasse a imagem).
 #[cfg(debug_assertions)]
 fn roteiro() {
     static UMA: std::sync::Once = std::sync::Once::new();
@@ -486,6 +486,20 @@ fn roteiro() {
                 // aviso para a ilha: mensagem wp lp
                 "aviso" => crate::platform::post(0, x as u32, y as usize, n.get(2).copied().unwrap_or(0.0) as isize),
                 "fechar" => fechar(&chave),
+                // memoria nome [apara]: CPU gasta, em uso, livre no malloc e residente
+                "memoria" => {
+                    let t = Instant::now();
+                    if resto.ends_with("apara") {
+                        unsafe { libc::malloc_trim(0) };
+                        eprintln!("MEM aparar levou {:?}", t.elapsed());
+                    }
+                    let m = unsafe { libc::mallinfo2() };
+                    let rss = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                    let kb = |k: &str| rss.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).unwrap_or("?").to_string();
+                    let mut c: libc::timespec = unsafe { std::mem::zeroed() };
+                    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut c) };
+                    eprintln!("MEM {resto}: cpu {} ms uso {} livre {} mmap {} anon {} shm {}", c.tv_sec * 1000 + c.tv_nsec / 1_000_000, m.uordblks / 1024, m.fordblks / 1024, m.hblkhd / 1024, kb("RssAnon:"), kb("RssShmem:"));
+                }
                 _ => eprintln!("roteiro: não entendi: {l}"),
             }
         }
@@ -1038,6 +1052,14 @@ impl Host {
         (i.cx.w, i.cx.h) = (pw, ph);
         i.r.set_scale(i.cx.s);
         let _ = i.r.resize(pw as i32, ph as i32);
+        // a reserva de quadros só cresce: quem encolheu começa outra (os quadros em uso
+        // continuam valendo até o compositor soltar)
+        let quadro = i.r.width as usize * i.r.height as usize * 4;
+        if i.pool.len() > 4 * quadro {
+            if let Ok(p) = SlotPool::new(2 * quadro, &self.shm) {
+                i.pool = p;
+            }
+        }
         self.manda(id, Evento::Tamanho);
     }
 
