@@ -99,7 +99,9 @@ impl Guarda {
         let escolheu = (ligado, &self.estado.monitores) != (antes.0, &antes.1);
         // parado por ocupação ou defeito: mexer num controle deslizante não fica reabrindo
         self.abrir = ligado && (self.abrir || escolheu || matches!(self.situacao, SituacaoMotor::Desligado | SituacaoMotor::Rodando));
-        if antes.0 && !ligado {
+        // desligado e sem nenhum papel marcado em uso: o aviso de defeito não tem mais do que falar
+        let resolvido = !ligado && matches!(self.situacao, SituacaoMotor::ComProblema(_)) && !self.estado.monitores.values().any(|p| self.estado.problemas.contains(p));
+        if antes.0 && !ligado || resolvido {
             self.situacao = SituacaoMotor::Desligado;
         }
     }
@@ -507,6 +509,20 @@ mod tests {
     }
 
     #[test]
+    fn remover_o_papel_com_defeito_tira_o_aviso() {
+        let mut g = ligada();
+        g.saiu(Some(1), 100, &[], &mons(), false);
+        g.saiu(Some(1), 101, &[], &mons(), false);
+        g.mudar(|e| e.geral.volume = 0.1);
+        assert!(matches!(g.situacao, SituacaoMotor::ComProblema(_)));
+        g.mudar(|e| {
+            e.monitores.remove("a");
+            e.problemas.remove("chuva");
+        });
+        assert_eq!(g.situacao, SituacaoMotor::Desligado);
+    }
+
+    #[test]
     fn codigo_3_nao_conta_como_queda() {
         let mut g = ligada();
         for t in [100, 101] {
@@ -574,10 +590,15 @@ mod tests {
         let Some(_) = std::env::var_os("ILHOTA_MOTOR_EXE") else { return };
         mudar(|e| *e = Estado { ligado: true, monitores: BTreeMap::from([("a".to_string(), "chuva".to_string())]), ..Default::default() });
         esperar("abrir", || pid().is_some_and(vivo));
-        let primeiro = pid().unwrap();
+        let antigo = pid().unwrap();
         mudar(|e| e.geral.volume = 0.1);
         std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(pid(), Some(primeiro), "mudar não reabre");
+        assert_eq!(pid(), Some(antigo), "mudar não reabre");
+        // com o motor vivo e nada mudado, "Tentar de novo" troca o processo
+        tentar_de_novo();
+        esperar("trocar de motor", || pid().is_some_and(|p| p != antigo && vivo(p)));
+        assert!(!vivo(antigo) && guarda().quedas.is_empty());
+        let primeiro = pid().unwrap();
         matar();
         esperar("reabrir", || pid().is_some_and(|p| p != primeiro && vivo(p)));
         let segundo = pid().unwrap();
