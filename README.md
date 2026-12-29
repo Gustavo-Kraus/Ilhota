@@ -109,6 +109,8 @@ Quem está falando na call (mutar/ensurdecer dali) e o que o Claude Code está f
 
 **E também:** dock com lupa, miniaturas das janelas, pilhas de Downloads e mini player · explorador de arquivos próprio (Alt+X) com abas, prévia e OneDrive · pop-ups de volume e brilho · notificações do Windows · texto da tela (OCR) e conta-gotas · Home Assistant · atividades ao vivo para scripts · atualização automática e assinada.
 
+**Escolher arquivos (opcional, desligado):** em Configurações → "Usar o explorador da Ilhota para escolher arquivos" (`own_file_dialog = true`), as janelas Abrir/Salvar de outros programas e o "Mostrar na pasta" do navegador abrem no explorador da Ilhota. Esc ou Cancelar volta para a janela do Windows. Programas como administrador continuam com a do Windows.
+
 ## Instalar
 
 1. Baixe o [`ilhota.exe`](https://github.com/Gustavo-Kraus/Ilhota/releases/latest/download/ilhota.exe).
@@ -150,6 +152,7 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
   Ctrl+L, Ctrl+F, Ctrl+H (ocultos), Ctrl+P/Alt+P (prévia), Esc (fecha a prévia),
   Ctrl+T/Ctrl+W/Ctrl+Tab (abas), clique do meio abre pasta em aba nova,
   Alt+Enter (propriedades).
+  Barra de endereço: Ctrl+C copia o caminho, Ctrl+V cola e abre (ou botão direito).
   Busca nas subpastas (Enter na caixa de busca) e Acesso rápido igual ao do Windows.
 - Ilha fechada viva: as barrinhas dançam no ritmo do som que está saindo, o selo do
   Claude respira, os pontinhos fazem onda e a troca música ↔ Claude desliza. Só roda

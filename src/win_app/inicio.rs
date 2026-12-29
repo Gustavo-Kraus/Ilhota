@@ -17,7 +17,9 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, id_object: 
     }
     let mut buf = [0u16; 64];
     let n = GetClassNameW(h, &mut buf) as usize;
-    if String::from_utf16_lossy(&buf[..n]) == transfer::COPY_CLASS {
+    let classe = String::from_utf16_lossy(&buf[..n]);
+    explorer::seletor::janela_apareceu(h, &classe);
+    if classe == transfer::COPY_CLASS {
         let main = HWND_MAIN.with(|h| *h.borrow());
         let _ = PostMessageW(HWND(main as _), transfer::WM_TRANSFER, WPARAM(0), LPARAM(0));
     }
@@ -520,6 +522,7 @@ pub(super) fn main() -> Result<()> {
         with_app(|a| {
             a.layout();
             explorer::set_defaults(a.cfg.own_explorer, a.theme.accent);
+            explorer::seletor::ON.store(a.cfg.own_file_dialog, Ordering::Relaxed);
             a.update_hook();
             a.hotkey_text = hotkeys_key(&a.cfg);
             a.update_phone();

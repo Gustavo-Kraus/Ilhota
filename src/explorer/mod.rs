@@ -2,6 +2,7 @@
 //! Alt+Tab), desenhada com o mesmo renderizador da ilha. Só existe enquanto
 //! está aberta: fechar devolve toda a memória.
 
+mod arquivos;
 pub mod batch;
 mod busca;
 mod comandos;
@@ -17,6 +18,7 @@ mod navegar;
 mod pares;
 mod previa;
 mod selecao;
+pub mod seletor;
 pub mod shell;
 pub mod sizes;
 
@@ -178,6 +180,9 @@ enum Hit {
     /// Botão da barra de comandos.
     Cmd(u8),
     Sort,
+    PickOk,
+    PickCancel,
+    PickName,
     /// Botões da janela (a barra de título é a faixa das abas).
     WinMin,
     WinMax,
@@ -206,6 +211,8 @@ enum Edit {
     Rename(usize),
     /// Nome base para renomear estes itens em lote (na barra de endereço).
     Batch,
+    /// Nome do arquivo no modo de escolha.
+    Name,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -284,6 +291,9 @@ struct TabState {
 
 struct Explorer {
     hwnd: HWND,
+    /// Modo de escolha (no lugar do diálogo Abrir/Salvar de outro programa).
+    pick: Option<seletor::Pick>,
+    pick_name: String,
     r: Renderer,
     pal: Pal,
     s: f32,
@@ -315,6 +325,8 @@ struct Explorer {
     edit: Option<Edit>,
     text: String,
     caret: usize,
+    /// Todo o texto do endereço está selecionado (só vale com `Edit::Address`).
+    text_all: bool,
     search: String,
     show_preview: bool,
     preview: Option<shell::Preview>,
@@ -349,7 +361,7 @@ struct Explorer {
     /// Acesso rápido lido pela thread (ela deixa aqui e avisa com WM_QUICK).
     quick_recebe: std::sync::Arc<std::sync::Mutex<Option<Vec<PathBuf>>>>,
     /// Compactar/extrair em andamento: a thread deixa o resultado aqui (`Some` = ocupado).
-    arquivo: Option<std::sync::Arc<std::sync::Mutex<Option<(u32, Result<PathBuf, String>)>>>>,
+    arquivo: Option<std::sync::Arc<std::sync::Mutex<Option<(arquivos::Pedido, Result<PathBuf, String>)>>>>,
     /// Última ação que dá para desfazer: (texto, ação, quando).
     undo: Option<(String, UndoOp, std::time::Instant)>,
     /// Downloads: o que dá para jogar fora (arquivos, bytes).
@@ -466,6 +478,13 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
         if let Ok(v) = std::env::var("ILHOTA_SNAP_ROLAGEM") {
             let px = if v == "fim" { f32::MAX } else { v.parse::<f32>().unwrap_or(0.0) * e.s };
             e.scroll = px.clamp(0.0, e.max_scroll());
+        }
+        // barra de endereço: ILHOTA_SNAP_COLAR cola este texto; ILHOTA_SNAP_ENDERECO mostra o caminho selecionado
+        if let Ok(v) = std::env::var("ILHOTA_SNAP_COLAR") {
+            e.abrir_colado(&v);
+        }
+        if std::env::var_os("ILHOTA_SNAP_ENDERECO").is_some() {
+            e.editar_endereco();
         }
         e.hover = None;
         // os ícones/miniaturas chegam da linha de fundo: espera todos (até 10 s)
@@ -650,13 +669,7 @@ pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::pat
             x.navigate(Some(folder.to_path_buf()), true);
         }
         if let Some(sel) = select {
-            let want = sel.to_string_lossy().to_lowercase();
-            if let Some(i) = x.view.iter().position(|&k| x.all.get(k).is_some_and(|en| en.path.to_string_lossy().to_lowercase() == want)) {
-                x.sel = Some(i);
-                x.multi.clear();
-                x.multi.insert(i);
-                x.anchor = Some(i);
-            }
+            x.selecionar_caminho(sel);
         }
         x.invalidate();
         x.hwnd
@@ -862,10 +875,69 @@ fn expand_env(s: &str) -> String {
     out
 }
 
+/// Primeira linha não vazia do texto colado, sem espaços nem aspas nas pontas.
+fn limpar_caminho(s: &str) -> &str {
+    s.lines().map(|l| l.trim().trim_matches('"').trim()).find(|l| !l.is_empty()).unwrap_or("")
+}
+
+/// Para onde leva o que foi digitado ou colado na barra de endereço.
+#[derive(Debug, PartialEq)]
+enum Destino {
+    Computador,
+    Pasta(PathBuf),
+    Arquivo(PathBuf),
+    Nada,
+}
+
+fn destino(t: &str) -> Destino {
+    if t.is_empty() || t.eq_ignore_ascii_case("este computador") {
+        return Destino::Computador;
+    }
+    // o shell do Windows recusa "/" (caminho copiado do Git Bash, por exemplo)
+    let p = PathBuf::from(expand_env(t).replace('/', "\\"));
+    if p.is_dir() {
+        Destino::Pasta(p)
+    } else if p.exists() {
+        // absoluto: a pasta dele e o item na lista precisam bater
+        Destino::Arquivo(std::path::absolute(&p).unwrap_or(p))
+    } else {
+        Destino::Nada
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::janela::{caption_buttons, caption_ht};
+
+    #[test]
+    fn limpa_o_caminho_colado() {
+        assert_eq!(limpar_caminho("  \"C:\\Meus Arquivos\"  "), "C:\\Meus Arquivos");
+        assert_eq!(limpar_caminho("\r\n   \r\nD:\\a\r\nE:\\b"), "D:\\a");
+        assert_eq!(limpar_caminho(" \"\" \n"), "");
+        let longo = format!("C:\\{}", "ação\\".repeat(80));
+        assert!(longo.chars().count() > 300);
+        assert_eq!(limpar_caminho(&format!("\"{longo}\"")), longo);
+    }
+
+    #[test]
+    fn destino_do_endereco() {
+        let dir = std::env::temp_dir().join(format!("ilhota-endereço-{}", std::process::id()));
+        let arq = dir.join("relatório.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&arq, "x").unwrap();
+        std::env::set_var("ILHOTA_DEST", &dir);
+        assert_eq!(destino(""), Destino::Computador);
+        assert_eq!(destino("Este Computador"), Destino::Computador);
+        assert_eq!(destino(dir.to_str().unwrap()), Destino::Pasta(dir.clone()));
+        assert_eq!(destino("%ILHOTA_DEST%"), Destino::Pasta(dir.clone()));
+        assert_eq!(destino("%ILHOTA_DEST%/relatório.txt"), Destino::Arquivo(arq));
+        assert_eq!(destino("%ILHOTA_DEST%\\não-existe"), Destino::Nada);
+        // compara o texto: PathBuf trata "/" e "\\" como iguais
+        let com_barra = dir.to_str().unwrap().replace('\\', "/");
+        assert!(matches!(destino(&com_barra), Destino::Pasta(p) if p.to_str() == dir.to_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rolagem_da_lateral() {

@@ -15,7 +15,7 @@ impl Explorer {
             if !matches!(hit, Some(Hit::Row(i)) if Some(Edit::Rename(i)) == self.edit) {
                 self.commit_rename();
             }
-        } else if self.edit.is_some() && !matches!(hit, Some(Hit::Address) | Some(Hit::Search)) {
+        } else if self.edit.is_some() && !matches!(hit, Some(Hit::Address) | Some(Hit::Search) | Some(Hit::PickName)) {
             self.edit = None;
         }
         // um botão da janela apertado antes e solto fora não age mais
@@ -27,6 +27,8 @@ impl Explorer {
                 Some(Some(p)) if Some(&p) != self.path.as_ref() => self.navigate(Some(p), true),
                 // a migalha 0 sem caminho é "Este Computador"
                 Some(None) if k == 0 && self.path.is_some() => self.navigate(None, true),
+                // a pasta atual (a última): edita o endereço
+                Some(_) if k + 1 == self.crumb_paths.len() => self.editar_endereco(),
                 _ => {}
             },
             Some(Hit::Cmd(c)) => match c {
@@ -86,10 +88,10 @@ impl Explorer {
                 self.update_preview(false);
             }
             Some(Hit::Address) => {
-                if self.edit != Some(Edit::Address) {
-                    self.text = self.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                    self.caret = self.text.chars().count();
-                    self.edit = Some(Edit::Address);
+                if self.edit == Some(Edit::Address) {
+                    self.text_all = false;
+                } else {
+                    self.editar_endereco();
                 }
             }
             Some(Hit::Search) => {
@@ -143,6 +145,7 @@ impl Explorer {
                     self.click_item(i, ctrl, shift);
                 }
                 self.press = Some((x, y, i));
+                self.pick_seguir();
             }
             Some(Hit::Drive(i)) => self.set_single(i),
             Some(Hit::Content) => {
@@ -150,6 +153,12 @@ impl Explorer {
                     self.clear_sel();
                     unsafe { SetTimer(self.hwnd, T_PREVIEW, 60, None) };
                 }
+            }
+            Some(Hit::PickOk) => self.pick_confirmar(),
+            Some(Hit::PickCancel) => self.pick_cancelar(),
+            Some(Hit::PickName) => {
+                self.caret = self.pick_name.chars().count();
+                self.edit = Some(Edit::Name);
             }
             Some(Hit::DownloadPreview) => self.update_preview(true),
             Some(Hit::PeekItem(j)) => {
@@ -231,7 +240,13 @@ impl Explorer {
             Some(Hit::PeekItem(j)) => {
                 if let PreviewKind::Folder(peek) = &self.preview_kind {
                     if let Some(e) = peek.items.get(j).filter(|e| !e.is_dir) {
-                        shell::open(&e.path);
+                        match self.pick {
+                            Some(p) => {
+                                let v = e.path.to_string_lossy().to_string();
+                                self.pick_enviar(p, &v);
+                            }
+                            None => shell::open(&e.path),
+                        }
                     }
                 }
             }
@@ -323,17 +338,16 @@ impl Explorer {
         match ch {
             0x0D => match edit {
                 Edit::Address => {
-                    let t = self.text.trim().trim_matches('"').to_string();
-                    self.edit = None;
-                    let expanded = expand_env(&t);
-                    if t.is_empty() || t.eq_ignore_ascii_case("este computador") {
-                        self.navigate(None, true);
-                    } else if Path::new(&expanded).is_dir() {
-                        self.navigate(Some(PathBuf::from(expanded)), true);
-                    } else if Path::new(&expanded).exists() {
-                        shell::open(Path::new(&expanded));
-                    } else {
-                        self.error = Some(format!("Não encontrei \"{t}\""));
+                    let t = limpar_caminho(&self.text).to_string();
+                    let d = destino(&t);
+                    if d != Destino::Nada {
+                        self.edit = None;
+                    }
+                    match d {
+                        Destino::Computador => self.navigate(None, true),
+                        Destino::Pasta(p) => self.navigate(Some(p), true),
+                        Destino::Arquivo(p) => shell::open(&p),
+                        Destino::Nada => self.error = Some(format!("Não encontrei \"{t}\"")),
                     }
                 }
                 Edit::Search => {
@@ -343,6 +357,10 @@ impl Explorer {
                 }
                 Edit::Rename(_) => self.commit_rename(),
                 Edit::Batch => self.commit_batch(),
+                Edit::Name => {
+                    self.edit = None;
+                    self.pick_confirmar();
+                }
             },
             0x1B => {
                 if edit == Edit::Search {
@@ -354,18 +372,83 @@ impl Explorer {
                 }
                 self.edit = None;
             }
+            // endereço: Ctrl+C e Ctrl+X levam o texto inteiro do campo
+            0x03 | 0x18 if edit == Edit::Address => {
+                if !self.text.is_empty() && crate::set_clipboard(&self.text) && ch == 0x18 {
+                    self.text.clear();
+                    self.caret = 0;
+                    self.text_all = false;
+                }
+            }
+            // Ctrl+V com tudo selecionado (ou campo vazio): cola e abre
+            0x16 if edit == Edit::Address && (self.text_all || self.text.is_empty()) => self.colar_e_abrir(),
+            // Ctrl+Backspace: o edit_char escreveria um caractere DEL
+            0x7F if edit == Edit::Address => {}
             _ => {
+                // letra ou Backspace com tudo selecionado: substitui tudo
+                if edit == Edit::Address && self.text_all && (ch >= 0x20 || ch == 0x08) {
+                    self.text.clear();
+                    self.caret = 0;
+                    self.text_all = false;
+                }
                 if edit == Edit::Search {
                     crate::edit_char(&mut self.search, &mut self.caret, ch);
                     self.clear_sel();
                     self.scroll = 0.0;
                     self.search_changed();
+                } else if edit == Edit::Name {
+                    crate::edit_char(&mut self.pick_name, &mut self.caret, ch);
                 } else {
                     crate::edit_char(&mut self.text, &mut self.caret, ch);
                 }
             }
         }
         self.invalidate();
+    }
+
+    /// Entra na edição do endereço com o caminho atual todo selecionado.
+    pub(super) fn editar_endereco(&mut self) {
+        self.text = self.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        self.caret = self.text.chars().count();
+        self.text_all = !self.text.is_empty();
+        self.edit = Some(Edit::Address);
+    }
+
+    pub(super) fn colar_e_abrir(&mut self) {
+        if let Some(t) = crate::clipboard_text() {
+            self.abrir_colado(&t);
+        }
+    }
+
+    /// Abre o caminho colado: pasta entra, arquivo só é selecionado (nunca aberto).
+    pub(super) fn abrir_colado(&mut self, colado: &str) {
+        let t = limpar_caminho(colado);
+        if t.is_empty() {
+            return;
+        }
+        let d = destino(t);
+        if d == Destino::Nada {
+            // fica no campo para corrigir
+            self.text = t.to_string();
+            self.caret = self.text.chars().count();
+            self.text_all = false;
+            self.edit = Some(Edit::Address);
+            self.error = Some(format!("Não encontrei \"{t}\""));
+            return;
+        }
+        self.edit = None;
+        match d {
+            Destino::Computador => self.navigate(None, true),
+            Destino::Pasta(p) => self.navigate(Some(p), true),
+            Destino::Arquivo(p) => {
+                if let Some(pasta) = p.parent() {
+                    self.navigate(Some(pasta.to_path_buf()), true);
+                    self.selecionar_caminho(&p);
+                    self.pick_seguir();
+                }
+            }
+            Destino::Nada => {}
+        }
     }
 
     /// Teclas especiais. Devolve true se tratou.
@@ -390,10 +473,19 @@ impl Explorer {
         if let Some(edit) = self.edit {
             let target = match edit {
                 Edit::Search => &mut self.search,
+                Edit::Name => &mut self.pick_name,
                 _ => &mut self.text,
             };
             let n = target.chars().count();
+            if [VK_LEFT.0, VK_RIGHT.0, VK_HOME.0, VK_END.0].contains(&vk) {
+                self.text_all = false;
+            }
             match vk {
+                v if v == VK_DELETE.0 && edit == Edit::Address && self.text_all => {
+                    target.clear();
+                    self.caret = 0;
+                    self.text_all = false;
+                }
                 v if v == VK_LEFT.0 => self.caret = self.caret.saturating_sub(1),
                 v if v == VK_RIGHT.0 => self.caret = (self.caret + 1).min(n),
                 v if v == VK_HOME.0 => self.caret = 0,
@@ -408,7 +500,11 @@ impl Explorer {
                         }
                     }
                 }
-                0x41 if ctrl => self.caret = n, // Ctrl+A no campo: vai para o fim
+                // Ctrl+A: no endereço seleciona tudo; nos outros campos vai para o fim
+                0x41 if ctrl => {
+                    self.caret = n;
+                    self.text_all = edit == Edit::Address && n > 0;
+                }
                 _ => return false,
             }
             self.invalidate();
@@ -456,6 +552,7 @@ impl Explorer {
                 self.set_look(on);
             }
             v if v == VK_ESCAPE.0 && self.look => self.set_look(false),
+            v if v == VK_ESCAPE.0 && self.pick.is_some() => self.pick_cancelar(),
             v if v == VK_ESCAPE.0 => {
                 if self.preview.is_some() {
                     self.close_preview(); // tira uma prévia que travou
@@ -469,11 +566,7 @@ impl Explorer {
                 self.switch_tab(next);
             }
             0x41 if ctrl => self.select_all(),
-            0x4C if ctrl => {
-                self.text = self.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                self.caret = self.text.chars().count();
-                self.edit = Some(Edit::Address);
-            }
+            0x4C if ctrl => self.editar_endereco(),
             0x45 | 0x46 if ctrl => {
                 if self.path.is_some() {
                     self.caret = self.search.chars().count();

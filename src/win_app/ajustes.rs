@@ -613,6 +613,7 @@ impl App {
         }
         self.layout();
         explorer::set_defaults(self.cfg.own_explorer, self.theme.accent);
+            explorer::seletor::ON.store(self.cfg.own_file_dialog, Ordering::Relaxed);
         self.update_hook();
         if hotkey_changed {
             self.hotkey_text = hotkeys_key(&self.cfg);

@@ -348,6 +348,7 @@ pub const ITEMS: &[Item] = &[
     it(ATAL, "launcher_search_url", "Busca na web", TX).h("{q} vira o texto digitado"),
     sec(ATAL, "Explorador"),
     it(ATAL, "own_explorer", "Abrir pastas e Win+E no explorador da Ilhota", T),
+    it(ATAL, "own_file_dialog", "Usar o explorador da Ilhota para escolher arquivos", T),
     // ---------- Integrações ----------
     sec(INTEG, "Celular"),
     it(INTEG, "phone", "Celular (KDE Connect)", T).h("Notificações, ligações e bateria do celular"),

@@ -111,6 +111,8 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
         let onedrive = fs::onedrive_roots();
         let mut e = Explorer {
             hwnd,
+            pick: None,
+            pick_name: String::new(),
             r,
             pal,
             s,
@@ -138,6 +140,7 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             edit: None,
             text: String::new(),
             caret: 0,
+            text_all: false,
             search: String::new(),
             show_preview: true,
             preview: None,
@@ -281,6 +284,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONUP => {
             let (x, y) = xy();
+            // barra de endereço: menu próprio de copiar/colar o caminho
+            let barra = with_win(hwnd, |e| {
+                if !matches!(e.hit(x, y), Some(Hit::Address | Hit::Crumb(_))) {
+                    return None;
+                }
+                if let Some(Edit::Rename(_)) = e.edit {
+                    e.commit_rename();
+                }
+                Some(e.path.clone())
+            });
+            if let Some(pasta) = barra.flatten() {
+                let menu = CreatePopupMenu().unwrap_or_default();
+                let pode_colar = windows::Win32::System::DataExchange::IsClipboardFormatAvailable(13 /* CF_UNICODETEXT */).is_ok();
+                let cinza = |ok: bool| if ok { MF_STRING } else { MF_STRING | MF_GRAYED };
+                let _ = AppendMenuW(menu, cinza(pasta.is_some()), 1, w!("Copiar caminho"));
+                let _ = AppendMenuW(menu, cinza(pode_colar), 2, w!("Colar e abrir"));
+                let mut pt = POINT { x: x as i32, y: y as i32 };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0;
+                let _ = DestroyMenu(menu);
+                match (cmd, pasta) {
+                    (1, Some(p)) => {
+                        crate::set_clipboard(&p.to_string_lossy());
+                    }
+                    (2, _) => {
+                        with_win(hwnd, |e| {
+                            e.colar_e_abrir();
+                            e.invalidate();
+                        });
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
             // o menu do Windows pode chamar a janela de volta: não segura o estado durante o menu
             let target = with_win(hwnd, |e| {
                 let h = e.hit(x, y);
@@ -441,6 +478,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if with_win(hwnd, |e| e.arquivo_chegou()).is_none() {
                         SetTimer(hwnd, T_ARQUIVO, 200, None);
                     }
+                }
+                super::seletor::T_PICK => {
+                    with_win(hwnd, |e| e.pick_conferir());
                 }
                 T_PREVIEW => {
                     with_win(hwnd, |e| e.update_preview(false));

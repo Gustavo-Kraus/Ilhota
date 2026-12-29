@@ -1,6 +1,7 @@
 //! Comandos do shell sobre os arquivos: verbos, renomear (um ou em lote),
 //! marcadores, cesta e as ações do menu de contexto.
 
+use super::arquivos::{self, Formato, Pedido};
 use super::*;
 use std::collections::HashSet;
 
@@ -191,10 +192,12 @@ impl Explorer {
         if items.len() >= 2 {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x10, format!("Renomear {} itens em lote…", items.len())));
         }
-        if items.len() == 1 && batch::is_zip(&items[0]) {
+        if items.len() == 1 && Formato::de(&items[0]).is_some() {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x12, "Extrair aqui".into()));
         } else {
-            v.push(MenuExtra::Item(EXTRA_FIRST + 0x11, "Compactar em .zip".into()));
+            for (k, f) in Formato::TODOS.iter().enumerate() {
+                v.push(MenuExtra::Item(EXTRA_FIRST + 0x60 + k as u32, format!("Compactar em .{}", f.ext())));
+            }
         }
         if items.iter().all(|p| p.is_file()) {
             for (k, (_, name)) in phones().iter().take(4).enumerate() {
@@ -207,9 +210,9 @@ impl Explorer {
         v
     }
 
-    /// Compacta (0x11) ou extrai (0x12) numa thread, para a janela seguir respondendo.
+    /// Compacta ou extrai numa thread, para a janela seguir respondendo.
     /// Um comando novo espera o anterior terminar.
-    fn arquivar(&mut self, k: u32, folder: &Path, items: &[PathBuf]) {
+    fn arquivar(&mut self, pedido: Pedido, folder: &Path, items: &[PathBuf]) {
         if self.arquivo.is_some() {
             self.error = Some("Espere a compactação ou extração anterior terminar".into());
             return;
@@ -219,12 +222,21 @@ impl Explorer {
         }
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
         self.arquivo = Some(slot.clone());
-        self.error = Some(if k == 0x11 { "Compactando…" } else { "Extraindo…" }.into());
+        self.error = Some(
+            match pedido {
+                Pedido::Compactar(_) => "Compactando…",
+                Pedido::Extrair => "Extraindo…",
+            }
+            .into(),
+        );
         let (hwnd, folder, items) = (self.hwnd.0 as isize, folder.to_path_buf(), items.to_vec());
         let _ = std::thread::Builder::new().name("explorer-arquivo".into()).spawn(move || {
-            let r = if k == 0x11 { batch::zip(&folder, &items) } else { batch::unzip(&items[0]) };
+            let r = match pedido {
+                Pedido::Compactar(f) => arquivos::compactar(f, &folder, &items),
+                Pedido::Extrair => arquivos::extrair(&items[0]),
+            };
             if let Ok(mut g) = slot.lock() {
-                *g = Some((k, r));
+                *g = Some((pedido, r));
             }
             // se a janela já fechou, a mensagem se perde e o Arc cai junto com o explorador
             unsafe {
@@ -236,21 +248,21 @@ impl Explorer {
     /// Chega o resultado de compactar/extrair (na thread da janela).
     pub(super) fn arquivo_chegou(&mut self) {
         let Some(slot) = self.arquivo.clone() else { return };
-        let Some((k, r)) = slot.lock().ok().and_then(|mut g| g.take()) else { return };
+        let Some((pedido, r)) = slot.lock().ok().and_then(|mut g| g.take()) else { return };
         self.arquivo = None;
         self.error = None;
-        match (k, r) {
-            (0x11, Ok(z)) => {
+        match (pedido, r) {
+            (Pedido::Compactar(_), Ok(z)) => {
                 crate::log(&format!("explorador: compactado em {}", z.display()));
                 let name = z.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 self.offer_undo(format!("Criado {name}"), UndoOp::Created(vec![z]));
             }
-            (0x11, Err(e)) => self.error = Some(format!("Não deu para compactar: {e}")),
-            (_, Ok(d)) => {
+            (Pedido::Compactar(_), Err(e)) => self.error = Some(format!("Não deu para compactar: {e}")),
+            (Pedido::Extrair, Ok(d)) => {
                 crate::log(&format!("explorador: extraído em {}", d.display()));
                 self.offer_undo("Extraído".into(), UndoOp::Created(vec![d]));
             }
-            (_, Err(e)) => self.error = Some(format!("Não deu para extrair: {e}")),
+            (Pedido::Extrair, Err(e)) => self.error = Some(format!("Não deu para extrair: {e}")),
         }
         self.rebuild_side();
         self.refresh();
@@ -265,8 +277,14 @@ impl Explorer {
                 self.begin_batch();
                 return;
             }
-            0x11 | 0x12 => {
-                self.arquivar(k, folder, items);
+            0x12 => {
+                self.arquivar(Pedido::Extrair, folder, items);
+                return;
+            }
+            0x60..=0x6F => {
+                if let Some(f) = Formato::TODOS.get((k - 0x60) as usize) {
+                    self.arquivar(Pedido::Compactar(*f), folder, items);
+                }
                 return;
             }
             0x40 => {

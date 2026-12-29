@@ -375,6 +375,8 @@ pub struct Config {
     pub explorer_hotkey: String,
     /// Pastas (dock, lançador, Win+E) abrem no explorador da Ilhota em vez do Windows.
     pub own_explorer: bool,
+    /// Abrir/Salvar de outros programas e "Mostrar na pasta" usam o explorador da Ilhota.
+    pub own_file_dialog: bool,
     /// Lançador (busca de programas, arquivos, contas...). Vazio = sem atalho.
     pub launcher_hotkey: String,
     /// Guarda (só na memória) os últimos textos copiados para o lançador.
@@ -603,6 +605,7 @@ impl Default for Config {
             api_port: 47821,
             explorer_hotkey: "Alt+X".into(),
             own_explorer: true,
+            own_file_dialog: false,
             launcher_hotkey: "Alt+Space".into(),
             launcher_clipboard: true,
             launcher_learn: true,

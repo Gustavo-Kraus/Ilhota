@@ -21,7 +21,8 @@ impl Explorer {
         let prev_w = if self.show_preview && w > 860.0 * s { PREV_W * s } else { 0.0 };
         // a lista (com cabeçalho e barra de status) é um cartão; a prévia, outro
         let card = Rect::new(side.w, top + gap, w - side.w - gap - if prev_w > 0.0 { prev_w + gap } else { 0.0 }, h - top - gap * 2.0);
-        let status = Rect::new(card.x, card.y + card.h - STATUS_H * s, card.w, STATUS_H * s);
+        let st_h = if self.pick.is_some() { 52.0 } else { STATUS_H } * s;
+        let status = Rect::new(card.x, card.y + card.h - st_h, card.w, st_h);
         let content = Rect::new(card.x, card.y, card.w, card.h - status.h);
         let preview = if self.look {
             // no meio da janela, por cima da lista
@@ -211,7 +212,8 @@ impl Explorer {
         let ai = Rect::new(addr.x + 10.0 * s, addr.y, addr.w - 20.0 * s, addr.h);
         self.crumb_paths.clear();
         if editing_addr {
-            draw_edit(&mut self.r, &self.text, self.caret, ai, 12.5 * s, fg, accent);
+            let tudo = self.text_all && self.edit == Some(Edit::Address); // o lote usa o mesmo campo
+            draw_edit(&mut self.r, &self.text, self.caret, ai, 12.5 * s, fg, accent, tudo);
         } else {
             // ícone + partes do caminho (cada uma leva para aquela pasta)
             let crumbs = self.crumbs();
@@ -264,7 +266,7 @@ impl Explorer {
         self.r.icon(G_SEARCH, Rect::new(search.x + 8.0 * s, search.y, 24.0 * s, search.h), 11.0 * s, dim);
         let si = Rect::new(search.x + 34.0 * s, search.y, search.w - 44.0 * s, search.h);
         if editing_search {
-            draw_edit(&mut self.r, &self.search, self.caret, si, 12.5 * s, fg, accent);
+            draw_edit(&mut self.r, &self.search, self.caret, si, 12.5 * s, fg, accent, false);
         } else if self.search.is_empty() {
             let place = self.path.as_ref().map(|p| format!("Pesquisar em {}", shell::display_name(p))).unwrap_or_else(|| "Pesquisar".into());
             self.r.text(&place, si, 12.0 * s, dim, Align::Left, false);
@@ -650,7 +652,7 @@ impl Explorer {
                 if self.edit == Some(Edit::Rename(i)) {
                     let name_r = Rect::new(tile.x + 6.0 * s, name_y, tile.w - 12.0 * s, 20.0 * s);
                     self.r.round_rect(name_r, 5.0 * s, [0.0, 0.0, 0.0, 0.7]);
-                    draw_edit(&mut self.r, &self.text, self.caret, name_r, 12.0 * s, fg, accent);
+                    draw_edit(&mut self.r, &self.text, self.caret, name_r, 12.0 * s, fg, accent, false);
                 } else {
                     // até duas linhas, como no Explorer
                     let name_r = Rect::new(tile.x + 4.0 * s, name_y, tile.w - 8.0 * s, 34.0 * s);
@@ -682,7 +684,7 @@ impl Explorer {
                 let box_r = Rect::new(name_rect.x - 4.0 * s, ry + 3.0 * s, name_rect.w + 8.0 * s, rh - 6.0 * s);
                 self.r.round_rect(box_r, 5.0 * s, [0.0, 0.0, 0.0, 0.7]);
                 self.r.round_rect(Rect::new(box_r.x, box_r.y + box_r.h - 2.0 * s, box_r.w, 2.0 * s), 1.0 * s, accent);
-                draw_edit(&mut self.r, &self.text, self.caret, Rect::new(name_rect.x, ry, name_rect.w, rh), 12.5 * s, fg, accent);
+                draw_edit(&mut self.r, &self.text, self.caret, Rect::new(name_rect.x, ry, name_rect.w, rh), 12.5 * s, fg, accent, false);
             } else {
                 let tag = batch::tag_of(&e.path);
                 let nr = if tag.is_some() { Rect::new(name_rect.x + 14.0 * s, name_rect.y, name_rect.w - 14.0 * s, name_rect.h) } else { name_rect };
@@ -768,10 +770,50 @@ impl Explorer {
             let base = self.text.trim();
             st = format!("Renomear {} itens: \"{base} (1)\", \"{base} (2)\"…   Enter confirma, Esc cancela", self.multi.len());
         }
+        // modo de escolha: a barra vira nome + Cancelar + confirmar
+        if let Some(p) = self.pick {
+            let y = l.status.y + 10.0 * s;
+            let h = l.status.h - 20.0 * s;
+            let mut x = l.status.x + l.status.w - 10.0 * s;
+            for (hit, t) in [(Hit::PickOk, Explorer::pick_botao(p.tipo)), (Hit::PickCancel, "Cancelar")] {
+                let w = self.r.text_width(t, 12.5 * s, true) + 28.0 * s;
+                x -= w;
+                let r = Rect::new(x, y, w, h);
+                let ok = hit == Hit::PickOk;
+                let base = if ok { with_alpha(accent, if self.hover == Some(hit) { 0.55 } else { 0.35 }) } else if self.hover == Some(hit) { hover_c } else { field };
+                self.r.round_rect(r, 7.0 * s, base);
+                self.r.text(t, r, 12.5 * s, fg, Align::Center, true);
+                hits.push((r, hit));
+                x -= 8.0 * s;
+            }
+            let left = l.status.x + 14.0 * s;
+            let msg = self.error.clone();
+            if p.tipo == seletor::Tipo::Salvar {
+                let editing = self.edit == Some(Edit::Name);
+                let r = Rect::new(left, y, (x - left).max(40.0 * s), h);
+                self.r.round_rect(r, 7.0 * s, if editing { with_alpha(accent, 0.18) } else { field });
+                let mut nome = self.pick_name.clone();
+                if editing {
+                    let at = nome.char_indices().nth(self.caret).map_or(nome.len(), |c| c.0);
+                    nome.insert(at, '|');
+                }
+                let t = match msg {
+                    Some(m) => format!("Nome: {nome}   ·   {m}"),
+                    None => format!("Nome: {nome}"),
+                };
+                self.r.text(&t, Rect::new(r.x + 10.0 * s, r.y, r.w - 20.0 * s, r.h), 12.5 * s, fg, Align::Left, false);
+                hits.push((r, Hit::PickName));
+            } else {
+                let t = msg.unwrap_or(st);
+                self.r.text(&t, Rect::new(left, y, x - left, h), 11.5 * s, dim, Align::Left, false);
+            }
+            st = String::new();
+        }
+
         // cesta com coisas: ações à direita da barra de status
         let mut st_right = l.status.x + l.status.w - 10.0 * s;
         let nb = self.basket.len();
-        if nb > 0 && !computer {
+        if nb > 0 && !computer && self.pick.is_none() {
             let here = self.deep.is_none();
             let acts: Vec<(Hit, String)> = if here {
                 vec![(Hit::BasketMove, "Mover para cá".into()), (Hit::BasketCopy, "Copiar para cá".into()), (Hit::BasketClear, "Esvaziar".into())]
@@ -1020,14 +1062,21 @@ fn wants_thumb(ext: &str) -> bool {
 }
 
 /// "OneDrive - Pessoal › Documentos › Faturas" (ou caminho com ›).
-fn draw_edit(r: &mut Renderer, text: &str, caret: usize, rect: Rect, size: f32, fg: Color, accent: Color) {
+#[allow(clippy::too_many_arguments)]
+fn draw_edit(r: &mut Renderer, text: &str, caret: usize, rect: Rect, size: f32, fg: Color, accent: Color, tudo: bool) {
     let s = r.scale;
     let before: String = text.chars().take(caret).collect();
     let tw = r.text_width(&before, size, false);
     let shift = (tw - rect.w + 4.0 * s).max(0.0);
     r.push_clip(rect);
+    if tudo {
+        // tudo selecionado (cursor no fim): fundo atrás do texto, sem cursor
+        r.round_rect(Rect::new(rect.x - shift, rect.y + rect.h * 0.2, tw, rect.h * 0.6), 0.0, with_alpha(accent, 0.35));
+    }
     r.text_raw(text, rect.x - shift, rect.y, rect.h, size, fg, false);
-    r.round_rect(Rect::new(rect.x - shift + tw, rect.y + rect.h * 0.25, 1.5 * s, rect.h * 0.5), 0.0, accent);
+    if !tudo {
+        r.round_rect(Rect::new(rect.x - shift + tw, rect.y + rect.h * 0.25, 1.5 * s, rect.h * 0.5), 0.0, accent);
+    }
     r.pop_clip();
 }
 

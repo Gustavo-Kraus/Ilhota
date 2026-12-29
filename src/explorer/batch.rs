@@ -1,4 +1,4 @@
-//! Ações em lote do explorador (renomear vários, zip, converter imagens),
+//! Ações em lote do explorador (renomear vários, converter imagens),
 //! marcadores coloridos e as pastas abertas há pouco.
 
 use std::collections::HashMap;
@@ -281,63 +281,16 @@ pub fn rename_pairs(plan: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
     ok
 }
 
-// ---------- zip ----------
+// ---------- nome livre ----------
 
-fn unique(p: PathBuf) -> PathBuf {
+/// O caminho, ou "nome (2).ext", "nome (3).ext"... se já existir.
+pub(super) fn unique(p: PathBuf) -> PathBuf {
     if !p.exists() {
         return p;
     }
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|c| !c.exists()).unwrap_or(p)
-}
-
-fn tar(args: &[&std::ffi::OsStr], cwd: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let exe = Path::new(&sys).join(r"System32\tar.exe");
-    let out = std::process::Command::new(exe).args(args).current_dir(cwd).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("falhou").to_string())
-    }
-}
-
-/// Compacta os itens (todos na mesma pasta) num .zip ao lado deles.
-pub fn zip(folder: &Path, items: &[PathBuf]) -> Result<PathBuf, String> {
-    let name = if items.len() == 1 {
-        items[0].file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Arquivos".into())
-    } else {
-        folder.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Arquivos".into())
-    };
-    let out = unique(folder.join(format!("{name}.zip")));
-    let mut args: Vec<std::ffi::OsString> = vec!["-a".into(), "-c".into(), "-f".into(), out.clone().into_os_string()];
-    for i in items {
-        if let Some(n) = i.file_name() {
-            args.push(n.to_os_string());
-        }
-    }
-    let refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
-    tar(&refs, folder)?;
-    Ok(out)
-}
-
-/// Extrai o .zip numa pasta com o nome dele.
-pub fn unzip(file: &Path) -> Result<PathBuf, String> {
-    let folder = file.parent().ok_or("sem pasta")?;
-    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Extraído".into());
-    let dest = unique(folder.join(stem));
-    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    let r = tar(&["-x".as_ref(), "-f".as_ref(), file.as_os_str(), "-C".as_ref(), dest.as_os_str()], folder);
-    if r.is_err() {
-        let _ = std::fs::remove_dir(&dest);
-    }
-    r.map(|_| dest)
-}
-
-pub fn is_zip(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
 // ---------- converter imagens ----------
@@ -456,7 +409,7 @@ mod tests {
         assert_eq!(m.get(r"c:\fotos"), Some(&4));
     }
 
-    /// Numa pasta temporária: renomear em lote, zip/unzip (tar do Windows) e BMP → PNG/JPG.
+    /// Numa pasta temporária: renomear em lote e BMP → PNG/JPG.
     #[test]
     fn real_files() {
         let dir = std::env::temp_dir().join(format!("ilhota-lote-{}", std::process::id()));
@@ -469,11 +422,6 @@ mod tests {
         assert_eq!(batch_rename(&files, "Nota").unwrap().len(), 3);
         assert_eq!(std::fs::read_to_string(dir.join("Nota (1).txt")).unwrap(), "b.txt");
         assert!(batch_rename(&[dir.join("Nota (1).txt")], "a/b").is_err());
-        let renamed: Vec<PathBuf> = (1..=3).map(|i| dir.join(format!("Nota ({i}).txt"))).collect();
-        let z = zip(&dir, &renamed).unwrap();
-        assert!(z.exists() && std::fs::metadata(&z).unwrap().len() > 0);
-        let out = unzip(&z).unwrap();
-        assert_eq!(std::fs::read_to_string(out.join("Nota (2).txt")).unwrap(), "a.txt");
         // BMP 1×1 vermelho
         let mut bmp = vec![b'B', b'M'];
         bmp.extend_from_slice(&58u32.to_le_bytes());
@@ -502,6 +450,5 @@ mod tests {
     fn kinds() {
         assert!(is_image(Path::new("a.JPEG")));
         assert!(!is_image(Path::new("a.txt")));
-        assert!(is_zip(Path::new(r"C:\a.ZIP")));
     }
 }

@@ -30,6 +30,14 @@ impl Explorer {
         self.invalidate();
     }
 
+    /// Seleciona o item deste caminho, se estiver na lista ("Mostrar na pasta" e colar).
+    pub(super) fn selecionar_caminho(&mut self, alvo: &Path) {
+        let want = alvo.to_string_lossy().to_lowercase();
+        if let Some(i) = self.view.iter().position(|&k| self.all.get(k).is_some_and(|en| en.path.to_string_lossy().to_lowercase() == want)) {
+            self.set_single(i);
+        }
+    }
+
     /// Clique num item: sozinho, Ctrl (alterna) ou Shift (intervalo).
     pub(super) fn click_item(&mut self, i: usize, ctrl: bool, shift: bool) {
         if self.path.is_none() {
@@ -88,9 +96,18 @@ impl Explorer {
             }
             return;
         }
-        let Some(e) = self.focused().cloned() else { return };
+        let Some(e) = self.focused().cloned() else {
+            // Enter sem nada marcado, salvando ou escolhendo pasta: confirma
+            if self.pick.is_some_and(|p| p.tipo != super::seletor::Tipo::Abrir) {
+                self.pick_confirmar();
+            }
+            return;
+        };
         if e.is_dir {
             self.navigate(Some(e.path), true);
+        } else if self.pick.is_some() {
+            self.pick_seguir();
+            self.pick_confirmar();
         } else {
             // vários selecionados: abre todos os arquivos (como o Explorer)
             let files: Vec<PathBuf> = self.multi.iter().filter_map(|&i| self.view.get(i)).map(|&k| &self.all[k]).filter(|x| !x.is_dir).map(|x| x.path.clone()).collect();
