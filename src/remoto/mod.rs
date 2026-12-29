@@ -5,6 +5,8 @@
 pub mod cifra;
 pub mod confiavel;
 pub mod mensagens;
+#[cfg(target_os = "linux")]
+pub mod vaapi;
 pub mod video;
 
 pub const PORTA: u16 = 47810;
