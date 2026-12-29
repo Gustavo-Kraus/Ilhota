@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::render::Rect;
 
@@ -114,6 +114,7 @@ pub struct Estado {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Geral {
+    #[serde(deserialize_with = "ler_fps")]
     pub fps: u32,
     pub escala: f32,
     pub suavizar: bool,
@@ -129,6 +130,11 @@ impl Default for Geral {
     fn default() -> Self {
         Self { fps: 30, escala: 1.0, suavizar: true, volume: 0.5, mudo: false, com_a_ilha: true, reabrir: true, prioridade_baixa: true, pausado: false }
     }
+}
+
+/// Aceita qualquer número: um `fps` torto não pode zerar o resto do estado.
+fn ler_fps<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(f64::deserialize(d)?.clamp(15.0, 240.0) as u32)
 }
 
 /// O que fazer numa situação. A ordem importa: a maior vence.
@@ -159,13 +165,16 @@ impl Default for Regras {
     }
 }
 
-/// Puxa para a faixa; NaN e infinito viram o padrão.
+/// Puxa para a faixa (infinito vai para a ponta); NaN vira o padrão.
 fn faixa(v: &mut f32, min: f32, max: f32, padrao: f32) {
-    *v = if v.is_finite() { v.clamp(min, max) } else { padrao };
+    *v = if v.is_nan() { padrao } else { v.clamp(min, max) };
 }
 
 /// Vale na leitura e na gravação: NaN viraria `null` no JSON e estragaria o arquivo.
 fn corrigir(e: &mut Estado) {
+    e.monitores.retain(|_, id| id_ok(id));
+    e.ajustes.retain(|id, _| id_ok(id));
+    e.problemas.retain(|id| id_ok(id));
     let g = &mut e.geral;
     g.fps = g.fps.clamp(15, 240);
     faixa(&mut g.escala, 0.25, 1.0, 1.0);
@@ -185,7 +194,10 @@ fn corrigir(e: &mut Estado) {
         // o padrão de uma propriedade mora no papel: valor inválido é só descartado
         a.valores.retain(|_, v| match v {
             Valor::Numero(n) => n.is_finite(),
-            Valor::Cor(c) => c.iter().all(|n| n.is_finite()),
+            Valor::Cor(c) => {
+                c.iter_mut().for_each(|n| *n = n.clamp(0.0, 1.0));
+                c.iter().all(|n| !n.is_nan())
+            }
             _ => true,
         });
     }
@@ -195,11 +207,24 @@ pub fn pasta() -> PathBuf {
     crate::platform::config_dir().join("papeis")
 }
 
+/// Editores do Windows gravam UTF-8 com BOM, que o serde_json recusa.
+fn sem_bom(b: &[u8]) -> &[u8] {
+    b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)
+}
+
 /// Nunca falha: sem arquivo (ou ilegível) é o padrão; o estragado fica em `estado.json.ruim`.
 pub fn ler_estado(dir: &Path) -> Estado {
     let caminho = dir.join("estado.json");
-    let Ok(bytes) = fs::read(&caminho) else { return Estado::default() };
-    let mut e = serde_json::from_slice(&bytes).unwrap_or_else(|erro| {
+    let bytes = match fs::read(&caminho) {
+        Ok(b) => b,
+        Err(erro) => {
+            if erro.kind() != io::ErrorKind::NotFound {
+                crate::log(&format!("papel: não consegui ler estado.json ({erro})"));
+            }
+            return Estado::default();
+        }
+    };
+    let mut e = serde_json::from_slice(sem_bom(&bytes)).unwrap_or_else(|erro| {
         crate::log(&format!("papel: estado.json ilegível ({erro}); guardado em estado.json.ruim"));
         let _ = fs::rename(&caminho, dir.join("estado.json.ruim"));
         Estado::default()
@@ -215,7 +240,11 @@ pub fn gravar_estado(dir: &Path, e: &Estado) -> io::Result<()> {
     let tmp = dir.join("estado.json.tmp");
     let r = serde_json::to_vec_pretty(&e)
         .map_err(io::Error::from)
-        .and_then(|b| fs::write(&tmp, b))
+        .and_then(|b| {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&b)?;
+            f.sync_all() // sem isso, desligar logo depois pode deixar o arquivo vazio
+        })
         .and_then(|()| fs::rename(&tmp, dir.join("estado.json")));
     if r.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -227,7 +256,7 @@ pub fn gravar_estado(dir: &Path, e: &Estado) -> io::Result<()> {
 pub fn ler_papel(dir: &Path) -> Result<Papel, String> {
     let id = dir.file_name().and_then(|n| n.to_str()).filter(|n| id_ok(n)).ok_or("nome de pasta inválido")?;
     let bytes = fs::read(dir.join("papel.json")).map_err(|e| format!("papel.json: {e}"))?;
-    let mut p: Papel = serde_json::from_slice(&bytes).map_err(|e| format!("papel.json: {e}"))?;
+    let mut p: Papel = serde_json::from_slice(sem_bom(&bytes)).map_err(|e| format!("papel.json: {e}"))?;
     p.id = id.to_string();
     if p.titulo.is_empty() {
         p.titulo = p.id.clone();
@@ -241,13 +270,16 @@ pub fn ler_papel(dir: &Path) -> Result<Papel, String> {
     } else {
         !texto.is_empty() && !texto.contains(':') && p.arquivo.components().all(|c| matches!(c, Component::Normal(_)))
     };
-    if !permitido {
+    // "con.mp4" ou "nul" abririam o aparelho, não um arquivo
+    let de_aparelho = p.arquivo.components().any(|c| matches!(c, Component::Normal(n) if aparelho(n.to_string_lossy().split('.').next().unwrap_or("").trim_end())));
+    if !permitido || de_aparelho {
         return Err(format!("caminho de arquivo não permitido: {}", p.arquivo.display()));
     }
     p.arquivo = dir.join(&p.arquivo);
     for prop in &mut p.propriedades {
         match (&prop.tipo, &mut prop.padrao) {
-            (TipoProp::Chave, Valor::Chave(_)) | (TipoProp::Cor, Valor::Cor(_)) => {}
+            (TipoProp::Chave, Valor::Chave(_)) => {}
+            (TipoProp::Cor, Valor::Cor(c)) => c.iter_mut().for_each(|n| *n = n.clamp(0.0, 1.0)),
             (TipoProp::Deslizante { min, max, .. }, Valor::Numero(n)) if min <= max => *n = n.clamp(*min, *max),
             (TipoProp::Opcoes(o), Valor::Opcao(i)) if (*i as usize) < o.len() => {}
             _ => return Err(format!("propriedade \"{}\": padrão não combina com o tipo", prop.id)),
@@ -258,8 +290,12 @@ pub fn ler_papel(dir: &Path) -> Result<Papel, String> {
 
 /// `[a-z0-9-]{1,64}`, fora os nomes de aparelho do Windows (vira nome de pasta).
 pub fn id_ok(id: &str) -> bool {
-    let aparelho = matches!(id, "con" | "prn" | "aux" | "nul") || (id.len() == 4 && (id.starts_with("com") || id.starts_with("lpt")) && id.ends_with(|c: char| c.is_ascii_digit()));
-    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !aparelho
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !aparelho(id)
+}
+
+fn aparelho(nome: &str) -> bool {
+    let n = nome.to_ascii_lowercase();
+    matches!(n.as_str(), "con" | "prn" | "aux" | "nul") || (n.len() == 4 && (n.starts_with("com") || n.starts_with("lpt")) && n.ends_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Onde a mídia é desenhada na tela (pode sobrar para fora dela).
@@ -357,9 +393,40 @@ mod tests {
         let e = ler_estado(&d);
         let a = &e.ajustes["chuva"];
         assert_eq!((a.velocidade, e.geral.volume), (1.0, 0.5));
-        assert_eq!(a.alinhamento, Alinhamento::Livre { zoom: 1.0, x: 0.0, y: 0.0 });
+        assert_eq!(a.alinhamento, Alinhamento::Livre { zoom: 1.0, x: 1.0, y: 0.0 }); // infinito vai para a ponta da faixa
         assert!(!a.valores.contains_key("c"));
         assert!(!d.join("estado.json.ruim").exists());
+    }
+
+    #[test]
+    fn fps_esquisito_nao_apaga_o_resto() {
+        let d = pasta_de("fps");
+        for (fps, vira) in [("-1", 15), ("24.5", 24), ("1e39", 240)] {
+            fs::write(d.join("estado.json"), format!(r#"{{"ligado":true,"geral":{{"fps":{fps},"mudo":true}}}}"#)).unwrap();
+            let e = ler_estado(&d);
+            assert_eq!((e.ligado, e.geral.mudo, e.geral.fps), (true, true, vira), "{fps}");
+        }
+    }
+
+    #[test]
+    fn ids_ruins_saem_do_estado() {
+        let d = pasta_de("ids");
+        fs::write(d.join("estado.json"), r#"{"monitores":{"a":"../../x","b":"chuva"},"ajustes":{"../../x":{},"chuva":{}},"problemas":["../../x","chuva"]}"#).unwrap();
+        let e = ler_estado(&d);
+        assert_eq!(e.monitores, BTreeMap::from([("b".to_string(), "chuva".to_string())]));
+        assert_eq!(e.ajustes.keys().collect::<Vec<_>>(), ["chuva"]);
+        assert_eq!(e.problemas, BTreeSet::from(["chuva".to_string()]));
+    }
+
+    #[test]
+    fn bom_e_cores() {
+        let d = pasta_de("bom");
+        fs::write(d.join("estado.json"), "\u{feff}{\"ligado\":true,\"ajustes\":{\"a\":{\"brilho\":1e39,\"valores\":{\"c\":{\"cor\":[-1,2,1e39]}}}}}").unwrap();
+        let e = ler_estado(&d);
+        assert!(e.ligado);
+        assert_eq!((e.ajustes["a"].brilho, e.ajustes["a"].valores["c"]), (2.0, Valor::Cor([0.0, 1.0, 1.0])));
+        fs::write(d.join("papel.json"), "\u{feff}{\"tipo\":\"efeito\",\"arquivo\":\"e.hlsl\",\"propriedades\":[{\"id\":\"c\",\"nome\":\"C\",\"tipo\":\"cor\",\"padrao\":{\"cor\":[-1,0.5,9]}}]}").unwrap();
+        assert_eq!(ler_papel(&d).unwrap().propriedades[0].padrao, Valor::Cor([0.0, 0.5, 1.0]));
     }
 
     fn papel(dir: &Path, arquivo: &str, origem: &str) -> Result<Papel, String> {
@@ -373,7 +440,7 @@ mod tests {
         let d = pasta_de("meu-video");
         let p = papel(&d, "a.mp4", "").unwrap();
         assert_eq!((p.id.as_str(), p.titulo.as_str(), p.arquivo), ("meu-video", "meu-video", d.join("a.mp4")));
-        for ruim in ["../x.mp4", "C:\\x.mp4", "\\x.mp4", "C:x.mp4", "a.mp4:fluxo", "", "embutido:chuva.hlsl"] {
+        for ruim in ["../x.mp4", "C:\\x.mp4", "\\x.mp4", "C:x.mp4", "a.mp4:fluxo", "nul", "con.mp4", "sub/COM1.mp4", "", "embutido:chuva.hlsl"] {
             assert!(papel(&d, ruim, "").is_err(), "{ruim}");
         }
         assert_eq!(papel(&d, "D:\\Steam\\v.mp4", "steam:123").unwrap().arquivo, PathBuf::from("D:\\Steam\\v.mp4"));
