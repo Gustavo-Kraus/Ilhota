@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
 use windows::Win32::System::Threading::{SetPriorityClass, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW, SM_SHUTTINGDOWN, WM_CLOSE};
 
@@ -45,6 +46,7 @@ struct Guarda {
     saindo: bool,
     /// Não deu para ler o `estado.json`: copiar para o lado antes de gravar por cima.
     guardar_antes: bool,
+    falhas_de_gravacao: u8,
 }
 
 static GUARDA: OnceLock<Mutex<Guarda>> = OnceLock::new();
@@ -83,7 +85,7 @@ impl Guarda {
     }
 
     fn novo(estado: Estado) -> Self {
-        Guarda { estado, situacao: SituacaoMotor::Desligado, quedas: Vec::new(), filho: None, ilha: 0, abrir: false, reabrir: false, sujo: false, gravando: false, gravado_em: None, saindo: false, guardar_antes: false }
+        Guarda { estado, situacao: SituacaoMotor::Desligado, quedas: Vec::new(), filho: None, ilha: 0, abrir: false, reabrir: false, sujo: false, gravando: false, gravado_em: None, saindo: false, guardar_antes: false, falhas_de_gravacao: 0 }
     }
 
     fn mudar(&mut self, f: impl FnOnce(&mut Estado)) {
@@ -96,7 +98,7 @@ impl Guarda {
         }
         let escolheu = (ligado, &self.estado.monitores) != (antes.0, &antes.1);
         // parado por ocupação ou defeito: mexer num controle deslizante não fica reabrindo
-        self.abrir = ligado && (escolheu || matches!(self.situacao, SituacaoMotor::Desligado | SituacaoMotor::Rodando));
+        self.abrir = ligado && (self.abrir || escolheu || matches!(self.situacao, SituacaoMotor::Desligado | SituacaoMotor::Rodando));
         if antes.0 && !ligado {
             self.situacao = SituacaoMotor::Desligado;
         }
@@ -151,7 +153,8 @@ impl Guarda {
             }
             2 => (SituacaoMotor::Ocupado, "Outro programa já está desenhando atrás dos ícones".into()),
             3 => {
-                self.situacao = SituacaoMotor::Rodando;
+                // o que ainda consta no motor.json é de outro monitor
+                self.situacao = erro.map_or(SituacaoMotor::Rodando, SituacaoMotor::ComProblema);
                 return None;
             }
             PAREI => return Some((TITULO.into(), "Caiu duas vezes em um minuto e foi desligado".into())),
@@ -171,6 +174,9 @@ pub fn iniciar(hwnd_ilha: isize) {
     if g.estado.ligado && g.estado.geral.com_a_ilha {
         g.abrir = true;
         agendar(g);
+    } else {
+        // não veio junto: o rótulo, o botão e os controles tratam como desligado
+        g.estado.ligado = false;
     }
 }
 
@@ -199,7 +205,11 @@ pub fn situacao() -> SituacaoMotor {
 
 /// Para a ilha ao receber `WM_PAPEL`.
 pub fn aviso(o_que: usize, monitor: usize) -> Option<(String, String)> {
-    let erro = (o_que == 1).then(|| camada::monitores().get(monitor).and_then(|(id, _)| problemas_do_motor().remove(id))).flatten();
+    let erro = match o_que {
+        1 => camada::monitores().get(monitor).and_then(|(id, _)| problemas_do_motor().remove(id)),
+        3 => problemas_do_motor().into_values().next(),
+        _ => None,
+    };
     guarda().aviso(o_que, erro)
 }
 
@@ -254,6 +264,12 @@ fn gravar() -> bool {
     let r = if guardar_antes { std::fs::copy(dir.join("estado.json"), dir.join("estado.json.antes")).map(|_| guarda().guardar_antes = false) } else { Ok(()) };
     if let Err(e) = r.and_then(|()| modelo::gravar_estado(&dir, &estado)) {
         crate::log(&format!("papel: não gravei estado.json ({e})"));
+        let mut g = guarda();
+        g.falhas_de_gravacao += 1;
+        // poucas novas tentativas; a próxima mudança tenta outra vez de qualquer jeito
+        g.sujo |= g.falhas_de_gravacao < 5;
+    } else {
+        guarda().falhas_de_gravacao = 0;
     }
     true
 }
@@ -305,7 +321,7 @@ fn sincronizar() {
                     Ok(())
                 }
                 Err(e) => {
-                    let _ = f.kill();
+                    matar(&mut f);
                     Err(e)
                 }
             }
@@ -326,7 +342,7 @@ fn lancar(ilha: isize, prioridade: u32) -> std::io::Result<Child> {
     c.args(["--papel", &std::process::id().to_string(), &ilha.to_string()]).creation_flags(prioridade);
     #[cfg(test)]
     c.env("ILHOTA_DIR", crate::platform::config_dir());
-    c.spawn()
+    c.spawn().inspect(no_job)
 }
 
 fn vigiar(filho: &Child) -> std::io::Result<()> {
@@ -371,6 +387,34 @@ fn janela_do_motor(pid: u32) -> Option<HWND> {
     }
 }
 
+/// Mata e espera ~1 s: um processo preso no driver não pode prender quem chamou.
+pub fn matar(f: &mut Child) {
+    let _ = f.kill();
+    for _ in 0..20 {
+        if !matches!(f.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Põe um filho nosso (motor, prévia, foto) num job: se este processo morrer, ele morre junto
+/// e não fica segurando o exe na atualização.
+pub fn no_job(f: &Child) {
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut i = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &i as *const _ as _, std::mem::size_of_val(&i) as u32).ok()?;
+        Some(job.0 as isize)
+    });
+    let ok = job.is_some_and(|j| unsafe { AssignProcessToJobObject(HANDLE(j as _), HANDLE(f.as_raw_handle() as _)) }.is_ok());
+    if !ok {
+        crate::log("papel: não pus o processo no job");
+    }
+}
+
 fn fechar(mut f: Child) {
     for _ in 0..20 {
         if let Some(h) = janela_do_motor(f.id()) {
@@ -383,8 +427,7 @@ fn fechar(mut f: Child) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = f.kill();
-    let _ = f.wait();
+    matar(&mut f);
 }
 
 #[cfg(test)]

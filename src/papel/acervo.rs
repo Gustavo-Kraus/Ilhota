@@ -1,7 +1,10 @@
 //! Papéis instalados (os de dentro do exe e as pastas em `papeis/`), adicionar, remover e buscar.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::efeito;
 use super::modelo::{self, Papel, Tipo};
@@ -63,17 +66,40 @@ fn nome_de_pasta(titulo: &str) -> String {
 
 /// Copia o arquivo para a pasta dos papéis. O original não é tocado.
 pub fn adicionar(p: &Path) -> Result<Papel, String> {
-    let novo = adicionar_em(&modelo::pasta(), p)?;
+    let novo = adicionar_em(&modelo::pasta(), p, &validar_efeito)?;
     let _ = fs::remove_file(miniatura(&novo.id)); // sobra de um papel antigo com o mesmo nome
     Ok(novo)
 }
 
-fn adicionar_em(dir: &Path, origem: &Path) -> Result<Papel, String> {
+/// Compila num processo à parte, com prazo: um efeito que trava o compilador não derruba nem prende a ilha.
+fn validar_efeito(origem: &Path) -> Result<(), String> {
+    let nao = |e: &str| format!("o efeito não compila: {e}");
+    let mut c = std::env::current_exe()
+        .and_then(|exe| Command::new(exe).arg("--papel-compila").arg(origem).stdout(Stdio::piped()).spawn())
+        .map_err(|e| nao(&e.to_string()))?;
+    super::guarda::no_job(&c);
+    let ate = Instant::now() + Duration::from_secs(20);
+    loop {
+        match c.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < ate => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                super::guarda::matar(&mut c);
+                return Err(nao("demorou demais"));
+            }
+        }
+    }
+    let mut dito = String::new();
+    let _ = c.stdout.take().map(|mut s| s.read_to_string(&mut dito));
+    Err(nao(if dito.is_empty() { "o compilador falhou" } else { dito.trim() }))
+}
+
+fn adicionar_em(dir: &Path, origem: &Path, validar: &dyn Fn(&Path) -> Result<(), String>) -> Result<Papel, String> {
     let tipo = tipo_de(origem).ok_or("tipo de arquivo não aceito (use MP4, GIF, PNG, JPG ou .hlsl)")?;
     let titulo = origem.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if tipo == Tipo::Efeito {
-        let fonte = fs::read_to_string(origem).map_err(|e| format!("não consegui ler o efeito: {e}"))?;
-        efeito::compilar(&fonte).map_err(|e| format!("o efeito não compila: {e}"))?;
+        validar(origem)?;
     }
     let base = nome_de_pasta(&titulo);
     let id = std::iter::once(base.clone())
@@ -129,6 +155,10 @@ pub fn remover(id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn compila(p: &Path) -> Result<(), String> {
+        efeito::compilar(&fs::read_to_string(p).unwrap()).map(|_| ()).map_err(|e| format!("o efeito não compila: {e}"))
+    }
+
     fn pasta_de(nome: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ilhota-acervo-{}", std::process::id())).join(nome);
         let _ = fs::remove_dir_all(&d);
@@ -156,7 +186,7 @@ mod tests {
     fn adicionar_copia_e_nao_toca_no_original() {
         let d = pasta_de("copia");
         let origem = arquivo(&d, "Praia.PNG");
-        let p = adicionar_em(&d.join("papeis"), &origem).unwrap();
+        let p = adicionar_em(&d.join("papeis"), &origem, &compila).unwrap();
         assert_eq!((p.id.as_str(), p.titulo.as_str(), p.tipo), ("praia", "Praia", Tipo::Imagem));
         assert_eq!(fs::read(&p.arquivo).unwrap(), b"conteudo");
         assert!(p.arquivo.starts_with(d.join("papeis")));
@@ -168,10 +198,10 @@ mod tests {
         let d = pasta_de("id");
         let origem = arquivo(&d, "Meu Vídeo (1).mp4");
         let papeis = d.join("papeis");
-        assert_eq!(adicionar_em(&papeis, &origem).unwrap().id, "meu-video-1");
-        assert_eq!(adicionar_em(&papeis, &origem).unwrap().id, "meu-video-1-2");
+        assert_eq!(adicionar_em(&papeis, &origem, &compila).unwrap().id, "meu-video-1");
+        assert_eq!(adicionar_em(&papeis, &origem, &compila).unwrap().id, "meu-video-1-2");
         // não pode encobrir um embutido nem virar nome de aparelho
-        assert_eq!(adicionar_em(&papeis, &arquivo(&d, "Chuva.mp4")).unwrap().id, "chuva-2");
+        assert_eq!(adicionar_em(&papeis, &arquivo(&d, "Chuva.mp4"), &compila).unwrap().id, "chuva-2");
         assert_eq!(nome_de_pasta("CON"), "papel");
         assert_eq!(nome_de_pasta("★★"), "papel");
         assert!(modelo::id_ok(&format!("{}-99", nome_de_pasta(&"a ".repeat(80)))));
@@ -180,8 +210,8 @@ mod tests {
     #[test]
     fn extensao_desconhecida() {
         let d = pasta_de("ext");
-        assert!(adicionar_em(&d.join("papeis"), &arquivo(&d, "a.exe")).is_err());
-        assert!(adicionar_em(&d.join("papeis"), &arquivo(&d, "semext")).is_err());
+        assert!(adicionar_em(&d.join("papeis"), &arquivo(&d, "a.exe"), &compila).is_err());
+        assert!(adicionar_em(&d.join("papeis"), &arquivo(&d, "semext"), &compila).is_err());
         assert!(!d.join("papeis").exists());
     }
 
@@ -191,14 +221,14 @@ mod tests {
         let origem = d.join("pasta.mp4");
         fs::create_dir(&origem).unwrap(); // copiar uma pasta falha depois de a `_novo-` existir
         let papeis = d.join("papeis");
-        assert!(adicionar_em(&papeis, &origem).is_err());
+        assert!(adicionar_em(&papeis, &origem, &compila).is_err());
         assert_eq!(fs::read_dir(&papeis).map(|r| r.count()).unwrap_or(0), 0);
     }
 
     #[test]
     fn efeito_que_nao_compila_nao_entra() {
         let d = pasta_de("hlsl");
-        assert!(adicionar_em(&d.join("papeis"), &arquivo(&d, "ruim.hlsl")).unwrap_err().contains("compila"));
+        assert!(adicionar_em(&d.join("papeis"), &arquivo(&d, "ruim.hlsl"), &compila).unwrap_err().contains("compila"));
         assert!(!d.join("papeis").exists());
     }
 

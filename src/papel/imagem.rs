@@ -11,6 +11,8 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use super::efeito::Sombreador;
 use super::motor::{cancelado, textura, Fonte, Quadro, DEMOROU};
 
+/// Os erros que a pessoa pode ler como estão.
+pub const FRASES: [&str; 3] = [ESTRAGADA, GRANDE, "GIF com quadros demais (o limite é 10.000)."];
 const ESTRAGADA: &str = "Não consegui ler esta imagem.";
 const GRANDE: &str = "Imagem grande demais (o limite é 200 MB ou 200 megapixels).";
 const MAX_BYTES: u64 = 200 << 20;

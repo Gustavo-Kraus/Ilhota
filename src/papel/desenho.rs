@@ -857,24 +857,29 @@ fn rodape(ui: &mut Ui, v: &Vista, w: f32, h: f32) {
     }
 }
 
-/// Faixa de aviso; devolve a altura usada.
+/// Faixas de aviso (a da situação e a do que acabou de acontecer); devolve a altura usada.
 fn faixa(ui: &mut Ui, v: &Vista, x: f32, y: f32, w: f32) -> f32 {
-    let (texto, tentar) = match (&v.situacao, &v.aviso) {
-        (SituacaoMotor::Ocupado, _) => ("O Wallpaper Engine está usando a área de trabalho. Feche-o e tente de novo.".to_string(), true),
-        (SituacaoMotor::ComProblema(e), _) => (format!("O papel de parede parou: {e}"), true),
-        (_, Some(a)) => (a.clone(), false),
-        _ => return 0.0,
+    let situacao = match &v.situacao {
+        SituacaoMotor::Ocupado => Some("O Wallpaper Engine está usando a área de trabalho. Feche-o e tente de novo.".to_string()),
+        SituacaoMotor::ComProblema(e) => Some(format!("O papel de parede parou: {e}")),
+        _ => None,
     };
-    let rc = Rect::new(x, y, w, ui.px(44.0));
-    let tom = |a: f32| -> Color { std::array::from_fn(|k| if k == 3 { 1.0 } else { cor::FUNDO[k] + (cor::CALOR[k] - cor::FUNDO[k]) * a }) };
-    ui.moldura(rc, 8.0, tom(0.14), tom(0.45));
-    ui.icone(if tentar { '\u{E7BA}' } else { '\u{E946}' }, Rect::new(x + ui.px(12.0), y, ui.px(20.0), rc.h), 15.0, cor::CALOR);
-    let bw = if tentar { largura_botao(ui, "Tentar de novo") } else { 0.0 };
-    ui.texto(&texto, Rect::new(x + ui.px(42.0), y, w - bw - ui.px(60.0), rc.h), 13.0, cor::TEXTO, Align::Left);
-    if tentar {
-        botao(ui, Rect::new(x + w - bw - ui.px(8.0), y + ui.px(6.0), bw, ui.px(32.0)), Some('\u{E72C}'), "Tentar de novo", Id::Botao(TENTAR), false);
+    let faixas = [situacao.map(|t| (t, true)), v.aviso.clone().map(|t| (t, false))];
+    let mut alto = 0.0;
+    for (texto, tentar) in faixas.into_iter().flatten() {
+        let y = y + alto;
+        let rc = Rect::new(x, y, w, ui.px(44.0));
+        let tom = |a: f32| -> Color { std::array::from_fn(|k| if k == 3 { 1.0 } else { cor::FUNDO[k] + (cor::CALOR[k] - cor::FUNDO[k]) * a }) };
+        ui.moldura(rc, 8.0, tom(0.14), tom(0.45));
+        ui.icone(if tentar { '\u{E7BA}' } else { '\u{E946}' }, Rect::new(x + ui.px(12.0), y, ui.px(20.0), rc.h), 15.0, cor::CALOR);
+        let bw = if tentar { largura_botao(ui, "Tentar de novo") } else { 0.0 };
+        ui.texto(&texto, Rect::new(x + ui.px(42.0), y, w - bw - ui.px(60.0), rc.h), 13.0, cor::TEXTO, Align::Left);
+        if tentar {
+            botao(ui, Rect::new(x + w - bw - ui.px(8.0), y + ui.px(6.0), bw, ui.px(32.0)), Some('\u{E72C}'), "Tentar de novo", Id::Botao(TENTAR), false);
+        }
+        alto += rc.h + ui.px(10.0);
     }
-    rc.h + ui.px(10.0)
+    alto
 }
 
 pub fn desenhar(ui: &mut Ui, v: &mut Vista) {

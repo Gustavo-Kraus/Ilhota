@@ -325,9 +325,6 @@ pub fn apply(path: &std::path::Path) {
         TROCANDO.store(false, Ordering::SeqCst);
         return;
     }
-    // o motor roda o mesmo exe: aberto, o arquivo não troca
-    #[cfg(windows)]
-    crate::papel::guarda::encerrar();
 }
 
 #[cfg(test)]

@@ -339,6 +339,30 @@ fn ler(gpu: &Gpu, saida: &ID3D11Texture2D, (w, h): (u32, u32)) -> windows::core:
     Ok(v)
 }
 
+/// Valida o efeito de alguém; a frase do erro sai pela saída padrão, para quem chamou.
+fn compila(arquivo: &str) -> i32 {
+    match std::fs::read_to_string(arquivo).map_err(|e| e.to_string()).and_then(|f| efeito::compilar(&f)) {
+        Ok(_) => 0,
+        Err(e) => {
+            crate::log(&format!("papel: {arquivo}: {e}"));
+            print!("{}", frase(&e));
+            1
+        }
+    }
+}
+
+/// O que a pessoa lê; o detalhe técnico fica no log.
+fn frase(e: &str) -> String {
+    let nossas = [DEMOROU, "arquivo não encontrado"].contains(&e) || super::video::FRASES.contains(&e) || super::imagem::FRASES.contains(&e);
+    if nossas {
+        return e.to_string();
+    }
+    match e.split_once("efeito.hlsl(").and_then(|(_, r)| r.split_once(',')) {
+        Some((linha, _)) => format!("O efeito tem um erro na linha {linha}."),
+        None => "Não consegui mostrar este papel. Os detalhes estão no ilhota.log.".into(),
+    }
+}
+
 fn gravar_foto(id: &str, png: &str) -> Result<(), String> {
     let p = efeito::papel(id)?;
     let (w, h) = (640, 360);
@@ -365,6 +389,7 @@ pub fn rodar(args: &[String]) -> i32 {
         "--papel" if arg(2).parse::<u32>().is_ok() => janelas(Modo::Papel { pid: arg(2).parse().unwrap_or(0), ilha: numero(3) }),
         "--papel-previa" if numero(2) != 0 => janelas(Modo::Previa { pai: numero(2), id: arg(3).to_string() }),
         "--papel-foto" if args.len() > 3 => gravar_foto(arg(2), arg(3)).map(|()| 0),
+        "--papel-compila" if args.len() > 2 => Ok(compila(arg(2))),
         _ => Err("uso: --papel <pid> <hwnd> | --papel-previa <hwnd> <id> | --papel-foto <id> <png>".into()),
     };
     r.unwrap_or_else(|e| {
@@ -840,7 +865,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                         }
                     } else if trocou {
                         s.recomecar();
-                    } else if novo.geral.escala != estado.geral.escala && id.is_some_and(|id| efeito::papel(id).is_ok_and(|p| p.tipo == Tipo::Efeito)) {
+                    } else if novo.geral.escala != estado.geral.escala && s.cena.as_ref().is_none_or(|c| c.fonte.tamanho().is_none()) {
                         // só o efeito desenha no tamanho da escala
                         (s.cena, s.abrindo) = (None, None);
                     }
@@ -851,6 +876,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                 problemas.retain(|m, _| telas.iter().any(|s| &s.tela.id == m && (s.falha.is_some() || s.tentativas > 0)));
                 if problemas.len() != antes {
                     gravar_problemas(&problemas);
+                    avisar(ilha, 3, 0); // a ilha relê o motor.json e tira o "com problema"
                 }
                 (estado, reler) = (novo, false);
                 observar_em = agora;
@@ -1000,6 +1026,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                     continue;
                 }
                 let datas = datas.or_else(|| s.cena.as_ref().map(|c| c.assinada));
+                let (detalhe, e) = (e.clone(), frase(&e));
                 if passageira || e == DEMOROU {
                     (s.tentar_em, s.tentativas) = (Some(agora + espera(s.tentativas)), s.tentativas.saturating_add(1));
                 }
@@ -1008,7 +1035,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                 s.soltar(&gpu.ctx);
                 // a mesma falha numa nova tentativa não repete o log nem o aviso
                 if previa.is_some() || problemas.get(&s.tela.id) != Some(&e) {
-                    crate::log(&format!("papel: {id}: {e}"));
+                    crate::log(&format!("papel: {id}: {detalhe}"));
                     if previa.is_none() {
                         problemas.insert(s.tela.id.clone(), e);
                         gravar_problemas(&problemas); // antes do aviso: a ilha lê ao recebê-lo
@@ -1156,6 +1183,13 @@ pub(super) mod teste {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pessoa_nao_le_detalhe_tecnico() {
+        assert_eq!(frase(DEMOROU), DEMOROU);
+        assert_eq!(frase("efeito.hlsl(7,3-9): error X3004"), "O efeito tem um erro na linha 7.");
+        assert!(!frase("não mostrei o quadro: HRESULT(0x887A0005)").contains("HRESULT"));
+    }
 
     #[test]
     fn cadeia_que_falha_espera_e_desiste() {

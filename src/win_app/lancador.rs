@@ -287,13 +287,17 @@ impl App {
         let _ = unsafe { GetCursorPos(&mut pt) };
         let monitores = crate::papel::camada::monitores();
         let Some((monitor, _)) = monitores.iter().find(|(_, r)| unsafe { PtInRect(r, pt) }.as_bool()).or_else(|| monitores.first()) else { return };
-        let ids: Vec<String> = crate::papel::acervo::instalados().into_iter().map(|p| p.id).collect();
-        crate::papel::guarda::mudar(|e| {
-            if let Some(novo) = proximo_papel(&ids, e.monitores.get(monitor).map(String::as_str), &e.problemas) {
-                e.monitores.insert(monitor.clone(), novo);
-                e.ligado = true;
-                e.geral.pausado = false;
-            }
+        let monitor = monitor.clone();
+        // lê a pasta dos papéis: fora da thread da ilha
+        std::thread::spawn(move || {
+            let ids: Vec<String> = crate::papel::acervo::instalados().into_iter().filter(|p| p.arquivo.to_string_lossy().starts_with("embutido:") || p.arquivo.is_file()).map(|p| p.id).collect();
+            crate::papel::guarda::mudar(|e| {
+                if let Some(novo) = proximo_papel(&ids, e.monitores.get(&monitor).map(String::as_str), &e.problemas) {
+                    e.monitores.insert(monitor, novo);
+                    e.ligado = true;
+                    e.geral.pausado = false;
+                }
+            });
         });
     }
 

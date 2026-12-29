@@ -16,6 +16,8 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD
 use super::imagem::Pintor;
 use super::motor::{cancelado, textura, Fonte, Quadro, DEMOROU};
 
+/// Os erros que a pessoa pode ler como estão.
+pub const FRASES: [&str; 4] = [SEM_CODEC, SEM_IMAGEM, SEM_COMPONENTES, "Não consegui ler este vídeo."];
 const SEM_CODEC: &str = "Este vídeo precisa de um codec que o Windows não tem. Converta para MP4 (H.264).";
 const SEM_IMAGEM: &str = "Só encontrei som neste arquivo. Se for um vídeo, converta para MP4 (H.264).";
 const SEM_COMPONENTES: &str = "Este Windows não tem os componentes de vídeo. Instale o Media Feature Pack.";

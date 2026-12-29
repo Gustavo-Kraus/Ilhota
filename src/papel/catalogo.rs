@@ -50,6 +50,7 @@ fn extensao(tipo: Tipo, nome: &str) -> Option<String> {
 
 fn conferir(i: &Item) -> Result<(), String> {
     let ok = modelo::id_ok(&i.id)
+        && !super::acervo::embutido(&i.id)
         && i.origem.starts_with("https://")
         && (1..=MAX_BYTES).contains(&i.bytes)
         && crate::update::parse_sha(&i.sha256).is_some()
@@ -131,7 +132,7 @@ fn instalar_em(dir: &Path, item: &Item, url: &str, passo: &mut dyn FnMut(u64, Op
         io::copy(&mut fs::File::open(&midia).map_err(gravar)?, &mut h).map_err(gravar)?;
         let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if !sha.eq_ignore_ascii_case(item.sha256.trim()) {
-            return Err("o SHA-256 não confere".into());
+            return Err("o arquivo veio diferente do esperado".into());
         }
         let p = Papel {
             id: item.id.clone(),
@@ -157,7 +158,9 @@ fn instalar_em(dir: &Path, item: &Item, url: &str, passo: &mut dyn FnMut(u64, Op
 /// Apaga o que sobrou de um download interrompido. Só pastas: `estado.json.tmp` é de `gravar_atomico`.
 pub fn limpar_sobras(dir: &Path) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().ends_with(".tmp") && e.file_type().is_ok_and(|t| t.is_dir()) {
+        let n = e.file_name().to_string_lossy().into_owned();
+        // `_novo-` é uma cópia pela galeria que não terminou
+        if (n.ends_with(".tmp") || n.starts_with("_novo-")) && e.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir_all(e.path());
         }
     }
@@ -290,7 +293,7 @@ mod tests {
         let d = pasta_de("hash");
         let mut i = item();
         i.sha256 = "0".repeat(64);
-        assert!(instalar_em(&d, &i, &resposta(), &mut |_, _| true).unwrap_err().contains("SHA-256"));
+        assert!(instalar_em(&d, &i, &resposta(), &mut |_, _| true).unwrap_err().contains("diferente do esperado"));
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
     }
 

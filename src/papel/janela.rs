@@ -66,8 +66,7 @@ struct Viva {
 impl Drop for Viva {
     fn drop(&mut self) {
         // só o processo que esta janela abriu, pelo identificador dele
-        let _ = self.processo.kill();
-        let _ = self.processo.wait();
+        guarda::matar(&mut self.processo);
     }
 }
 
@@ -120,14 +119,14 @@ fn fotografar(id: &str) -> bool {
         return false;
     }
     let Ok(mut c) = std::env::current_exe().and_then(|exe| Command::new(exe).arg("--papel-foto").arg(id).arg(&meio).spawn()) else { return false };
+    guarda::no_job(&c);
     let ate = Instant::now() + PRAZO_FOTO;
     let ok = loop {
         match c.try_wait() {
             Ok(Some(s)) => break s.success(),
             Ok(None) if Instant::now() < ate => std::thread::sleep(Duration::from_millis(50)),
             _ => {
-                let _ = c.kill();
-                let _ = c.wait();
+                guarda::matar(&mut c);
                 break false;
             }
         }
@@ -210,7 +209,10 @@ impl Janela {
                 }
                 let filho = std::env::current_exe().and_then(|exe| Command::new(exe).arg("--papel-previa").arg((self.palco.0 as isize).to_string()).arg(id).spawn());
                 match filho {
-                    Ok(processo) => self.previa = Some(Viva { id: id.clone(), processo, desde: Instant::now() }),
+                    Ok(processo) => {
+                        guarda::no_job(&processo);
+                        self.previa = Some(Viva { id: id.clone(), processo, desde: Instant::now() });
+                    }
                     Err(e) => {
                         crate::log(&format!("papel: a prévia não abriu ({e})"));
                         self.previa_falhou = id.clone();
@@ -471,7 +473,14 @@ impl Janela {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
-            let r = arquivos.iter().map(|a| acervo::adicionar(a).map(|p| p.id).map_err(|e| format!("{}: {e}", a.file_name().unwrap_or_default().to_string_lossy()))).collect();
+            let r = arquivos
+                .iter()
+                .map(|a| {
+                    // um pânico não pode deixar `copiando` preso para sempre
+                    let r = std::panic::catch_unwind(|| acervo::adicionar(a)).unwrap_or_else(|_| Err("falha inesperada".into()));
+                    r.map(|p| p.id).map_err(|e| format!("{}: {e}", a.file_name().unwrap_or_default().to_string_lossy()))
+                })
+                .collect();
             let _ = avisar.send(Chegou::Somados(r));
             acordar(hwnd, WM_CHEGOU);
         });
@@ -525,14 +534,22 @@ fn remover(hwnd: HWND) {
         j.v.sel.clear();
         j.mudar(|e| {
             e.monitores.retain(|_, p| *p != id);
-            e.ajustes.remove(&id);
             e.problemas.remove(&id);
         });
     });
     // o motor leva um instante para soltar o arquivo
     std::thread::sleep(Duration::from_millis(600));
-    let r = acervo::remover(&id);
+    let r = acervo::remover(&id).or_else(|_| {
+        std::thread::sleep(Duration::from_millis(1500));
+        acervo::remover(&id)
+    });
     com(|j| {
+        // os ajustes só se vão junto com o papel
+        if r.is_ok() {
+            j.mudar(|e| {
+                e.ajustes.remove(&id);
+            });
+        }
         j.ui.r.remove_image(&desenho::chave(&id));
         j.pedidas.remove(&id);
         j.listar();
@@ -545,7 +562,7 @@ fn remover(hwnd: HWND) {
 
 fn menu_monitor(hwnd: HWND) {
     let total = camada::monitores().len();
-    let Some(atual) = com(|j| j.v.monitor) else { return };
+    let Some((atual, rc)) = com(|j| (j.v.monitor, j.ui.hits.iter().find(|(_, id)| *id == Id::Botao(desenho::MONITOR)).map(|(r, _)| *r).unwrap_or_default())) else { return };
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         for k in 0..=total {
@@ -553,9 +570,10 @@ fn menu_monitor(hwnd: HWND) {
             let marcado = if atual.map_or(0, |i| i + 1) == k { MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(m, marcado, k + 1, &HSTRING::from(texto));
         }
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_LEFTBUTTON).0, pt.x, pt.y, hwnd, None).0 as usize;
+        // em cima do botão, para quem veio pelo teclado também
+        let mut pt = POINT { x: rc.x as i32, y: rc.y as i32 };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let cmd = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_BOTTOMALIGN).0, pt.x, pt.y, hwnd, None).0 as usize;
         let _ = DestroyMenu(m);
         if cmd > 0 {
             com(|j| {
@@ -892,6 +910,10 @@ fn criar() -> windows::core::Result<()> {
         let (respostas, alvo) = (avisar.clone(), hwnd.0 as isize);
         std::thread::spawn(move || {
             for id in pedidos {
+                // galeria fechada: o resto da fila não interessa
+                if !IsWindow(HWND(alvo as _)).as_bool() {
+                    break;
+                }
                 if fotografar(&id) && respostas.send(Chegou::Foto(id)).is_ok() {
                     acordar(alvo, WM_CHEGOU);
                 }
