@@ -109,7 +109,7 @@ pub fn short_notes(body: &str) -> String {
     String::new()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
     if s.len() % 2 != 0 || !s.is_ascii() {
         return None;

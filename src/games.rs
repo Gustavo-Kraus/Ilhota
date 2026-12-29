@@ -377,7 +377,7 @@ fn steam_root() -> Option<PathBuf> {
     Some(PathBuf::from(s.replace('/', "\\")))
 }
 
-fn steam_libraries() -> Vec<PathBuf> {
+pub(crate) fn steam_libraries() -> Vec<PathBuf> {
     let Some(root) = steam_root() else { return Vec::new() };
     let mut v = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")).map(|t| library_paths(&t)).unwrap_or_default();
     if !v.iter().any(|p| p.to_string_lossy().eq_ignore_ascii_case(&root.to_string_lossy())) {
