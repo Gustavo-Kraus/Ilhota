@@ -1,6 +1,9 @@
 //! Papel de parede animado.
 
 pub mod camada;
+// ainda sem tela que use: a galeria (próxima tarefa) remove
+#[allow(dead_code)]
+pub mod catalogo;
 pub mod efeito;
 pub mod imagem;
 pub mod video;

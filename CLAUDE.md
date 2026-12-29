@@ -36,7 +36,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `render.rs` tipos de desenho | `render_d2d.rs` Windows (Direct2D) | `render_skia.rs` Linux (tiny-skia)
 - `frames.rs` relógio de quadros no vsync | `icon.rs` ícone desenhado em código
 - `platform.rs` camada Windows/Linux (avisos à janela, hora, abrir) | `queda.rs` log de pânico e reabrir
-- `http.rs` HTTP (WinHTTP / rustls) | `update.rs` atualização assinada pelos Releases
+- `http.rs` HTTP (WinHTTP / rustls; `baixar` para arquivo, só Windows) | `update.rs` atualização assinada pelos Releases
 - `install.rs` instalação no usuário | `tray.rs` ícone na bandeja
 
 ## App Windows (`src/win_app/`)
@@ -120,6 +120,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 
 ## Papel de parede (`src/papel/`)
 - `mod.rs` módulos | `modelo.rs` tipos (`Papel`, `Estado`, `Ajuste`, `Regras`), ler e gravar `papel.json`/`estado.json`, `encaixe` (puro)
+- `catalogo.rs` lista assinada de papéis para baixar (`ler`, `carregar` com última cópia boa em `catalogo.copia`, `instalar`, `limpar_sobras`; `CHAVE_CATALOGO_HEX` vazia até o repositório existir)
 - `regras.rs` `decidir` (puro) e `observar`: janelas, som de outros apps e bateria, por monitor
 - `camada.rs` `WorkerW` atrás dos ícones, lista de monitores, encaixar e mover as janelas
 - `motor.rs` processo `--papel`, `--papel-previa`, `--papel-foto`: thread de janelas e thread de desenho, `Fonte`/`Quadro`, abertura fora da thread do desenho (`Abrindo`), passo final, `motor.json`, `WM_RELER` e `WM_PAPEL`
