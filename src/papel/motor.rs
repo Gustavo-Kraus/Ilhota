@@ -928,7 +928,8 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
             }
             // a fonte só age no que mudou
             if let Some(c) = &mut s.cena {
-                let mudo = estado.geral.mudo || s.acao == Acao::Silenciar;
+                // a prévia nunca toca: o mesmo vídeo pode já ser o papel, e o som sairia em dobro
+                let mudo = previa.is_some() || estado.geral.mudo || s.acao == Acao::Silenciar;
                 c.fonte.pausar(!anda);
                 c.fonte.volume(if mudo { 0.0 } else { estado.geral.volume * ajuste.volume });
             }
