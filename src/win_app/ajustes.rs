@@ -670,6 +670,9 @@ impl App {
                 }
             }
         }
+        // Super sozinho também abre, se o menu do Plasma não estiver com ele
+        #[cfg(target_os = "linux")]
+        linux::atalhos::registrar(HOTKEY_LAUNCHER, "Lançador (Super)", 0, 0x5B);
         self.launcher_key_text = got.clone().unwrap_or_default();
         match got {
             Some(k) if k != wanted => {

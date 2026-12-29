@@ -100,6 +100,11 @@ impl App {
             l.results.insert(0, it);
             l.results.truncate(launcher::MAX_RESULTS);
         }
+        #[cfg(target_os = "linux")]
+        if l.query.trim().is_empty() {
+            l.results.truncate(launcher::MAX_RESULTS - 1);
+            l.results.push(launcher::energia_item());
+        }
         l.sel = l.sel.min(l.results.len().saturating_sub(1));
         // ícones dos programas e arquivos que vão aparecer
         let targets: Vec<String> = l.results.iter().filter(|i| matches!(i.kind, launcher::Kind::App | launcher::Kind::File | launcher::Kind::Folder)).map(|i| i.target.clone()).collect();
@@ -385,8 +390,13 @@ impl App {
                     }
                 }
                 Cmd::Lock => {
+                    #[cfg(windows)]
                     let _ = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).spawn();
+                    #[cfg(target_os = "linux")]
+                    sys::bloquear();
                 }
+                #[cfg(target_os = "linux")]
+                Cmd::Energia => sys::tela_de_energia(),
                 Cmd::Ocr => self.start_ocr(),
                 Cmd::ColorPick => self.start_picker(),
                 Cmd::AudioOut(w) => self.switch_output(&w),

@@ -324,6 +324,24 @@ fn limpo(s: &str) -> String {
     out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&nbsp;", " ").replace("&amp;", "&").trim().to_string()
 }
 
+/// Tela do Plasma com desligar, reiniciar, suspender e sair: ela mesma pede a confirmação.
+pub fn tela_de_energia() {
+    chamar("org.kde.LogoutPrompt", "/LogoutPrompt", "org.kde.LogoutPrompt", "promptAll");
+}
+
+pub fn bloquear() {
+    chamar("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "Lock");
+}
+
+/// Em outra thread: a tela pode demorar a responder.
+fn chamar(dest: &'static str, path: &'static str, iface: &'static str, metodo: &'static str) {
+    std::thread::spawn(move || {
+        if let Err(e) = Connection::session().and_then(|c| c.call_method(Some(dest), path, Some(iface), metodo, &())) {
+            crate::log(&format!("{metodo}: {e}"));
+        }
+    });
+}
+
 #[cfg(test)]
 mod testes {
     #[test]

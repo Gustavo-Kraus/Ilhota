@@ -30,6 +30,7 @@ fn id(nome: &str) -> Vec<String> {
 fn qt(mods: u32, vk: u16) -> i32 {
     let m = [(1, 0x0800_0000), (2, 0x0400_0000), (4, 0x0200_0000), (8, 0x1000_0000)].iter().filter(|(b, _)| mods & b != 0).map(|(_, q)| q).sum::<i32>();
     m | match vk {
+        0x5B => 0x0100_0022, // só a tecla Super
         0x70..=0x87 => 0x0100_0030 + (vk - 0x70) as i32,
         v => v as i32,
     }
@@ -115,4 +116,5 @@ fn codigos_do_qt() {
     assert_eq!(qt(1, b'X' as u16), 0x0800_0058); // Alt+X
     assert_eq!(qt(1 | 8, 0x20), 0x1800_0020); // Win+Alt+Espaço
     assert_eq!(qt(2, 0x70), 0x0500_0030); // Ctrl+F1
+    assert_eq!(qt(0, 0x5B), 16777250); // Super, como o Plasma registra
 }

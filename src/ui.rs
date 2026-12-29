@@ -2279,6 +2279,8 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Explorer => '\u{E8B7}',
                     Cmd::Shelf => G_SHELF,
                     Cmd::Lock => '\u{E72E}',
+                    #[cfg(target_os = "linux")]
+                    Cmd::Energia => G_POWER,
                     Cmd::Capture => G_CAPTURE,
                     Cmd::Profile(_) | Cmd::Tema(_) => G_CONTROLS,
                     Cmd::Join => G_CAM,
