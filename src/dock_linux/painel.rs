@@ -3,6 +3,7 @@
 
 use super::sistema::{self, ItemBandeja};
 use super::{recado, Do, Recado};
+use crate::bateria::{self, Alvo};
 use crate::dock::{fit_text, link_https, month_grid, Agenda, MONTHS_LONG};
 use crate::linux::janelas::{self, Anchor, Botao, Cx, Evento, Janela, KeyboardInteractivity, Layer, Opcoes, Tipo};
 use crate::linux::plasma::Acao;
@@ -23,6 +24,8 @@ const MINIS: u32 = 5;
 const T_FECHA: u32 = 1;
 /// Mouse parado numa janela da lista: destaca só ela na tela.
 const T_DESTACA: u32 = 2;
+/// Lê a bateria de novo enquanto o painel dela está aberto.
+const T_ENERGIA: u32 = 3;
 
 const ENTRA: f32 = 0.17;
 const SOBE: f32 = 0.13;
@@ -55,6 +58,8 @@ pub enum Modo {
     Apps { nome: String, itens: Vec<Membro> },
     Calendario { ano: i32, mes: u32, hoje: u32, eventos: Vec<Agenda> },
     Bandeja(Vec<ItemBandeja>),
+    /// Detalhes da bateria do notebook.
+    Bateria,
 }
 
 #[derive(Clone)]
@@ -79,7 +84,7 @@ pub fn mostrar(p: Pedido) {
     let o = Opcoes { chave: CHAVE.into(), titulo: "Dock".into(), largura: 200, altura: 100, min: (1, 1), tipo, fonte };
     janelas::abrir(o, |cx| {
         let p = NOVO.lock().unwrap().take().expect("pedido do painel");
-        let mut j = Painel { p, w: 0.0, h: 0.0, celulas: Vec::new(), fecha: Vec::new(), rodape: None, hover: None, entrou: Instant::now(), sai: None, icones: false, apertou: None, arrastando: false, destacou: false, mouse: (-1.0, -1.0) };
+        let mut j = Painel { p, w: 0.0, h: 0.0, celulas: Vec::new(), fecha: Vec::new(), rodape: None, hover: None, entrou: Instant::now(), sai: None, icones: false, apertou: None, arrastando: false, destacou: false, mouse: (-1.0, -1.0), alvos: Vec::new() };
         j.arrumar(cx);
         Box::new(j)
     });
@@ -95,6 +100,10 @@ pub fn sai() {
 }
 pub fn some() {
     janelas::avisar(CHAVE, SOME, 0, 0);
+}
+
+fn ler_bateria() {
+    crate::linux::energia::atualizar(|| janelas::avisar(CHAVE, MINIS, 0, 0));
 }
 
 struct Painel {
@@ -114,6 +123,8 @@ struct Painel {
     arrastando: bool,
     destacou: bool,
     mouse: (f32, f32),
+    /// O que dá para apontar no painel da bateria, em pixels.
+    alvos: Vec<(Rect, Alvo)>,
 }
 
 fn a(c: Color, k: f32) -> Color {
@@ -158,6 +169,7 @@ impl Painel {
                 self.rodape = Some(Rect::new(x0, y0 + h + 9.0, w, 30.0));
                 (w, h + 39.0)
             }
+            Modo::Bateria => (400.0, 244.0),
             Modo::Calendario { eventos, .. } => {
                 let grade = 40.0 + 22.0 + 34.0 * 6.0 + 10.0;
                 for i in 0..eventos.len() {
@@ -168,6 +180,12 @@ impl Painel {
         };
         (self.w, self.h) = ((dw + 2.0 * (SOMBRA + pad)).ceil(), (dh + 2.0 * (SOMBRA + pad)).ceil());
         let x = (self.p.centro - self.w / 2.0).clamp(0.0, (tela - self.w).max(0.0));
+        self.alvos.clear();
+        cx.parar_timer(T_ENERGIA);
+        if matches!(self.p.modo, Modo::Bateria) {
+            ler_bateria();
+            cx.timer(T_ENERGIA, 15_000);
+        }
         cx.tamanho(self.w as u32, self.h as u32);
         cx.margem(0, 0, (self.p.base - SOMBRA).round() as i32, x.round() as i32);
         cx.redesenhar();
@@ -240,7 +258,14 @@ impl Painel {
         }
     }
 
+    fn alvo(&self, s: f32) -> Option<Alvo> {
+        self.alvos.iter().find(|a| a.0.contains(self.mouse.0 * s, self.mouse.1 * s)).map(|a| a.1)
+    }
+
     fn clicar(&mut self, x: f32, y: f32, meio: bool, cx: &mut Cx) {
+        if self.alvo(cx.s).is_some_and(bateria::clicar) {
+            return cx.redesenhar();
+        }
         let Some(i) = self.em(x, y) else { return };
         let no_x = self.fecha.get(i).is_some_and(|c| c.contains(x, y));
         let faz = match &mut self.p.modo {
@@ -267,7 +292,7 @@ impl Painel {
             },
             // o link vem de texto de convite: só https
             Modo::Calendario { eventos, .. } if link_https(&eventos[i].link) => Do::Link(eventos[i].link.clone()),
-            Modo::Calendario { .. } => return,
+            Modo::Calendario { .. } | Modo::Bateria => return,
         };
         recado(Recado::Faz(faz));
         self.sumir(cx);
@@ -370,6 +395,10 @@ impl Painel {
                 }
                 r.text("Configurações de som  ›", Rect::new(f.x + 8.0 * s, f.y, f.w - 16.0 * s, f.h), 11.5 * s, a(fg, if hover == Some(RODAPE) { 1.0 } else { 0.6 }), Align::Left, false);
             }
+            Modo::Bateria => {
+                let area = Rect::new(x0 + 4.0 * s, y0 + 2.0 * s, dw - 8.0 * s, fundo.h - 28.0 * s);
+                self.alvos = bateria::painel(r, area, crate::linux::energia::ultimo().as_deref(), fg, accent, self.alvo(s));
+            }
             Modo::Calendario { ano, mes, hoje, eventos } => {
                 titulo(r, &format!("{} de {ano}", MONTHS_LONG[(*mes as usize).clamp(1, 12) - 1]), 15.0, Align::Left);
                 let q = 34.0 * s;
@@ -467,6 +496,7 @@ impl Janela for Painel {
             }
             Evento::Aviso(SOME, ..) | Evento::Timer(T_FECHA) => self.sumir(cx),
             Evento::Aviso(MINIS, ..) => cx.redesenhar(),
+            Evento::Timer(T_ENERGIA) => ler_bateria(),
             Evento::Timer(T_DESTACA) => {
                 cx.parar_timer(T_DESTACA);
                 if let (Modo::Janelas { lista, .. }, Some(i)) = (&self.p.modo, self.hover) {

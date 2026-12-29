@@ -82,6 +82,7 @@ enum Do {
     Esvaziar,
     Mesa,
     Calendario,
+    Bateria,
     Bandeja,
     ItemBandeja(ItemBandeja, bool),
     Som,
@@ -124,6 +125,7 @@ enum Recado {
     Bandeja(Vec<ItemBandeja>),
     Pastas { cheia: bool, topo: HashMap<PathBuf, Option<PathBuf>>, minis: Vec<(String, sistema::Imagem)> },
     Revigiar,
+    Energia,
     Anuncio(String, Anuncio),
 }
 
@@ -191,6 +193,11 @@ pub fn set_timer(t: Option<(String, String, Option<f32>)>) {
 }
 
 /// Próximos eventos da agenda (para o calendário do relógio).
+/// Ligou ou tirou o carregador.
+pub fn energia_mudou() {
+    recado(Recado::Energia);
+}
+
 pub fn set_agenda(list: Vec<Agenda>) {
     recado(Recado::Agenda(list));
 }
@@ -376,6 +383,7 @@ struct Dock {
     menu: bool,
     trash_full: bool,
     clock: String,
+    bateria: Option<crate::stats::Battery>,
     agenda: Vec<Agenda>,
     player_slot: Option<usize>,
     /// Encolhe tudo para caber na tela (1 = tamanho normal).
@@ -439,6 +447,7 @@ impl Dock {
             menu: false,
             trash_full: false,
             clock: String::new(),
+            bateria: crate::linux::stats::battery(),
             agenda: Vec::new(),
             player_slot: None,
             fit: 1.0,
@@ -471,7 +480,7 @@ impl Dock {
         if self.fullscreen {
             return;
         }
-        if self.cfg.dock_clock {
+        if self.cfg.dock_clock || self.cfg.dock_battery {
             self.tick_clock(cx);
         }
         if self.cfg.dock_load {
@@ -483,7 +492,9 @@ impl Dock {
 
     fn tick_clock(&mut self, cx: &mut Cx) {
         let t = crate::platform::local_time();
-        self.clock = clock_text(t.wHour, t.wMinute, t.wDayOfWeek, t.wDay, t.wMonth, crate::linux::stats::battery().map(|b| b.percent));
+        self.bateria = crate::linux::stats::battery();
+        // com a bateria ao lado, o relógio volta a dizer o dia da semana
+        self.clock = clock_text(t.wHour, t.wMinute, t.wDayOfWeek, t.wDay, t.wMonth, self.bateria.filter(|_| !self.cfg.dock_battery).map(|b| b.percent));
         // acorda logo depois da virada do minuto
         cx.timer(T_RELOGIO, 60_050 - (t.wSecond as u32 % 60) * 1000 - t.wMilliseconds as u32);
         cx.redesenhar();
@@ -609,6 +620,12 @@ impl Dock {
                     }
                     None => it.text = self.clock.clone(),
                 },
+                (Kind::Battery, _) => {
+                    if let Some(b) = self.bateria {
+                        it.name = if b.charging { "Bateria · na tomada" } else { "Bateria" }.into();
+                        (it.text, it.load, it.focused) = (format!("{}%", b.percent), b.percent as f32 / 100.0, b.charging);
+                    }
+                }
                 (Kind::App, Some(i)) => {
                     let a = &self.apps[*i];
                     it.name = a.name.clone();
@@ -843,6 +860,7 @@ impl Dock {
             Some(Kind::Tasks) => Do::Tarefas,
             Some(Kind::Paginas) => Do::Ilha(11),
             Some(Kind::Clock) => Do::Calendario,
+            Some(Kind::Battery) => Do::Bateria,
             Some(Kind::Desktop) => Do::Mesa,
             Some(Kind::App) => {
                 let Some(ai) = self.app_at(i).filter(|a| !self.apps[*a].leaving) else { return Do::Nada };
@@ -924,6 +942,7 @@ impl Dock {
                 let eventos = self.agenda.iter().take(4).cloned().collect();
                 self.mostrar_painel("calendario", Kind::Clock, painel::Modo::Calendario { ano: t.wYear as i32, mes: t.wMonth as u32, hoje: t.wDay as u32, eventos }, cx);
             }
+            Do::Bateria => self.mostrar_painel("bateria", Kind::Battery, painel::Modo::Bateria, cx),
             // já aberta: o clique fecha
             Do::Bandeja if self.painel.as_ref().is_some_and(|p| p.0 == "bandeja") => self.fechar_painel(),
             Do::Bandeja => sistema::bandeja(),
@@ -1088,6 +1107,7 @@ impl Dock {
                 }
                 l.por("Ajustar data e hora", Some(ENGRENAGEM), Do::DataHora);
             }
+            (Kind::Battery, _) => drop(l.por("Detalhes da bateria", None, Do::Bateria)),
             (Kind::Desktop | Kind::Tasks | Kind::Paginas | Kind::Sep, _) => {}
             (_, Some(a)) if a.appfolder() => {
                 l.por("Abrir a pasta", Some(PASTA), Do::Mostra(a.key.clone()));
@@ -1204,7 +1224,7 @@ impl Dock {
             Some((k, false)) => {
                 let dono = slot.is_some_and(|i| match self.app_at(i) {
                     Some(a) => self.apps[a].key == *k,
-                    None => matches!((self.kinds()[i], k.as_str()), (Kind::Clock, "calendario") | (Kind::Tray, "bandeja")),
+                    None => matches!((self.kinds()[i], k.as_str()), (Kind::Clock, "calendario") | (Kind::Battery, "bateria") | (Kind::Tray, "bandeja")),
                 });
                 if dono { painel::fica() } else { painel::sai() }
             }
@@ -1276,6 +1296,11 @@ impl Dock {
                 self.place(cx);
             }
             Recado::Status(s) => self.status = s,
+            Recado::Energia => {
+                if !self.fullscreen {
+                    self.tick_clock(cx);
+                }
+            }
             Recado::Midia(m) => {
                 if self.media.is_none() || m.is_none() {
                     self.player_slot = None;

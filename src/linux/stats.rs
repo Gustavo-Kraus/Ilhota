@@ -61,7 +61,7 @@ pub fn battery() -> Option<Battery> {
         let Ok(pct) = raw.trim().parse::<u8>() else { continue };
         let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
         let st = status.trim();
-        return Some(Battery { percent: pct.min(100), charging: st == "Charging" || st == "Full" || st == "Not charging" });
+        return Some(Battery { percent: pct.min(100), charging: st == "Charging" || st == "Full" || st == "Not charging" || na_tomada() });
     }
     None
 }
@@ -69,6 +69,9 @@ pub fn battery() -> Option<Battery> {
 /// (carga da bateria, na tomada).
 pub fn energia() -> (Option<u8>, bool) {
     let b = battery();
-    let tomada = std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|e| std::fs::read_to_string(e.path().join("online")).is_ok_and(|s| s.trim() == "1"));
-    (b.map(|b| b.percent), tomada)
+    (b.map(|b| b.percent), na_tomada())
+}
+
+fn na_tomada() -> bool {
+    std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|e| std::fs::read_to_string(e.path().join("online")).is_ok_and(|s| s.trim() == "1"))
 }

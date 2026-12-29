@@ -325,6 +325,7 @@ pub const ITEMS: &[Item] = &[
     it(DK, "dock_tray", "Bandeja (Wi-Fi, som, ícones do sistema)", T).se("dock"),
     it(DK, "dock_tasks", "Botão do gerenciador de tarefas", T).se("dock"),
     it(DK, "dock_clock", "Relógio (clique abre o calendário)", T).se("dock"),
+    it(DK, "dock_battery", "Bateria do notebook (clique abre os detalhes)", T).se("dock"),
     it(DK, "dock_desktop", "Mostrar a área de trabalho", T).se("dock"),
     it(DK, "dock_trash", "Lixeira na ponta", T).se("dock"),
     it(DK, "dock_paginas", "Botão das Páginas", T).se("dock"),
@@ -536,7 +537,7 @@ impl View {
 }
 
 pub fn items_in(cat: usize) -> impl Iterator<Item = (usize, &'static Item)> {
-    ITEMS.iter().enumerate().filter(move |(_, it)| it.cat == cat && !so_no_windows(it))
+    ITEMS.iter().enumerate().filter(move |(_, it)| it.cat == cat && !de_outro_sistema(it))
 }
 
 /// Linha do conteúdo: subtítulo, nome da aba (nos resultados da busca) ou opção.
@@ -580,10 +581,13 @@ fn dobra(s: &str) -> String {
         .collect()
 }
 
-/// Opções sem equivalente no Linux: o Wayland não deixa ler o FPS dos outros nem esconder
-/// o aviso de volume e o painel do Plasma.
-fn so_no_windows(it: &Item) -> bool {
-    cfg!(not(windows)) && (["replace_volume_keys", "dock_hide_taskbar"].contains(&it.key) || matches!(it.kind, Kind::Button(Btn::FpsPermission)))
+/// Opções de um sistema só. No Windows a bateria da dock segue no relógio; no Linux o
+/// Wayland não deixa ler o FPS dos outros nem esconder o aviso de volume e o painel do Plasma.
+fn de_outro_sistema(it: &Item) -> bool {
+    if cfg!(windows) {
+        return it.key == "dock_battery";
+    }
+    ["replace_volume_keys", "dock_hide_taskbar"].contains(&it.key) || matches!(it.kind, Kind::Button(Btn::FpsPermission))
 }
 
 /// O que aparece no conteúdo: a aba atual (sem as opções que dependem de outra
@@ -603,7 +607,7 @@ fn rows(j: &Value, v: &View) -> Vec<Row> {
                 }
                 continue;
             }
-            if !dep_ok(j, it.dep) || so_no_windows(it) {
+            if !dep_ok(j, it.dep) || de_outro_sistema(it) {
                 continue;
             }
             if !q.is_empty() {

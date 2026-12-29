@@ -434,6 +434,10 @@ impl App {
                 if tab == Tab::Controls {
                     self.refresh_mixer();
                 }
+                #[cfg(target_os = "linux")]
+                if tab == Tab::Battery {
+                    crate::linux::energia::atualizar(crate::linux::energia::repintar_ilha);
+                }
                 if tab == Tab::Ssh {
                     self.ssh_recarregar();
                 }
@@ -441,6 +445,11 @@ impl App {
                     self.cal.send(gcal::Cmd::Refresh); // tenta de novo na hora
                 }
                 self.paint();
+            }
+            Action::Battery(alvo) => {
+                if crate::bateria::clicar(alvo) {
+                    self.paint();
+                }
             }
             Action::ToggleBt => self.sys.send(sys::Cmd::ToggleBt),
             Action::ToggleWifi => self.sys.send(sys::Cmd::ToggleWifi),

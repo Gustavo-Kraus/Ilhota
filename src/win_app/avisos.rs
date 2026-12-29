@@ -793,11 +793,15 @@ impl App {
         };
         #[cfg(target_os = "linux")]
         let (bateria, ac) = crate::linux::stats::energia();
+        #[cfg(target_os = "linux")]
+        dock_win::energia_mudou();
         let was = self.ac_online.replace(ac);
         let Some(pct) = bateria else { return };
+        self.sampler.sample();
         if ac && was == Some(false) && !self.hidden && self.game.is_none() {
-            self.sampler.sample();
             self.show_osd(OsdKind::Charge, pct as f32 / 100.0, false);
+        } else if !self.animating() {
+            self.paint();
         }
     }
 

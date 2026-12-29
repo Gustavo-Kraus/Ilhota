@@ -8,6 +8,7 @@ pub mod atalhos;
 pub mod bandeja;
 pub mod capturas;
 pub mod clip;
+pub mod energia;
 pub mod fps;
 pub mod ilha;
 pub mod inotify;

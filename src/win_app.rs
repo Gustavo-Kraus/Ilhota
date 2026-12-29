@@ -706,6 +706,10 @@ impl App {
             &self.cfg
         };
         let (media_mix, claude_view, transfer_view, pill_timer, badge) = if face_only { (0.0, None, None, ui::Focus::default(), None) } else { (self.mix.value.max(self.claude_mix.value), claude_view, transfer_view, pill_timer, badge) };
+        #[cfg(target_os = "linux")]
+        let bateria = if self.tab == Tab::Battery { crate::linux::energia::ultimo() } else { None };
+        #[cfg(windows)]
+        let bateria: Option<std::sync::Arc<crate::bateria::Dados>> = None;
         let frame = ui::Frame {
             cfg: cfg_view,
             theme: &self.theme,
@@ -753,6 +757,7 @@ impl App {
             pill_timer,
             quick,
             batteries: &bats,
+            bateria: bateria.as_deref(),
             activities: &self.act_list,
             spotify: spot_on.then(|| ui::SpotView { liked: self.spot.liked, next: spot_next.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) }),
             face: face_view,

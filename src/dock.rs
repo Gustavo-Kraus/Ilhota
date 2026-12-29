@@ -25,6 +25,9 @@ pub enum Kind {
     Tray,
     /// Botão do gerenciador de tarefas.
     Tasks,
+    /// Bateria do notebook (no Windows ela fica no relógio).
+    #[cfg_attr(windows, allow(dead_code))]
+    Battery,
     /// Relógio (e bateria).
     Clock,
     /// Espaço vazio entre fixados (o usuário põe).
@@ -124,6 +127,7 @@ impl Metrics {
         match k {
             Kind::Sep => self.sep,
             Kind::Clock => self.icon * 1.75,
+            Kind::Battery => self.icon * 0.9,
             Kind::Tray => self.icon * 0.5,
             Kind::Tasks | Kind::Paginas => self.icon * 0.6,
             Kind::Space => self.icon * 0.5,
@@ -160,7 +164,7 @@ pub fn targets(kinds: &[Kind], m: &Metrics, center: f32, mouse_x: Option<f32>) -
             let cx = x + w / 2.0;
             x += w + m.gap;
             match (k, mouse_x) {
-                (Kind::Sep | Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop, _) | (_, None) => 1.0,
+                (Kind::Sep | Kind::Clock | Kind::Battery | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop, _) | (_, None) => 1.0,
                 (_, Some(mx)) => grow((mx - cx).abs(), m.icon, m.mag),
             }
         })
@@ -181,7 +185,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .enumerate()
         .map(|(i, (k, s))| match k {
             Kind::Sep => m.sep * a(i),
-            Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop => m.base_w(*k) * a(i),
+            Kind::Clock | Kind::Battery | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop => m.base_w(*k) * a(i),
             _ => m.icon * s,
         })
         .collect();
@@ -197,7 +201,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .zip(kinds)
         .enumerate()
         .map(|(i, (w, k))| {
-            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop) { m.icon } else { *w };
+            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Battery | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Space | Kind::Desktop) { m.icon } else { *w };
             let r = Rect::new(x, base_y - h, *w, h);
             x += w + m.gap * a(i);
             r
@@ -484,6 +488,13 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
                 let top = Rect::new(rc.x, rc.y + rc.h * 0.12, rc.w, rc.h * 0.46);
                 r.text(time, top, m.icon * 0.34, with_alpha(p.fg, a), Align::Center, true);
                 r.text(day, Rect::new(rc.x, top.y + top.h, rc.w, rc.h * 0.32), m.icon * 0.22, with_alpha(p.fg, 0.75 * a), Align::Center, false);
+            }
+            Kind::Battery => {
+                // pilha com a carga, porcentagem embaixo; `load` traz a carga e `focused` a tomada
+                let fg = with_alpha(p.fg, if p.hover == Some(i) { 1.0 } else { 0.92 } * a);
+                let (bw, bh) = (m.icon * 0.60, m.icon * 0.30);
+                crate::bateria::icone(r, Rect::new(rc.x + (rc.w - bw) / 2.0, rc.y + rc.h * 0.19, bw, bh), it.load * 100.0, it.focused, fg);
+                r.text(&it.text, Rect::new(rc.x, rc.y + rc.h * 0.55, rc.w, rc.h * 0.34), m.icon * 0.26, fg, Align::Center, true);
             }
             Kind::Tray => {
                 // setinha para cima

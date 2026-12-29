@@ -11,6 +11,7 @@
 mod activity;
 mod api;
 mod claude;
+mod bateria;
 mod battery;
 mod compose;
 mod confete;

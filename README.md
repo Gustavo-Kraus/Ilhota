@@ -226,6 +226,9 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
     pelo próprio Windows), botão da bandeja (configurações rápidas, notificações, ícones da
     bandeja, Gerenciador de Tarefas) e relógio com bateria — clique abre um calendário com
     os próximos eventos da agenda.
+  - No Linux, a bateria do notebook tem ícone próprio ao lado do relógio (`dock_battery`) e
+    na ilha. O clique mostra quanto carregou e gastou por minuto, hora ou dia, consumo em
+    watts, tempo restante e saúde. O histórico é o do UPower (até 7 dias).
   - Gerenciador de tarefas próprio, no botão ao lado da bandeja (`dock_tasks`): processos
     (apps, árvore ou lista, com painel de detalhes; finalizar, suspender, prioridade), desempenho
     (CPU geral ou por núcleo, memória, discos, rede, GPU, bateria), serviços, inicialização,

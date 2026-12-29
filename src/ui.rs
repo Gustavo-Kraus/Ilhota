@@ -28,6 +28,8 @@ pub enum Tab {
     Discord,
     /// Conexões SSH salvas (um clique conecta).
     Ssh,
+    /// Detalhes da bateria do notebook (clique na bateria do rodapé; não tem botão próprio).
+    Battery,
     Settings,
 }
 
@@ -46,6 +48,7 @@ impl Tab {
             Tab::Notes => "notes",
             Tab::Discord => "discord",
             Tab::Ssh => "ssh",
+            Tab::Battery => "battery",
             Tab::Settings => "settings",
         }
     }
@@ -53,7 +56,7 @@ impl Tab {
 
 /// A aba abre no tamanho grande (lista)?
 pub fn is_list_tab(cfg: &Config, tab: Tab) -> bool {
-    tab == Tab::Ssh || cfg.list_tabs.iter().any(|n| n.trim().eq_ignore_ascii_case(tab.key()))
+    matches!(tab, Tab::Ssh | Tab::Battery) || cfg.list_tabs.iter().any(|n| n.trim().eq_ignore_ascii_case(tab.key()))
 }
 
 /// Quanto a aba Hoje cresce para a fileira dos próximos dias.
@@ -278,6 +281,8 @@ pub enum Action {
     DiscordForget,
     /// Liga/desliga a entidade N do Home Assistant.
     HomeToggle(u8),
+    /// Painel da bateria: faixa de tempo ou coluna do gráfico.
+    Battery(crate::bateria::Alvo),
 }
 
 impl Action {
@@ -387,6 +392,8 @@ pub struct Frame<'a> {
     pub quick: Quick,
     /// Bateria dos aparelhos (fone, mouse, controle).
     pub batteries: &'a [crate::battery::Dev],
+    /// Histórico da bateria do notebook (só com a aba dela aberta).
+    pub bateria: Option<&'a crate::bateria::Dados>,
     pub spotify: Option<SpotView<'a>>,
     pub activities: &'a [crate::activity::Activity],
     pub launcher: Option<&'a crate::launcher::State>,
@@ -1119,17 +1126,28 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             None if cfg.modules.clock => {
                 let (hh, mm, ..) = f.clock;
                 let txt = format!("{hh:02}:{mm:02}");
-                match f.face {
-                    Some(v) => {
-                        // rostinho e relógio juntos, centralizados
-                        let tw = r.text_width(&txt, 13.0 * s, true);
-                        let fw = FACE_W * 1.15 * s;
-                        let gap = 8.0 * s;
-                        let x0 = isl.x + (isl.w - fw - gap - tw) / 2.0;
-                        draw_face(r, t, x0 + fw / 2.0, isl.y + isl.h / 2.0 - 0.8 * s, s * 1.15, a_small, &v);
-                        r.text(&txt, Rect::new(x0 + fw + gap, isl.y, tw + 2.0 * s, isl.h), 13.0 * s, with_alpha(t.fg, a_small), Align::Left, true);
-                    }
-                    None => r.text(&txt, isl, 13.0 * s, with_alpha(t.fg, a_small), Align::Center, true),
+                // rostinho, relógio e bateria juntos, centralizados; a bateria sai se não couber
+                let tw = r.text_width(&txt, 13.0 * s, true);
+                let (fw, gap) = (FACE_W * 1.15 * s, 8.0 * s);
+                let base = f.face.map_or(0.0, |_| fw + gap) + tw;
+                let (iw, bgap) = (22.0 * s, 14.0 * s);
+                let bat = f.stats.battery.filter(|_| cfg.modules.battery).map(|b| {
+                    let t = format!("{}%", b.percent);
+                    let w = r.text_width(&t, 12.0 * s, true);
+                    (b, t, w)
+                });
+                let bat = bat.filter(|b| base + bgap + iw + 5.0 * s + b.2 <= isl.w - 24.0 * s);
+                let mut x = isl.x + (isl.w - base - bat.as_ref().map_or(0.0, |b| bgap + iw + 5.0 * s + b.2)) / 2.0;
+                let fg = with_alpha(t.fg, a_small);
+                if let Some(v) = f.face {
+                    draw_face(r, t, x + fw / 2.0, isl.y + isl.h / 2.0 - 0.8 * s, s * 1.15, a_small, &v);
+                    x += fw + gap;
+                }
+                r.text(&txt, Rect::new(x, isl.y, tw + 2.0 * s, isl.h), 13.0 * s, fg, Align::Left, true);
+                if let Some((b, txt, w)) = bat {
+                    x += tw + bgap;
+                    crate::bateria::icone(r, Rect::new(x, isl.y + (isl.h - 11.0 * s) / 2.0, iw, 11.0 * s), b.percent as f32, b.charging, fg);
+                    r.text(&txt, Rect::new(x + iw + 5.0 * s, isl.y, w + 2.0 * s, isl.h), 12.0 * s, fg, Align::Left, true);
                 }
             }
             None => {
@@ -1269,6 +1287,16 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Phone => draw_phone(r, f, &ctx, body, &mut hits),
             Tab::Notes => draw_notes(r, f, &ctx, body, &mut hits),
             Tab::Discord => draw_discord(r, f, &ctx, body, &mut hits),
+            Tab::Battery => {
+                let sobre = match f.hovered {
+                    Some(Action::Battery(x)) => Some(x),
+                    _ => None,
+                };
+                let alvos = crate::bateria::painel(r, body, f.bateria, with_alpha(t.fg, a_big), accent, sobre);
+                if ctx.live {
+                    hits.extend(alvos.into_iter().map(|(c, x)| (c, Action::Battery(x))));
+                }
+            }
             Tab::Settings => {}
         }
 
@@ -1287,6 +1315,26 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let tx0 = body.x + body.w - tabs_w;
         // tudo que fica à esquerda termina antes deste ponto
         let limit = tx0 - if tabs_w > 0.0 { 10.0 * s } else { 0.0 };
+        // a bateria vem antes dos medidores: é a última a sumir por falta de espaço
+        if let Some(b) = f.stats.battery.filter(|_| cfg.modules.battery) {
+            let (iw, txt) = (24.0 * s, format!("{}%", b.percent));
+            let w = iw + 5.0 * s + r.text_width(&txt, 11.5 * s, true) + 2.0 * s;
+            if x + w <= limit {
+                let br = Rect::new(x - 5.0 * s, fy + (fh - 24.0 * s) / 2.0, w + 10.0 * s, 24.0 * s);
+                let act = Action::Tab(Tab::Battery);
+                // no Windows ainda não há histórico para mostrar
+                let abre = cfg!(target_os = "linux");
+                if abre && (f.tab == Tab::Battery || f.hovered == Some(act)) {
+                    r.round_rect(br, br.h / 2.0, with_alpha(t.track, a_big * if f.tab == Tab::Battery { 1.6 } else { 1.0 }));
+                }
+                crate::bateria::icone(r, Rect::new(x, fy + (fh - 12.0 * s) / 2.0, iw, 12.0 * s), b.percent as f32, b.charging, fg);
+                r.text(&txt, Rect::new(x + iw + 5.0 * s, fy, w, fh), 11.5 * s, fg, Align::Left, true);
+                if abre && a_big > 0.9 {
+                    hits.push((br, act));
+                }
+                x += w + 12.0 * s;
+            }
+        }
         if let Some(cv) = f.call {
             // em chamada: app e tempo, botão do microfone, câmera
             r.circle(x + 4.0 * s, fy + fh / 2.0, 4.0 * s, with_alpha(RED, a_big));
@@ -1317,7 +1365,7 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 meters.push(("GPU", g));
             }
             // com barra se couber; senão só "CPU 23%"; o que não cabe some
-            let full = meters.len() as f32 * (104.0 + 10.0) * s <= limit - body.x;
+            let full = meters.len() as f32 * (104.0 + 10.0) * s <= limit - x;
             let mw = if full { 104.0 * s } else { 66.0 * s };
             for (label, val) in meters {
                 if x + mw > limit {
@@ -1335,20 +1383,6 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 x += w + 10.0 * s;
             }
         }
-        if cfg.modules.battery && x + 76.0 * s <= limit {
-            if let Some(b) = f.stats.battery {
-                if b.charging {
-                    r.icon(G_PLUG, Rect::new(x, fy, 14.0 * s, fh), 11.0 * s, with_alpha(accent, a_big));
-                    x += 16.0 * s;
-                } else {
-                    r.text("BAT", Rect::new(x, fy, 28.0 * s, fh), 11.0 * s, dim, Align::Left, true);
-                    x += 28.0 * s;
-                }
-                r.text(&format!("{}%", b.percent), Rect::new(x, fy, 40.0 * s, fh), 11.5 * s, fg, Align::Left, false);
-                x += 44.0 * s;
-            }
-        }
-
         if tabs.len() > 1 {
             let phone_alert = f.phone.is_some_and(|p| p.devices.iter().any(|d| d.ringing.is_some() || d.pairing.is_some()));
             for (i, (tb, g)) in tabs.iter().enumerate() {

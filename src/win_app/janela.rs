@@ -257,6 +257,10 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                             a.sample_temps();
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    if a.tab == Tab::Battery && a.open.value > 0.5 && crate::linux::energia::velho() {
+                        crate::linux::energia::atualizar(crate::linux::energia::repintar_ilha);
+                    }
                     if a.cfg.net_speed && a.open.value > 0.5 {
                         a.net.sample();
                     }
@@ -319,6 +323,9 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                     a.temp_check();
                     a.weather_peek();
                     a.bat_minutes += 1;
+                    if a.cfg.modules.battery {
+                        a.sampler.sample(); // a carga aparece na ilha fechada
+                    }
                     if a.bat_minutes % 5 == 0 {
                         a.batteries.refresh(0);
                     }
