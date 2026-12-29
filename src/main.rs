@@ -87,6 +87,8 @@ mod transfer;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]
+mod papel;
+#[cfg(windows)]
 mod install;
 #[cfg(windows)]
 mod tray;

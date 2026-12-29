@@ -4,7 +4,7 @@
 
 Ilha dinâmica (notch) em Rust para Windows e Linux (KDE/Wayland), com dock, explorador de arquivos, lançador e bandeja. Textos, comentários e commits em português. Redesenha só por evento (sem loop de render).
 Windows: `src/win_app.rs` + `src/win_app/`. Linux: `src/linux/`. Módulos comuns servem aos dois (`#[cfg]` em `src/main.rs`).
-Só Windows: `audio capture ocr layouts games dock_win corsair explorer fps github spotify frames privacy shelf transfer icon install tray tarefas paginas`.
+Só Windows: `audio capture ocr layouts games dock_win corsair explorer fps github spotify frames privacy shelf transfer icon install tray tarefas paginas papel`.
 Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone settings dock_win explorer/desenho win_app dock_win/painel win_app/avisos`.
 
 ## Comandos e regras
@@ -117,6 +117,9 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `armazem.rs` um `<id>.json` por página e `indice.json` em `<config>/paginas/`
 - `desenho.rs` desenho puro (barra lateral com ícone do tipo e página de texto), clique→posição, linhas visuais, rolagem, imagem de teste
 - `janela.rs` janela Win32: `Doc` (páginas, gravação), `Aberta` (texto ou desenho, que usa `Gesto`), menu do tipo, teclado, mouse, caret, edição de texto nas formas (`editar`/`terminar_edicao`: um passo de desfazer); `ilhota --paginas` abre só ela (testes, sem o mutex)
+
+## Papel de parede (`src/papel/`)
+- `mod.rs` módulos | `modelo.rs` tipos (`Papel`, `Estado`, `Ajuste`, `Regras`), ler e gravar `papel.json`/`estado.json`, `encaixe` (puro)
 
 ## Linux (`src/linux/`)
 - `mod.rs` app (layer-shell) | `mpris.rs` música | `stats.rs` CPU/memória/bateria
