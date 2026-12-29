@@ -236,16 +236,19 @@ pub fn ler_estado(dir: &Path) -> Estado {
 pub fn gravar_estado(dir: &Path, e: &Estado) -> io::Result<()> {
     let mut e = e.clone();
     corrigir(&mut e);
+    gravar_atomico(dir, "estado.json", &serde_json::to_vec_pretty(&e)?)
+}
+
+/// Arquivo temporário e troca: quem lê nunca vê metade.
+pub fn gravar_atomico(dir: &Path, nome: &str, bytes: &[u8]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let tmp = dir.join("estado.json.tmp");
-    let r = serde_json::to_vec_pretty(&e)
-        .map_err(io::Error::from)
-        .and_then(|b| {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&b)?;
+    let tmp = dir.join(format!("{nome}.tmp"));
+    let r = fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
             f.sync_all() // sem isso, desligar logo depois pode deixar o arquivo vazio
         })
-        .and_then(|()| fs::rename(&tmp, dir.join("estado.json")));
+        .and_then(|()| fs::rename(&tmp, dir.join(nome)));
     if r.is_err() {
         let _ = fs::remove_file(&tmp);
     }

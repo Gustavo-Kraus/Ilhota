@@ -1,0 +1,756 @@
+//! Processo `--papel`: só desenha atrás dos ícones. A thread principal cria janelas e trata mensagens e nunca espera
+//! (o `SetParent` ligou a nossa fila à do Explorer); a outra desenha, compila e abre mídia.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
+use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::camada::{self, Falha, Lugar};
+use super::efeito::{self, Efeito, Sombreador};
+use super::modelo::{self, encaixe, Acao, Ajuste, Estado, Papel, Tipo};
+use super::regras;
+
+/// Ilha → janela "IlhotaPapelControle": o `estado.json` mudou.
+pub const WM_RELER: u32 = WM_APP + 1;
+/// Motor → ilha: wparam 1 = este papel tem problema, 2 = camada ocupada, 3 = rodando; lparam = índice do monitor.
+pub const WM_PAPEL: u32 = WM_APP + 80;
+/// Desenho → janela de controle: soltei a janela do wparam, pode destruir.
+const WM_SOLTA: u32 = WM_APP + 2;
+
+const SAIDA_OCUPADA: i32 = 3;
+const SAIDA_SEM_VIDEO: i32 = 4;
+const SAIDA_TRAVADO: i32 = 5;
+const TIQUE_MS: u32 = 300;
+/// Volta do tempo dos efeitos: em `f32`, depois de muitas horas o movimento engasgaria.
+const VOLTA_DO_TEMPO: f64 = 21_600.0;
+
+static MUDOU: AtomicBool = AtomicBool::new(false);
+static RELER: AtomicBool = AtomicBool::new(false);
+static BLOQUEADA: AtomicBool = AtomicBool::new(false);
+static APAGADA: AtomicBool = AtomicBool::new(false);
+static BATIDA: AtomicU32 = AtomicU32::new(0);
+static TASKBAR: AtomicU32 = AtomicU32::new(0);
+
+pub trait Fonte {
+    /// Desenha em `c.alvo`; `false` se não havia nada novo.
+    fn quadro(&mut self, c: &Quadro) -> windows::core::Result<bool>;
+    fn pausar(&mut self, p: bool);
+    fn volume(&mut self, v: f32);
+    /// Tamanho da mídia; `None` desenha no tamanho da tela.
+    fn tamanho(&self) -> Option<(u32, u32)> {
+        None
+    }
+}
+
+pub struct Quadro<'a> {
+    pub ctx: &'a ID3D11DeviceContext,
+    pub alvo: &'a ID3D11RenderTargetView,
+    pub tam: (u32, u32),
+    pub t: f32,
+    pub ajuste: &'a Ajuste,
+}
+
+struct Gpu {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    fim: Sombreador,
+    liso: ID3D11SamplerState,
+    duro: ID3D11SamplerState,
+}
+
+impl Gpu {
+    fn nova(tipo: D3D_DRIVER_TYPE) -> Result<Gpu, String> {
+        let (mut dev, mut ctx) = (None, None);
+        // VIDEO_SUPPORT é para o vídeo; o WARP não tem
+        let bandeiras = if tipo == D3D_DRIVER_TYPE_HARDWARE { D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT } else { D3D11_CREATE_DEVICE_BGRA_SUPPORT };
+        unsafe { D3D11CreateDevice(None, tipo, HMODULE::default(), bandeiras, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)) }.map_err(|e| e.to_string())?;
+        let (dev, ctx) = (dev.ok_or("sem dispositivo")?, ctx.ok_or("sem contexto")?);
+        let amostra = |filtro| unsafe {
+            let d = D3D11_SAMPLER_DESC { Filter: filtro, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() };
+            let mut s = None;
+            dev.CreateSamplerState(&d, Some(&mut s)).map(|()| s.unwrap()).map_err(|e| e.to_string())
+        };
+        let fim = Sombreador::novo(&dev, include_str!("efeitos/final.hlsl"))?;
+        let (liso, duro) = (amostra(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?, amostra(D3D11_FILTER_MIN_MAG_MIP_POINT)?);
+        Ok(Gpu { dev, ctx, fim, liso, duro })
+    }
+
+    fn textura(&self, tam: (u32, u32), uso: D3D11_USAGE, ligar: u32, cpu: u32) -> windows::core::Result<ID3D11Texture2D> {
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: tam.0,
+            Height: tam.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: uso,
+            BindFlags: ligar,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        unsafe { self.dev.CreateTexture2D(&d, None, Some(&mut t))? };
+        Ok(t.unwrap())
+    }
+
+    fn alvo(&self, t: &ID3D11Texture2D) -> windows::core::Result<ID3D11RenderTargetView> {
+        let mut v = None;
+        unsafe { self.dev.CreateRenderTargetView(t, None, Some(&mut v))? };
+        Ok(v.unwrap())
+    }
+
+    /// Janela → cadeia de troca do tamanho dela.
+    fn cadeia(&self, hwnd: HWND, tam: (u32, u32)) -> windows::core::Result<IDXGISwapChain1> {
+        let d = DXGI_SWAP_CHAIN_DESC1 {
+            Width: tam.0,
+            Height: tam.1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
+        unsafe {
+            let fabrica: IDXGIFactory2 = self.dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            fabrica.CreateSwapChainForHwnd(&self.dev, hwnd, &d, None, None)
+        }
+    }
+
+    fn perdido(&self) -> bool {
+        unsafe { self.dev.GetDeviceRemovedReason().is_err() }
+    }
+}
+
+fn abrir(gpu: &Gpu, p: &Papel) -> Result<Box<dyn Fonte>, String> {
+    match p.tipo {
+        Tipo::Efeito => Ok(Box::new(Efeito::abrir(&gpu.dev, p)?)),
+        _ => Err("vídeo, imagem e GIF ainda não são suportados".into()),
+    }
+}
+
+/// Um papel aberto: a fonte e a textura intermediária (tela × `escala`) onde ela desenha.
+struct Cena {
+    fonte: Box<dyn Fonte>,
+    alvo: ID3D11RenderTargetView,
+    lida: ID3D11ShaderResourceView,
+    tam: (u32, u32),
+}
+
+impl Cena {
+    fn nova(gpu: &Gpu, p: &Papel, tela: (u32, u32), escala: f32) -> Result<Cena, String> {
+        let fonte = abrir(gpu, p)?;
+        let lado = |v: u32| ((v as f32 * escala).round() as u32).max(1);
+        let tam = (lado(tela.0), lado(tela.1));
+        let r = || -> windows::core::Result<_> {
+            let t = gpu.textura(tam, D3D11_USAGE_DEFAULT, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, 0)?;
+            let mut lida = None;
+            unsafe { gpu.dev.CreateShaderResourceView(&t, None, Some(&mut lida))? };
+            Ok((gpu.alvo(&t)?, lida.unwrap()))
+        };
+        let (alvo, lida) = r().map_err(|e| e.to_string())?;
+        Ok(Cena { fonte, alvo, lida, tam })
+    }
+
+    /// Desenha a fonte e passa o resultado para `saida` (tamanho `tela`) com o encaixe e as cores do ajuste.
+    fn desenhar(&mut self, gpu: &Gpu, saida: &ID3D11RenderTargetView, tela: (u32, u32), t: f32, ajuste: &Ajuste, suavizar: bool) -> windows::core::Result<()> {
+        self.fonte.quadro(&Quadro { ctx: &gpu.ctx, alvo: &self.alvo, tam: self.tam, t, ajuste })?;
+        let t_ = (tela.0 as f32, tela.1 as f32);
+        let r = match self.fonte.tamanho() {
+            Some((w, h)) => encaixe(t_, (w as f32, h as f32), &ajuste.alinhamento),
+            None => crate::render::Rect::new(0.0, 0.0, t_.0, t_.1),
+        };
+        let mut p = [[0.0; 4]; 16];
+        p[0] = [r.x, r.y, r.w, r.h];
+        p[1] = [ajuste.brilho, ajuste.contraste, ajuste.saturacao, ajuste.matiz.to_radians()];
+        p[2][0] = ajuste.inverter as u8 as f32;
+        // a saída é ligada antes da entrada: o contrário faz o D3D soltar a textura
+        gpu.fim.desenhar(&gpu.ctx, saida, tela, 0.0, &p, || unsafe {
+            gpu.ctx.PSSetShaderResources(0, Some(&[Some(self.lida.clone())]));
+            gpu.ctx.PSSetSamplers(0, Some(&[Some(if suavizar { gpu.liso.clone() } else { gpu.duro.clone() })]));
+        });
+        unsafe { gpu.ctx.PSSetShaderResources(0, Some(&[None])) };
+        Ok(())
+    }
+}
+
+/// Um quadro fora da tela, em BGRA sem folga entre as linhas.
+pub fn foto(p: &Papel, w: u32, h: u32, t: f32, tipo: D3D_DRIVER_TYPE) -> Result<Vec<u8>, String> {
+    let gpu = Gpu::nova(tipo)?;
+    let mut cena = Cena::nova(&gpu, p, (w, h), 1.0)?;
+    let mut r = || -> windows::core::Result<Vec<u8>> {
+        let saida = gpu.textura((w, h), D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?;
+        cena.desenhar(&gpu, &gpu.alvo(&saida)?, (w, h), t, &Ajuste::default(), true)?;
+        let leitura = gpu.textura((w, h), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        unsafe {
+            gpu.ctx.CopyResource(&leitura, &saida);
+            gpu.ctx.Map(&leitura, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            for y in 0..h as usize {
+                v.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w as usize * 4));
+            }
+            gpu.ctx.Unmap(&leitura, 0);
+        }
+        Ok(v)
+    };
+    r().map_err(|e| e.to_string())
+}
+
+fn gravar_foto(id: &str, png: &str) -> Result<(), String> {
+    let p = efeito::papel(id)?;
+    let (w, h) = (640, 360);
+    let v = foto(&p, w, h, 1.0, D3D_DRIVER_TYPE_HARDWARE).or_else(|_| foto(&p, w, h, 1.0, D3D_DRIVER_TYPE_WARP))?;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        crate::render::salvar_png(&wic, png, w, h, &v).map_err(|e| e.to_string())
+    }
+}
+
+/// `--papel <pid da ilha> <hwnd da ilha>` | `--papel-previa <hwnd> <id>` | `--papel-foto <id> <png>`.
+pub fn rodar(args: &[String]) -> i32 {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+    let numero = |i: usize| arg(i).parse::<isize>().unwrap_or(0);
+    let r = match arg(1) {
+        "--papel" => janelas(Modo::Papel { pid: numero(2) as u32, ilha: numero(3) }),
+        "--papel-previa" if numero(2) != 0 => janelas(Modo::Previa { pai: numero(2), id: arg(3).to_string() }),
+        "--papel-foto" if args.len() > 3 => gravar_foto(arg(2), arg(3)).map(|()| 0),
+        _ => Err("uso: --papel <pid> <hwnd> | --papel-previa <hwnd> <id> | --papel-foto <id> <png>".into()),
+    };
+    r.unwrap_or_else(|e| {
+        crate::log(&format!("papel: {e}"));
+        1
+    })
+}
+
+#[derive(Clone)]
+enum Modo {
+    Papel { pid: u32, ilha: isize },
+    Previa { pai: isize, id: String },
+}
+
+/// Uma janela nossa, do ponto de vista das duas threads.
+#[derive(Clone, PartialEq)]
+struct Tela {
+    id: String,
+    hwnd: isize,
+    area: RECT,
+    /// Posição do monitor em `camada::monitores()`.
+    indice: usize,
+}
+
+enum Pedido {
+    Telas(Vec<Tela>),
+    Reler,
+}
+
+fn avisar(ilha: isize, o_que: usize, monitor: usize) {
+    if ilha != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(ilha as _), WM_PAPEL, WPARAM(o_que), LPARAM(monitor as isize));
+        }
+    }
+}
+
+unsafe extern "system" fn controle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => MUDOU.store(true, Ordering::SeqCst),
+        WM_RELER => RELER.store(true, Ordering::SeqCst),
+        WM_WTSSESSION_CHANGE if w.0 as u32 == WTS_SESSION_LOCK => BLOQUEADA.store(true, Ordering::SeqCst),
+        WM_WTSSESSION_CHANGE if w.0 as u32 == WTS_SESSION_UNLOCK => BLOQUEADA.store(false, Ordering::SeqCst),
+        WM_POWERBROADCAST if w.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            let s = &*(l.0 as *const POWERBROADCAST_SETTING);
+            if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                APAGADA.store(s.Data[0] == 0, Ordering::SeqCst); // 0 apagada, 1 acesa, 2 escurecida
+            }
+        }
+        _ if m != 0 && m == TASKBAR.load(Ordering::SeqCst) => MUDOU.store(true, Ordering::SeqCst),
+        _ => {}
+    }
+    DefWindowProcW(h, m, w, l)
+}
+
+unsafe extern "system" fn simples(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    DefWindowProcW(h, m, w, l)
+}
+
+struct Janelas {
+    modo: Modo,
+    telas: Vec<Tela>,
+    pedidos: Sender<Pedido>,
+    acordar: HANDLE,
+    /// Desde quando um motor antigo ocupa a camada.
+    antigo: Option<Instant>,
+    /// Falta alguma janela: tentar de novo no próximo tique.
+    falta: bool,
+}
+
+impl Janelas {
+    fn pedir(&self, p: Pedido) {
+        let _ = self.pedidos.send(p);
+        unsafe {
+            let _ = SetEvent(self.acordar);
+        }
+    }
+
+    /// Alguma janela morreu ou saiu da camada atual (Explorer reiniciado)?
+    fn orfa(&self) -> bool {
+        let pai = match &self.modo {
+            Modo::Papel { .. } => camada::atual(),
+            Modo::Previa { pai, .. } => Some(HWND(*pai as _)),
+        };
+        self.telas.iter().any(|t| !unsafe { viva(HWND(t.hwnd as _), pai) })
+    }
+
+    /// Cria, move e aposenta janelas até combinar com o estado e os monitores.
+    fn sincronizar(&mut self) -> Result<(), i32> {
+        match self.modo.clone() {
+            Modo::Papel { ilha, .. } => self.nos_monitores(ilha),
+            Modo::Previa { pai, id } => self.na_previa(HWND(pai as _), &id),
+        }
+    }
+
+    fn na_previa(&mut self, pai: HWND, id: &str) -> Result<(), i32> {
+        let mut area = RECT::default();
+        if unsafe { !IsWindow(pai).as_bool() || GetClientRect(pai, &mut area).is_err() } {
+            return Err(0);
+        }
+        let antes = self.telas.clone();
+        self.telas.retain(|t| unsafe { viva(HWND(t.hwnd as _), Some(pai)) });
+        if let Some(t) = self.telas.first_mut() {
+            if t.area != area {
+                unsafe {
+                    let _ = SetWindowPos(HWND(t.hwnd as _), HWND_TOP, 0, 0, area.right, area.bottom, SWP_NOACTIVATE);
+                }
+                t.area = area;
+            }
+        } else if area.right > 0 && area.bottom > 0 {
+            match camada::encaixar(&Lugar::Janela(pai)) {
+                Ok(h) => self.telas.push(Tela { id: id.to_string(), hwnd: h.0 as isize, area, indice: 0 }),
+                Err(e) => crate::log(&format!("papel: prévia sem janela ({e:?})")),
+            }
+        }
+        self.falta = self.telas.is_empty();
+        if antes != self.telas {
+            self.pedir(Pedido::Telas(self.telas.clone()));
+        }
+        Ok(())
+    }
+
+    fn nos_monitores(&mut self, ilha: isize) -> Result<(), i32> {
+        let estado = modelo::ler_estado(&modelo::pasta());
+        let quer = |id: &str| estado.ligado && estado.monitores.get(id).is_some_and(|p| !estado.problemas.contains(p));
+        let monitores = camada::monitores();
+        let pai = camada::atual();
+        let antes = self.telas.clone();
+        let onde = camada::casar(&antes.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), &monitores);
+        self.telas.clear();
+        for (t, i) in antes.iter().zip(onde) {
+            let h = HWND(t.hwnd as _);
+            let Some(i) = i.filter(|_| quer(&t.id) && unsafe { viva(h, pai) }) else { continue };
+            camada::reposicionar(h, &monitores[i].1);
+            self.telas.push(Tela { area: monitores[i].1, indice: i, ..t.clone() });
+        }
+        self.falta = false;
+        for (i, (id, area)) in monitores.iter().enumerate() {
+            if !quer(id) || self.telas.iter().any(|t| &t.id == id) {
+                continue;
+            }
+            match camada::encaixar(&Lugar::Monitor { id: id.clone(), area: *area }) {
+                Ok(h) => self.telas.push(Tela { id: id.clone(), hwnd: h.0 as isize, area: *area, indice: i }),
+                Err(Falha::Ocupada) => {
+                    // um motor antigo nosso ainda saindo tem 5 s; outro programa, nenhum
+                    let (outro, _) = camada::ocupantes();
+                    if outro || self.antigo.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(5) {
+                        crate::log("papel: a camada atrás dos ícones está ocupada por outro programa");
+                        avisar(ilha, 2, i);
+                        return Err(SAIDA_OCUPADA);
+                    }
+                    self.falta = true;
+                }
+                Err(e) => {
+                    if !matches!(e, Falha::SemCamada) {
+                        crate::log(&format!("papel: não encaixei a janela ({e:?})"));
+                    }
+                    self.falta = true;
+                }
+            }
+        }
+        if antes != self.telas {
+            self.pedir(Pedido::Telas(self.telas.clone()));
+        }
+        Ok(())
+    }
+}
+
+unsafe fn viva(h: HWND, pai: Option<HWND>) -> bool {
+    IsWindow(h).as_bool() && pai.is_some_and(|p| GetParent(h).ok() == Some(p))
+}
+
+/// A thread das janelas.
+fn janelas(modo: Modo) -> Result<i32, String> {
+    let erro = |e: windows::core::Error| e.to_string();
+    let previa = matches!(modo, Modo::Previa { .. });
+    unsafe {
+        let inst: HINSTANCE = GetModuleHandleW(None).map_err(erro)?.into();
+        // a prévia tem outra classe: o `WM_RELER` da ilha não pode cair nela por engano
+        let classe: PCWSTR = if previa { w!("IlhotaPapelPrevia") } else { w!("IlhotaPapelControle") };
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(simples), hInstance: inst, lpszClassName: camada::CLASSE, ..Default::default() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(controle), hInstance: inst, lpszClassName: classe, ..Default::default() });
+        TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
+        // solta, e não "message-only": precisa receber os avisos para todas as janelas
+        let ctl = CreateWindowExW(WS_EX_TOOLWINDOW, classe, None, WS_POPUP, 0, 0, 0, 0, None, None, inst, None).map_err(erro)?;
+        if !previa {
+            let _ = WTSRegisterSessionNotification(ctl, NOTIFY_FOR_THIS_SESSION);
+            let _ = RegisterPowerSettingNotification(HANDLE(ctl.0), &GUID_CONSOLE_DISPLAY_STATE, REGISTER_NOTIFICATION_FLAGS(0));
+        }
+        let acordar = CreateEventW(None, false, false, None).map_err(erro)?;
+        let (pedidos, recebidos) = channel();
+        let (m, a, c) = (modo.clone(), acordar.0 as isize, ctl.0 as isize);
+        std::thread::Builder::new().name("papel-desenho".into()).spawn(move || desenho(m, recebidos, HANDLE(a as _), c)).map_err(|e| e.to_string())?;
+
+        let mut j = Janelas { modo, telas: Vec::new(), pedidos, acordar, antigo: None, falta: false };
+        SetTimer(ctl, 1, TIQUE_MS, None);
+        let (mut vista, mut parada, mut repetir) = (0, 0, 0u8);
+        if let Err(c) = j.sincronizar() {
+            return Ok(c);
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.hwnd == ctl && msg.message == WM_SOLTA {
+                let _ = DestroyWindow(HWND(msg.wParam.0 as _));
+                continue;
+            }
+            DispatchMessageW(&msg);
+            let tique = msg.hwnd == ctl && msg.message == WM_TIMER;
+            if tique {
+                // conta tiques, não o relógio: voltar da suspensão não é travamento
+                let b = BATIDA.load(Ordering::SeqCst);
+                parada = if b == vista { parada + 1 } else { 0 };
+                vista = b;
+                if parada > 10_000 / TIQUE_MS {
+                    crate::log("papel: o desenho parou de responder");
+                    return Ok(SAIDA_TRAVADO);
+                }
+            }
+            let reler = RELER.swap(false, Ordering::SeqCst);
+            // depois de mudar a tela o Explorer ainda ajusta a camada: conferir mais umas vezes
+            if MUDOU.swap(false, Ordering::SeqCst) {
+                repetir = 4;
+            }
+            let previa_mudou = previa && tique;
+            if reler || previa_mudou || (tique && (repetir > 0 || j.falta || j.orfa())) {
+                repetir = repetir.saturating_sub(tique as u8);
+                if let Err(c) = j.sincronizar() {
+                    return Ok(c);
+                }
+            }
+            if reler {
+                j.pedir(Pedido::Reler);
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// Uma janela do ponto de vista do desenho.
+struct Superficie {
+    tela: Tela,
+    cadeia: Option<IDXGISwapChain1>,
+    cena: Option<Cena>,
+    /// Tempo do efeito; continua de onde parou.
+    t: f64,
+    /// Quadros a desenhar mesmo em pausa (janela nova, ajuste mudado).
+    sujo: u8,
+    visivel: bool,
+    falhou: bool,
+    acao: Acao,
+}
+
+impl Superficie {
+    fn nova(tela: Tela) -> Self {
+        Superficie { tela, cadeia: None, cena: None, t: 0.0, sujo: 2, visivel: false, falhou: false, acao: Acao::Continuar }
+    }
+
+    fn tam(&self) -> (u32, u32) {
+        let a = &self.tela.area;
+        ((a.right - a.left).max(1) as u32, (a.bottom - a.top).max(1) as u32)
+    }
+
+    fn mostrar(&mut self, sim: bool) {
+        if self.visivel != sim {
+            self.visivel = sim;
+            unsafe {
+                let _ = ShowWindowAsync(HWND(self.tela.hwnd as _), if sim { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    }
+
+    fn soltar(&mut self) {
+        (self.cadeia, self.cena, self.sujo) = (None, None, 2);
+    }
+}
+
+/// Problemas por monitor, para a ilha ler quando receber o `WM_PAPEL`.
+fn gravar_problemas(p: &BTreeMap<String, String>) {
+    let r = serde_json::to_vec(p).map_err(std::io::Error::from).and_then(|b| modelo::gravar_atomico(&modelo::pasta(), "motor.json", &b));
+    if let Err(e) = r {
+        crate::log(&format!("papel: não gravei motor.json ({e})"));
+    }
+}
+
+fn sem_video(e: &str) -> ! {
+    crate::log(&format!("papel: sem dispositivo de vídeo ({e})"));
+    std::process::exit(SAIDA_SEM_VIDEO)
+}
+
+/// A thread do desenho. Termina o processo quando a ilha morre.
+fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
+    let (ilha, previa, pid) = match &modo {
+        Modo::Papel { pid, ilha } => (*ilha, None, *pid),
+        Modo::Previa { id, .. } => (0, Some(id.clone()), 0),
+    };
+    let processo = (pid != 0).then(|| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap_or_else(|_| std::process::exit(0)));
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let relogio = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.unwrap_or_else(|e| sem_video(&e.to_string()));
+    let mut gpu = Gpu::nova(D3D_DRIVER_TYPE_HARDWARE).unwrap_or_else(|e| sem_video(&e));
+    let mut recriado = false;
+    let mut estado: Estado = modelo::ler_estado(&modelo::pasta());
+    let mut telas: Vec<Superficie> = Vec::new();
+    let mut problemas = BTreeMap::new();
+    if previa.is_none() {
+        gravar_problemas(&problemas);
+    }
+    let agora = Instant::now();
+    let (mut proximo, mut anterior, mut observar_em) = (agora, agora, agora);
+    loop {
+        BATIDA.fetch_add(1, Ordering::SeqCst);
+        while let Ok(p) = pedidos.try_recv() {
+            match p {
+                Pedido::Telas(novas) => {
+                    telas.retain_mut(|s| {
+                        let fica = novas.iter().any(|n| n.hwnd == s.tela.hwnd);
+                        if !fica {
+                            s.soltar();
+                            unsafe {
+                                gpu.ctx.ClearState();
+                                gpu.ctx.Flush();
+                                let _ = PostMessageW(HWND(ctl as _), WM_SOLTA, WPARAM(s.tela.hwnd as usize), LPARAM(0));
+                            }
+                        }
+                        fica
+                    });
+                    for n in novas {
+                        match telas.iter_mut().find(|s| s.tela.hwnd == n.hwnd) {
+                            Some(s) => {
+                                let antes = s.tam();
+                                s.tela = n;
+                                if s.tam() != antes {
+                                    s.soltar();
+                                }
+                                s.sujo = 2;
+                            }
+                            None => telas.push(Superficie::nova(n)),
+                        }
+                    }
+                    observar_em = Instant::now();
+                }
+                Pedido::Reler => {
+                    let novo = modelo::ler_estado(&modelo::pasta());
+                    for s in &mut telas {
+                        if novo.monitores.get(&s.tela.id) != estado.monitores.get(&s.tela.id) || novo.geral.escala != estado.geral.escala || s.falhou {
+                            s.cena = None;
+                        }
+                        (s.falhou, s.sujo) = (false, 2);
+                    }
+                    estado = novo;
+                    observar_em = Instant::now();
+                }
+            }
+        }
+
+        let agora = Instant::now();
+        if agora >= observar_em {
+            observar_em = agora + Duration::from_millis(500);
+            if previa.is_none() && !telas.is_empty() {
+                let areas: Vec<(isize, RECT)> = telas.iter().map(|s| (0, s.tela.area)).collect();
+                let apagada = BLOQUEADA.load(Ordering::SeqCst) || APAGADA.load(Ordering::SeqCst);
+                for (s, mut situacao) in telas.iter_mut().zip(regras::observar(&areas, estado.regras.audio != Acao::Continuar)) {
+                    situacao.tela_apagada = apagada;
+                    s.acao = regras::decidir(&estado.regras, &situacao);
+                    if estado.geral.pausado {
+                        s.acao = s.acao.max(Acao::Pausar);
+                    }
+                }
+            }
+        }
+
+        let periodo = Duration::from_secs_f64(1.0 / estado.geral.fps as f64);
+        let hora = agora >= proximo;
+        // teto: depois de uma pausa o efeito continua, não pula
+        let passo = if hora { agora.duration_since(anterior).as_secs_f64().min(0.1) } else { 0.0 };
+        if hora {
+            anterior = agora;
+            proximo = (proximo + periodo).max(agora);
+        }
+        let mut perdido = false;
+        for s in &mut telas {
+            let Some(id) = previa.as_ref().or_else(|| estado.monitores.get(&s.tela.id)) else { continue };
+            if s.acao == Acao::Parar {
+                if s.cadeia.is_some() {
+                    s.mostrar(false);
+                    s.soltar();
+                    unsafe {
+                        gpu.ctx.ClearState();
+                        gpu.ctx.Flush();
+                    }
+                }
+                continue;
+            }
+            if s.falhou {
+                continue;
+            }
+            let ajuste = estado.ajustes.get(id).cloned().unwrap_or_default();
+            let anda = s.acao < Acao::Pausar;
+            if let Some(c) = &mut s.cena {
+                let mudo = estado.geral.mudo || s.acao == Acao::Silenciar;
+                c.fonte.pausar(!anda);
+                c.fonte.volume(if mudo { 0.0 } else { estado.geral.volume * ajuste.volume });
+            }
+            if !(anda && hora) && s.sujo == 0 {
+                continue;
+            }
+            let tam = s.tam();
+            let mut problema = None;
+            if s.cena.is_none() {
+                match efeito::papel(id).and_then(|p| Cena::nova(&gpu, &p, tam, estado.geral.escala)) {
+                    Ok(c) => {
+                        s.cena = Some(c);
+                        if problemas.remove(&s.tela.id).is_some() {
+                            gravar_problemas(&problemas);
+                        }
+                    }
+                    Err(e) => problema = Some(e),
+                }
+            }
+            if s.cadeia.is_none() && problema.is_none() {
+                match gpu.cadeia(HWND(s.tela.hwnd as _), tam) {
+                    Ok(c) => s.cadeia = Some(c),
+                    // janela que acabou de morrer (Explorer reiniciado): a thread das janelas troca
+                    Err(_) => {
+                        perdido |= gpu.perdido();
+                        continue;
+                    }
+                }
+            }
+            if let (Some(cena), Some(cadeia), None) = (&mut s.cena, &s.cadeia, &problema) {
+                if anda {
+                    s.t = (s.t + passo * ajuste.velocidade as f64) % VOLTA_DO_TEMPO;
+                }
+                let desenhou = unsafe { cadeia.GetBuffer::<ID3D11Texture2D>(0) }.and_then(|b| gpu.alvo(&b)).and_then(|alvo| cena.desenhar(&gpu, &alvo, tam, s.t as f32, &ajuste, estado.geral.suavizar));
+                match desenhou {
+                    Ok(()) => {
+                        // sem esperar o vsync: com dois monitores um não atrasa o outro
+                        if unsafe { cadeia.Present(0, DXGI_PRESENT(0)) }.is_err() && gpu.perdido() {
+                            perdido = true;
+                            continue;
+                        }
+                        s.sujo = s.sujo.saturating_sub(1);
+                        if !s.visivel {
+                            s.mostrar(true);
+                            avisar(ilha, 3, s.tela.indice);
+                        }
+                    }
+                    Err(e) if !gpu.perdido() => problema = Some(e.to_string()),
+                    Err(_) => perdido = true,
+                }
+            }
+            if let Some(e) = problema {
+                if gpu.perdido() {
+                    perdido = true;
+                    continue;
+                }
+                crate::log(&format!("papel: {id}: {e}"));
+                s.falhou = true;
+                s.mostrar(false);
+                s.soltar();
+                if previa.is_none() {
+                    problemas.insert(s.tela.id.clone(), e);
+                    gravar_problemas(&problemas); // antes do aviso: a ilha lê ao recebê-lo
+                    avisar(ilha, 1, s.tela.indice);
+                }
+            }
+        }
+        if perdido {
+            if recriado {
+                sem_video("perdido de novo");
+            }
+            recriado = true;
+            crate::log("papel: dispositivo de vídeo perdido; recriando");
+            telas.iter_mut().for_each(Superficie::soltar);
+            gpu = Gpu::nova(D3D_DRIVER_TYPE_HARDWARE).unwrap_or_else(|e| sem_video(&e));
+        }
+
+        // dorme até o próximo quadro (ou a próxima olhada nas janelas), um pedido ou o fim da ilha
+        let desenhando = telas.iter().any(|s| !s.falhou && s.acao != Acao::Parar && (s.acao < Acao::Pausar || s.sujo > 0));
+        let ate = if desenhando { proximo.min(observar_em) } else { observar_em };
+        let falta = ate.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        unsafe {
+            let _ = SetWaitableTimer(relogio, &-((falta.as_nanos() / 100) as i64), 0, None, None, false);
+            let mut esperas = vec![acordar, relogio];
+            esperas.extend(processo);
+            let r = WaitForMultipleObjects(&esperas, false, 1000);
+            if processo.is_some() && r.0 == WAIT_OBJECT_0.0 + 2 {
+                std::process::exit(0); // a ilha morreu
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Para olhar movimento e precisão: grava quadros dos prontos em `target/testes/quadros`.
+    #[test]
+    #[ignore = "grava PNGs para olhar (usa a placa de vídeo)"]
+    fn quadros_para_olhar() {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/testes/quadros");
+        std::fs::create_dir_all(&d).unwrap();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            for p in efeito::embutidos() {
+                for (w, h, t) in [(1920, 1080, 1.0), (1920, 1080, 3.0), (1280, 720, 5000.0f32)] {
+                    let inicio = Instant::now();
+                    let v = foto(&p, w, h, t, D3D_DRIVER_TYPE_HARDWARE).unwrap();
+                    println!("{} {w}x{h} t={t}: {:?}", p.id, inicio.elapsed());
+                    crate::render::salvar_png(&wic, d.join(format!("{}-{t}.png", p.id)).to_str().unwrap(), w, h, &v).unwrap();
+                }
+            }
+        }
+    }
+}

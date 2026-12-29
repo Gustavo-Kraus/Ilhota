@@ -10,6 +10,8 @@ mod imp;
 mod imp;
 pub use imp::Renderer;
 #[cfg(windows)]
+pub use imp::salvar_png;
+#[cfg(windows)]
 pub use imp::TextoLayout;
 
 pub type Color = [f32; 4];

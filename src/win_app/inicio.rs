@@ -62,6 +62,10 @@ pub(super) fn main() -> Result<()> {
             let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
         }
     }
+    // o motor do papel vem antes do gancho de quedas: ele reabriria a ilha, não o motor
+    if args.get(1).is_some_and(|a| a.starts_with("--papel")) {
+        std::process::exit(crate::papel::motor::rodar(&args));
+    }
     // gancho de quedas o quanto antes; "--depois-da-queda" espera a velha sair e segue
     if queda::comecar(&args) {
         return Ok(());

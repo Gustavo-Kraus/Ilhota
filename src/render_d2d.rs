@@ -17,6 +17,27 @@ use windows::core::Interface;
 
 use super::{Align, Color, Fill, Rect, Shape, SPARK, SPARK_RAYS};
 
+/// Grava pixels BGRA (alfa pré-multiplicado), linha a linha e sem folga, como PNG.
+pub fn salvar_png(wic: &IWICImagingFactory, path: &str, w: u32, h: u32, data: &[u8]) -> Result<()> {
+    unsafe {
+        let bmp = wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, data)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(path), 0x40000000 /* GENERIC_WRITE */)?;
+        let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.unwrap();
+        frame.Initialize(None)?;
+        frame.SetSize(w, h)?;
+        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut fmt)?;
+        frame.WriteSource(&bmp, std::ptr::null())?;
+        frame.Commit()?;
+        enc.Commit()
+    }
+}
+
 pub fn c(col: Color) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: col[0], g: col[1], b: col[2], a: col[3] }
 }
@@ -276,23 +297,8 @@ impl Renderer {
             let _ = GdiFlush();
             let stride = self.width as u32 * 4;
             let data = std::slice::from_raw_parts(self.bits as *const u8, (stride * self.height as u32) as usize);
-            let bmp = self.wic.CreateBitmapFromMemory(self.width as u32, self.height as u32, &GUID_WICPixelFormat32bppPBGRA, stride, data)?;
-            let stream = self.wic.CreateStream()?;
-            stream.InitializeFromFilename(&HSTRING::from(path), 0x40000000 /* GENERIC_WRITE */)?;
-            let enc = self.wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
-            let mut frame = None;
-            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-            let frame = frame.unwrap();
-            frame.Initialize(None)?;
-            frame.SetSize(self.width as u32, self.height as u32)?;
-            let mut fmt = GUID_WICPixelFormat32bppPBGRA;
-            frame.SetPixelFormat(&mut fmt)?;
-            frame.WriteSource(&bmp, std::ptr::null())?;
-            frame.Commit()?;
-            enc.Commit()?;
+            salvar_png(&self.wic, path, self.width as u32, self.height as u32, data)
         }
-        Ok(())
     }
 
     fn color(&self, col: Color) -> &ID2D1Brush {

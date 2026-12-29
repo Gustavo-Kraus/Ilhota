@@ -121,6 +121,9 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 ## Papel de parede (`src/papel/`)
 - `mod.rs` módulos | `modelo.rs` tipos (`Papel`, `Estado`, `Ajuste`, `Regras`), ler e gravar `papel.json`/`estado.json`, `encaixe` (puro)
 - `regras.rs` `decidir` (puro) e `observar`: janelas, som de outros apps e bateria, por monitor
+- `camada.rs` `WorkerW` atrás dos ícones, lista de monitores, encaixar e mover as janelas
+- `motor.rs` processo `--papel`, `--papel-previa`, `--papel-foto`: thread de janelas e thread de desenho, `Fonte`/`Quadro`, passo final, `motor.json`, `WM_RELER` e `WM_PAPEL`
+- `efeito.rs` compilar HLSL e os prontos (`embutidos`, `papel(id)`) | `efeitos/`: `comum.hlsl` (colado antes), `final.hlsl` (encaixe e cores), um `.hlsl` por efeito
 
 ## Linux (`src/linux/`)
 - `mod.rs` app (layer-shell) | `mpris.rs` música | `stats.rs` CPU/memória/bateria

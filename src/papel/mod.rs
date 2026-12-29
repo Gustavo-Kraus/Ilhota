@@ -1,7 +1,9 @@
 //! Papel de parede animado.
 
-// ainda sem quem use: as próximas tarefas removem
+pub mod camada;
+pub mod efeito;
+// parte ainda sem quem use: as próximas tarefas removem
 #[allow(dead_code)]
 pub mod modelo;
-#[allow(dead_code)]
+pub mod motor;
 pub mod regras;
