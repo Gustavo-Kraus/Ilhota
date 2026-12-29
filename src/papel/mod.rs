@@ -12,3 +12,5 @@ pub mod video;
 pub mod modelo;
 pub mod motor;
 pub mod regras;
+#[allow(dead_code)]
+pub mod steam;

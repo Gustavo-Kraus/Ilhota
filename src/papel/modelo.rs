@@ -208,7 +208,7 @@ pub fn pasta() -> PathBuf {
 }
 
 /// Editores do Windows gravam UTF-8 com BOM, que o serde_json recusa.
-fn sem_bom(b: &[u8]) -> &[u8] {
+pub(super) fn sem_bom(b: &[u8]) -> &[u8] {
     b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b)
 }
 

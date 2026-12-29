@@ -121,6 +121,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 ## Papel de parede (`src/papel/`)
 - `mod.rs` módulos | `modelo.rs` tipos (`Papel`, `Estado`, `Ajuste`, `Regras`), ler e gravar `papel.json`/`estado.json`, `encaixe` (puro)
 - `catalogo.rs` lista assinada de papéis para baixar (`ler`, `carregar` com última cópia boa em `catalogo.copia`, `instalar`, `limpar_sobras`; `CHAVE_CATALOGO_HEX` vazia até o repositório existir)
+- `steam.rs` vídeos do Wallpaper Engine já baixados (`da_steam`, `papel_de`), só leitura
 - `regras.rs` `decidir` (puro) e `observar`: janelas, som de outros apps e bateria, por monitor
 - `camada.rs` `WorkerW` atrás dos ícones, lista de monitores, encaixar e mover as janelas
 - `motor.rs` processo `--papel`, `--papel-previa`, `--papel-foto`: thread de janelas e thread de desenho, `Fonte`/`Quadro`, abertura fora da thread do desenho (`Abrindo`), passo final, `motor.json`, `WM_RELER` e `WM_PAPEL`
