@@ -284,6 +284,11 @@ pub(super) fn main() -> Result<()> {
         crate::paginas::janela::rodar();
         return Ok(());
     }
+    // só a galeria de papéis de parede, sem a ilha: para testar
+    if args.get(1).map(|s| s.as_str()) == Some("--papeis") {
+        crate::papel::janela::rodar();
+        return Ok(());
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--tarefas") {
         crate::tarefas::janela::rodar();
         return Ok(());

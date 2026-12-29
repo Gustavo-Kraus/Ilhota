@@ -864,6 +864,26 @@ impl Renderer {
         Some(tamanho)
     }
 
+    /// A imagem de `key` cobrindo `r` (corte central), com cantos arredondados.
+    pub fn draw_image_redonda(&mut self, key: &str, r: Rect, radius: f32) {
+        let Some((wb, bmp)) = self.images.get_mut(key) else { return };
+        unsafe {
+            if bmp.is_none() {
+                *bmp = self.target.CreateBitmapFromWicBitmap(&*wb, None).ok();
+            }
+            let Some(b) = bmp.as_ref() else { return };
+            let sz = b.GetSize();
+            if sz.width <= 0.0 || sz.height <= 0.0 {
+                return;
+            }
+            let Ok(brush) = self.target.CreateBitmapBrush(b, None, None) else { return };
+            let s = (r.w / sz.width).max(r.h / sz.height);
+            let (ox, oy) = (r.x + (r.w - sz.width * s) / 2.0, r.y + (r.h - sz.height * s) / 2.0);
+            brush.SetTransform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: ox, M32: oy });
+            self.target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }, &brush);
+        }
+    }
+
     /// Desenha a imagem inteira dentro de `r`, mantendo a proporção.
     pub fn draw_image(&mut self, key: &str, r: Rect, alpha: f32) {
         let Some((wb, bmp)) = self.images.get_mut(key) else { return };

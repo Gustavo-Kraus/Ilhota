@@ -128,6 +128,9 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `motor.rs` processo `--papel`, `--papel-previa`, `--papel-foto`: thread de janelas e thread de desenho, `Fonte`/`Quadro`, abertura fora da thread do desenho (`Abrindo`), passo final, `motor.json`, `WM_RELER` e `WM_PAPEL`
 - `efeito.rs` compilar HLSL e os prontos (`embutidos`, `papel(id)`) | `efeitos/`: `comum.hlsl` (colado antes), `final.hlsl` (encaixe e cores), um `.hlsl` por efeito
 - `imagem.rs` imagem e GIF pelo WIC (`compor`, descarte, EXIF) e `Pintor` (mídia → alvo, `efeitos/midia.hlsl`: dissolver e `movimento`)
+- `acervo.rs` instalados (embutidos + `papeis/<id>/`), adicionar (copia), remover (Lixeira), busca; miniaturas em `papeis/_previas/`
+- `janela.rs` galeria (`ilhota --papeis`, testes): thread própria, teclado, arrastar arquivos, prévia `--papel-previa` numa janela filha, miniaturas por `--papel-foto`
+- `desenho.rs` desenho puro da galeria, a lista de controles (`linhas_do_papel`, `linhas_gerais`, `mexer`) e as imagens 95–98
 - `video.rs` vídeo em laço com duas cópias do `IMFMediaEngine` (troca, dissolução, volume, velocidade)
 
 ## Linux (`src/linux/`)

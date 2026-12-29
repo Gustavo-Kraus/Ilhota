@@ -477,6 +477,8 @@ BTC 275,5 mil  ▼7,9%"),
     // Páginas (dados falsos): 90 e 91
     paginas::desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
     paginas::quadro_desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    // galeria de papéis de parede (dados falsos): 95 a 98
+    crate::papel::desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
     Ok(())
 }
 
