@@ -213,6 +213,7 @@ pub(super) fn sem_bom(b: &[u8]) -> &[u8] {
 }
 
 /// Nunca falha: sem arquivo (ou ilegível) é o padrão; o estragado fica em `estado.json.ruim`.
+#[cfg(test)]
 pub fn ler_estado(dir: &Path) -> Estado {
     tentar_ler_estado(dir).unwrap_or_else(|erro| {
         crate::log(&format!("papel: não consegui ler estado.json ({erro})"));

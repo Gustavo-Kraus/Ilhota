@@ -262,7 +262,7 @@ pub fn linhas_do_papel(p: &Papel, a: &Ajuste) -> Vec<Linha> {
     v.push(porcento(Ctl::Contraste, "Contraste", a.contraste, 2.0));
     v.push(porcento(Ctl::Saturacao, "Saturação", a.saturacao, 2.0));
     v.push(barra(Ctl::Matiz, "Matiz", a.matiz, -180.0, 180.0, 5.0, format!("{:.0}°", a.matiz)));
-    v.push(chave_de(Ctl::Inverter, "Inverter cores", a.inverter));
+    v.push(chave_de(Ctl::Inverter, "Espelhar", a.inverter));
     v
 }
 

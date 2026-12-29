@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{SetPriorityClass, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW, SM_SHUTTINGDOWN, WM_CLOSE};
 
 use super::camada;
 use super::modelo::{self, Estado};
@@ -42,6 +43,8 @@ struct Guarda {
     gravando: bool,
     gravado_em: Option<Instant>,
     saindo: bool,
+    /// Não deu para ler o `estado.json`: copiar para o lado antes de gravar por cima.
+    guardar_antes: bool,
 }
 
 static GUARDA: OnceLock<Mutex<Guarda>> = OnceLock::new();
@@ -49,7 +52,7 @@ static GUARDA: OnceLock<Mutex<Guarda>> = OnceLock::new();
 static DISCO: Mutex<()> = Mutex::new(());
 
 fn guarda() -> MutexGuard<'static, Guarda> {
-    GUARDA.get_or_init(|| Mutex::new(Guarda::novo(modelo::ler_estado(&modelo::pasta())))).lock().unwrap_or_else(|e| e.into_inner())
+    GUARDA.get_or_init(|| Mutex::new(Guarda::ler(&modelo::pasta()))).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Instantes em segundos. Devolve as quedas do último minuto (com esta) e se vale reabrir.
@@ -61,8 +64,26 @@ pub fn depois_da_queda(antes: &[u64], agora: u64) -> (Vec<u64>, bool) {
 }
 
 impl Guarda {
+    /// Um arquivo preso por instantes (antivírus, backup) não pode virar o padrão e ser gravado por cima.
+    fn ler(dir: &Path) -> Self {
+        for _ in 0..4 {
+            match modelo::tentar_ler_estado(dir) {
+                Ok(e) => return Guarda::novo(e),
+                Err(e) => crate::log(&format!("papel: não consegui ler estado.json ({e})")),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Guarda { guardar_antes: true, ..Guarda::novo(Estado::default()) }
+    }
+
+    fn limpar_problemas_em_uso(&mut self) {
+        for p in self.estado.monitores.values() {
+            self.estado.problemas.remove(p);
+        }
+    }
+
     fn novo(estado: Estado) -> Self {
-        Guarda { estado, situacao: SituacaoMotor::Desligado, quedas: Vec::new(), filho: None, ilha: 0, abrir: false, reabrir: false, sujo: false, gravando: false, gravado_em: None, saindo: false }
+        Guarda { estado, situacao: SituacaoMotor::Desligado, quedas: Vec::new(), filho: None, ilha: 0, abrir: false, reabrir: false, sujo: false, gravando: false, gravado_em: None, saindo: false, guardar_antes: false }
     }
 
     fn mudar(&mut self, f: impl FnOnce(&mut Estado)) {
@@ -71,6 +92,7 @@ impl Guarda {
         let ligado = self.estado.ligado;
         if ligado && !antes.0 {
             self.quedas.clear();
+            self.limpar_problemas_em_uso();
         }
         let escolheu = (ligado, &self.estado.monitores) != (antes.0, &antes.1);
         // parado por ocupação ou defeito: mexer num controle deslizante não fica reabrindo
@@ -81,9 +103,7 @@ impl Guarda {
     }
 
     fn tentar_de_novo(&mut self) {
-        for p in self.estado.monitores.values() {
-            self.estado.problemas.remove(p);
-        }
+        self.limpar_problemas_em_uso();
         self.estado.ligado = true;
         self.quedas.clear();
         self.situacao = SituacaoMotor::Desligado;
@@ -91,7 +111,11 @@ impl Guarda {
     }
 
     /// O motor terminou sozinho. `true` = duas quedas: desliguei e marquei o papel.
-    fn saiu(&mut self, codigo: Option<i32>, agora: u64, do_motor: &[String], monitores: &[String]) -> bool {
+    fn saiu(&mut self, codigo: Option<i32>, agora: u64, do_motor: &[String], monitores: &[String], desligando: bool) -> bool {
+        // desligar ou sair do Windows mata o motor: não é defeito do papel
+        if desligando {
+            return false;
+        }
         match codigo {
             Some(0) => self.situacao = SituacaoMotor::Desligado,
             Some(3) => self.situacao = SituacaoMotor::Ocupado,
@@ -107,7 +131,7 @@ impl Guarda {
                 let papel = |m: &String| e.monitores.get(m).cloned();
                 let mut culpados: Vec<String> = do_motor.iter().filter_map(papel).collect();
                 if culpados.is_empty() {
-                    culpados.extend(monitores.iter().find_map(papel));
+                    culpados.extend(monitores.iter().filter_map(papel).find(|p| !e.problemas.contains(p)));
                 }
                 e.problemas.extend(culpados);
                 e.ligado = false;
@@ -216,16 +240,19 @@ fn agendar(mut g: MutexGuard<'static, Guarda>) {
 /// Grava o que estiver pendente; `false` (e o escritor termina) se não havia nada.
 fn gravar() -> bool {
     let _disco = DISCO.lock().unwrap_or_else(|e| e.into_inner());
-    let estado = {
+    let (estado, guardar_antes) = {
         let mut g = guarda();
         if !g.sujo {
             g.gravando = false;
             return false;
         }
         (g.sujo, g.gravado_em) = (false, Some(Instant::now()));
-        g.estado.clone()
+        (g.estado.clone(), g.guardar_antes)
     };
-    if let Err(e) = modelo::gravar_estado(&modelo::pasta(), &estado) {
+    let dir = modelo::pasta();
+    // sem a cópia não grava: o que está no disco é a única versão das escolhas
+    let r = if guardar_antes { std::fs::copy(dir.join("estado.json"), dir.join("estado.json.antes")).map(|_| guarda().guardar_antes = false) } else { Ok(()) };
+    if let Err(e) = r.and_then(|()| modelo::gravar_estado(&dir, &estado)) {
         crate::log(&format!("papel: não gravei estado.json ({e})"));
     }
     true
@@ -260,12 +287,32 @@ fn sincronizar() {
             }
         }
     } else if abrir {
-        match lancar(g.ilha, prioridade.0) {
-            Ok(f) => (g.filho, g.situacao) = (Some(f), SituacaoMotor::Rodando),
-            Err(e) => {
-                crate::log(&format!("papel: não abri o motor ({e})"));
-                g.situacao = SituacaoMotor::ComProblema(format!("não consegui abrir o motor: {e}"));
+        // criar processo demora (antivírus): fora do lock, que a thread da ilha também usa
+        let ilha = g.ilha;
+        drop(g);
+        let novo = lancar(ilha, prioridade.0);
+        let r = novo.and_then(|mut f| {
+            let mut g = guarda();
+            if g.saindo || !g.estado.ligado {
+                drop(g);
+                fechar(f);
+                return Ok(());
             }
+            // com o lock: a vigia só procura o filho depois que ele está guardado
+            match vigiar(&f) {
+                Ok(()) => {
+                    (g.filho, g.situacao) = (Some(f), SituacaoMotor::Rodando);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = f.kill();
+                    Err(e)
+                }
+            }
+        });
+        if let Err(e) = r {
+            crate::log(&format!("papel: não abri o motor ({e})"));
+            guarda().situacao = SituacaoMotor::ComProblema("não consegui abrir o motor".into());
         }
     }
 }
@@ -279,19 +326,16 @@ fn lancar(ilha: isize, prioridade: u32) -> std::io::Result<Child> {
     c.args(["--papel", &std::process::id().to_string(), &ilha.to_string()]).creation_flags(prioridade);
     #[cfg(test)]
     c.env("ILHOTA_DIR", crate::platform::config_dir());
-    let mut filho = c.spawn()?;
-    let (alca, pid) = (filho.as_handle().try_clone_to_owned(), filho.id());
-    let vigia = alca.and_then(|alca| {
-        std::thread::Builder::new().name("papel-vigia".into()).spawn(move || {
-            unsafe { WaitForSingleObject(HANDLE(alca.as_raw_handle() as _), INFINITE) };
-            terminou(pid);
-        })
-    });
-    if let Err(e) = vigia {
-        let _ = filho.kill();
-        return Err(e);
-    }
-    Ok(filho)
+    c.spawn()
+}
+
+fn vigiar(filho: &Child) -> std::io::Result<()> {
+    let (alca, pid) = (filho.as_handle().try_clone_to_owned()?, filho.id());
+    std::thread::Builder::new().name("papel-vigia".into()).spawn(move || {
+        unsafe { WaitForSingleObject(HANDLE(alca.as_raw_handle() as _), INFINITE) };
+        terminou(pid);
+    })?;
+    Ok(())
 }
 
 fn terminou(pid: u32) {
@@ -303,9 +347,10 @@ fn terminou(pid: u32) {
         return;
     }
     let codigo = g.filho.take().and_then(|mut f| f.wait().ok()).and_then(|s| s.code());
+    let desligando = unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0;
     crate::log(&format!("papel: o motor saiu (código {codigo:?})"));
     let agora = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } / 1000;
-    if g.saiu(codigo, agora, &do_motor, &monitores) {
+    if g.saiu(codigo, agora, &do_motor, &monitores, desligando) {
         unsafe {
             let _ = PostMessageW(HWND(g.ilha as _), WM_PAPEL, WPARAM(PAREI), LPARAM(0));
         }
@@ -359,7 +404,7 @@ mod tests {
     fn uma_queda_reabre() {
         assert_eq!(depois_da_queda(&[], 100), (vec![100], true));
         let mut g = ligada();
-        assert!(!g.saiu(Some(1), 100, &[], &mons()));
+        assert!(!g.saiu(Some(1), 100, &[], &mons(), false));
         assert!(g.abrir && g.estado.ligado && g.estado.problemas.is_empty());
     }
 
@@ -367,16 +412,16 @@ mod tests {
     fn duas_em_um_minuto_param() {
         assert_eq!(depois_da_queda(&[100], 159), (vec![100, 159], false));
         let mut g = ligada();
-        g.saiu(Some(4), 100, &[], &mons());
+        g.saiu(Some(4), 100, &[], &mons(), false);
         g.abrir = false;
-        assert!(g.saiu(Some(5), 130, &[], &mons()));
+        assert!(g.saiu(Some(5), 130, &[], &mons(), false));
         assert!(!g.estado.ligado && !g.abrir);
         assert_eq!(g.estado.problemas.iter().collect::<Vec<_>>(), ["chuva"]); // o do primeiro monitor
         assert!(matches!(g.situacao, SituacaoMotor::ComProblema(_)));
         // com o motor.json apontando um monitor, a culpa é dele
         let mut g = ligada();
         g.quedas = vec![100];
-        g.saiu(None, 101, &["b".into()], &mons());
+        g.saiu(None, 101, &["b".into()], &mons(), false);
         assert_eq!(g.estado.problemas.iter().collect::<Vec<_>>(), ["neve"]);
     }
 
@@ -384,16 +429,16 @@ mod tests {
     fn duas_em_dois_minutos_reabrem() {
         assert_eq!(depois_da_queda(&[100], 220), (vec![220], true));
         let mut g = ligada();
-        g.saiu(Some(1), 100, &[], &mons());
-        assert!(!g.saiu(Some(1), 220, &[], &mons()));
+        g.saiu(Some(1), 100, &[], &mons(), false);
+        assert!(!g.saiu(Some(1), 220, &[], &mons(), false));
         assert!(g.abrir && g.estado.ligado);
     }
 
     #[test]
     fn tentar_de_novo_limpa_so_os_em_uso() {
         let mut g = ligada();
-        g.saiu(Some(1), 100, &[], &mons());
-        g.saiu(Some(1), 101, &[], &mons());
+        g.saiu(Some(1), 100, &[], &mons(), false);
+        g.saiu(Some(1), 101, &[], &mons(), false);
         g.estado.problemas.insert("outro".into());
         g.tentar_de_novo();
         assert!(g.estado.ligado && g.abrir && g.reabrir && g.quedas.is_empty());
@@ -401,10 +446,28 @@ mod tests {
     }
 
     #[test]
+    fn politicas_de_queda_e_de_religar() {
+        // desligando o Windows, nada conta
+        let mut g = ligada();
+        for t in [100, 101] {
+            assert!(!g.saiu(Some(1), t, &[], &mons(), true));
+        }
+        assert!(g.quedas.is_empty() && g.estado.ligado && g.estado.problemas.is_empty());
+        // sem culpado no motor.json, pula quem já está marcado
+        g.quedas = vec![100];
+        g.estado.problemas.insert("chuva".into());
+        g.saiu(Some(1), 101, &[], &mons(), false);
+        assert!(g.estado.problemas.contains("neve"));
+        // religar limpa o problema dos papéis em uso
+        g.mudar(|e| e.ligado = true);
+        assert!(g.estado.problemas.is_empty());
+    }
+
+    #[test]
     fn codigo_3_nao_conta_como_queda() {
         let mut g = ligada();
         for t in [100, 101] {
-            assert!(!g.saiu(Some(3), t, &[], &mons()));
+            assert!(!g.saiu(Some(3), t, &[], &mons(), false));
         }
         assert!(g.quedas.is_empty() && !g.abrir && g.estado.ligado);
         assert_eq!(g.situacao, SituacaoMotor::Ocupado);
@@ -431,8 +494,8 @@ mod tests {
     fn problema_sobrevive_ao_reinicio() {
         let d = std::env::temp_dir().join(format!("ilhota-guarda-{}", std::process::id()));
         let mut g = ligada();
-        g.saiu(Some(1), 100, &[], &mons());
-        g.saiu(Some(1), 101, &[], &mons());
+        g.saiu(Some(1), 100, &[], &mons(), false);
+        g.saiu(Some(1), 101, &[], &mons(), false);
         modelo::gravar_estado(&d, &g.estado).unwrap();
         let e = modelo::ler_estado(&d);
         assert!(!e.ligado && e.problemas.contains("chuva"));
