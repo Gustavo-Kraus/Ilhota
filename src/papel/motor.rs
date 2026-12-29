@@ -691,7 +691,8 @@ impl Superficie {
     }
 
     fn soltar_cadeia(&mut self, ctx: &ID3D11DeviceContext) {
-        self.cadeia = None;
+        // a próxima cadeia nasce vazia: redesenhar mesmo que a fonte não tenha quadro novo
+        (self.cadeia, self.sujo) = (None, 2);
         // o D3D11 destrói a cadeia com atraso; sem isto, criar outra na mesma janela é recusado
         unsafe {
             ctx.ClearState();
@@ -823,7 +824,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
         for s in &mut telas {
             let Some(id) = previa.as_ref().or_else(|| estado.monitores.get(&s.tela.id)) else { continue };
             if s.acao == Acao::Parar {
-                if s.visivel || s.cadeia.is_some() || s.cena.is_some() {
+                if s.visivel || s.cadeia.is_some() || s.cena.is_some() || s.abrindo.is_some() {
                     s.mostrar(false);
                     s.soltar(&gpu.ctx);
                 }
@@ -844,6 +845,10 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                     },
                     Some(None) => {}
                     Some(Some(Ok(c))) => {
+                        // mídia começa do começo: um GIF grande teria de decodificar, aqui no desenho, tudo até `s.t`
+                        if c.fonte.tamanho().is_some() {
+                            s.t = 0.0;
+                        }
                         (s.cena, s.abrindo) = (Some(c), None);
                         if problemas.remove(&s.tela.id).is_some() {
                             gravar_problemas(&problemas);
@@ -1033,6 +1038,7 @@ pub(super) mod teste {
     pub struct Palco {
         gpu: Gpu,
         pub dev: ID3D11Device,
+        pub ajuste: Ajuste,
         textura: ID3D11Texture2D,
         alvo: ID3D11RenderTargetView,
         tam: (u32, u32),
@@ -1044,11 +1050,11 @@ pub(super) mod teste {
             let gpu = Gpu::nova(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Gpu::nova(D3D_DRIVER_TYPE_WARP)).unwrap();
             let textura = textura(&gpu.dev, (w, h), D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0, None).unwrap();
             let alvo = alvo_de(&gpu.dev, &textura).unwrap();
-            Palco { dev: gpu.dev.clone(), gpu, textura, alvo, tam: (w, h) }
+            Palco { dev: gpu.dev.clone(), ajuste: Ajuste::default(), gpu, textura, alvo, tam: (w, h) }
         }
 
         pub fn quadro(&mut self, f: &mut dyn Fonte, t: f32, movimento: bool) -> bool {
-            let ajuste = Ajuste { movimento, ..Default::default() };
+            let ajuste = Ajuste { movimento, ..self.ajuste.clone() };
             let novo = f.quadro(&Quadro { ctx: &self.gpu.ctx, alvo: &self.alvo, tam: self.tam, t, ajuste: &ajuste }).unwrap();
             // como o `Present`: empurra o que foi pedido à placa
             unsafe { self.gpu.ctx.Flush() };

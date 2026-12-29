@@ -16,7 +16,7 @@ use super::imagem::Pintor;
 use super::motor::{textura, Fonte, Quadro};
 
 const SEM_CODEC: &str = "Este vídeo precisa de um codec que o Windows não tem. Converta para MP4 (H.264).";
-const SEM_IMAGEM: &str = "Este arquivo não tem imagem, só som.";
+const SEM_IMAGEM: &str = "Só encontrei som neste arquivo. Se for um vídeo, converta para MP4 (H.264).";
 const DEMOROU: &str = "O vídeo demorou demais para abrir.";
 const PRAZO: Duration = Duration::from_secs(8);
 /// Folga antes do fim em que a outra cópia assume, em segundos de vídeo.
@@ -336,6 +336,20 @@ mod tests {
         let g = teste::Palco::novo(8, 8);
         assert_eq!(Video::abrir(&g.dev, &c.join("a.mp4")).err().as_deref(), Some(SEM_CODEC));
         assert_eq!(Video::abrir(&g.dev, &c.join("nao.mp4")).err().as_deref(), Some("arquivo não encontrado"));
+    }
+
+    #[test]
+    fn video_so_com_som_da_aviso() {
+        let c = teste::pasta("so-som");
+        // WAV PCM mono de 8 bits, 1 s de silêncio
+        let mut w = b"RIFF".to_vec();
+        w.extend(8036u32.to_le_bytes());
+        w.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data");
+        w.extend(8000u32.to_le_bytes());
+        w.resize(w.len() + 8000, 128);
+        std::fs::write(c.join("a.wav"), w).unwrap();
+        let g = teste::Palco::novo(8, 8);
+        assert_eq!(Video::abrir(&g.dev, &c.join("a.wav")).err().as_deref(), Some(SEM_IMAGEM));
     }
 
     #[test]
