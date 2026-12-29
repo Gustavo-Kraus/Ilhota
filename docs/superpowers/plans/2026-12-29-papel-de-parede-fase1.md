@@ -47,14 +47,14 @@ escolhido em `papeis/estado.json`, avisa o motor por mensagem e o reabre se cair
 
 ---
 
-### Tarefa 0: ponto de partida
+### Task 0: ponto de partida
 
 - [ ] Rodar `testar.ps1` completo com o trabalho que está sem commit (zip em Rust e seletor de arquivos). Se falhar: parar e
   contar ao usuário.
 - [ ] **Com o ok do usuário:** commit desse trabalho em `paginas-fase3`, com o `CLAUDE.md`, que ainda não está no git.
 - [ ] Criar a branch `papel-de-parede` dali e fazer commit da spec e deste plano.
 
-### Tarefa 1: modelo
+### Task 1: modelo
 
 **Arquivos:** criar `src/papel/{mod,modelo}.rs`; mexer em `src/main.rs`, `CLAUDE.md`.
 
@@ -93,7 +93,7 @@ Padrões: fps 30 (15 a 240), escala 1,0 (0,25 a 1,0), velocidade 1,0 (0,1 a 4,0)
 - [ ] Rodar `cargo test papel::modelo`: falham. Implementar. Rodar: passam.
 - [ ] Commit: "Papel de parede: modelo e estado".
 
-### Tarefa 2: regras de reprodução
+### Task 2: regras de reprodução
 
 **Arquivos:** criar `src/papel/regras.rs`. **Usa:** `Acao` e `Regras`, do modelo.
 
@@ -113,7 +113,7 @@ sessões que `audio.rs` já lista, sem contar os nossos processos.
   `maximizada_so_vale_no_monitor_dela` (função pura `situacao_de(janelas, monitor)` com janelas falsas).
 - [ ] Falham, implementar, passam. Commit: "Papel de parede: regras de reprodução".
 
-### Tarefa 3: motor, camada e três efeitos
+### Task 3: motor, camada e três efeitos
 
 **Arquivos:** criar `camada.rs`, `motor.rs`, `efeito.rs`, `efeitos/{comum,chuva,aurora,neve}.hlsl`; mexer em `Cargo.toml`
 (`Win32_Graphics_Direct3D`, `_Direct3D11`, `_Direct3D_Fxc`, `Win32_Media_MediaFoundation`, `Win32_System_RemoteDesktop`)
@@ -156,7 +156,7 @@ Decisões:
 - [ ] À mão: `--papel` com `ILHOTA_DIR` de teste. Conferir pela miniatura do DWM (como na prova) com controle.
 - [ ] Commit: "Papel de parede: motor e primeiros efeitos".
 
-### Tarefa 4: vídeo, imagem e GIF
+### Task 4: vídeo, imagem e GIF
 
 **Arquivos:** criar `video.rs`, `imagem.rs`. **Usa:** `Fonte`, `Quadro`, `encaixe`.
 
@@ -179,7 +179,7 @@ Decisões:
   entre quadros abaixo de 60 ms em 3 voltas.
 - [ ] Falham, implementar, passam. Commit: "Papel de parede: vídeo, imagem e GIF".
 
-### Tarefa 5: a ilha cuida do motor
+### Task 5: a ilha cuida do motor
 
 **Arquivos:** criar `guarda.rs`; mexer em `win_app/{inicio,janela,ajustes}.rs`.
 
@@ -201,7 +201,7 @@ arquivo não pode ser trocado com ele aberto. Uma thread espera o processo. Prio
 - [ ] Falham, implementar, passam. À mão: encerrar o motor no gerenciador e ver voltar; sair da ilha e ver sumir.
 - [ ] Commit: "Papel de parede: a ilha abre e vigia o motor".
 
-### Tarefa 6: galeria
+### Task 6: galeria
 
 **Arquivos:** criar `acervo.rs`, `janela.rs`, `desenho.rs`; mexer em `win_app/retrato.rs`.
 
@@ -228,7 +228,7 @@ Decisões:
 - [ ] Imagens: 95 instalados, 96 catálogo, 97 configurações, 98 motor ocupado.
 - [ ] Falham, implementar, passam; olhar os PNGs; `testar.ps1` completo. Commit: "Papel de parede: galeria".
 
-### Tarefa 7: entradas
+### Task 7: entradas
 
 **Arquivos:** `dock.rs`, `dock_win/{lista,desenho,menus}.rs`, `win_app/{janela,lancador,retrato}.rs`, `launcher.rs`, `ui.rs`, `tray.rs`,
 `config.rs`, `config.default.toml`, `settings.rs`, `README.md`.
@@ -242,7 +242,7 @@ Decisões:
 
 **Aqui já dá para usar no dia a dia.**
 
-### Tarefa 8: os outros sete efeitos
+### Task 8: os outros sete efeitos
 
 **Arquivos:** `efeitos/{estrelas,ondas,vagalumes,nebulosa,grade,fumaca,relevo}.hlsl`, `efeito.rs`.
 
@@ -253,7 +253,7 @@ Escritos do zero; nada do Shadertoy. Cada um com 2 a 4 propriedades, sempre com 
 - [ ] Medir na RTX 3050 a 1080p30: cada um abaixo de 10% de 3D. O que passar é simplificado.
 - [ ] `testar.ps1` completo. Commit: "Papel de parede: dez efeitos".
 
-### Tarefa 9: catálogo
+### Task 9: catálogo
 
 **Arquivos:** criar `catalogo.rs`; mexer em `http.rs`. Noutro repositório, `Gustavo-Kraus/Ilhota-papeis`:
 `catalogo.json`, `previas/`, `.github/workflows/publicar.yml` e `preparar.ps1`. Nunca publicar o catálogo como release da
@@ -278,7 +278,7 @@ de `papeis/`, confere tamanho e SHA-256, só então renomeia. Sobras `.tmp` some
 - [ ] **Com o ok do usuário:** ele cria o repositório e guarda a chave nos segredos. Baixar os 12 originais da spec, olhar um por um, converter (MP4 H.264 sem som; imagem com no
   máximo 3840 de largura), publicar o release `catalogo`. Precisa do `ffmpeg`, que não está instalado: pedir antes.
 
-### Tarefa 10: trazer do Wallpaper Engine
+### Task 10: trazer do Wallpaper Engine
 
 **Arquivos:** `acervo.rs`, `desenho.rs`, `games.rs` (`steam_libraries` vira `pub(crate)`).
 
@@ -291,7 +291,7 @@ trazer". Aviso na janela: "Só para uso neste PC. Os termos da Steam não deixam
   (só `dependency`); `biblioteca_repetida_conta_uma_vez` (`d:/steam` e `D:\Steam`); `arquivo_fora_da_pasta_recusado`.
 - [ ] Falham, implementar, passam. Commit: "Papel de parede: trazer vídeos do Wallpaper Engine".
 
-### Tarefa 11: conferência final
+### Task 11: conferência final
 
 - [ ] À mão: ícones visíveis (o usuário os deixa ocultos; pedir) por cima do papel; clicar e arrastar ícone; reiniciar o Explorer
   (pedir); jogo em tela cheia pausa; bloquear e voltar; trocar resolução; segundo monitor, se houver.
