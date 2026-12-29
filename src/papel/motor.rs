@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::core::{w, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -24,8 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::camada::{self, Falha, Lugar};
 use super::efeito::{self, Efeito, Sombreador};
+use super::imagem::Imagem;
 use super::modelo::{self, encaixe, Acao, Ajuste, Estado, Papel, Tipo};
 use super::regras;
+use super::video::Video;
 
 /// Ilha → janela "IlhotaPapelControle": o `estado.json` mudou.
 pub const WM_RELER: u32 = WM_APP + 1;
@@ -38,6 +40,8 @@ const SAIDA_OCUPADA: i32 = 3;
 const SAIDA_SEM_VIDEO: i32 = 4;
 const SAIDA_TRAVADO: i32 = 5;
 const TIQUE_MS: u32 = 300;
+/// Teto para abrir um papel (o vídeo desiste antes, em 8 s): só pega um decodificador preso.
+const PRAZO_ABRIR: Duration = Duration::from_secs(15);
 /// Volta do tempo dos efeitos: em `f32`, depois de muitas horas o movimento engasgaria.
 const VOLTA_DO_TEMPO: f64 = 21_600.0;
 
@@ -56,6 +60,10 @@ pub trait Fonte {
     /// Tamanho da mídia; `None` desenha no tamanho da tela.
     fn tamanho(&self) -> Option<(u32, u32)> {
         None
+    }
+    /// Para o `--papel-foto`: o que foi desenhado já serve de retrato?
+    fn pronta_para_foto(&self) -> bool {
+        true
     }
 }
 
@@ -82,6 +90,10 @@ impl Gpu {
         let bandeiras = if tipo == D3D_DRIVER_TYPE_HARDWARE { D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT } else { D3D11_CREATE_DEVICE_BGRA_SUPPORT };
         unsafe { D3D11CreateDevice(None, tipo, HMODULE::default(), bandeiras, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)) }.map_err(|e| e.to_string())?;
         let (dev, ctx) = (dev.ok_or("sem dispositivo")?, ctx.ok_or("sem contexto")?);
+        // o vídeo e a abertura de mídia usam o dispositivo de outras threads
+        unsafe {
+            let _ = dev.cast::<ID3D11Multithread>().map_err(|e| e.to_string())?.SetMultithreadProtected(true);
+        }
         let amostra = |filtro| unsafe {
             let d = D3D11_SAMPLER_DESC { Filter: filtro, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() };
             let mut s = None;
@@ -90,30 +102,6 @@ impl Gpu {
         let fim = Sombreador::novo(&dev, include_str!("efeitos/final.hlsl"))?;
         let (liso, duro) = (amostra(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?, amostra(D3D11_FILTER_MIN_MAG_MIP_POINT)?);
         Ok(Gpu { dev, ctx, fim, liso, duro })
-    }
-
-    fn textura(&self, tam: (u32, u32), uso: D3D11_USAGE, ligar: u32, cpu: u32) -> windows::core::Result<ID3D11Texture2D> {
-        let d = D3D11_TEXTURE2D_DESC {
-            Width: tam.0,
-            Height: tam.1,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: uso,
-            BindFlags: ligar,
-            CPUAccessFlags: cpu,
-            MiscFlags: 0,
-        };
-        let mut t = None;
-        unsafe { self.dev.CreateTexture2D(&d, None, Some(&mut t))? };
-        Ok(t.unwrap())
-    }
-
-    fn alvo(&self, t: &ID3D11Texture2D) -> windows::core::Result<ID3D11RenderTargetView> {
-        let mut v = None;
-        unsafe { self.dev.CreateRenderTargetView(t, None, Some(&mut v))? };
-        Ok(v.unwrap())
     }
 
     /// Janela → cadeia de troca do tamanho dela.
@@ -139,39 +127,75 @@ impl Gpu {
     }
 }
 
-fn abrir(gpu: &Gpu, p: &Papel) -> Result<Box<dyn Fonte>, String> {
-    match p.tipo {
-        Tipo::Efeito => Ok(Box::new(Efeito::abrir(&gpu.dev, p)?)),
-        _ => Err("vídeo, imagem e GIF ainda não são suportados".into()),
-    }
+/// Textura BGRA; `dados` = (primeiro ponto, bytes por linha).
+pub(super) fn textura(dev: &ID3D11Device, tam: (u32, u32), uso: D3D11_USAGE, ligar: u32, cpu: u32, dados: Option<(*const std::ffi::c_void, u32)>) -> windows::core::Result<ID3D11Texture2D> {
+    let d = D3D11_TEXTURE2D_DESC {
+        Width: tam.0,
+        Height: tam.1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: uso,
+        BindFlags: ligar,
+        CPUAccessFlags: cpu,
+        MiscFlags: 0,
+    };
+    let dados = dados.map(|(p, linha)| D3D11_SUBRESOURCE_DATA { pSysMem: p, SysMemPitch: linha, SysMemSlicePitch: 0 });
+    let mut t = None;
+    unsafe { dev.CreateTexture2D(&d, dados.as_ref().map(|d| d as *const _), Some(&mut t))? };
+    Ok(t.unwrap())
 }
 
-/// Um papel aberto: a fonte e a textura intermediária (tela × `escala`) onde ela desenha.
+fn alvo_de(dev: &ID3D11Device, t: &ID3D11Texture2D) -> windows::core::Result<ID3D11RenderTargetView> {
+    let mut v = None;
+    unsafe { dev.CreateRenderTargetView(t, None, Some(&mut v))? };
+    Ok(v.unwrap())
+}
+
+/// `lado_max`: o maior lado que vale a pena decodificar.
+fn abrir(dev: &ID3D11Device, p: &Papel, lado_max: u32) -> Result<Box<dyn Fonte>, String> {
+    Ok(match p.tipo {
+        Tipo::Efeito => Box::new(Efeito::abrir(dev, p)?),
+        Tipo::Video => Box::new(Video::abrir_ate(dev, &p.arquivo, lado_max)?),
+        Tipo::Imagem | Tipo::Gif => Box::new(Imagem::abrir(dev, &p.arquivo, lado_max)?),
+    })
+}
+
+/// Um papel aberto: a fonte e a textura intermediária onde ela desenha (o tamanho da mídia; nos efeitos, tela × `escala`).
 struct Cena {
     fonte: Box<dyn Fonte>,
     alvo: ID3D11RenderTargetView,
     lida: ID3D11ShaderResourceView,
     tam: (u32, u32),
+    /// Já tem um quadro: antes disso não se mostra nada.
+    pronta: bool,
 }
 
 impl Cena {
-    fn nova(gpu: &Gpu, p: &Papel, tela: (u32, u32), escala: f32) -> Result<Cena, String> {
-        let fonte = abrir(gpu, p)?;
+    fn nova(dev: &ID3D11Device, p: &Papel, tela: (u32, u32), escala: f32) -> Result<Cena, String> {
         let lado = |v: u32| ((v as f32 * escala).round() as u32).max(1);
-        let tam = (lado(tela.0), lado(tela.1));
+        let fonte = abrir(dev, p, lado(tela.0.max(tela.1)))?;
+        let tam = fonte.tamanho().unwrap_or((lado(tela.0), lado(tela.1)));
         let r = || -> windows::core::Result<_> {
-            let t = gpu.textura(tam, D3D11_USAGE_DEFAULT, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, 0)?;
+            let t = textura(dev, tam, D3D11_USAGE_DEFAULT, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, 0, None)?;
             let mut lida = None;
-            unsafe { gpu.dev.CreateShaderResourceView(&t, None, Some(&mut lida))? };
-            Ok((gpu.alvo(&t)?, lida.unwrap()))
+            unsafe { dev.CreateShaderResourceView(&t, None, Some(&mut lida))? };
+            Ok((alvo_de(dev, &t)?, lida.unwrap()))
         };
         let (alvo, lida) = r().map_err(|e| e.to_string())?;
-        Ok(Cena { fonte, alvo, lida, tam })
+        Ok(Cena { fonte, alvo, lida, tam, pronta: false })
     }
 
-    /// Desenha a fonte e passa o resultado para `saida` (tamanho `tela`) com o encaixe e as cores do ajuste.
-    fn desenhar(&mut self, gpu: &Gpu, saida: &ID3D11RenderTargetView, tela: (u32, u32), t: f32, ajuste: &Ajuste, suavizar: bool) -> windows::core::Result<()> {
-        self.fonte.quadro(&Quadro { ctx: &gpu.ctx, alvo: &self.alvo, tam: self.tam, t, ajuste })?;
+    /// Deixa a fonte desenhar; `true` se há quadro novo.
+    fn quadro(&mut self, gpu: &Gpu, t: f32, ajuste: &Ajuste) -> windows::core::Result<bool> {
+        let novo = self.fonte.quadro(&Quadro { ctx: &gpu.ctx, alvo: &self.alvo, tam: self.tam, t, ajuste })?;
+        self.pronta |= novo;
+        Ok(novo)
+    }
+
+    /// Passa o último quadro para `saida` (tamanho `tela`) com o encaixe e as cores do ajuste.
+    fn levar(&self, gpu: &Gpu, saida: &ID3D11RenderTargetView, tela: (u32, u32), ajuste: &Ajuste, suavizar: bool) {
         let t_ = (tela.0 as f32, tela.1 as f32);
         let r = match self.fonte.tamanho() {
             Some((w, h)) => encaixe(t_, (w as f32, h as f32), &ajuste.alinhamento),
@@ -187,39 +211,102 @@ impl Cena {
             gpu.ctx.PSSetSamplers(0, Some(&[Some(if suavizar { gpu.liso.clone() } else { gpu.duro.clone() })]));
         });
         unsafe { gpu.ctx.PSSetShaderResources(0, Some(&[None])) };
-        Ok(())
+    }
+}
+
+/// COM criado numa thread MTA, levado para a do desenho.
+struct Enviar<T>(T);
+// o D3D11 (protegido), o WIC e o Media Foundation aceitam chamadas de qualquer thread MTA
+unsafe impl<T> Send for Enviar<T> {}
+
+impl<T> Enviar<T> {
+    fn tirar(self) -> T {
+        self.0
+    }
+}
+
+/// Uma cena sendo aberta fora da thread do desenho: compilar, decodificar ou esperar o vídeo não para os outros monitores.
+struct Abrindo {
+    pronta: Receiver<Result<Enviar<Cena>, String>>,
+    desde: Instant,
+}
+
+impl Abrindo {
+    fn iniciar(dev: &ID3D11Device, id: &str, tela: (u32, u32), escala: f32) -> Result<Abrindo, String> {
+        let (envia, pronta) = channel();
+        let (dev, id) = (Enviar(dev.clone()), id.to_string());
+        let abre = move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let dev = dev.tirar();
+            // se ninguém espera mais, a cena cai aqui mesmo
+            let _ = envia.send(efeito::papel(&id).and_then(|p| Cena::nova(&dev, &p, tela, escala)).map(Enviar));
+        };
+        std::thread::Builder::new().name("papel-abrir".into()).spawn(abre).map_err(|e| e.to_string())?;
+        Ok(Abrindo { pronta, desde: Instant::now() })
+    }
+
+    /// `None` enquanto não ficou pronta.
+    fn ver(&self) -> Option<Result<Cena, String>> {
+        match self.pronta.try_recv() {
+            Ok(r) => Some(r.map(Enviar::tirar)),
+            Err(TryRecvError::Empty) if self.desde.elapsed() < PRAZO_ABRIR => None,
+            Err(_) => Some(Err("o papel demorou demais para abrir".into())),
+        }
     }
 }
 
 /// Um quadro fora da tela, em BGRA sem folga entre as linhas.
 pub fn foto(p: &Papel, w: u32, h: u32, t: f32, tipo: D3D_DRIVER_TYPE) -> Result<Vec<u8>, String> {
     let gpu = Gpu::nova(tipo)?;
-    let mut cena = Cena::nova(&gpu, p, (w, h), 1.0)?;
+    let mut cena = Cena::nova(&gpu.dev, p, (w, h), 1.0)?;
+    let ajuste = Ajuste::default();
+    cena.fonte.pausar(false);
     let mut r = || -> windows::core::Result<Vec<u8>> {
-        let saida = gpu.textura((w, h), D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?;
-        cena.desenhar(&gpu, &gpu.alvo(&saida)?, (w, h), t, &Ajuste::default(), true)?;
-        let leitura = gpu.textura((w, h), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        let mut v = Vec::with_capacity((w * h * 4) as usize);
-        unsafe {
-            gpu.ctx.CopyResource(&leitura, &saida);
-            gpu.ctx.Map(&leitura, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-            for y in 0..h as usize {
-                v.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w as usize * 4));
+        let saida = textura(&gpu.dev, (w, h), D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0, None)?;
+        // o vídeo anda no relógio dele
+        let inicio = Instant::now();
+        loop {
+            cena.quadro(&gpu, t, &ajuste)?;
+            if cena.pronta && cena.fonte.pronta_para_foto() || inicio.elapsed() > Duration::from_secs(8) {
+                break;
             }
-            gpu.ctx.Unmap(&leitura, 0);
+            std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(v)
+        if !cena.pronta {
+            return Err(windows::core::Error::new(E_FAIL, "nenhum quadro chegou"));
+        }
+        cena.levar(&gpu, &alvo_de(&gpu.dev, &saida)?, (w, h), &ajuste, true);
+        ler(&gpu, &saida, (w, h))
     };
     r().map_err(|e| e.to_string())
+}
+
+fn ler(gpu: &Gpu, saida: &ID3D11Texture2D, (w, h): (u32, u32)) -> windows::core::Result<Vec<u8>> {
+    let leitura = textura(&gpu.dev, (w, h), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, None)?;
+    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+    let mut v = Vec::with_capacity((w * h * 4) as usize);
+    unsafe {
+        gpu.ctx.CopyResource(&leitura, saida);
+        gpu.ctx.Map(&leitura, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+        for y in 0..h as usize {
+            v.extend_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w as usize * 4));
+        }
+        gpu.ctx.Unmap(&leitura, 0);
+    }
+    Ok(v)
 }
 
 fn gravar_foto(id: &str, png: &str) -> Result<(), String> {
     let p = efeito::papel(id)?;
     let (w, h) = (640, 360);
-    let v = foto(&p, w, h, 1.0, D3D_DRIVER_TYPE_HARDWARE).or_else(|_| foto(&p, w, h, 1.0, D3D_DRIVER_TYPE_WARP))?;
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    // o WARP não toca vídeo: o erro que vale é o da placa
+    let v = foto(&p, w, h, 1.0, D3D_DRIVER_TYPE_HARDWARE).or_else(|e| foto(&p, w, h, 1.0, D3D_DRIVER_TYPE_WARP).map_err(|_| e))?;
+    unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
         crate::render::salvar_png(&wic, png, w, h, &v).map_err(|e| e.to_string())
     }
@@ -566,6 +653,7 @@ struct Superficie {
     tela: Tela,
     cadeia: Option<IDXGISwapChain1>,
     cena: Option<Cena>,
+    abrindo: Option<Abrindo>,
     /// Tempo do efeito; continua de onde parou.
     t: f64,
     /// Quadros a desenhar mesmo em pausa (janela nova, ajuste mudado).
@@ -580,7 +668,7 @@ struct Superficie {
 
 impl Superficie {
     fn nova(tela: Tela) -> Self {
-        Superficie { tela, cadeia: None, cena: None, t: 0.0, sujo: 2, visivel: false, falha: None, recuo: Recuo::default(), acao: Acao::Continuar }
+        Superficie { tela, cadeia: None, cena: None, abrindo: None, t: 0.0, sujo: 2, visivel: false, falha: None, recuo: Recuo::default(), acao: Acao::Continuar }
     }
 
     fn tam(&self) -> (u32, u32) {
@@ -598,7 +686,12 @@ impl Superficie {
     }
 
     fn soltar(&mut self, ctx: &ID3D11DeviceContext) {
-        (self.cadeia, self.cena, self.sujo) = (None, None, 2);
+        (self.cena, self.abrindo, self.sujo) = (None, None, 2);
+        self.soltar_cadeia(ctx);
+    }
+
+    fn soltar_cadeia(&mut self, ctx: &ID3D11DeviceContext) {
+        self.cadeia = None;
         // o D3D11 destrói a cadeia com atraso; sem isto, criar outra na mesma janela é recusado
         unsafe {
             ctx.ClearState();
@@ -684,10 +777,10 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                     if let Some((falhou, datas)) = &s.falha {
                         // a galeria manda reler a cada passo de um controle: o que falhou igual continua falhado
                         if id != Some(falhou) || assinatura(falhou) != *datas {
-                            (s.falha, s.cena, s.recuo) = (None, None, Recuo::default());
+                            (s.falha, s.cena, s.abrindo, s.recuo) = (None, None, None, Recuo::default());
                         }
                     } else if novo.monitores.get(&s.tela.id) != estado.monitores.get(&s.tela.id) || novo.geral.escala != estado.geral.escala {
-                        (s.cena, s.recuo) = (None, Recuo::default());
+                        (s.cena, s.abrindo, s.recuo) = (None, None, Recuo::default());
                     }
                     s.sujo = 2;
                 }
@@ -741,26 +834,32 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
             }
             let ajuste = estado.ajustes.get(id).cloned().unwrap_or_default();
             let anda = s.acao < Acao::Pausar;
+            let tam = s.tam();
+            let mut problema = None;
+            if s.cena.is_none() {
+                match s.abrindo.as_ref().map(Abrindo::ver) {
+                    None => match Abrindo::iniciar(&gpu.dev, id, tam, estado.geral.escala) {
+                        Ok(a) => s.abrindo = Some(a),
+                        Err(e) => problema = Some(e),
+                    },
+                    Some(None) => {}
+                    Some(Some(Ok(c))) => {
+                        (s.cena, s.abrindo) = (Some(c), None);
+                        if problemas.remove(&s.tela.id).is_some() {
+                            gravar_problemas(&problemas);
+                        }
+                    }
+                    Some(Some(Err(e))) => problema = Some(e),
+                }
+            }
+            // a fonte só age no que mudou
             if let Some(c) = &mut s.cena {
                 let mudo = estado.geral.mudo || s.acao == Acao::Silenciar;
                 c.fonte.pausar(!anda);
                 c.fonte.volume(if mudo { 0.0 } else { estado.geral.volume * ajuste.volume });
             }
-            if !(anda && hora) && s.sujo == 0 {
+            if problema.is_none() && (s.cena.is_none() || !(anda && hora) && s.sujo == 0) {
                 continue;
-            }
-            let tam = s.tam();
-            let mut problema = None;
-            if s.cena.is_none() {
-                match efeito::papel(id).and_then(|p| Cena::nova(&gpu, &p, tam, estado.geral.escala)) {
-                    Ok(c) => {
-                        s.cena = Some(c);
-                        if problemas.remove(&s.tela.id).is_some() {
-                            gravar_problemas(&problemas);
-                        }
-                    }
-                    Err(e) => problema = Some(e),
-                }
             }
             if s.cadeia.is_none() && problema.is_none() {
                 match gpu.cadeia(HWND(s.tela.hwnd as _), tam) {
@@ -782,7 +881,12 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                 if anda {
                     s.t = (s.t + passo * ajuste.velocidade as f64) % VOLTA_DO_TEMPO;
                 }
-                let desenhou = unsafe { cadeia.GetBuffer::<ID3D11Texture2D>(0) }.and_then(|b| gpu.alvo(&b)).and_then(|alvo| cena.desenhar(&gpu, &alvo, tam, s.t as f32, &ajuste, estado.geral.suavizar));
+                let novo = cena.quadro(&gpu, s.t as f32, &ajuste);
+                // sem quadro nenhum ainda, ou nada mudou desde o último: não há o que mostrar
+                if matches!(novo, Ok(n) if !cena.pronta || !n && s.sujo == 0) {
+                    continue;
+                }
+                let desenhou = novo.and_then(|_| unsafe { cadeia.GetBuffer::<ID3D11Texture2D>(0) }).and_then(|b| alvo_de(&gpu.dev, &b)).map(|alvo| cena.levar(&gpu, &alvo, tam, &ajuste, estado.geral.suavizar));
                 match desenhou {
                     Ok(()) => {
                         // sem esperar o vsync: com dois monitores um não atrasa o outro
@@ -798,13 +902,13 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                             perdido = true;
                         } else {
                             // nada apareceu: cadeia nova daqui a pouco
-                            s.cadeia = None;
+                            s.soltar_cadeia(&gpu.ctx);
                             if s.recuo.falhou(agora) {
                                 problema = Some(format!("não mostrei o quadro: {mostrado:?}"));
                             }
                         }
                     }
-                    Err(e) if !gpu.perdido() => problema = Some(e.to_string()),
+                    Err(e) if !gpu.perdido() => problema = Some(e.message()),
                     Err(_) => perdido = true,
                 }
             }
@@ -846,6 +950,115 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
             if processo.is_some() && r.0 == WAIT_OBJECT_0.0 + 2 {
                 std::process::exit(0); // a ilha morreu
             }
+        }
+    }
+}
+
+/// Apoio dos testes de mídia.
+#[cfg(test)]
+pub(super) mod teste {
+    use super::*;
+
+    pub fn pasta(nome: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ilhota-midia-{}", std::process::id())).join(nome);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn com() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+    }
+
+    pub fn warp() -> ID3D11Device {
+        com();
+        Gpu::nova(D3D_DRIVER_TYPE_WARP).unwrap().dev
+    }
+
+    /// PNG `w`×`h` cinza.
+    pub fn png(caminho: &std::path::Path, w: u32, h: u32) {
+        com();
+        let wic: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        crate::render::salvar_png(&wic, caminho.to_str().unwrap(), w, h, &vec![128; (w * h * 4) as usize]).unwrap();
+    }
+
+    /// GIF mínimo; cada quadro é (x, y, largura, altura, cor, descarte, centésimos). Cores: 1 vermelho, 2 verde, 3 azul.
+    pub fn gif(w: u16, h: u16, quadros: &[(u16, u16, u16, u16, u8, u8, u16)]) -> Vec<u8> {
+        let mut g = b"GIF89a".to_vec();
+        let par = |g: &mut Vec<u8>, v: u16| g.extend_from_slice(&v.to_le_bytes());
+        par(&mut g, w);
+        par(&mut g, h);
+        g.extend([0x91, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+        for &(x, y, qw, qh, cor, descarte, atraso) in quadros {
+            g.extend([0x21, 0xF9, 4, descarte << 2]);
+            par(&mut g, atraso);
+            g.extend([0, 0, 0x2C]);
+            for v in [x, y, qw, qh] {
+                par(&mut g, v);
+            }
+            g.extend([0, 2]); // sem paleta própria; LZW de 2 bits
+            // sem comprimir: um "limpar" (4) a cada dois pontos mantém os códigos em 3 bits; 5 = fim
+            let mut codigos = Vec::new();
+            for i in 0..qw as u32 * qh as u32 {
+                if i % 2 == 0 {
+                    codigos.push(4);
+                }
+                codigos.push(cor);
+            }
+            codigos.push(5);
+            let (mut bytes, mut resto, mut n) = (Vec::new(), 0u32, 0);
+            for c in codigos {
+                resto |= (c as u32) << n;
+                n += 3;
+                while n >= 8 {
+                    bytes.push(resto as u8);
+                    resto >>= 8;
+                    n -= 8;
+                }
+            }
+            bytes.push(resto as u8);
+            for bloco in bytes.chunks(255) {
+                g.push(bloco.len() as u8);
+                g.extend_from_slice(bloco);
+            }
+            g.push(0);
+        }
+        g.push(0x3B);
+        g
+    }
+
+    /// Um alvo do tamanho pedido, para chamar o `quadro` de uma fonte como o motor faz.
+    pub struct Palco {
+        gpu: Gpu,
+        pub dev: ID3D11Device,
+        textura: ID3D11Texture2D,
+        alvo: ID3D11RenderTargetView,
+        tam: (u32, u32),
+    }
+
+    impl Palco {
+        pub fn novo(w: u32, h: u32) -> Palco {
+            com();
+            let gpu = Gpu::nova(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| Gpu::nova(D3D_DRIVER_TYPE_WARP)).unwrap();
+            let textura = textura(&gpu.dev, (w, h), D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0, None).unwrap();
+            let alvo = alvo_de(&gpu.dev, &textura).unwrap();
+            Palco { dev: gpu.dev.clone(), gpu, textura, alvo, tam: (w, h) }
+        }
+
+        pub fn quadro(&mut self, f: &mut dyn Fonte, t: f32, movimento: bool) -> bool {
+            let ajuste = Ajuste { movimento, ..Default::default() };
+            let novo = f.quadro(&Quadro { ctx: &self.gpu.ctx, alvo: &self.alvo, tam: self.tam, t, ajuste: &ajuste }).unwrap();
+            // como o `Present`: empurra o que foi pedido à placa
+            unsafe { self.gpu.ctx.Flush() };
+            novo
+        }
+
+        pub fn ponto(&self, x: u32, y: u32) -> [u8; 4] {
+            let v = ler(&self.gpu, &self.textura, self.tam).unwrap();
+            let i = ((y * self.tam.0 + x) * 4) as usize;
+            v[i..i + 4].try_into().unwrap()
         }
     }
 }

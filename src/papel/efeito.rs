@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn efeitos_compilam() {
         compilar_vertices().unwrap();
-        for (id, fonte) in PRONTOS.iter().copied().chain([("final", include_str!("efeitos/final.hlsl"))]) {
+        for (id, fonte) in PRONTOS.iter().copied().chain([("final", include_str!("efeitos/final.hlsl")), ("midia", include_str!("efeitos/midia.hlsl"))]) {
             compilar(fonte).unwrap_or_else(|e| panic!("{id}: {e}"));
         }
         for p in embutidos() {
