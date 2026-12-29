@@ -1106,14 +1106,100 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
-            for p in efeito::embutidos() {
-                for (w, h, t) in [(1920, 1080, 1.0), (1920, 1080, 3.0), (1280, 720, 5000.0f32)] {
+            let so = std::env::var("SO").unwrap_or_default();
+            for mut p in efeito::embutidos().into_iter().filter(|p| so.is_empty() || so.split(',').any(|s| s == p.id)) {
+                // lê o `.hlsl` do disco: dá para ajustar sem recompilar
+                p.arquivo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/papel/efeitos").join(format!("{}.hlsl", p.id));
+                for (w, h, t) in [(1920, 1080, 1.0), (1920, 1080, 9.4), (1280, 720, 5000.0f32)] {
                     let inicio = Instant::now();
                     let v = foto(&p, w, h, t, D3D_DRIVER_TYPE_HARDWARE).unwrap();
                     println!("{} {w}x{h} t={t}: {:?}", p.id, inicio.elapsed());
                     crate::render::salvar_png(&wic, d.join(format!("{}-{t}.png", p.id)).to_str().unwrap(), w, h, &v).unwrap();
                 }
             }
+        }
+    }
+
+    /// Os dez em t = 1,0, numa folha de 2 x 5, em `target/testes/quadros/dez.png`.
+    #[test]
+    #[ignore = "grava um PNG para olhar (usa a placa de vídeo)"]
+    fn folha_dos_dez() {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/testes/quadros");
+        std::fs::create_dir_all(&d).unwrap();
+        let (w, h) = (640usize, 360usize);
+        let mut folha = vec![0u8; w * 2 * h * 5 * 4];
+        for (n, p) in efeito::embutidos().iter().enumerate() {
+            let v = foto(p, w as u32, h as u32, 1.0, D3D_DRIVER_TYPE_HARDWARE).unwrap();
+            for y in 0..h {
+                let i = ((n / 2 * h + y) * w * 2 + n % 2 * w) * 4;
+                folha[i..i + w * 4].copy_from_slice(&v[y * w * 4..(y + 1) * w * 4]);
+            }
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            crate::render::salvar_png(&wic, d.join("dez.png").to_str().unwrap(), 1280, 1800, &folha).unwrap();
+        }
+    }
+
+    /// Tempo de placa por quadro a 1080p, no ritmo de 30 por segundo (sem ritmo o relógio da placa sobe e engana).
+    #[test]
+    #[ignore = "mede o custo (usa a placa de vídeo)"]
+    fn custo_dos_efeitos() {
+        let gpu = Gpu::nova(D3D_DRIVER_TYPE_HARDWARE).unwrap();
+        let tam = (1920, 1080);
+        let saida = textura(&gpu.dev, tam, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0, None).unwrap();
+        let alvo = alvo_de(&gpu.dev, &saida).unwrap();
+        let consulta = |q| unsafe {
+            let mut c = None;
+            gpu.dev.CreateQuery(&D3D11_QUERY_DESC { Query: q, MiscFlags: 0 }, Some(&mut c)).unwrap();
+            c.unwrap()
+        };
+        let (disjunta, a, b) = (consulta(D3D11_QUERY_TIMESTAMP_DISJOINT), consulta(D3D11_QUERY_TIMESTAMP), consulta(D3D11_QUERY_TIMESTAMP));
+        // RITMO=0: relógio cheio, número estável para comparar
+        let ritmo = std::env::var("RITMO").ok().and_then(|r| r.parse().ok()).unwrap_or(33);
+        for p in efeito::embutidos() {
+            let mut cena = Cena::nova(&gpu.dev, &p, tam, 1.0).unwrap();
+            let ajuste = Ajuste::default();
+            cena.fonte.pausar(false);
+            let mut ms = Vec::new();
+            for n in 0..90 {
+                unsafe {
+                    gpu.ctx.Begin(&disjunta);
+                    gpu.ctx.End(&a);
+                    cena.quadro(&gpu, n as f32 / 30.0, &ajuste).unwrap();
+                    cena.levar(&gpu, &alvo, tam, &ajuste, true);
+                    gpu.ctx.End(&b);
+                    gpu.ctx.End(&disjunta);
+                    gpu.ctx.Flush();
+                }
+                std::thread::sleep(Duration::from_millis(ritmo));
+                // `GetData` devolve sucesso sem escrever enquanto não termina; o valor inicial denuncia isso
+                unsafe fn pegar<T: Default + PartialEq + Copy>(ctx: &ID3D11DeviceContext, q: &ID3D11Query) -> T {
+                    let mut v = T::default();
+                    while v == T::default() {
+                        ctx.GetData(q, Some(&mut v as *mut T as *mut _), std::mem::size_of::<T>() as u32, 0).unwrap();
+                        std::thread::yield_now();
+                    }
+                    v
+                }
+                unsafe {
+                    let (mut freq, mut falha) = (0u64, 0i32);
+                    while freq == 0 {
+                        let mut d = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+                        gpu.ctx.GetData(&disjunta, Some(&mut d as *mut _ as *mut _), std::mem::size_of_val(&d) as u32, 0).unwrap();
+                        (freq, falha) = (d.Frequency, d.Disjoint.0);
+                        std::thread::yield_now();
+                    }
+                    let (t0, t1) = (pegar::<u64>(&gpu.ctx, &a), pegar::<u64>(&gpu.ctx, &b));
+                    if falha == 0 && n >= 10 {
+                        ms.push((t1 - t0) as f64 * 1000.0 / freq as f64);
+                    }
+                }
+            }
+            ms.sort_by(f64::total_cmp);
+            let m = ms[ms.len() / 2];
+            println!("CUSTO {:10} {m:.2} ms por quadro = {:.1}% a 30/s (p90 {:.2} ms)", p.id, m * 3.0, ms[ms.len() * 9 / 10]);
         }
     }
 }
