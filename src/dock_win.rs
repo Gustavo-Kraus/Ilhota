@@ -455,7 +455,7 @@ pub fn covers_monitor(win: &RECT, mon: &RECT) -> bool {
     mon.right > mon.left && win.left <= mon.left && win.top <= mon.top && win.right >= mon.right && win.bottom >= mon.bottom
 }
 
-fn center_in(rc: &RECT, mon: &RECT) -> bool {
+pub(crate) fn center_in(rc: &RECT, mon: &RECT) -> bool {
     let (cx, cy) = ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
     cx >= mon.left && cx < mon.right && cy >= mon.top && cy < mon.bottom
 }

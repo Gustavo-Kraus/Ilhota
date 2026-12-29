@@ -26,6 +26,13 @@ pub struct Snapshot {
     pub gpu: Option<f32>,
 }
 
+/// Notebook fora da tomada.
+#[cfg(windows)]
+pub fn na_bateria() -> bool {
+    let mut p = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut p) }.is_ok() && p.ACLineStatus == 0
+}
+
 #[cfg(windows)]
 #[derive(Default)]
 pub struct Sampler {

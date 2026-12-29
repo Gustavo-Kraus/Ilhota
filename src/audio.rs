@@ -337,6 +337,40 @@ fn process_path(pid: u32) -> Option<String> {
     }
 }
 
+/// O processo é um `ilhota.exe` (a ilha, o motor do papel...)?
+pub(crate) fn e_da_ilhota(pid: u32) -> bool {
+    process_path(pid).is_some_and(|p| p.rsplit('\\').next().is_some_and(|f| f.eq_ignore_ascii_case("ilhota.exe")))
+}
+
+/// Algum programa que não é a ilhota está com som tocando, em qualquer saída ativa?
+/// Não guarda nada de COM; a thread que chama já deve ter iniciado o COM.
+pub fn outro_app_tocando() -> bool {
+    use windows::Win32::Media::Audio::{AudioSessionStateActive, DEVICE_STATE_ACTIVE};
+    unsafe {
+        let tocando = || -> Result<bool> {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let devs = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            for d in 0..devs.GetCount()? {
+                let Ok(mgr) = devs.Item(d).and_then(|dev| dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)) else { continue };
+                let Ok(list) = mgr.GetSessionEnumerator() else { continue };
+                for i in 0..list.GetCount().unwrap_or(0) {
+                    let Ok(ctl) = list.GetSession(i).and_then(|c| c.cast::<IAudioSessionControl2>()) else { continue };
+                    // S_OK = sons do sistema; o estado ativo dispensa olhar o pico, que oscila
+                    // shortcut: sessão ativa conta mesmo calada; se atrapalhar, exigir pico com histerese
+                    if ctl.IsSystemSoundsSession().0 == 0 || ctl.GetState().ok() != Some(AudioSessionStateActive) {
+                        continue;
+                    }
+                    if ctl.GetProcessId().is_ok_and(|pid| pid != 0 && !e_da_ilhota(pid)) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        };
+        tocando().unwrap_or(false)
+    }
+}
+
 /// Caminho do executável de um processo já aberto (com QUERY_LIMITED_INFORMATION).
 /// Quem chama fecha o handle. Outros módulos (menus, layouts, win_app) ainda têm a cópia.
 pub(crate) fn caminho_do_handle(h: windows::Win32::Foundation::HANDLE) -> Option<String> {

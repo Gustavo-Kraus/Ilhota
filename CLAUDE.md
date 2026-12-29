@@ -120,6 +120,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 
 ## Papel de parede (`src/papel/`)
 - `mod.rs` módulos | `modelo.rs` tipos (`Papel`, `Estado`, `Ajuste`, `Regras`), ler e gravar `papel.json`/`estado.json`, `encaixe` (puro)
+- `regras.rs` `decidir` (puro) e `observar`: janelas, som de outros apps e bateria, por monitor
 
 ## Linux (`src/linux/`)
 - `mod.rs` app (layer-shell) | `mpris.rs` música | `stats.rs` CPU/memória/bateria
