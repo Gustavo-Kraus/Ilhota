@@ -517,13 +517,11 @@ fn acionar(hwnd: HWND, id: Id) {
                         e.ligado = !e.ligado;
                         e.geral.pausado = false;
                     }),
-                    // duas mudanças: parada por ocupação ou defeito, a guarda só reabre se `ligado` mudar
                     Id::Botao(desenho::TENTAR) => {
-                        j.mudar(|e| e.ligado = false);
-                        j.mudar(|e| {
-                            e.ligado = true;
-                            e.problemas.clear();
-                        });
+                        guarda::tentar_de_novo();
+                        (j.v.estado, j.v.situacao) = (guarda::estado(), guarda::situacao());
+                        j.reler = 3;
+                        j.mandar_reler();
                     }
                     Id::Alterna(i) => j.passo(i as usize, 1),
                     Id::Item(n) => match n % 32 {

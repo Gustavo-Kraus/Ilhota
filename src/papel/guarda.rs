@@ -36,6 +36,8 @@ struct Guarda {
     ilha: isize,
     /// Pedido de abrir o motor, gasto na próxima sincronização.
     abrir: bool,
+    /// Fechar o motor vivo antes (o `WM_RELER` não repete um arquivo que falhou igual).
+    reabrir: bool,
     sujo: bool,
     gravando: bool,
     gravado_em: Option<Instant>,
@@ -60,7 +62,7 @@ pub fn depois_da_queda(antes: &[u64], agora: u64) -> (Vec<u64>, bool) {
 
 impl Guarda {
     fn novo(estado: Estado) -> Self {
-        Guarda { estado, situacao: SituacaoMotor::Desligado, quedas: Vec::new(), filho: None, ilha: 0, abrir: false, sujo: false, gravando: false, gravado_em: None, saindo: false }
+        Guarda { estado, situacao: SituacaoMotor::Desligado, quedas: Vec::new(), filho: None, ilha: 0, abrir: false, reabrir: false, sujo: false, gravando: false, gravado_em: None, saindo: false }
     }
 
     fn mudar(&mut self, f: impl FnOnce(&mut Estado)) {
@@ -76,6 +78,16 @@ impl Guarda {
         if antes.0 && !ligado {
             self.situacao = SituacaoMotor::Desligado;
         }
+    }
+
+    fn tentar_de_novo(&mut self) {
+        for p in self.estado.monitores.values() {
+            self.estado.problemas.remove(p);
+        }
+        self.estado.ligado = true;
+        self.quedas.clear();
+        self.situacao = SituacaoMotor::Desligado;
+        (self.abrir, self.reabrir) = (true, true);
     }
 
     /// O motor terminou sozinho. `true` = duas quedas: desliguei e marquei o papel.
@@ -130,6 +142,8 @@ impl Guarda {
 pub fn iniciar(hwnd_ilha: isize) {
     let mut g = guarda();
     (g.ilha, g.saindo) = (hwnd_ilha, false);
+    // download interrompido da última vez (a pasta pode ter muitos itens: fora da interface)
+    std::thread::spawn(|| super::catalogo::limpar_sobras(&modelo::pasta()));
     if g.estado.ligado && g.estado.geral.com_a_ilha {
         g.abrir = true;
         agendar(g);
@@ -141,6 +155,13 @@ pub fn iniciar(hwnd_ilha: isize) {
 pub fn mudar(f: impl FnOnce(&mut Estado)) {
     let mut g = guarda();
     g.mudar(f);
+    agendar(g);
+}
+
+/// "Tentar de novo": limpa o problema dos papéis em uso e abre um motor novo, mesmo sem nada ter mudado.
+pub fn tentar_de_novo() {
+    let mut g = guarda();
+    g.tentar_de_novo();
     agendar(g);
 }
 
@@ -214,6 +235,14 @@ fn gravar() -> bool {
 fn sincronizar() {
     let mut g = guarda();
     let abrir = std::mem::take(&mut g.abrir);
+    if std::mem::take(&mut g.reabrir) {
+        // fechado por nós: a vigia não conta como queda, porque o filho já saiu da `GUARDA`
+        if let Some(f) = g.filho.take() {
+            drop(g);
+            fechar(f);
+            g = guarda();
+        }
+    }
     if g.saindo {
         return;
     }
@@ -358,6 +387,17 @@ mod tests {
         g.saiu(Some(1), 100, &[], &mons());
         assert!(!g.saiu(Some(1), 220, &[], &mons()));
         assert!(g.abrir && g.estado.ligado);
+    }
+
+    #[test]
+    fn tentar_de_novo_limpa_so_os_em_uso() {
+        let mut g = ligada();
+        g.saiu(Some(1), 100, &[], &mons());
+        g.saiu(Some(1), 101, &[], &mons());
+        g.estado.problemas.insert("outro".into());
+        g.tentar_de_novo();
+        assert!(g.estado.ligado && g.abrir && g.reabrir && g.quedas.is_empty());
+        assert_eq!(g.estado.problemas.iter().collect::<Vec<_>>(), ["outro"]);
     }
 
     #[test]
