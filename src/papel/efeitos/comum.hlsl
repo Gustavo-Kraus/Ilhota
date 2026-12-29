@@ -30,3 +30,7 @@ float fbm(float2 p) {
 float fbm2(float2 p) { return 0.55 * ruido(p) + 0.3 * ruido(p * 2.03 + 7.1); }
 // quebra as faixas dos degradês escuros
 float3 pontilhar(float3 c, float2 pos) { return c + (sorte(int2(pos)) - 0.5) / 255.0; }
+// O `tempo` volta a zero em 21600 s: `gira(k)` dá k voltas inteiras nesse prazo, então a volta não aparece.
+float gira(float k) { return tempo / 21600.0 * k; }
+// passeio em círculo, para arrastar um ruído sem salto na volta
+float2 roda(float k, float raio) { float s, c; sincos(6.2831853 * gira(k), s, c); return raio * float2(c, s); }

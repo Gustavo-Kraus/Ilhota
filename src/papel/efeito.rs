@@ -12,7 +12,18 @@ use super::motor::{Fonte, Quadro};
 
 const COMUM: &str = include_str!("efeitos/comum.hlsl");
 /// (id, fonte) dos prontos.
-const PRONTOS: [(&str, &str); 3] = [("chuva", include_str!("efeitos/chuva.hlsl")), ("aurora", include_str!("efeitos/aurora.hlsl")), ("neve", include_str!("efeitos/neve.hlsl"))];
+const PRONTOS: [(&str, &str); 10] = [
+    ("chuva", include_str!("efeitos/chuva.hlsl")),
+    ("aurora", include_str!("efeitos/aurora.hlsl")),
+    ("neve", include_str!("efeitos/neve.hlsl")),
+    ("estrelas", include_str!("efeitos/estrelas.hlsl")),
+    ("ondas", include_str!("efeitos/ondas.hlsl")),
+    ("vagalumes", include_str!("efeitos/vagalumes.hlsl")),
+    ("nebulosa", include_str!("efeitos/nebulosa.hlsl")),
+    ("grade", include_str!("efeitos/grade.hlsl")),
+    ("fumaca", include_str!("efeitos/fumaca.hlsl")),
+    ("relevo", include_str!("efeitos/relevo.hlsl")),
+];
 const MAX_PROPS: usize = 16;
 
 fn bytes(b: &ID3DBlob) -> &[u8] {
@@ -81,6 +92,13 @@ pub fn embutidos() -> Vec<Papel> {
             vec![cor("cor-baixo", "Cor de baixo", [0.15, 0.95, 0.55]), cor("cor-alto", "Cor do alto", [0.45, 0.25, 0.85]), barra("intensidade", "Intensidade", 0.2, 2.0, 1.0), prop("estrelas", "Estrelas", TipoProp::Chave, Valor::Chave(true))],
         ),
         papel("neve", "Neve", vec![cor("ceu", "Cor do céu", [0.07, 0.12, 0.26]), barra("quantidade", "Quantidade de neve", 0.0, 1.0, 0.7), barra("vento", "Vento", -1.0, 1.0, 0.25)]),
+        papel("estrelas", "Viagem pelas estrelas", vec![cor("cor", "Cor da poeira", [0.35, 0.4, 0.95]), barra("quantidade", "Quantidade de estrelas", 0.2, 1.0, 0.7), barra("brilho", "Brilho", 0.3, 1.5, 1.0)]),
+        papel("ondas", "Ondas ao entardecer", vec![cor("cor", "Cor do entardecer", [0.95, 0.45, 0.35]), barra("altura", "Altura das ondas", 0.2, 2.0, 1.0), prop("sol", "Sol", TipoProp::Chave, Valor::Chave(true))]),
+        papel("vagalumes", "Vagalumes", vec![cor("cor", "Cor da luz", [0.78, 0.95, 0.3]), barra("quantidade", "Quantidade", 0.0, 1.0, 0.55), barra("vento", "Vento no capim", 0.0, 1.0, 0.5)]),
+        papel("nebulosa", "Nebulosa", vec![cor("cor", "Cor do gás", [0.9, 0.22, 0.55]), barra("densidade", "Densidade", 0.0, 1.0, 0.55), prop("estrelas", "Estrelas", TipoProp::Chave, Valor::Chave(true))]),
+        papel("grade", "Horizonte neon", vec![cor("cor", "Cor da grade", [0.95, 0.15, 0.7]), cor("sol", "Cor do sol", [1.0, 0.45, 0.25]), prop("montanhas", "Montanhas", TipoProp::Chave, Valor::Chave(true))]),
+        papel("fumaca", "Fumaça de seda", vec![cor("cor", "Primeira cor", [0.1, 0.65, 0.9]), cor("cor2", "Segunda cor", [0.85, 0.2, 0.65]), barra("intensidade", "Intensidade", 0.3, 1.8, 1.0)]),
+        papel("relevo", "Curvas de nível", vec![cor("cor", "Cor das linhas", [0.2, 0.75, 0.7]), barra("curvas", "Quantidade de curvas", 8.0, 40.0, 22.0), prop("sombreado", "Sombreado", TipoProp::Chave, Valor::Chave(true))]),
     ]
 }
 
@@ -201,7 +219,7 @@ mod tests {
             assert!(fonte_de(&p).is_ok() && modelo::id_ok(&p.id) && (2..=4).contains(&p.propriedades.len()), "{}", p.id);
             assert!(p.propriedades.iter().any(|x| x.tipo == TipoProp::Cor), "{}", p.id);
         }
-        assert_eq!(embutidos().len(), PRONTOS.len());
+        assert_eq!((embutidos().len(), PRONTOS.len()), (10, 10));
     }
 
     #[test]
@@ -224,6 +242,16 @@ mod tests {
             v.chunks_exact(4).for_each(|c| *vezes.entry(<[u8; 4]>::try_from(c).unwrap()).or_insert(0) += 1);
             let mais = vezes.values().max().unwrap();
             assert!(v.len() == 64 * 64 * 4 && *mais < 64 * 64 * 95 / 100, "{}: {mais} pontos iguais", p.id);
+        }
+    }
+
+    #[test]
+    fn volta_do_tempo_nao_aparece() {
+        // chuva, aurora e neve são anteriores a esta regra
+        for p in embutidos().into_iter().skip(3) {
+            let f = |t| crate::papel::motor::foto(&p, 96, 54, t, D3D_DRIVER_TYPE_WARP).unwrap();
+            let difere = f(0.0).iter().zip(f(21_600.0)).filter(|(a, b)| a.abs_diff(*b) > 8).count();
+            assert!(difere < 96 * 54 / 100, "{}: {difere} bytes diferentes", p.id);
         }
     }
 
