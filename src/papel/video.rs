@@ -1,23 +1,26 @@
 //! Vídeo em laço sem engasgo: duas cópias do `IMFMediaEngine`, a segunda parada no quadro 0.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, Interface, BSTR};
+use windows::core::{implement, s, w, Interface, BSTR, HRESULT};
 use windows::Win32::Foundation::{E_FAIL, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 use super::imagem::Pintor;
-use super::motor::{textura, Fonte, Quadro};
+use super::motor::{cancelado, textura, Fonte, Quadro, DEMOROU};
 
 const SEM_CODEC: &str = "Este vídeo precisa de um codec que o Windows não tem. Converta para MP4 (H.264).";
 const SEM_IMAGEM: &str = "Só encontrei som neste arquivo. Se for um vídeo, converta para MP4 (H.264).";
-const DEMOROU: &str = "O vídeo demorou demais para abrir.";
+const SEM_COMPONENTES: &str = "Este Windows não tem os componentes de vídeo. Instale o Media Feature Pack.";
+/// Depois de um erro num dos fluxos, quanto tempo sem imagem prova que era o do vídeo.
+const SEM_QUADRO: Duration = Duration::from_secs(3);
 const PRAZO: Duration = Duration::from_secs(8);
 /// Folga antes do fim em que a outra cópia assume, em segundos de vídeo.
 const FOLGA: f64 = 0.012;
@@ -25,14 +28,23 @@ const DISSOLVER: f64 = 0.5;
 /// Sem dissolver (vídeo curto), a outra cópia parte um pouco antes e escondida: o `Play` leva mais que um quadro.
 const PARTIDA: f64 = 0.05;
 
-/// O código do erro (`MF_MEDIA_ENGINE_ERR`), ou 0.
+#[derive(Default)]
+struct Sinais {
+    /// O código do erro (`MF_MEDIA_ENGINE_ERR`), ou 0.
+    erro: AtomicU32,
+    /// Um dos fluxos (som ou imagem, o evento não diz qual) parou de ser desenhado.
+    fluxo: AtomicBool,
+}
+
 #[implement(IMFMediaEngineNotify)]
-struct Aviso(Arc<AtomicU32>);
+struct Aviso(Arc<Sinais>);
 
 impl IMFMediaEngineNotify_Impl for Aviso_Impl {
     fn EventNotify(&self, evento: u32, a: usize, _: u32) -> windows::core::Result<()> {
         if evento == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
-            self.0.store((a as u32).max(1), Ordering::SeqCst);
+            self.0.erro.store((a as u32).max(1), Ordering::SeqCst);
+        } else if evento == MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR.0 as u32 {
+            self.0.fluxo.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -49,7 +61,7 @@ fn mensagem(codigo: u32) -> &'static str {
 
 struct Copia {
     motor: IMFMediaEngine,
-    erro: Arc<AtomicU32>,
+    sinais: Arc<Sinais>,
     tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     /// A textura tem um quadro desta passada (e não o fim da anterior).
     fresca: bool,
@@ -85,6 +97,15 @@ impl Copia {
     }
 }
 
+/// Quanto da cópia que partiu aparece: de 0, quando partiu, a 1, no fim.
+fn mistura(de: f64, resto: f64) -> f32 {
+    if de > 0.0 {
+        (1.0 - resto / de).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    }
+}
+
 pub struct Video {
     copias: [Copia; 2],
     ativa: usize,
@@ -93,7 +114,9 @@ pub struct Video {
     pausado: bool,
     volume: f32,
     ritmo: f32,
-    misturando: bool,
+    /// A outra cópia já parte: quanto faltava, em segundos de vídeo, quando partiu.
+    misturando: Option<f64>,
+    ultimo_quadro: Instant,
     /// Nada desenhado ainda: vale o quadro parado.
     primeiro: bool,
     /// Falso só no teste, para exercitar a troca seca dos vídeos curtos num vídeo longo.
@@ -102,24 +125,41 @@ pub struct Video {
     voltas: u32,
 }
 
-fn iniciar_mf() -> Result<(), String> {
-    static MF: OnceLock<Result<(), String>> = OnceLock::new();
-    MF.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| format!("o Media Foundation não iniciou: {e}"))).clone()
+type CriarAtributos = unsafe extern "system" fn(*mut *mut std::ffi::c_void, u32) -> HRESULT;
+type CriarGerente = unsafe extern "system" fn(*mut u32, *mut *mut std::ffi::c_void) -> HRESULT;
+
+struct Mf {
+    atributos: CriarAtributos,
+    gerente: CriarGerente,
+}
+
+/// A `mfplat.dll` é carregada só aqui: ligada ao exe, a ilhota inteira não abriria num Windows N sem o Media Feature Pack.
+fn mf() -> Result<&'static Mf, String> {
+    static MF: OnceLock<Result<Mf, String>> = OnceLock::new();
+    let carregar = || unsafe {
+        let dll = LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(|_| SEM_COMPONENTES)?;
+        let funcao = |nome| GetProcAddress(dll, nome).ok_or(SEM_COMPONENTES);
+        type Iniciar = unsafe extern "system" fn(u32, u32) -> HRESULT;
+        let iniciar: Iniciar = std::mem::transmute(funcao(s!("MFStartup"))?);
+        iniciar(MF_VERSION, MFSTARTUP_FULL).ok().map_err(|e| format!("o Media Foundation não iniciou: {e}"))?;
+        Ok(Mf { atributos: std::mem::transmute::<_, CriarAtributos>(funcao(s!("MFCreateAttributes"))?), gerente: std::mem::transmute::<_, CriarGerente>(funcao(s!("MFCreateDXGIDeviceManager"))?) })
+    };
+    MF.get_or_init(carregar).as_ref().map_err(Clone::clone)
 }
 
 /// Uma cópia parada no começo, muda.
-fn copia(fabrica: &IMFMediaEngineClassFactory, gerente: &IMFDXGIDeviceManager, caminho: &BSTR) -> windows::core::Result<Copia> {
-    let erro = Arc::new(AtomicU32::new(0));
+fn copia(mf: &Mf, fabrica: &IMFMediaEngineClassFactory, gerente: &IMFDXGIDeviceManager, caminho: &BSTR) -> windows::core::Result<Copia> {
+    let sinais = Arc::new(Sinais::default());
     unsafe {
-        let mut atributos = None;
-        MFCreateAttributes(&mut atributos, 3)?;
-        let atributos = atributos.unwrap();
-        let aviso: IMFMediaEngineNotify = Aviso(erro.clone()).into();
+        let mut atributos = std::ptr::null_mut();
+        (mf.atributos)(&mut atributos, 3).ok()?;
+        let atributos = IMFAttributes::from_raw(atributos);
+        let aviso: IMFMediaEngineNotify = Aviso(sinais.clone()).into();
         atributos.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &aviso)?;
         atributos.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, gerente)?;
         atributos.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
         let motor = fabrica.CreateInstance(0, &atributos)?;
-        let c = Copia { motor, erro, tex: None, fresca: false };
+        let c = Copia { motor, sinais, tex: None, fresca: false };
         // shortcut: mudo ainda abre a sessão de som (o volume muda com o vídeo aberto); se atrapalhar o sono do PC, desligar a faixa com `IMFMediaEngineEx::SetStreamSelection`
         c.motor.SetMuted(true)?;
         c.motor.SetSource(caminho)?;
@@ -139,22 +179,22 @@ impl Video {
         if !caminho.is_file() {
             return Err("arquivo não encontrado".into());
         }
-        iniciar_mf()?;
+        let mf = mf()?;
         let erro = |e: windows::core::Error| format!("não abri o vídeo: {e}");
         let caminho = BSTR::from(caminho.to_string_lossy().as_ref());
         let copias = unsafe {
-            let (mut ficha, mut gerente) = (0, None);
-            MFCreateDXGIDeviceManager(&mut ficha, &mut gerente).map_err(erro)?;
-            let gerente = gerente.unwrap();
+            let (mut ficha, mut gerente) = (0, std::ptr::null_mut());
+            (mf.gerente)(&mut ficha, &mut gerente).ok().map_err(erro)?;
+            let gerente = IMFDXGIDeviceManager::from_raw(gerente);
             gerente.ResetDevice(dev, ficha).map_err(erro)?;
             let fabrica: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_ALL).map_err(erro)?;
             // um caminho que o motor nem aceita é o mesmo caso de um arquivo que ele não entende
-            let nova = || copia(&fabrica, &gerente, &caminho).map_err(|_| SEM_CODEC.to_string());
+            let nova = || copia(mf, &fabrica, &gerente, &caminho).map_err(|_| SEM_CODEC.to_string());
             [nova()?, nova()?]
         };
         let inicio = Instant::now();
         loop {
-            if let Some(codigo) = copias.iter().map(|c| c.erro.load(Ordering::SeqCst)).find(|&c| c != 0) {
+            if let Some(codigo) = copias.iter().map(|c| c.sinais.erro.load(Ordering::SeqCst)).find(|&c| c != 0) {
                 return Err(mensagem(codigo).into());
             }
             let estado = |c: &Copia| unsafe { c.motor.GetReadyState() };
@@ -164,7 +204,7 @@ impl Video {
             if copias.iter().all(|c| estado(c) >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0 as u16) {
                 break;
             }
-            if inicio.elapsed() > PRAZO {
+            if inicio.elapsed() > PRAZO || cancelado() {
                 return Err(DEMOROU.into());
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -188,7 +228,7 @@ impl Video {
             unsafe { dev.CreateShaderResourceView(&tex, None, Some(&mut lida)) }.map_err(erro)?;
             c.tex = Some((tex, lida.unwrap()));
         }
-        Ok(Video { copias, ativa: 0, pintor: Pintor::novo(dev)?, tam, pausado: true, volume: 0.0, ritmo: 1.0, misturando: false, primeiro: true, dissolver: true, #[cfg(test)] voltas: 0 })
+        Ok(Video { copias, ativa: 0, pintor: Pintor::novo(dev)?, tam, pausado: true, volume: 0.0, ritmo: 1.0, misturando: None, ultimo_quadro: Instant::now(), primeiro: true, dissolver: true, #[cfg(test)] voltas: 0 })
     }
 
     fn aplicar_volume(&self) {
@@ -211,7 +251,7 @@ impl Video {
         }
         self.ativa = 1 - self.ativa;
         unsafe { self.copias[self.ativa].motor.Play()? };
-        self.misturando = false;
+        self.misturando = None;
         self.aplicar_volume();
         #[cfg(test)]
         {
@@ -227,6 +267,10 @@ impl Video {
         // duração infinita ou desconhecida: só `IsEnded`
         let resto = (duracao.is_finite() && duracao > 0.0).then_some(duracao - posicao);
         if acabou || resto.is_some_and(|r| r <= FOLGA * self.ritmo as f64) {
+            // num vídeo curtinho a outra pode não ter voltado ao começo: fica o último quadro até voltar
+            if self.misturando.is_none() && unsafe { self.copias[1 - self.ativa].motor.IsSeeking() }.as_bool() {
+                return Ok(0.0);
+            }
             self.trocar()?;
             return Ok(0.0);
         }
@@ -234,16 +278,19 @@ impl Video {
         let dissolve = self.dissolver && duracao > 3.0;
         let janela = if dissolve { DISSOLVER } else { PARTIDA } * self.ritmo as f64;
         let outra = &self.copias[1 - self.ativa].motor;
-        if !self.misturando && resto <= janela && unsafe { !outra.IsSeeking().as_bool() && outra.GetReadyState() >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0 as u16 } {
+        if self.misturando.is_none() && resto <= janela && unsafe { !outra.IsSeeking().as_bool() && outra.GetReadyState() >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0 as u16 } {
             unsafe { outra.Play()? };
-            self.misturando = true;
+            self.misturando = Some(resto);
         }
-        Ok(if dissolve && self.misturando { (1.0 - resto / janela).clamp(0.0, 1.0) as f32 } else { 0.0 })
+        Ok(self.misturando.filter(|_| dissolve).map_or(0.0, |de| mistura(de, resto)))
     }
 
     fn avancar(&mut self, c: &Quadro) -> windows::core::Result<bool> {
-        if let Some(codigo) = self.copias.iter().map(|c| c.erro.load(Ordering::SeqCst)).find(|&c| c != 0) {
+        if let Some(codigo) = self.copias.iter().map(|c| c.sinais.erro.load(Ordering::SeqCst)).find(|&c| c != 0) {
             return Err(windows::core::Error::new(E_FAIL, mensagem(codigo)));
+        }
+        if !self.pausado && self.ultimo_quadro.elapsed() > SEM_QUADRO && self.copias.iter().any(|c| c.sinais.fluxo.load(Ordering::SeqCst)) {
+            return Err(windows::core::Error::new(E_FAIL, SEM_CODEC));
         }
         if c.ajuste.velocidade != self.ritmo {
             self.ritmo = c.ajuste.velocidade;
@@ -264,17 +311,21 @@ impl Video {
         // a parada só termina de voltar ao começo se alguém pedir o quadro dela
         let outra = &mut self.copias[1 - ativa];
         let voltando = unsafe { outra.motor.IsSeeking() }.as_bool();
-        if self.misturando || !outra.fresca {
-            let chegou = outra.buscar(!self.misturando && !voltando, tam)?;
-            novo |= chegou && self.misturando;
+        let partindo = self.misturando.is_some();
+        if partindo || !outra.fresca {
+            let chegou = outra.buscar(!partindo && !voltando, tam)?;
+            novo |= chegou && partindo;
             // durante a volta, o que chegar ainda é o fim da passada anterior
-            outra.fresca &= self.misturando || !voltando;
+            outra.fresca &= partindo || !voltando;
+        }
+        if novo {
+            self.ultimo_quadro = Instant::now();
         }
         // logo depois da troca a textura ainda tem o fim da passada anterior
         if !novo || !self.copias[ativa].fresca {
             return Ok(false);
         }
-        let outra = if self.misturando && self.copias[1 - ativa].fresca { 1 - ativa } else { ativa };
+        let outra = if partindo && self.copias[1 - ativa].fresca { 1 - ativa } else { ativa };
         if let (Some((_, a)), Some((_, b))) = (&self.copias[ativa].tex, &self.copias[outra].tex) {
             self.pintor.pintar(c, a, b, if outra == ativa { 0.0 } else { mistura }, false);
             self.primeiro = false;
@@ -293,11 +344,12 @@ impl Fonte for Video {
             return;
         }
         self.pausado = p;
+        self.ultimo_quadro = Instant::now();
         for (i, c) in self.copias.iter().enumerate() {
             unsafe {
                 if p {
                     let _ = c.motor.Pause();
-                } else if i == self.ativa || self.misturando {
+                } else if i == self.ativa || self.misturando.is_some() {
                     let _ = c.motor.Play();
                 }
             }
@@ -328,6 +380,72 @@ mod tests {
     use super::*;
     use crate::papel::motor::teste;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn mistura_conta_de_quando_a_outra_partiu() {
+        // partiu atrasada, faltando 0,1 s: começa do zero, sem salto
+        assert_eq!([mistura(0.1, 0.1), mistura(0.1, 0.05), mistura(0.1, -0.01), mistura(0.0, 0.0)], [0.0, 0.5, 1.0, 1.0]);
+    }
+
+    /// MP4 H.264 de `quadros` a 30 por segundo, feito na hora.
+    fn gravar(caminho: &std::path::Path, quadros: u32) -> windows::core::Result<()> {
+        use windows::core::HSTRING;
+        unsafe {
+            let saida = MFCreateSinkWriterFromURL(&HSTRING::from(caminho.as_os_str()), None, None)?;
+            let tipo = |formato: &windows::core::GUID| -> windows::core::Result<IMFMediaType> {
+                let t = MFCreateMediaType()?;
+                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                t.SetGUID(&MF_MT_SUBTYPE, formato)?;
+                t.SetUINT64(&MF_MT_FRAME_SIZE, (320 << 32) | 240)?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, (30 << 32) | 1)?;
+                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                Ok(t)
+            };
+            let h264 = tipo(&MFVideoFormat_H264)?;
+            h264.SetUINT32(&MF_MT_AVG_BITRATE, 500_000)?;
+            let fluxo = saida.AddStream(&h264)?;
+            saida.SetInputMediaType(fluxo, &tipo(&MFVideoFormat_RGB32)?, None)?;
+            saida.BeginWriting()?;
+            for i in 0..quadros {
+                let n = 320 * 240 * 4;
+                let buffer = MFCreateMemoryBuffer(n)?;
+                let mut p = std::ptr::null_mut();
+                buffer.Lock(&mut p, None, None)?;
+                std::ptr::write_bytes(p, (i * 12) as u8, n as usize);
+                buffer.Unlock()?;
+                buffer.SetCurrentLength(n)?;
+                let amostra = MFCreateSample()?;
+                amostra.AddBuffer(&buffer)?;
+                amostra.SetSampleTime(i as i64 * 333_333)?;
+                amostra.SetSampleDuration(333_333)?;
+                saida.WriteSample(fluxo, &amostra)?;
+            }
+            saida.Finalize()
+        }
+    }
+
+    #[test]
+    #[ignore = "grava um MP4 curtinho e usa a placa de vídeo"]
+    fn video_menor_que_um_segundo_repete() {
+        let c = teste::pasta("curto");
+        let mut g = teste::Palco::novo(320, 240);
+        mf().unwrap();
+        gravar(&c.join("a.mp4"), 18).unwrap();
+        let mut v = Video::abrir(&g.dev, &c.join("a.mp4")).unwrap();
+        v.pausar(false);
+        let (inicio, mut ultimo, mut maior) = (Instant::now(), Instant::now(), Duration::ZERO);
+        while v.voltas < 5 {
+            assert!(inicio.elapsed() < Duration::from_secs(20), "parou na volta {}", v.voltas);
+            if g.quadro(&mut v, 0.0, false) {
+                if inicio.elapsed() > Duration::from_secs(1) {
+                    maior = maior.max(ultimo.elapsed());
+                }
+                ultimo = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        println!("5 voltas de 0,6 s em {:?}, maior intervalo {maior:?}", inicio.elapsed());
+    }
 
     #[test]
     fn video_sem_imagem_da_aviso() {

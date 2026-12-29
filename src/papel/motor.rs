@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,6 +43,26 @@ const SAIDA_TRAVADO: i32 = 5;
 const TIQUE_MS: u32 = 300;
 /// Teto para abrir um papel (o vídeo desiste antes, em 8 s): só pega um decodificador preso.
 const PRAZO_ABRIR: Duration = Duration::from_secs(15);
+/// Depois de aberto, o primeiro quadro tem este prazo.
+const PRAZO_QUADRO: Duration = Duration::from_secs(8);
+/// Prazo estourado: o único erro de abertura que vale tentar de novo.
+pub(super) const DEMOROU: &str = "O papel demorou demais para abrir.";
+
+thread_local!(static CANCELADO: std::cell::OnceCell<Arc<AtomicBool>> = const { std::cell::OnceCell::new() });
+
+/// Na thread que abre: ninguém mais espera este papel, pare.
+pub(super) fn cancelado() -> bool {
+    CANCELADO.with(|c| c.get().is_some_and(|c| c.load(Ordering::SeqCst)))
+}
+
+/// Espera antes de tentar de novo depois de `tentativas` falhas passageiras.
+fn espera(tentativas: u8) -> Duration {
+    Duration::from_secs(match tentativas {
+        0 => 5,
+        1 => 30,
+        _ => 120,
+    })
+}
 /// Volta do tempo dos efeitos: em `f32`, depois de muitas horas o movimento engasgaria.
 const VOLTA_DO_TEMPO: f64 = 21_600.0;
 
@@ -170,12 +191,16 @@ struct Cena {
     tam: (u32, u32),
     /// Já tem um quadro: antes disso não se mostra nada.
     pronta: bool,
+    aberta: Instant,
+    /// Os arquivos como estavam ao abrir.
+    assinada: Assinatura,
 }
 
 impl Cena {
     fn nova(dev: &ID3D11Device, p: &Papel, tela: (u32, u32), escala: f32) -> Result<Cena, String> {
         let lado = |v: u32| ((v as f32 * escala).round() as u32).max(1);
-        let fonte = abrir(dev, p, lado(tela.0.max(tela.1)))?;
+        // a mídia não depende de `escala`: mudar a escala não a reabre nem muda o "centralizar"
+        let fonte = abrir(dev, p, tela.0.max(tela.1))?;
         let tam = fonte.tamanho().unwrap_or((lado(tela.0), lado(tela.1)));
         let r = || -> windows::core::Result<_> {
             let t = textura(dev, tam, D3D11_USAGE_DEFAULT, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, 0, None)?;
@@ -184,7 +209,7 @@ impl Cena {
             Ok((alvo_de(dev, &t)?, lida.unwrap()))
         };
         let (alvo, lida) = r().map_err(|e| e.to_string())?;
-        Ok(Cena { fonte, alvo, lida, tam, pronta: false })
+        Ok(Cena { fonte, alvo, lida, tam, pronta: false, aberta: Instant::now(), assinada: [None, None] })
     }
 
     /// Deixa a fonte desenhar; `true` se há quadro novo.
@@ -227,32 +252,48 @@ impl<T> Enviar<T> {
 
 /// Uma cena sendo aberta fora da thread do desenho: compilar, decodificar ou esperar o vídeo não para os outros monitores.
 struct Abrindo {
-    pronta: Receiver<Result<Enviar<Cena>, String>>,
+    pronta: Receiver<(Assinatura, Result<Enviar<Cena>, String>)>,
     desde: Instant,
+    cancelar: Arc<AtomicBool>,
 }
+
+impl Drop for Abrindo {
+    fn drop(&mut self) {
+        self.cancelar.store(true, Ordering::SeqCst);
+    }
+}
+
+/// O resultado de uma abertura: a cena, ou o erro e os arquivos como estavam (`None`: não deu para saber).
+type Aberta = Result<Cena, (String, Option<Assinatura>)>;
 
 impl Abrindo {
     fn iniciar(dev: &ID3D11Device, id: &str, tela: (u32, u32), escala: f32) -> Result<Abrindo, String> {
         let (envia, pronta) = channel();
         let (dev, id) = (Enviar(dev.clone()), id.to_string());
+        let cancelar = Arc::new(AtomicBool::new(false));
+        let cancelado = cancelar.clone();
         let abre = move || {
+            CANCELADO.with(|c| c.set(cancelado).ok());
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             let dev = dev.tirar();
             // se ninguém espera mais, a cena cai aqui mesmo
-            let _ = envia.send(efeito::papel(&id).and_then(|p| Cena::nova(&dev, &p, tela, escala)).map(Enviar));
+            // as datas saem daqui: um disco que não responde não pode parar o desenho
+            let datas = assinatura(&id);
+            let cena = efeito::papel(&id).and_then(|p| Cena::nova(&dev, &p, tela, escala));
+            let _ = envia.send((datas, cena.map(|c| Enviar(Cena { assinada: datas, ..c }))));
         };
         std::thread::Builder::new().name("papel-abrir".into()).spawn(abre).map_err(|e| e.to_string())?;
-        Ok(Abrindo { pronta, desde: Instant::now() })
+        Ok(Abrindo { pronta, desde: Instant::now(), cancelar })
     }
 
     /// `None` enquanto não ficou pronta.
-    fn ver(&self) -> Option<Result<Cena, String>> {
+    fn ver(&self) -> Option<Aberta> {
         match self.pronta.try_recv() {
-            Ok(r) => Some(r.map(Enviar::tirar)),
+            Ok((datas, r)) => Some(r.map(Enviar::tirar).map_err(|e| (e, Some(datas)))),
             Err(TryRecvError::Empty) if self.desde.elapsed() < PRAZO_ABRIR => None,
-            Err(_) => Some(Err("o papel demorou demais para abrir".into())),
+            Err(_) => Some(Err((DEMOROU.into(), None))),
         }
     }
 }
@@ -660,7 +701,12 @@ struct Superficie {
     sujo: u8,
     visivel: bool,
     /// O papel que falhou aqui e como estavam os arquivos dele: só tenta de novo se algo disso mudar.
-    falha: Option<(String, Assinatura)>,
+    falha: Option<(String, Option<Assinatura>)>,
+    /// Os arquivos do papel que falhou sendo olhados de novo, fora desta thread.
+    conferindo: Option<Receiver<Assinatura>>,
+    /// Falha passageira: quando tentar de novo, e quantas já foram.
+    tentar_em: Option<Instant>,
+    tentativas: u8,
     /// Falhas seguidas da cadeia de troca.
     recuo: Recuo,
     acao: Acao,
@@ -668,7 +714,7 @@ struct Superficie {
 
 impl Superficie {
     fn nova(tela: Tela) -> Self {
-        Superficie { tela, cadeia: None, cena: None, abrindo: None, t: 0.0, sujo: 2, visivel: false, falha: None, recuo: Recuo::default(), acao: Acao::Continuar }
+        Superficie { tela, cadeia: None, cena: None, abrindo: None, t: 0.0, sujo: 2, visivel: false, falha: None, conferindo: None, tentar_em: None, tentativas: 0, recuo: Recuo::default(), acao: Acao::Continuar }
     }
 
     fn tam(&self) -> (u32, u32) {
@@ -688,6 +734,12 @@ impl Superficie {
     fn soltar(&mut self, ctx: &ID3D11DeviceContext) {
         (self.cena, self.abrindo, self.sujo) = (None, None, 2);
         self.soltar_cadeia(ctx);
+    }
+
+    /// Outro papel, ou os arquivos mudaram: esquece a falha e o que estava aberto.
+    fn recomecar(&mut self) {
+        (self.falha, self.conferindo, self.tentar_em, self.tentativas) = (None, None, None, 0);
+        (self.cena, self.abrindo, self.recuo) = (None, None, Recuo::default());
     }
 
     fn soltar_cadeia(&mut self, ctx: &ID3D11DeviceContext) {
@@ -775,19 +827,28 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
             if let Ok(novo) = modelo::tentar_ler_estado(&modelo::pasta()) {
                 for s in &mut telas {
                     let id = previa.as_ref().or_else(|| novo.monitores.get(&s.tela.id));
+                    let trocou = previa.is_none() && novo.monitores.get(&s.tela.id) != estado.monitores.get(&s.tela.id);
                     if let Some((falhou, datas)) = &s.falha {
                         // a galeria manda reler a cada passo de um controle: o que falhou igual continua falhado
-                        if id != Some(falhou) || assinatura(falhou) != *datas {
-                            (s.falha, s.cena, s.abrindo, s.recuo) = (None, None, None, Recuo::default());
+                        if id != Some(falhou) {
+                            s.recomecar();
+                        } else if datas.is_some() && s.conferindo.is_none() {
+                            let (envia, recebe) = channel();
+                            let falhou = falhou.clone();
+                            std::thread::spawn(move || envia.send(assinatura(&falhou)));
+                            s.conferindo = Some(recebe);
                         }
-                    } else if novo.monitores.get(&s.tela.id) != estado.monitores.get(&s.tela.id) || novo.geral.escala != estado.geral.escala {
-                        (s.cena, s.abrindo, s.recuo) = (None, None, Recuo::default());
+                    } else if trocou {
+                        s.recomecar();
+                    } else if novo.geral.escala != estado.geral.escala && id.is_some_and(|id| efeito::papel(id).is_ok_and(|p| p.tipo == Tipo::Efeito)) {
+                        // só o efeito desenha no tamanho da escala
+                        (s.cena, s.abrindo) = (None, None);
                     }
                     s.sujo = 2;
                 }
                 // só ficam os problemas de quem continua falhado
                 let antes = problemas.len();
-                problemas.retain(|m, _| telas.iter().any(|s| &s.tela.id == m && s.falha.is_some()));
+                problemas.retain(|m, _| telas.iter().any(|s| &s.tela.id == m && (s.falha.is_some() || s.tentativas > 0)));
                 if problemas.len() != antes {
                     gravar_problemas(&problemas);
                 }
@@ -830,6 +891,15 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                 }
                 continue;
             }
+            if let Some(datas) = s.conferindo.as_ref().and_then(|c| c.try_recv().ok()) {
+                s.conferindo = None;
+                if s.falha.as_ref().is_some_and(|f| f.1 != Some(datas)) {
+                    s.recomecar();
+                }
+            }
+            if s.tentar_em.is_some_and(|t| agora >= t) {
+                (s.falha, s.tentar_em, s.sujo) = (None, None, 2);
+            }
             if s.falha.is_some() || (s.cadeia.is_none() && !s.recuo.pode(agora)) {
                 continue;
             }
@@ -837,6 +907,8 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
             let anda = s.acao < Acao::Pausar;
             let tam = s.tam();
             let mut problema = None;
+            // o que vale tentar de novo, e os arquivos como estavam
+            let (mut passageira, mut datas) = (false, None);
             if s.cena.is_none() {
                 match s.abrindo.as_ref().map(Abrindo::ver) {
                     None => match Abrindo::iniciar(&gpu.dev, id, tam, estado.geral.escala) {
@@ -850,11 +922,8 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                             s.t = 0.0;
                         }
                         (s.cena, s.abrindo) = (Some(c), None);
-                        if problemas.remove(&s.tela.id).is_some() {
-                            gravar_problemas(&problemas);
-                        }
                     }
-                    Some(Some(Err(e))) => problema = Some(e),
+                    Some(Some(Err((e, d)))) => (problema, datas) = (Some(e), d),
                 }
             }
             // a fonte só age no que mudou
@@ -878,7 +947,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                         if unsafe { !IsWindow(HWND(s.tela.hwnd as _)).as_bool() } || !s.recuo.falhou(agora) {
                             continue;
                         }
-                        problema = Some(format!("não abri a cadeia de troca: {e}"));
+                        (problema, passageira) = (Some(format!("não abri a cadeia de troca: {e}")), true);
                     }
                 }
             }
@@ -888,9 +957,11 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                 }
                 let novo = cena.quadro(&gpu, s.t as f32, &ajuste);
                 // sem quadro nenhum ainda, ou nada mudou desde o último: não há o que mostrar
-                if matches!(novo, Ok(n) if !cena.pronta || !n && s.sujo == 0) {
+                let atrasado = !cena.pronta && cena.aberta.elapsed() > PRAZO_QUADRO;
+                if !atrasado && matches!(novo, Ok(n) if !cena.pronta || !n && s.sujo == 0) {
                     continue;
                 }
+                let novo = if atrasado && !cena.pronta { Err(windows::core::Error::new(E_FAIL, DEMOROU)) } else { novo };
                 let desenhou = novo.and_then(|_| unsafe { cadeia.GetBuffer::<ID3D11Texture2D>(0) }).and_then(|b| alvo_de(&gpu.dev, &b)).map(|alvo| cena.levar(&gpu, &alvo, tam, &ajuste, estado.geral.suavizar));
                 match desenhou {
                     Ok(()) => {
@@ -900,6 +971,11 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                             s.recuo = Recuo::default();
                             s.sujo = s.sujo.saturating_sub(1);
                             if !s.visivel {
+                                // só um quadro na tela apaga o problema
+                                (s.tentativas, s.tentar_em) = (0, None);
+                                if problemas.remove(&s.tela.id).is_some() {
+                                    gravar_problemas(&problemas);
+                                }
                                 s.mostrar(true);
                                 avisar(ilha, 3, s.tela.indice);
                             }
@@ -909,7 +985,7 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                             // nada apareceu: cadeia nova daqui a pouco
                             s.soltar_cadeia(&gpu.ctx);
                             if s.recuo.falhou(agora) {
-                                problema = Some(format!("não mostrei o quadro: {mostrado:?}"));
+                                (problema, passageira) = (Some(format!("não mostrei o quadro: {mostrado:?}")), true);
                             }
                         }
                     }
@@ -922,14 +998,21 @@ fn desenho(modo: Modo, pedidos: Receiver<Pedido>, acordar: HANDLE, ctl: isize) {
                     perdido = true;
                     continue;
                 }
-                crate::log(&format!("papel: {id}: {e}"));
-                s.falha = Some((id.clone(), assinatura(id)));
+                let datas = datas.or_else(|| s.cena.as_ref().map(|c| c.assinada));
+                if passageira || e == DEMOROU {
+                    (s.tentar_em, s.tentativas) = (Some(agora + espera(s.tentativas)), s.tentativas.saturating_add(1));
+                }
+                s.falha = Some((id.clone(), datas));
                 s.mostrar(false);
                 s.soltar(&gpu.ctx);
-                if previa.is_none() {
-                    problemas.insert(s.tela.id.clone(), e);
-                    gravar_problemas(&problemas); // antes do aviso: a ilha lê ao recebê-lo
-                    avisar(ilha, 1, s.tela.indice);
+                // a mesma falha numa nova tentativa não repete o log nem o aviso
+                if previa.is_some() || problemas.get(&s.tela.id) != Some(&e) {
+                    crate::log(&format!("papel: {id}: {e}"));
+                    if previa.is_none() {
+                        problemas.insert(s.tela.id.clone(), e);
+                        gravar_problemas(&problemas); // antes do aviso: a ilha lê ao recebê-lo
+                        avisar(ilha, 1, s.tela.indice);
+                    }
                 }
             }
         }
@@ -1079,6 +1162,11 @@ mod tests {
         assert!(r.pode(t) && !r.falhou(t));
         assert!(!r.pode(t) && r.pode(t + Duration::from_secs(1)));
         assert!(!r.falhou(t) && r.falhou(t));
+    }
+
+    #[test]
+    fn nova_tentativa_espera_cada_vez_mais() {
+        assert_eq!([0, 1, 2, 200].map(|n| espera(n).as_secs()), [5, 30, 120, 120]);
     }
 
     #[test]

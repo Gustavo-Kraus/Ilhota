@@ -9,14 +9,15 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 use super::efeito::Sombreador;
-use super::motor::{textura, Fonte, Quadro};
+use super::motor::{cancelado, textura, Fonte, Quadro, DEMOROU};
 
 const ESTRAGADA: &str = "Não consegui ler esta imagem.";
 const GRANDE: &str = "Imagem grande demais (o limite é 200 MB ou 200 megapixels).";
 const MAX_BYTES: u64 = 200 << 20;
 const MAX_PIXELS: u64 = 200_000_000;
-/// Tela de um GIF: ela, a cópia do descarte 3 e a textura têm este tamanho.
-const MAX_PIXELS_GIF: u64 = 50_000_000;
+/// Tela de um GIF: ela, a cópia do descarte 3, a textura e a intermediária têm este tamanho (64 MB cada).
+const MAX_PIXELS_GIF: u64 = 16 << 20;
+const MAX_QUADROS_GIF: u32 = 10_000;
 const MEMORIA_GIF: u64 = 256 << 20;
 const LADO_MAX_D3D: u32 = 16_384;
 
@@ -148,6 +149,22 @@ fn girar(p: &[u32], w: u32, h: u32, orientacao: u16) -> (Vec<u32>, u32, u32) {
     (v, nw, nh)
 }
 
+/// Que quadros compor, de um ao outro, para sair de `atual` rumo a `alvo`. `na_hora` (nada decodificado
+/// de antemão): um só por vez, e a animação atrasa em vez de travar o desenho.
+fn passos(atual: Option<usize>, alvo: usize, n: usize, na_hora: bool) -> Option<(usize, usize)> {
+    if atual == Some(alvo) {
+        return None;
+    }
+    Some(match atual {
+        _ if na_hora => {
+            let de = atual.map_or(0, |a| (a + 1) % n);
+            (de, de)
+        }
+        Some(a) if a < alvo => (a + 1, alvo),
+        _ => (0, alvo),
+    })
+}
+
 struct Info {
     x: u32,
     y: u32,
@@ -218,6 +235,9 @@ fn numero(leitor: &IWICMetadataQueryReader, nome: &str) -> Option<u32> {
 impl Gif {
     fn abrir(wic: IWICImagingFactory, dec: IWICBitmapDecoder) -> Result<(Gif, (u32, u32)), String> {
         let n = unsafe { dec.GetFrameCount() }.map_err(falha)?;
+        if n > MAX_QUADROS_GIF {
+            return Err("GIF com quadros demais (o limite é 10.000).".into());
+        }
         let tela = unsafe { dec.GetMetadataQueryReader() }.ok();
         let lado = |nome| tela.as_ref().and_then(|l| numero(l, nome)).filter(|&v| v > 0);
         let primeiro: IWICBitmapSource = unsafe { dec.GetFrame(0) }.and_then(|f| f.cast()).map_err(falha)?;
@@ -228,6 +248,9 @@ impl Gif {
         }
         let (mut quadros, mut bytes) = (Vec::new(), 0u64);
         for i in 0..n {
+            if cancelado() {
+                return Err(DEMOROU.into());
+            }
             let f = unsafe { dec.GetFrame(i) }.map_err(falha)?;
             let l = unsafe { f.GetMetadataQueryReader() }.ok();
             let de = |nome| l.as_ref().and_then(|l| numero(l, nome)).unwrap_or(0);
@@ -244,7 +267,7 @@ impl Gif {
         let total_ms = quadros.iter().map(|q| q.ms as u64).sum();
         let mut g = Gif { dec, wic, quadros, total_ms, prontos: Vec::new(), tocador: Tocador::novo(w, h), atual: None };
         if bytes <= MEMORIA_GIF {
-            g.prontos = (0..g.quadros.len()).map(|i| g.decodificar(i)).collect::<Result<_, _>>()?;
+            g.prontos = (0..g.quadros.len()).map(|i| if cancelado() { Err(DEMOROU.into()) } else { g.decodificar(i) }).collect::<Result<_, _>>()?;
         }
         Ok((g, (w, h)))
     }
@@ -268,17 +291,11 @@ impl Gif {
             dentro
         });
         let alvo = alvo.unwrap_or(0);
-        if self.atual == Some(alvo) {
-            return Ok(false);
+        let Some((de, ate)) = passos(self.atual, alvo, self.quadros.len(), self.prontos.is_empty()) else { return Ok(false) };
+        if de == 0 {
+            self.tocador.limpar();
         }
-        let de = match self.atual {
-            Some(a) if a < alvo => a + 1,
-            _ => {
-                self.tocador.limpar();
-                0
-            }
-        };
-        for i in de..=alvo {
+        for i in de..=ate {
             match self.prontos.get(i) {
                 Some(q) => self.tocador.aplicar(q),
                 None => {
@@ -287,7 +304,7 @@ impl Gif {
                 }
             }
         }
-        self.atual = Some(alvo);
+        self.atual = Some(ate);
         Ok(true)
     }
 }
@@ -306,8 +323,7 @@ impl Imagem {
         let (gif, tam, pixels) = if unsafe { dec.GetContainerFormat() }.map_err(falha)? == GUID_ContainerFormatGif {
             let (mut g, tam) = Gif::abrir(wic, dec)?;
             g.ir(0.0)?;
-            let pixels = g.tocador.tela.clone();
-            (Some(g), tam, pixels)
+            (Some(g), tam, Vec::new())
         } else {
             let f = unsafe { dec.GetFrame(0) }.map_err(falha)?;
             let orientacao = unsafe { f.GetMetadataQueryReader() }.ok().and_then(|l| numero(&l, "/app1/ifd/{ushort=274}")).unwrap_or(1) as u16;
@@ -322,7 +338,8 @@ impl Imagem {
             let (pixels, w, h) = girar(&pontos(&wic, &f, (w, h))?, w, h, orientacao);
             (None, (w, h), pixels)
         };
-        let dados = Some((pixels.as_ptr().cast(), tam.0 * 4));
+        let inicial: &[u32] = gif.as_ref().map_or(&pixels, |g| &g.tocador.tela);
+        let dados = Some((inicial.as_ptr().cast(), tam.0 * 4));
         let tex = textura(dev, tam, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, dados).map_err(|e| e.to_string())?;
         let mut lida = None;
         unsafe { dev.CreateShaderResourceView(&tex, None, Some(&mut lida)) }.map_err(|e| e.to_string())?;
@@ -397,6 +414,23 @@ mod tests {
 
     fn de(x: u32, w: u32, pixels: &[u32], descarte: u8) -> QuadroGif {
         QuadroGif { x, y: 0, w, h: 1, pixels: pixels.to_vec(), descarte }
+    }
+
+    #[test]
+    fn gif_sem_cache_avanca_um_quadro_por_vez() {
+        assert_eq!(passos(None, 0, 4, false), Some((0, 0)));
+        assert_eq!(passos(Some(0), 3, 4, false), Some((1, 3)));
+        assert_eq!(passos(Some(3), 1, 4, false), Some((0, 1)));
+        assert_eq!(passos(Some(0), 3, 4, true), Some((1, 1)));
+        assert_eq!(passos(Some(3), 1, 4, true), Some((0, 0)));
+        assert_eq!(passos(Some(2), 2, 4, true), None);
+    }
+
+    #[test]
+    fn gif_com_quadros_demais_e_erro() {
+        let c = teste::pasta("demais");
+        std::fs::write(c.join("a.gif"), teste::gif(1, 1, &vec![(0, 0, 1, 1, 1, 1, 10); 10_001])).unwrap();
+        assert!(Imagem::abrir(&teste::warp(), &c.join("a.gif"), 1920).err().unwrap().contains("quadros demais"));
     }
 
     #[test]
