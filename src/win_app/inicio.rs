@@ -577,6 +577,7 @@ pub(super) fn main() -> Result<()> {
         let _ = PostMessageW(hwnd, transfer::WM_TRANSFER, WPARAM(0), LPARAM(0));
         // monitor do gerenciador de tarefas, se ficou ligado
         crate::tarefas::monitor::restaurar();
+        crate::papel::guarda::iniciar(hwnd.0 as isize);
 
         let mut msg = MSG::default();
         loop {

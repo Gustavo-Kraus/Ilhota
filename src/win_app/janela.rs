@@ -381,6 +381,14 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         gcal::WM_CAL => {
             with_app(|a| a.calendar_changed());
         }
+        crate::papel::motor::WM_PAPEL => {
+            if let Some((titulo, sub)) = crate::papel::guarda::aviso(wp.0, lp.0 as usize) {
+                with_app(|a| {
+                    let tab = a.tab;
+                    a.show_notice(ui::G_BELL, titulo, sub, tab);
+                });
+            }
+        }
         api::WM_API => {
             with_app(|a| a.api_notices());
         }
@@ -476,6 +484,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 with_app(|a| a.save_settings());
                 crate::paginas::janela::salvar_tudo();
                 queda::saindo();
+                crate::papel::guarda::encerrar();
             }
         }
         WM_DESTROY => {
@@ -483,6 +492,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             with_app(|a| a.save_settings());
             crate::paginas::janela::salvar_tudo();
             queda::saindo();
+            crate::papel::guarda::encerrar();
             dock_win::shutdown();
             HOOK_ON.store(false, Ordering::Relaxed);
             with_app(|a| {

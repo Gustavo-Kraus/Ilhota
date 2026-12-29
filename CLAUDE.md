@@ -119,6 +119,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `janela.rs` janela Win32: `Doc` (páginas, gravação), `Aberta` (texto ou desenho, que usa `Gesto`), menu do tipo, teclado, mouse, caret, edição de texto nas formas (`editar`/`terminar_edicao`: um passo de desfazer); `ilhota --paginas` abre só ela (testes, sem o mutex)
 
 ## Papel de parede (`src/papel/`)
+- `guarda.rs` lado da ilha: `Estado` em memória (`mudar`, `estado`, `situacao`), abre, vigia e fecha o `--papel`; duas quedas em 1 min desligam
 - `mod.rs` módulos | `modelo.rs` tipos (`Papel`, `Estado`, `Ajuste`, `Regras`), ler e gravar `papel.json`/`estado.json`, `encaixe` (puro)
 - `regras.rs` `decidir` (puro) e `observar`: janelas, som de outros apps e bateria, por monitor
 - `camada.rs` `WorkerW` atrás dos ícones, lista de monitores, encaixar e mover as janelas

@@ -323,7 +323,11 @@ pub fn apply(path: &std::path::Path) {
     }
     if std::process::Command::new(path).arg("--install").spawn().is_err() {
         TROCANDO.store(false, Ordering::SeqCst);
+        return;
     }
+    // o motor roda o mesmo exe: aberto, o arquivo não troca
+    #[cfg(windows)]
+    crate::papel::guarda::encerrar();
 }
 
 #[cfg(test)]
