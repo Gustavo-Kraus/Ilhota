@@ -3,7 +3,7 @@
 //! A senha nunca é desenhada: só bolinhas.
 
 use super::cofre::Cofre;
-use super::modelo::{novo_id, ordenar, salvar_em, separar_host_porta, validar, Auth, Conexao};
+use super::modelo::{novo_id, ordenar, porta_do_tipo, salvar_em, separar_host_porta, validar, Auth, Conexao};
 /// Segundos desde a época Unix (usado pela janela de conexões e pela ilha).
 pub use super::modelo::agora;
 use crate::render::{with_alpha, Align, Color, Rect, Renderer};
@@ -25,7 +25,12 @@ const SENHA_MAX_UNIDADES: usize = 1280;
 
 /// Rótulos dos campos do formulário, na ordem de `Form::texto`.
 pub const CAMPOS: [&str; 10] = ["Tipo", "Nome", "Grupo", "Endereço", "Porta", "Usuário", "Autenticação", "Senha", "Frase da chave", "Observação"];
-/// Índice do tipo (SSH/RDP). Não tem texto, como a autenticação.
+/// Tipos de conexão: (chave, nome no formulário).
+#[cfg(target_os = "linux")]
+pub const TIPOS: &[(&str, &str)] = &[("ssh", "SSH"), ("rdp", "RDP"), ("pc", "PC")];
+#[cfg(windows)]
+pub const TIPOS: &[(&str, &str)] = &[("ssh", "SSH"), ("rdp", "RDP")];
+/// Índice do tipo (SSH/RDP/PC). Não tem texto, como a autenticação.
 pub const CAMPO_TIPO: usize = 0;
 pub const CAMPO_NOME: usize = 1;
 pub const CAMPO_GRUPO: usize = 2;
@@ -115,19 +120,21 @@ impl Form {
         Form { c, campo, texto, caret, tem_senha, senha_nova: None, tem_frase, frase_nova: None, novo }
     }
 
-    /// Troca SSH/RDP. No RDP a autenticação é sempre senha; a porta padrão acompanha
+    /// Troca o tipo. No RDP a autenticação é sempre senha; a porta padrão acompanha
     /// o tipo, mas só se ainda estiver a padrão (não mexe numa porta digitada).
     pub fn definir_tipo(&mut self, tipo: &str) {
-        let (de, para) = if tipo == "rdp" { ("22", "3389") } else { ("3389", "22") };
         if self.c.tipo == tipo {
             return;
         }
-        self.c.tipo = tipo.into();
-        if self.texto[CAMPO_PORTA] == de {
-            self.texto[CAMPO_PORTA] = para.into();
+        if self.texto[CAMPO_PORTA] == porta_do_tipo(&self.c.tipo).to_string() {
+            self.texto[CAMPO_PORTA] = porta_do_tipo(tipo).to_string();
         }
-        if self.c.rdp() {
+        if self.c.pc() || tipo == "rdp" {
             self.c.auth = Auth::Senha;
+        }
+        self.c.tipo = tipo.into();
+        if self.c.pc() {
+            self.c.auth = Auth::Nenhuma; // o código só aparece na primeira vez
         }
     }
 
@@ -199,7 +206,8 @@ impl Form {
     /// Campos que aparecem no formulário com a autenticação atual.
     pub fn visivel(&self, i: usize) -> bool {
         match i {
-            CAMPO_AUTH => !self.c.rdp(),
+            CAMPO_AUTH => !self.c.rdp() && !self.c.pc(),
+            CAMPO_USUARIO => !self.c.pc(),
             CAMPO_SEGREDO => self.c.auth != Auth::Nenhuma,
             CAMPO_FRASE => self.c.auth == Auth::Chave,
             _ => true,
@@ -257,7 +265,7 @@ pub fn filtrar(lista: &[Conexao], busca: &str) -> Vec<usize> {
 pub fn salvar_form(f: &Form, lista: &mut Vec<Conexao>, cofre: &dyn Cofre, path: &Path) -> Result<(), String> {
     let t = |i: usize| f.texto.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
     let (host, porta_end) = separar_host_porta(&t(CAMPO_HOST));
-    let padrao = if f.c.rdp() { 3389 } else { 22 };
+    let padrao = porta_do_tipo(&f.c.tipo);
     let porta = match porta_end {
         Some(p) => p,
         None if t(CAMPO_PORTA).is_empty() => padrao,
@@ -268,11 +276,14 @@ pub fn salvar_form(f: &Form, lista: &mut Vec<Conexao>, cofre: &dyn Cofre, path: 
     c.grupo = t(CAMPO_GRUPO);
     c.host = host;
     c.porta = porta;
-    c.usuario = t(CAMPO_USUARIO);
+    c.usuario = if c.pc() { String::new() } else { t(CAMPO_USUARIO) };
     if c.rdp() {
         c.auth = Auth::Senha;
     }
-    c.chave = if c.auth == Auth::Chave { t(CAMPO_SEGREDO) } else { String::new() };
+    c.chave = if c.pc() {
+        // a chave vem do pareamento, que pode ter acabado com o formulário aberto
+        lista.iter().find(|x| x.id == c.id).map_or(c.chave, |x| x.chave.clone())
+    } else if c.auth == Auth::Chave { t(CAMPO_SEGREDO) } else { String::new() };
     c.obs = t(CAMPO_OBS);
     validar(&c)?;
 
@@ -341,7 +352,7 @@ pub fn ha(ultimo_uso: i64, agora: i64) -> String {
 /// `usuario@host[:porta]` (sem a porta padrão do tipo, e sem `usuario@` se não houver).
 pub fn detalhe(c: &Conexao) -> String {
     let usuario = if c.usuario.is_empty() { String::new() } else { format!("{}@", c.usuario) };
-    let padrao = if c.rdp() { 3389 } else { 22 };
+    let padrao = porta_do_tipo(&c.tipo);
     if c.porta == padrao {
         format!("{usuario}{}", c.host)
     } else {
@@ -488,11 +499,11 @@ pub fn desenhar(r: &mut Renderer, pal: &Pal, v: &Vista, hover: Option<Acao>) -> 
                     } else if ativo(a) {
                         r.round_rect(linha, 8.0 * s, pal.hover);
                     }
-                    if c.rdp() {
+                    if c.rdp() || c.pc() {
                         // selo: a área de trabalho remota não é terminal
                         let selo = Rect::new(linha.x + 8.0 * s, y + ih / 2.0 - 9.0 * s, 32.0 * s, 18.0 * s);
                         r.round_rect(selo, 5.0 * s, pal.accent);
-                        r.text("RDP", selo, 9.5 * s, pal.side, Align::Center, true);
+                        r.text(c.sigla(), selo, 9.5 * s, pal.side, Align::Center, true);
                     } else {
                         r.icon(G_TERMINAL, Rect::new(linha.x + 8.0 * s, y, 28.0 * s, ih), 13.0 * s, pal.accent);
                     }
@@ -552,11 +563,12 @@ fn exibir(f: &Form, i: usize) -> (String, bool) {
 fn modelo(f: &Form, i: usize) -> &'static str {
     let rdp = f.c.rdp();
     match i {
-        CAMPO_NOME if rdp => "Opcional (se vazio, usa o endereço)",
+        CAMPO_NOME if rdp || f.c.pc() => "Opcional (se vazio, usa o endereço)",
         CAMPO_NOME => "Opcional (se vazio, usa usuário@host)",
         CAMPO_GRUPO => "Opcional, ex.: Cliente",
         CAMPO_HOST => "host ou host:porta",
         CAMPO_PORTA if rdp => "3389",
+        CAMPO_PORTA if f.c.pc() => "47810",
         CAMPO_PORTA => "22",
         CAMPO_USUARIO if rdp => "opcional: pergunta se vazio",
         CAMPO_USUARIO => "usuário no servidor",
@@ -597,8 +609,9 @@ fn desenhar_form(r: &mut Renderer, pal: &Pal, f: &Form, erro: Option<&str>, hove
         let caixa = Rect::new(cx, y + 4.0 * s, cw, linha_h - 8.0 * s);
         let foco = f.campo == i;
         if i == CAMPO_TIPO {
-            let seg = (caixa.w - 4.0 * s) / 2.0;
-            for (k, (t, nome)) in [("ssh", "SSH"), ("rdp", "RDP")].iter().enumerate() {
+            let n = TIPOS.len() as f32;
+            let seg = (caixa.w - 4.0 * s * (n - 1.0)) / n;
+            for (k, (t, nome)) in TIPOS.iter().enumerate() {
                 let b = Rect::new(caixa.x + k as f32 * (seg + 4.0 * s), caixa.y, seg, caixa.h);
                 let marcado = f.c.tipo == *t;
                 let cor = if marcado { pal.sel } else if hover == Some(Acao::Tipo(*t)) { pal.hover } else { pal.field };
@@ -945,6 +958,27 @@ mod testes {
         assert!(salvar_form(&g, &mut lista, &cofre, &path).is_err());
         assert_eq!(cofre.ler(&c.id).as_deref(), Some("antiga"));
         let _ = std::fs::remove_file(&arq);
+    }
+
+    #[test]
+    fn pc_guarda_o_pareamento_e_aceita_dois_enderecos() {
+        let (path, cofre, mut lista) = (tmp(), MemCofre::default(), Vec::new());
+        let mut f = Form::novo();
+        f.definir_tipo("pc");
+        assert_eq!(f.texto[CAMPO_PORTA], "47810");
+        assert!(!f.visivel(CAMPO_USUARIO) && !f.visivel(CAMPO_AUTH) && !f.visivel(CAMPO_SEGREDO));
+        f.texto[CAMPO_HOST] = "192.168.0.10, casa.exemplo.net".into();
+        salvar_form(&f, &mut lista, &cofre, &path).unwrap();
+        // pareou com o formulário de edição já aberto
+        let mut f = Form::editar(&lista[0], &cofre);
+        lista[0].chave = "abcd".into();
+        f.texto[CAMPO_NOME] = "Principal".into();
+        salvar_form(&f, &mut lista, &cofre, &path).unwrap();
+        let c = &carregar_de(&path)[0];
+        assert_eq!((c.nome.as_str(), c.chave.as_str(), c.sigla()), ("Principal", "abcd", "PC"));
+        f.definir_tipo("ssh");
+        assert!(f.visivel(CAMPO_USUARIO) && f.c.auth == Auth::Senha);
+        assert!(salvar_form(&f, &mut lista, &cofre, &path).is_err(), "vírgula só vale para PC");
     }
 
     #[test]

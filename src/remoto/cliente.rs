@@ -3,7 +3,6 @@
 use super::cifra::{cabeca, sorteio, Aperto, Chaves, Tipo};
 use super::enlace::Enlace;
 use super::servidor::{nome_limpo, Pareado};
-use super::PORTA;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,13 +13,13 @@ const REPETE: Duration = Duration::from_millis(300);
 type Res<T> = Result<T, String>;
 
 /// "192.168.0.10, casa.exemplo.net:5000" → todos os endereços; ganha o que responder primeiro.
-pub fn enderecos(host: &str) -> Res<Vec<SocketAddr>> {
+pub fn enderecos(host: &str, porta: u16) -> Res<Vec<SocketAddr>> {
     let mut o: Vec<SocketAddr> = Vec::new();
     for h in host.split(',').map(str::trim).filter(|h| !h.is_empty()) {
         // com porta, sem porta, ou IPv6 puro
         let r = match h.parse::<std::net::IpAddr>() {
-            Ok(ip) => Ok(vec![SocketAddr::new(ip, PORTA)]),
-            Err(_) => h.to_socket_addrs().or_else(|_| (h, PORTA).to_socket_addrs()).map(|i| i.collect()),
+            Ok(ip) => Ok(vec![SocketAddr::new(ip, porta)]),
+            Err(_) => h.to_socket_addrs().or_else(|_| (h, porta).to_socket_addrs()).map(|i| i.collect()),
         };
         o.extend(r.unwrap_or_default());
     }
@@ -71,8 +70,8 @@ fn perguntar<T>(socks: &[Arc<UdpSocket>], end: &[SocketAddr], p: &[&[u8]], ate: 
 }
 
 /// Troca as chaves usando o código mostrado no anfitrião.
-pub fn parear(eu: &Chaves, codigo: &str, host: &str, nome: &str) -> Res<Pareado> {
-    let end = enderecos(host)?;
+pub fn parear(eu: &Chaves, codigo: &str, host: &str, porta: u16, nome: &str) -> Res<Pareado> {
+    let end = enderecos(host, porta)?;
     let socks = sockets(&end)?;
     let id = sorteio()?;
     let mut a = Aperto::parear(eu, codigo, true, id)?;
@@ -87,8 +86,8 @@ pub fn parear(eu: &Chaves, codigo: &str, host: &str, nome: &str) -> Res<Pareado>
     Ok(Pareado { nome: nome_limpo(&dele), chave })
 }
 
-pub fn conectar(eu: &Chaves, anfitriao: &[u8], host: &str) -> Res<Enlace> {
-    let end = enderecos(host)?;
+pub fn conectar(eu: &Chaves, anfitriao: &[u8], host: &str, porta: u16) -> Res<Enlace> {
+    let end = enderecos(host, porta)?;
     abrir(eu, anfitriao, &sockets(&end)?, &end, &[], Instant::now() + DESISTE)
 }
 
@@ -123,9 +122,9 @@ mod testes {
 
     #[test]
     fn enderecos_com_e_sem_porta() {
-        let e = enderecos("127.0.0.1, 10.0.0.2:99, ::1, [::1]:7").unwrap();
+        let e = enderecos("127.0.0.1, 10.0.0.2:99, ::1, [::1]:7", 47810).unwrap();
         assert_eq!(e.iter().map(|e| e.to_string()).collect::<Vec<_>>(), ["127.0.0.1:47810", "10.0.0.2:99", "[::1]:47810", "[::1]:7"]);
-        assert!(enderecos(" , ").is_err());
+        assert!(enderecos(" , ", 1).is_err());
     }
 
     /// Parear, conectar, ver, controlar, reconectar e sair, pela rede local de verdade.
@@ -143,11 +142,11 @@ mod testes {
         let eu = Chaves::novas().unwrap();
 
         let cod = srv.abrir_pareamento().unwrap();
-        let p = parear(&eu, &cod, &host, "Note\nbook").unwrap();
+        let p = parear(&eu, &cod, &host, 1, "Note\nbook").unwrap();
         assert_eq!(p.nome, "Principal");
         assert_eq!(espera(), Evento::Pareou(Pareado { nome: "Notebook".into(), chave: eu.publica.clone() }));
 
-        let e = conectar(&eu, &p.chave, &host).unwrap();
+        let e = conectar(&eu, &p.chave, &host, 1).unwrap();
         e.sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
         // antes do começo a entrada não vale
         e.item(&Item::Tecla(30, true));
@@ -180,7 +179,7 @@ mod testes {
         assert!(e.rtt() < 20_000, "{}", e.rtt());
 
         // outra sessão do mesmo PC toma o lugar da primeira
-        let e2 = conectar(&eu, &p.chave, &host).unwrap();
+        let e2 = conectar(&eu, &p.chave, &host, 1).unwrap();
         e2.item(&comecar(VERSAO));
         assert_eq!(espera(), Evento::Acabou);
         assert!(matches!(espera(), Evento::Comecou { .. }));

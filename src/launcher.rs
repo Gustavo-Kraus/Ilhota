@@ -1170,7 +1170,7 @@ pub fn connection_items(q: &str, lista: &[crate::conexoes::Conexao]) -> Vec<Item
         .take(4)
         .map(|i| {
             let c = &lista[i];
-            Item { kind: Kind::Command(Cmd::Ssh(c.id.clone())), title: crate::conexoes::conectar::titulo(c), sub: format!("{} · {}", if c.rdp() { "RDP" } else { "SSH" }, crate::conexoes::desenho::detalhe(c)), target: String::new() }
+            Item { kind: Kind::Command(Cmd::Ssh(c.id.clone())), title: crate::conexoes::conectar::titulo(c), sub: format!("{} · {}", c.sigla(), crate::conexoes::desenho::detalhe(c)), target: String::new() }
         })
         .collect()
 }

@@ -54,6 +54,7 @@ pub fn main() {
             crate::conexoes::janela::abrir(cor());
             return janelas::esperar();
         }
+        Some("--remoto") => return crate::conexoes::conectar::rodar_pc(args.get(2).map_or("", |s| s.as_str())),
         Some("--explorer") => {
             let pasta = args.get(2).map(|p| std::path::absolute(p).unwrap_or_else(|_| p.into())).or_else(|| std::env::var_os("HOME").map(Into::into)).unwrap_or_else(|| "/".into());
             crate::explorer::set_defaults(true, cor());

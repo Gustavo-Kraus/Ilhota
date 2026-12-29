@@ -50,7 +50,7 @@ impl Tela {
             2 => self.e.editar(i),
             3 => self.e.duplicar(i),
             // só quando o usuário escolhe: o comando não leva a senha
-            4 => drop(crate::set_clipboard(&if c.rdp() { rdp_linha(&c) } else { format!("ssh {}", args_citados(&c).join(" ")) })),
+            4 => drop(crate::set_clipboard(&if c.pc() { format!("ilhota --remoto {}", c.id) } else if c.rdp() { rdp_linha(&c) } else { format!("ssh {}", args_citados(&c).join(" ")) })),
             _ => {
                 let nome = if c.nome.is_empty() { detalhe(&c) } else { c.nome.clone() };
                 self.confirma = Some(Confirma::nova(i as u32, "Apagar conexão", &format!("Apagar \"{nome}\"? A senha salva dela no cofre do sistema também será removida."), "Apagar", true));

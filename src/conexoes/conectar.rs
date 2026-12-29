@@ -207,7 +207,7 @@ pub fn conectar(id: &str) -> Result<(), String> {
             .unwrap_or(0);
     }
     super::salvar(&lista)?;
-    crate::log(&format!("{}: conectando em {}", if c.rdp() { "rdp" } else { "ssh" }, titulo(&c)));
+    crate::log(&format!("{}: conectando em {}", c.sigla(), titulo(&c)));
     Ok(())
 }
 
@@ -219,6 +219,9 @@ fn abrir(c: &Conexao) -> Result<(), String> {
     use std::process::Command;
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+    if c.pc() {
+        return Err("Ver outro PC pela Ilhota ainda só funciona no Linux.".into());
+    }
     if c.rdp() {
         validar(c)?;
         return abrir_rdp(c, WinCofre.ler(&c.id));
@@ -252,10 +255,71 @@ fn abrir(c: &Conexao) -> Result<(), String> {
         return abrir_rdp(c);
     }
     let exe = std::env::current_exe().map_err(|e| format!("programa da Ilhota: {e}"))?;
+    if c.pc() {
+        // programa à parte: vídeo a 60 quadros não divide nada com a ilha, e uma queda não a leva junto
+        let mut filho = std::process::Command::new(exe).args(["--remoto", &c.id]).spawn().map_err(|e| format!("Ilhota: {e}"))?;
+        let _ = std::thread::spawn(move || filho.wait());
+        return Ok(());
+    }
     let args: Vec<String> = std::iter::once("ssh".to_string()).chain(ssh_args(c)).collect();
     let mut cmd = terminal::comando(Some(&titulo(c)), None, &args).ok_or("Não achei um terminal instalado.")?;
     cmd.env("SSH_ASKPASS", exe).env("SSH_ASKPASS_REQUIRE", "force").env("ILHOTA_SSH_ID", &c.id).env("ILHOTA_SSH_TOKEN", novo_token());
     terminal::soltar(cmd).map_err(|e| format!("terminal: {e}"))
+}
+
+/// `--remoto <id>`: pareia na primeira vez, abre o PC em tela cheia e volta quando ele fecha.
+#[cfg(target_os = "linux")]
+pub fn rodar_pc(id: &str) {
+    if let Err(e) = tentar_pc(id) {
+        crate::log(&format!("remoto: {e}"));
+        crate::linux::pergunta::perguntar("PC remoto", &e, None, "Fechar");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tentar_pc(id: &str) -> Result<(), String> {
+    use super::cofre::{Cofre, SistemaCofre};
+    use crate::linux::pergunta::perguntar;
+    use crate::phone::{hex, unhex};
+    use crate::remoto::{cifra::Chaves, cliente, visitante};
+    let mut c = super::carregar().into_iter().find(|c| c.id == id && c.pc()).ok_or("Conexão não encontrada.")?;
+    // a chave deste PC, criada uma vez: "secreta publica"
+    const COFRE: &str = "pc-remoto";
+    let guardada = SistemaCofre.ler(COFRE).and_then(|s| {
+        let (a, b) = s.split_once(' ')?;
+        Some(Chaves { secreta: unhex(a)?, publica: unhex(b)? })
+    });
+    let chaves = match guardada {
+        Some(k) => k,
+        None => {
+            let k = Chaves::novas()?;
+            SistemaCofre.gravar(COFRE, &format!("{} {}", hex(&k.secreta), hex(&k.publica)))?;
+            // chave nova: nenhum pareamento antigo vale
+            c.chave.clear();
+            k
+        }
+    };
+    loop {
+        if c.chave.is_empty() {
+            let texto = format!("Na Ilhota do outro PC, ligue o acesso remoto e digite aqui o código que ela mostrar.\nEndereço: {}", c.host);
+            let Some(cod) = perguntar("Parear com o PC", &texto, Some(false), "Parear") else { return Ok(()) };
+            let nome = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+            c.chave = hex(&cliente::parear(&chaves, &cod, &c.host, c.porta, nome.trim())?.chave);
+            // relê: a lista pode ter mudado enquanto a pergunta estava aberta
+            let mut l = super::carregar();
+            l.iter_mut().filter(|x| x.id == id).for_each(|x| x.chave = c.chave.clone());
+            super::salvar(&l)?;
+        }
+        let anfitriao = unhex(&c.chave).unwrap_or_default();
+        match cliente::conectar(&chaves, &anfitriao, &c.host, c.porta) {
+            Ok(enlace) => return visitante::rodar(visitante::Pedido { titulo: titulo(&c), enlace, log: crate::log }),
+            // quem esqueceu este PC não responde nada: daqui não dá para saber se é isso ou se está desligado
+            Err(e) => match perguntar("PC remoto", &format!("{e} Se este computador foi removido da lista dele, pareie de novo."), None, "Parear de novo") {
+                Some(_) => c.chave.clear(),
+                None => return Ok(()),
+            },
+        }
+    }
 }
 
 /// Comando do FreeRDP para copiar (sem a senha).

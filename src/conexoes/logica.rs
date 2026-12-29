@@ -237,8 +237,9 @@ impl Estado {
                 v if v == VK_RETURN => self.salvar(),
                 v if v == VK_TAB || v == VK_DOWN || v == VK_UP => f.proximo(if v == VK_UP || (v == VK_TAB && shift) { -1 } else { 1 }),
                 v if (v == VK_LEFT || v == VK_RIGHT || v == VK_SPACE) && campo == CAMPO_TIPO => {
-                    let outro = if f.c.rdp() { "ssh" } else { "rdp" };
-                    f.definir_tipo(outro);
+                    let n = TIPOS.len();
+                    let p = TIPOS.iter().position(|t| t.0 == f.c.tipo).unwrap_or(0);
+                    f.definir_tipo(TIPOS[(p + if vk == VK_LEFT { n - 1 } else { 1 }) % n].0);
                 }
                 v if (v == VK_LEFT || v == VK_RIGHT) && campo == CAMPO_AUTH => {
                     let ordem = [Auth::Senha, Auth::Chave, Auth::Nenhuma];

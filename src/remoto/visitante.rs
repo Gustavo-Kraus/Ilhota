@@ -2,7 +2,6 @@
 //! Tela cheia, sem esperar o V-Sync. O mouse fica preso e as teclas do sistema vão para o outro PC.
 //! Ctrl+Alt+Shift+Q sai; Ctrl+Alt+Shift+S solta o mouse e o teclado (um clique prende de novo).
 
-use super::cifra::Chaves;
 use super::enlace::{Enlace, Msg};
 use super::mensagens::*;
 use super::vaapi::{Decodificador, Imagem, Superficie};
@@ -42,10 +41,8 @@ const NV12: u32 = 0x3231_564e;
 
 pub struct Pedido {
     pub titulo: String,
-    pub chaves: Chaves,
-    /// Chave pública do anfitrião, do pareamento.
-    pub anfitriao: Vec<u8>,
-    pub host: String,
+    /// De `cliente::conectar`.
+    pub enlace: Enlace,
     pub log: fn(&str),
 }
 
@@ -65,12 +62,12 @@ struct Medidas {
     placa: AtomicU64,
 }
 
-/// Conecta, abre a janela e só volta quando a sessão acaba.
+/// Abre a janela e só volta quando a sessão acaba.
 pub fn rodar(p: Pedido) -> Result<(), String> {
-    let enlace = Arc::new(super::cliente::conectar(&p.chaves, &p.anfitriao, &p.host)?);
+    let enlace = Arc::new(p.enlace);
     let (tx, rx) = channel::channel();
     let vivo = Arc::new(AtomicBool::new(true));
-    let r = Tela::abrir(&p, enlace.clone(), tx, rx, vivo.clone());
+    let r = Tela::abrir(p.titulo, p.log, enlace.clone(), tx, rx, vivo.clone());
     enlace.item(&Item::Controle(Controle::Adeus));
     vivo.store(false, Relaxed);
     r
@@ -251,7 +248,7 @@ struct Tela {
 }
 
 impl Tela {
-    fn abrir(p: &Pedido, enlace: Arc<Enlace>, tx: channel::Sender<Aviso>, rx: channel::Channel<Aviso>, vivo: Arc<AtomicBool>) -> Result<(), String> {
+    fn abrir(titulo: String, log: fn(&str), enlace: Arc<Enlace>, tx: channel::Sender<Aviso>, rx: channel::Channel<Aviso>, vivo: Arc<AtomicBool>) -> Result<(), String> {
         fn txt(e: impl std::fmt::Display) -> String {
             format!("Wayland: {e}")
         }
@@ -273,7 +270,7 @@ impl Tela {
             t.get_tearing_control(&sup, &qh, ()).set_presentation_hint(tctl::PresentationHint::Async);
         }
         let janela = xdg.create_window(sup, WindowDecorations::ServerDefault, &qh);
-        janela.set_title(p.titulo.clone());
+        janela.set_title(titulo);
         janela.set_app_id("ilhota");
         janela.set_fullscreen(None);
         janela.commit();
@@ -329,7 +326,6 @@ impl Tela {
 
         let (qtx, qrx) = mpsc::channel();
         let chave = Arc::new(AtomicBool::new(false));
-        let log = p.log;
         let fios = [
             std::thread::spawn({
                 let (e, vivo, med, tx, chave) = (enlace, vivo.clone(), med.clone(), tx.clone(), chave.clone());
