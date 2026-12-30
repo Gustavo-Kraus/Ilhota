@@ -324,6 +324,7 @@ struct Dock {
     /// Lixeira: cheia, lupa, quando olhou.
     trash_full: bool,
     trash_cur: f32,
+    botoes_cur: [f32; 3],
     clock: String,
     agenda: Vec<Agenda>,
     /// Mini player aberto em cima desta posição.
@@ -651,6 +652,7 @@ fn create(main: HWND, cfg: &Config) -> windows::core::Result<()> {
             glass: (!blur.is_invalid()).then(|| Glass::new(blur)).flatten(),
             trash_full: false,
             trash_cur: 1.0,
+            botoes_cur: [1.0; 3],
             clock: String::new(),
             agenda: Vec::new(),
             player_slot: None,

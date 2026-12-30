@@ -3,6 +3,8 @@
 //! Aqui fica a parte comum (conta do tamanho de cada ícone e o desenho); a
 //! janela, os apps abertos e os cliques ficam em `dock_win.rs` (Windows) e `dock_linux/` (KDE Plasma).
 
+mod icones;
+
 use crate::config::Config;
 use crate::render::{with_alpha, Align, Color, Fill, Rect, Renderer, Shape};
 use std::path::{Path, PathBuf};
@@ -131,7 +133,6 @@ impl Metrics {
             Kind::Clock => self.icon * 1.75,
             Kind::Battery => self.icon * 1.3,
             Kind::Tray => self.icon * 0.5,
-            Kind::Tasks | Kind::Paginas | Kind::Papeis => self.icon * 0.6,
             Kind::Space => self.icon * 0.5,
             Kind::Desktop => self.icon * 0.28,
             _ => self.icon,
@@ -143,6 +144,11 @@ impl Metrics {
         let k = k.clamp(0.4, 1.0);
         Metrics { icon: self.icon * k, gap: self.gap * k, pad: self.pad * k, ..*self }
     }
+}
+
+/// Posição do botão em `botoes_cur` (o tamanho atual, com a lupa).
+pub fn botao(k: Kind) -> Option<usize> {
+    [Kind::Paginas, Kind::Papeis, Kind::Tasks].iter().position(|x| *x == k)
 }
 
 /// Quanto o ícone cresce pela distância até o mouse (1 = normal).
@@ -166,7 +172,7 @@ pub fn targets(kinds: &[Kind], m: &Metrics, center: f32, mouse_x: Option<f32>) -
             let cx = x + w / 2.0;
             x += w + m.gap;
             match (k, mouse_x) {
-                (Kind::Sep | Kind::Clock | Kind::Battery | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Papeis | Kind::Space | Kind::Desktop, _) | (_, None) => 1.0,
+                (Kind::Sep | Kind::Clock | Kind::Battery | Kind::Tray | Kind::Space | Kind::Desktop, _) | (_, None) => 1.0,
                 (_, Some(mx)) => grow((mx - cx).abs(), m.icon, m.mag),
             }
         })
@@ -187,7 +193,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .enumerate()
         .map(|(i, (k, s))| match k {
             Kind::Sep => m.sep * a(i),
-            Kind::Clock | Kind::Battery | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Papeis | Kind::Space | Kind::Desktop => m.base_w(*k) * a(i),
+            Kind::Clock | Kind::Battery | Kind::Tray | Kind::Space | Kind::Desktop => m.base_w(*k) * a(i),
             _ => m.icon * s,
         })
         .collect();
@@ -203,7 +209,7 @@ pub fn layout_a(kinds: &[Kind], scales: &[f32], appear: &[f32], m: &Metrics, cen
         .zip(kinds)
         .enumerate()
         .map(|(i, (w, k))| {
-            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Battery | Kind::Tray | Kind::Tasks | Kind::Paginas | Kind::Papeis | Kind::Space | Kind::Desktop) { m.icon } else { *w };
+            let h = if matches!(k, Kind::Sep | Kind::Clock | Kind::Battery | Kind::Tray | Kind::Space | Kind::Desktop) { m.icon } else { *w };
             let r = Rect::new(x, base_y - h, *w, h);
             x += w + m.gap * a(i);
             r
@@ -278,16 +284,7 @@ pub fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f3
         draw_files_logo(r, ir, alpha);
         return;
     }
-    if it.kind == Kind::Start {
-        if it.icon.as_deref().is_some_and(|k| r.has_image(k)) {
-            r.draw_image(it.icon.as_deref().unwrap_or(""), ir, alpha);
-        } else {
-            // botão da Ilhota: pílula com a ilha dentro
-            r.round_rect(ir, sz * 0.26, [0.10, 0.10, 0.12, alpha]);
-            let pill = Rect::new(ir.x + sz * 0.2, ir.y + sz * 0.4, sz * 0.6, sz * 0.2);
-            r.round_rect(pill, pill.h / 2.0, with_alpha(p.accent, alpha));
-            r.circle(pill.x + pill.w - pill.h * 0.5, pill.y + pill.h / 2.0, pill.h * 0.28, [0.0, 0.0, 0.0, 0.6 * alpha]);
-        }
+    if icones::desenhar(r, it.kind, ir, alpha, p.fg, p.bg) {
         return;
     }
     if !it.minis.is_empty() {
@@ -396,14 +393,12 @@ pub fn draw_icon(r: &mut Renderer, p: &Paint, it: &ViewItem, ir: Rect, alpha: f3
     }
 }
 
-/// Logo do explorador da Ilhota: pasta âmbar num quadrado escuro, com a
+/// Logo do explorador da Ilhota: pasta âmbar, sem fundo, com a
 /// pílula da ilha na frente (irmão do logo da Ilhota, que fica para a busca).
 pub fn draw_files_logo(r: &mut Renderer, ir: Rect, alpha: f32) {
+    // a pasta ocupa quase o botão todo
+    let ir = ir.inflate(ir.w * 0.13);
     let sz = ir.w;
-    // fundo: azul-noite, cantos como os ícones do Windows
-    r.round_rect(ir, sz * 0.24, [0.10, 0.13, 0.22, alpha]);
-    r.round_rect(Rect::new(ir.x, ir.y, sz, sz * 0.5), sz * 0.24, [0.14, 0.19, 0.32, alpha]);
-    r.round_rect(Rect::new(ir.x, ir.y + sz * 0.26, sz, sz * 0.3), 0.0, [0.12, 0.16, 0.27, alpha]);
     // pasta: aba atrás e frente
     let (fx, fw) = (ir.x + sz * 0.17, sz * 0.66);
     r.round_rect(Rect::new(fx, ir.y + sz * 0.26, fw * 0.42, sz * 0.16), sz * 0.05, [0.93, 0.62, 0.14, alpha]);
@@ -509,55 +504,7 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
                 r.stroke_curve((cx - k, cy + k * 0.5), (cx - k * 0.5, cy), (cx, cy - k * 0.5), 2.0 * s, col);
                 r.stroke_curve((cx, cy - k * 0.5), (cx + k * 0.5, cy), (cx + k, cy + k * 0.5), 2.0 * s, col);
             }
-            Kind::Tasks => {
-                // janelinha com um gráfico de atividade
-                let (cx, cy) = (rc.x + rc.w / 2.0, rc.y + rc.h / 2.0);
-                let k = m.icon * 0.19;
-                let col = with_alpha(p.fg, if p.hover == Some(i) { 0.95 } else { 0.7 } * a);
-                let w = 1.6 * s;
-                let linha = |r: &mut Renderer, a: (f32, f32), b: (f32, f32)| r.stroke_curve(a, ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), b, w, col);
-                for (de, ate) in [((-1.2, -1.0), (1.2, -1.0)), ((1.2, -1.0), (1.2, 1.0)), ((1.2, 1.0), (-1.2, 1.0)), ((-1.2, 1.0), (-1.2, -1.0))] {
-                    linha(r, (cx + de.0 * k, cy + de.1 * k), (cx + ate.0 * k, cy + ate.1 * k));
-                }
-                let pulso = [(-1.2, 0.1), (-0.55, 0.1), (-0.2, -0.55), (0.25, 0.55), (0.6, 0.1), (1.2, 0.1)];
-                for par in pulso.windows(2) {
-                    linha(r, (cx + par[0].0 * k, cy + par[0].1 * k), (cx + par[1].0 * k, cy + par[1].1 * k));
-                }
-            }
-            Kind::Paginas => {
-                // folha com linhas
-                let (cx, cy) = (rc.x + rc.w / 2.0, rc.y + rc.h / 2.0);
-                let k = m.icon * 0.19;
-                let col = with_alpha(p.fg, if p.hover == Some(i) { 0.95 } else { 0.7 } * a);
-                let linha = |r: &mut Renderer, a: (f32, f32), b: (f32, f32)| {
-                    let (a, b) = ((cx + a.0 * k, cy + a.1 * k), (cx + b.0 * k, cy + b.1 * k));
-                    r.stroke_curve(a, ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), b, 1.6 * s, col);
-                };
-                for (de, ate) in [((-0.95, -1.2), (0.95, -1.2)), ((0.95, -1.2), (0.95, 1.2)), ((0.95, 1.2), (-0.95, 1.2)), ((-0.95, 1.2), (-0.95, -1.2))] {
-                    linha(r, de, ate);
-                }
-                for (y, fim) in [(-0.55, 0.45), (0.0, 0.45), (0.55, 0.05)] {
-                    linha(r, (-0.45, y), (fim, y));
-                }
-            }
-            Kind::Papeis => {
-                // quadro com morro e sol
-                let (cx, cy) = (rc.x + rc.w / 2.0, rc.y + rc.h / 2.0);
-                let k = m.icon * 0.19;
-                let col = with_alpha(p.fg, if p.hover == Some(i) { 0.95 } else { 0.7 } * a);
-                let linha = |r: &mut Renderer, a: (f32, f32), b: (f32, f32)| {
-                    let (a, b) = ((cx + a.0 * k, cy + a.1 * k), (cx + b.0 * k, cy + b.1 * k));
-                    r.stroke_curve(a, ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), b, 1.6 * s, col);
-                };
-                for (de, ate) in [((-1.2, -0.95), (1.2, -0.95)), ((1.2, -0.95), (1.2, 0.95)), ((1.2, 0.95), (-1.2, 0.95)), ((-1.2, 0.95), (-1.2, -0.95))] {
-                    linha(r, de, ate);
-                }
-                for par in [(-1.2, 0.6), (-0.4, -0.2), (0.3, 0.5), (0.65, 0.15), (1.2, 0.65)].windows(2) {
-                    linha(r, par[0], par[1]);
-                }
-                r.circle(cx + 0.55 * k, cy - 0.4 * k, 0.22 * k, col);
-            }
-            Kind::Start | Kind::Files | Kind::App | Kind::Trash => {
+            Kind::Start | Kind::Files | Kind::App | Kind::Trash | Kind::Tasks | Kind::Paginas | Kind::Papeis => {
                 let press = if p.pressed == Some(i) && dragging.is_none() { 0.92 } else { 1.0 };
                 let hop = it.hop * m.icon * 0.45;
                 let sz = rc.w * press;
@@ -634,7 +581,7 @@ pub fn draw(r: &mut Renderer, m: &Metrics, p: &Paint, w: f32, h: f32, center: f3
     // nome do app em cima do ícone (como a ilha: pílula escura)
     if let Some(i) = p.hover.filter(|i| p.labels && p.drag.is_none() && p.player.map(|x| x.0) != Some(*i)) {
         if let (Some(it), Some(rc)) = (p.items.get(i), rects.get(i).filter(|_| !p.items[i].name.is_empty() || p.items[i].kind == Kind::Start)) {
-            let name = if it.kind == Kind::Start { "Ilhota" } else { it.name.as_str() };
+            let name = if it.kind == Kind::Start { "Buscar" } else { it.name.as_str() };
             let fs = 12.5 * s;
             let tw = r.text_width(name, fs, true) + 24.0 * s;
             let lh = 26.0 * s;

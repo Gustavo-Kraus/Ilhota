@@ -92,7 +92,7 @@ impl Dock {
             v.push((Kind::App, Some(i)));
         }
         // lixeira, bandeja e relógio no fim
-        let tail: Vec<Kind> = [(self.cfg.dock_trash, Kind::Trash), (self.cfg.dock_paginas, Kind::Paginas), (self.cfg.dock_papeis, Kind::Papeis), (self.cfg.dock_tray, Kind::Tray), (self.cfg.dock_tasks, Kind::Tasks), (self.cfg.dock_clock, Kind::Clock), (self.cfg.dock_desktop, Kind::Desktop)].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+        let tail: Vec<Kind> = [(self.cfg.dock_trash, Kind::Trash), (self.cfg.dock_paginas, Kind::Paginas), (self.cfg.dock_papeis, Kind::Papeis), (self.cfg.dock_tasks, Kind::Tasks), (self.cfg.dock_tray, Kind::Tray), (self.cfg.dock_clock, Kind::Clock), (self.cfg.dock_desktop, Kind::Desktop)].into_iter().filter(|x| x.0).map(|x| x.1).collect();
         if !tail.is_empty() {
             if !v.is_empty() {
                 v.push((Kind::Sep, None));
@@ -128,6 +128,7 @@ impl Dock {
                 (Kind::Start, _) => self.start_cur,
                 (Kind::Files, _) => self.files_cur,
                 (Kind::Trash, _) => self.trash_cur,
+                (Kind::Paginas | Kind::Papeis | Kind::Tasks, _) => dock::botao(*k).map_or(1.0, |i| self.botoes_cur[i]),
                 (_, Some(i)) => self.apps[*i].cur * self.apps[*i].appear,
                 _ => 1.0,
             })

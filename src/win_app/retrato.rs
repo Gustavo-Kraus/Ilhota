@@ -442,8 +442,8 @@ BTC 275,5 mil  ▼7,9%"),
                     items.push(it(dock::Kind::Trash, "Lixeira", 0));
                     items.push(it(dock::Kind::Paginas, "Páginas", 0));
                     items.push(it(dock::Kind::Papeis, "Papéis de parede", 0));
-                    items.push(it(dock::Kind::Tray, "Bandeja e atalhos", 0));
                     items.push(it(dock::Kind::Tasks, "Gerenciador de tarefas", 0));
+                    items.push(it(dock::Kind::Tray, "Bandeja e atalhos", 0));
                     let mut c = it(dock::Kind::Clock, "", 0);
                     c.text = dock_win::clock_text(18, 42, 4, 4, 12, None);
                     items.push(c);

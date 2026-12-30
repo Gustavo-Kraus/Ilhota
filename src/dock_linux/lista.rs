@@ -97,7 +97,7 @@ impl Dock {
             v.push((Kind::Sep, None));
         }
         v.extend((np..self.apps.len()).map(|i| (Kind::App, Some(i))));
-        let fim = [(c.dock_trash, Kind::Trash), (c.dock_paginas, Kind::Paginas), (c.dock_tray, Kind::Tray), (c.dock_tasks, Kind::Tasks), (c.dock_battery && self.bateria.is_some(), Kind::Battery), (c.dock_clock, Kind::Clock), (c.dock_desktop, Kind::Desktop)];
+        let fim = [(c.dock_trash, Kind::Trash), (c.dock_paginas, Kind::Paginas), (c.dock_tasks, Kind::Tasks), (c.dock_tray, Kind::Tray), (c.dock_battery && self.bateria.is_some(), Kind::Battery), (c.dock_clock, Kind::Clock), (c.dock_desktop, Kind::Desktop)];
         if !v.is_empty() && fim.iter().any(|x| x.0) {
             v.push((Kind::Sep, None));
         }
@@ -130,6 +130,7 @@ impl Dock {
                 (Kind::Start, _) => self.start_cur,
                 (Kind::Files, _) => self.files_cur,
                 (Kind::Trash, _) => self.trash_cur,
+                (Kind::Paginas | Kind::Papeis | Kind::Tasks, _) => dock::botao(s.0).map_or(1.0, |i| self.botoes_cur[i]),
                 (_, Some(i)) => self.apps[*i].cur * self.apps[*i].appear,
                 _ => 1.0,
             })

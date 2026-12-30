@@ -70,7 +70,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `privacy.rs` câmera/microfone em uso
 
 ## Dock (`src/dock.rs`, `src/dock_win.rs`, `src/dock_win/`)
-- `dock.rs` parte comum: tamanho dos ícones e desenho | `dock_win.rs` janela e estado no Windows
+- `dock.rs` parte comum: tamanho dos ícones e desenho | `dock/icones.rs` ícones dos botões da Ilhota (busca, Páginas, papel de parede, tarefas) | `dock_win.rs` janela e estado no Windows
 - `apps.rs` fixados, apps abertos, nomes, ícones, lançar | `lista.rs` montagem dos itens, tela cheia, selos
 - `desenho.rs` pintura, lupa, animações, mini player | `janela.rs` mensagens das janelas
 - `painel.rs` painel acima (segundo plano, calendário, miniaturas, pilhas, pastas de apps, áudio)

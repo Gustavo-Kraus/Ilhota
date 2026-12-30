@@ -344,6 +344,7 @@ struct Dock {
     start_cur: f32,
     files_cur: f32,
     trash_cur: f32,
+    botoes_cur: [f32; 3],
     mouse: Option<(f32, f32)>,
     pressed: Option<usize>,
     rects: Vec<Rect>,
@@ -416,6 +417,7 @@ impl Dock {
             start_cur: 1.0,
             files_cur: 1.0,
             trash_cur: 1.0,
+            botoes_cur: [1.0; 3],
             mouse: None,
             pressed: None,
             rects: Vec::new(),
@@ -813,6 +815,11 @@ impl Dock {
                 (Kind::Start, _) => ease(&mut self.start_cur, *t, k, 0.002),
                 (Kind::Files, _) => ease(&mut self.files_cur, *t, k, 0.002),
                 (Kind::Trash, _) => ease(&mut self.trash_cur, *t, k, 0.002),
+                (Kind::Paginas | Kind::Papeis | Kind::Tasks, _) => {
+                    if let Some(i) = dock::botao(*kind) {
+                        ease(&mut self.botoes_cur[i], *t, k, 0.002);
+                    }
+                }
                 (Kind::App, Some(i)) => ease(&mut self.apps[*i].cur, *t, k, 0.002),
                 _ => {}
             }

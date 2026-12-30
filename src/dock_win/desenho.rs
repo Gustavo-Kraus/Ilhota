@@ -62,16 +62,6 @@ impl Dock {
                 self.r.add_hicon(&key, h);
             }
         }
-        // logo da Ilhota no botão do lançador
-        if !self.r.has_image("dock:start") && !self.tried.contains("dock:start") {
-            self.tried.insert("dock:start".into());
-            if let Some(h) = crate::icon::hicon(px.max(48)) {
-                self.r.add_hicon("dock:start", h);
-                unsafe {
-                    let _ = DestroyIcon(h);
-                }
-            }
-        }
         let slots = self.slots();
         let kinds: Vec<Kind> = slots.iter().map(|s| s.0).collect();
         let scales = self.scales();
@@ -149,7 +139,7 @@ impl Dock {
                     it.open = crate::explorer::is_open() as usize;
                     items.push(it);
                 }
-                (k, _) => items.push(ViewItem::new(*k, "", (*k == Kind::Start).then(|| "dock:start".to_string()))),
+                (k, _) => items.push(ViewItem::new(*k, "", None)),
             }
         }
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
@@ -231,6 +221,11 @@ impl Dock {
                 (Kind::Start, _) => ease(&mut self.start_cur, *t, k, 0.002),
                 (Kind::Files, _) => ease(&mut self.files_cur, *t, k, 0.002),
                 (Kind::Trash, _) => ease(&mut self.trash_cur, *t, k, 0.002),
+                (Kind::Paginas | Kind::Papeis | Kind::Tasks, _) => {
+                    if let Some(i) = dock::botao(*kind) {
+                        ease(&mut self.botoes_cur[i], *t, k, 0.002);
+                    }
+                }
                 (Kind::App, Some(i)) => ease(&mut self.apps[*i].cur, *t, k, 0.002),
                 _ => {}
             }

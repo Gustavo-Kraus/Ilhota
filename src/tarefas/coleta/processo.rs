@@ -280,7 +280,15 @@ mod tests {
         // nome diferente: nada acontece
         assert!(agir(&[(pid, "outro.exe".into(), 0)], Acao::Suspender).is_some());
         let suspendeu = agir(&alvo, Acao::Suspender);
-        let suspenso = super::super::suspenso(pid);
+        // o Windows leva um instante para mostrar as threads paradas
+        let mut suspenso = super::super::suspenso(pid);
+        for _ in 0..50 {
+            if suspenso == Some(true) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            suspenso = super::super::suspenso(pid);
+        }
         let retomado = agir(&alvo, Acao::Retomar);
         let baixou = agir(&alvo, Acao::Prioridade(0x4000));
         let d = detalhes(pid, 0);
