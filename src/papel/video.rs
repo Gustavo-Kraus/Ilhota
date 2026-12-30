@@ -460,6 +460,9 @@ mod tests {
 
     #[test]
     fn video_so_com_som_da_aviso() {
+        if std::env::var_os("CI").is_some() {
+            return; // o Windows do GitHub não abre nem o WAV: daria "falta codec"
+        }
         let c = teste::pasta("so-som");
         // WAV PCM mono de 8 bits, 1 s de silêncio
         let mut w = b"RIFF".to_vec();

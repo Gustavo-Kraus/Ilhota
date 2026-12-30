@@ -688,11 +688,13 @@ mod tests {
     #[test]
     fn le_o_zip_do_tar() {
         let d = Pasta::nova("dotar");
-        d.arq("a/ação.txt", &texto(300_000, 3));
+        // o tar grava o nome na página de código do Windows: a do inglês não tem "ã"
+        let nome = if unsafe { windows::Win32::Globalization::GetOEMCP() } == 850 { "a/ação.txt" } else { "a/acao.txt" };
+        d.arq(nome, &texto(300_000, 3));
         d.arq("a/b/c.txt", b"oi");
         tar(&["-a", "-c", "-f", "x.zip", "a"].map(|s| s.as_ref()), &d.0);
         let s = extrair(&d.0.join("x.zip")).unwrap();
-        assert!(std::fs::read(s.join("a/ação.txt")).unwrap() == texto(300_000, 3));
+        assert!(std::fs::read(s.join(nome)).unwrap() == texto(300_000, 3));
         assert_eq!(std::fs::read(s.join("a/b/c.txt")).unwrap(), b"oi");
     }
 
