@@ -34,13 +34,14 @@ mod janela;
 #[cfg(target_os = "linux")]
 pub(crate) mod lixeira;
 #[cfg(target_os = "linux")]
-mod miniaturas;
+pub(crate) mod miniaturas;
 mod navegar;
 #[cfg(target_os = "linux")]
 mod operacoes;
 #[cfg(windows)]
 mod pares;
 mod previa;
+pub(crate) use previa::text_preview;
 #[cfg(target_os = "linux")]
 mod propriedades;
 mod selecao;

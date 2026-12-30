@@ -135,7 +135,11 @@ impl App {
             unsafe { SetTimer(self.hwnd, T_OBS, 1000, None) };
         }
         log(&format!("obs: {} (modo seguro {})", obs::faixa().unwrap_or_else(|| "parado".into()), if obs::seguro() { "ligado" } else { "desligado" }));
-        if self.launcher.is_some() {
+        if let Some(l) = self.launcher.as_mut() {
+            // a prévia é lida de novo: no modo seguro, sem o conteúdo do arquivo
+            l.painel.detalhe = Default::default();
+            self.leitor.cancelar();
+            self.r.remove_prefix("lnch:p:");
             self.launcher_search(); // o histórico do copiar entra ou sai da lista
         }
         if !self.animating() {

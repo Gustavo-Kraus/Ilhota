@@ -192,6 +192,10 @@ pub enum Action {
     PhoneSend,
     /// Resultado do lançador.
     LaunchItem(u8),
+    /// App do painel do lançador (mais usados e, depois, sugeridos).
+    LaunchApp(u8),
+    /// Botão da prévia do lançador: 0 abre, 1 mostra na pasta, 2 favorito.
+    LaunchDo(u8),
     /// Botão de uma atividade: (atividade, botão).
     ActButton(u16, u8),
     ActDismiss(u16),
@@ -1258,6 +1262,9 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 (None, None) => crate::settings::draw(r, cfg, t, isl, a, f.settings, f.hovered, a > 0.9),
             };
             hits.append(&mut h);
+            if let Some(l) = f.launcher {
+                hits.append(&mut crate::launcher_painel::desenhar(r, t, accent, bg, &shape, a, l, f.hovered, a > 0.9));
+            }
         }
         return hits;
     }
@@ -2199,9 +2206,51 @@ pub fn launcher_icon_key(target: &str) -> String {
     format!("lnch:{target}")
 }
 
+/// Desenho de um resultado sem ícone próprio.
+pub fn launcher_glyph(kind: &crate::launcher::Kind) -> char {
+    use crate::launcher::{Cmd, Kind};
+    match kind {
+        Kind::App => '\u{E737}',
+        Kind::File => '\u{E7C3}',
+        Kind::Folder => '\u{E8B7}',
+        Kind::Answer => '\u{E8EF}',
+        Kind::Clip => '\u{E77F}',
+        Kind::Web => '\u{E774}',
+        Kind::Site => '\u{E774}',
+        Kind::Command(c) => match c {
+            Cmd::Timer(_) => G_HOURGLASS,
+            Cmd::Focus => G_TIMER,
+            Cmd::Stopwatch => G_STOPWATCH,
+            Cmd::PlayPause | Cmd::Next | Cmd::Prev => G_MUSIC,
+            Cmd::Settings => G_SETTINGS,
+            Cmd::Explorer => '\u{E8B7}',
+            Cmd::Shelf => G_SHELF,
+            Cmd::Lock => '\u{E72E}',
+            #[cfg(target_os = "linux")]
+            Cmd::Energia => G_POWER,
+            Cmd::Capture => G_CAPTURE,
+            Cmd::Profile(_) | Cmd::Tema(_) => G_CONTROLS,
+            Cmd::Join => G_CAM,
+            Cmd::Remind(..) => G_BELL,
+            Cmd::Spotify(_) => G_MUSIC,
+            Cmd::Ocr => '\u{E8E9}',
+            Cmd::ColorPick => '\u{E790}',
+            Cmd::AudioOut(_) => '\u{E7F5}',
+            Cmd::LayoutSave(_) | Cmd::LayoutLoad(_) | Cmd::LayoutDelete(_) => '\u{E737}',
+            Cmd::Ask(_) => G_STAR,
+            Cmd::Tour => G_STAR,
+            Cmd::Ssh(_) | Cmd::Conexoes => '\u{E968}',
+            Cmd::Kill(..) => G_POWER,
+            Cmd::Ext(..) | Cmd::Extensoes => G_STAR,
+            Cmd::Discreto => G_EYE,
+            Cmd::Papeis | Cmd::ProximoPapel | Cmd::PausarPapel => '\u{E91B}',
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, l: &crate::launcher::State, hovered: Option<Action>, live: bool) -> Vec<(Rect, Action)> {
-    use crate::launcher::{Cmd, Kind};
+    use crate::launcher::Kind;
     let s = r.scale;
     let fg = with_alpha(t.fg, a);
     let dim = with_alpha(t.dim, a);
@@ -2257,7 +2306,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
             break;
         }
         let act = Action::LaunchItem(i as u8);
-        let sel = i == l.sel;
+        let sel = i == l.sel && l.painel.foco.is_none();
         if sel || hovered == Some(act) {
             r.round_rect(row, 10.0 * s, with_alpha(t.track, a * if sel { 1.8 } else { 1.0 }));
         }
@@ -2267,43 +2316,7 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
         if matches!(it.kind, Kind::App | Kind::File | Kind::Folder) && r.has_image(&key) {
             r.draw_image(&key, ir, a);
         } else {
-            let g = match &it.kind {
-                Kind::App => '\u{E737}',
-                Kind::File => '\u{E7C3}',
-                Kind::Folder => '\u{E8B7}',
-                Kind::Answer => '\u{E8EF}',
-                Kind::Clip => '\u{E77F}',
-                Kind::Web => '\u{E774}',
-                Kind::Site => '\u{E774}',
-                Kind::Command(c) => match c {
-                    Cmd::Timer(_) => G_HOURGLASS,
-                    Cmd::Focus => G_TIMER,
-                    Cmd::Stopwatch => G_STOPWATCH,
-                    Cmd::PlayPause | Cmd::Next | Cmd::Prev => G_MUSIC,
-                    Cmd::Settings => G_SETTINGS,
-                    Cmd::Explorer => '\u{E8B7}',
-                    Cmd::Shelf => G_SHELF,
-                    Cmd::Lock => '\u{E72E}',
-                    #[cfg(target_os = "linux")]
-                    Cmd::Energia => G_POWER,
-                    Cmd::Capture => G_CAPTURE,
-                    Cmd::Profile(_) | Cmd::Tema(_) => G_CONTROLS,
-                    Cmd::Join => G_CAM,
-                    Cmd::Remind(..) => G_BELL,
-                    Cmd::Spotify(_) => G_MUSIC,
-                    Cmd::Ocr => '\u{E8E9}',
-                    Cmd::ColorPick => '\u{E790}',
-                    Cmd::AudioOut(_) => '\u{E7F5}',
-                    Cmd::LayoutSave(_) | Cmd::LayoutLoad(_) | Cmd::LayoutDelete(_) => '\u{E737}',
-                    Cmd::Ask(_) => G_STAR,
-                    Cmd::Tour => G_STAR,
-                    Cmd::Ssh(_) | Cmd::Conexoes => '\u{E968}',
-                    Cmd::Kill(..) => G_POWER,
-                    Cmd::Ext(..) | Cmd::Extensoes => G_STAR,
-                    Cmd::Discreto => G_EYE,
-                    Cmd::Papeis | Cmd::ProximoPapel | Cmd::PausarPapel => '\u{E91B}',
-                },
-            };
+            let g = launcher_glyph(&it.kind);
             r.circle(ir.x + ic / 2.0, ir.y + ic / 2.0, ic / 2.0, if sel { acc } else { with_alpha(t.track, a * 2.2) });
             r.icon(g, ir, 11.0 * s, if sel { [0.0, 0.0, 0.0, a] } else { fg });
         }

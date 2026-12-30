@@ -179,6 +179,9 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         WM_LAUNCH_INDEX => {
             with_app(|a| a.launcher_search());
         }
+        WM_LAUNCH_PREVIA => {
+            with_app(|a| a.previa_chegou());
+        }
         obs::WM_OBS => {
             with_app(|a| a.obs_changed());
         }

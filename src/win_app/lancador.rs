@@ -25,18 +25,37 @@ impl App {
         }
         self.tour_encerrar();
         self.launcher = Some(launcher::State::default());
-        self.learn.top = if self.cfg.launcher_recent && self.cfg.launcher_learn { 3 } else { 0 };
+        // com a janela grande e sem o espaço do painel, o meio dela é o meio da ilha
+        self.set_big = true;
+        self.set_lat = false;
+        self.layout();
+        let m = Self::primary_rect();
+        let lado = launcher_painel::lado_livre(self.win_x + self.r.width / 2, m.left, m.right, self.scale());
+        if lado.is_some() {
+            self.set_lat = true;
+            self.layout();
+        }
+        let aprende = self.cfg.launcher_recent && self.cfg.launcher_learn;
+        // os mais usados ficam no painel; sem espaço para ele, na lista
+        self.learn.top = if aprende && lado.is_none() { 3 } else { 0 };
         self.learn.pins = launcher::pins_from(&self.cfg.launcher_pins);
         self.learn.recent = if self.cfg.launcher_recent { launcher_sys::recent_files(4) } else { Vec::new() };
         self.learn.layouts = layouts::names();
         self.learn.countdowns = self.countdowns();
         self.learn.conexoes = crate::conexoes::carregar();
         self.extensoes_atualizar(crate::extensoes::listar());
-        self.launcher_search();
-        if !self.set_big {
-            self.set_big = true;
-            self.layout();
+        if lado.is_some() {
+            let mut painel = launcher_painel::Painel { lado, aprende, ..Default::default() };
+            if aprende {
+                let fora: Vec<String> = self.learn.pins.iter().map(|p| p.target.clone()).collect();
+                painel.encher(&self.learn.usage, &fora, notes::now_unix());
+            }
+            self.icones_grandes(painel.usados.iter().chain(&painel.sugeridos).map(|i| i.target.clone()).collect());
+            if let Some(l) = self.launcher.as_mut() {
+                l.painel = painel;
+            }
         }
+        self.launcher_search();
         if self.set_mix.go(1.0) {
             self.start_anim();
         }
@@ -53,6 +72,7 @@ impl App {
             return;
         }
         self.end_keyboard();
+        self.leitor.cancelar();
         self.r.remove_prefix("lnch:");
         if self.tab == Tab::Settings {
             self.tab = Tab::Media;
@@ -129,6 +149,70 @@ impl App {
                 }
             }
         }
+        self.previa_pedir();
+        if !self.animating() {
+            self.paint();
+        }
+    }
+
+    /// Avisa a janela, de outra thread, que chegou algo da prévia.
+    fn avisa_previa(&self) -> impl Fn() + Send + 'static {
+        let hwnd = self.hwnd.0 as isize;
+        move || unsafe {
+            let _ = PostMessageW(HWND(hwnd as _), WM_LAUNCH_PREVIA, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Ícones grandes dos programas do painel (os que ainda não tem).
+    fn icones_grandes(&mut self, mut targets: Vec<String>) {
+        targets.retain(|t| !self.r.has_image(&launcher_painel::chave_icone(t)));
+        if targets.is_empty() {
+            return;
+        }
+        let px = (launcher_painel::ICONE * self.scale()).round() as i32;
+        #[cfg(windows)]
+        self.leitor.icones(targets, px, self.avisa_previa());
+        #[cfg(target_os = "linux")]
+        for t in targets {
+            launcher_sys::poe_icone(&mut self.r, &launcher_painel::chave_icone(&t), &t, px as u32);
+        }
+    }
+
+    /// Item selecionado mudou: busca o que a prévia dele precisa (sem travar a janela).
+    fn previa_pedir(&mut self) {
+        use launcher::Kind;
+        let Some(l) = self.launcher.as_ref().filter(|l| l.modo() == launcher_painel::Modo::Previa) else { return };
+        let Some(it) = l.results.get(l.sel).filter(|it| it.target != l.painel.detalhe.target).cloned() else { return };
+        let mut detalhe = launcher_painel::Detalhe { target: it.target.clone(), ..Default::default() };
+        match it.kind {
+            Kind::App => {
+                if self.cfg.launcher_learn {
+                    detalhe = launcher_painel::detalhe_app(&it.target, &self.learn.usage, notes::now_unix());
+                }
+                self.icones_grandes(vec![it.target]);
+            }
+            Kind::File | Kind::Folder => {
+                let px = (258.0 * self.scale()).round() as i32; // largura da caixa da prévia
+                self.leitor.arquivo(it.target, px, obs::seguro(), self.avisa_previa());
+            }
+            _ => {}
+        }
+        if let Some(l) = self.launcher.as_mut() {
+            l.painel.detalhe = detalhe;
+        }
+    }
+
+    pub(super) fn previa_chegou(&mut self) {
+        use launcher_painel::Chegou;
+        let chegaram = self.leitor.chegaram();
+        let Some(l) = self.launcher.as_mut() else { return }; // fechou: solta as imagens
+        for c in chegaram {
+            match c {
+                Chegou::Detalhe(d) if d.target == l.painel.detalhe.target => l.painel.detalhe = d,
+                Chegou::Detalhe(_) => {}
+                Chegou::Imagem(chave, i) => i.guardar(&mut self.r, &chave),
+            }
+        }
         if !self.animating() {
             self.paint();
         }
@@ -187,6 +271,8 @@ impl App {
             _ => edit_char(&mut l.query, &mut l.caret, ch),
         }
         l.sel = 0;
+        l.painel.ver = false;
+        l.painel.foco = None;
         self.launcher_search();
     }
 
@@ -198,6 +284,18 @@ impl App {
         let Some(l) = self.launcher.as_mut() else { return false };
         let n = l.query.chars().count();
         let count = l.results.len();
+        // só setas e Tab mexem no foco do painel: o Enter passa por aqui antes de abrir o app
+        let passo = match vk {
+            v if v == VK_LEFT.0 => Some((-1, 0)),
+            v if v == VK_RIGHT.0 => Some((1, 0)),
+            v if v == VK_UP.0 => Some((0, -1)),
+            v if v == VK_DOWN.0 || v == VK_TAB.0 => Some((0, 1)),
+            _ => None,
+        };
+        if passo.is_some_and(|(dx, dy)| l.seta(dx, dy)) {
+            self.paint();
+            return true;
+        }
         match vk {
             v if v == VK_DOWN.0 || v == VK_TAB.0 => l.sel = if count == 0 { 0 } else { (l.sel + 1) % count },
             v if v == VK_UP.0 => l.sel = if count == 0 { 0 } else { (l.sel + count - 1) % count },
@@ -217,14 +315,15 @@ impl App {
             }
             _ => return false,
         }
+        self.previa_pedir();
         self.paint();
         true
     }
 
     /// Shift+Enter copia o caminho, Ctrl+P guarda na Prateleira, Ctrl+D fixa nos favoritos.
-    fn launcher_extra(&mut self, what: LaunchExtra) {
+    pub(super) fn launcher_extra(&mut self, what: LaunchExtra) {
         use launcher::Kind;
-        let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
+        let Some(item) = self.launcher.as_ref().and_then(|l| l.item_atual()).cloned() else { return };
         let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with(launcher_sys::APP);
         if !is_path {
             return;
@@ -264,7 +363,7 @@ impl App {
     /// conta, histórico, site etc. copiam o texto.
     fn launcher_copy(&mut self) {
         use launcher::Kind;
-        let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
+        let Some(item) = self.launcher.as_ref().and_then(|l| l.item_atual()).cloned() else { return };
         let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with(launcher_sys::APP);
         if is_path {
             let path = std::path::PathBuf::from(launcher_sys::resolve(&item.target));
@@ -318,7 +417,7 @@ impl App {
     pub(super) fn launcher_run(&mut self, alt: bool) {
         use launcher::{Cmd, Kind};
         use media::Cmd as Cmd_;
-        let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
+        let Some(item) = self.launcher.as_ref().and_then(|l| l.item_atual()).cloned() else { return };
         if let Kind::Command(Cmd::Ask(q)) = &item.kind {
             return self.ask_start(q.clone()); // a resposta aparece no próprio lançador
         }
@@ -672,7 +771,7 @@ fn fetch_translation(from: &str, to: &str, text: &str) -> std::result::Result<St
 }
 
 #[derive(Clone, Copy)]
-enum LaunchExtra {
+pub(super) enum LaunchExtra {
     CopyPath,
     Shelf,
     Pin,

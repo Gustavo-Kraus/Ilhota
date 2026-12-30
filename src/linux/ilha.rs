@@ -146,7 +146,7 @@ pub fn teclas(_volume: bool, dock: bool, explorador: bool) {
 struct Ilha {
     tam: (u32, u32),
     margem: (i32, i32),
-    entrada: Option<Rect>,
+    entrada: Vec<Rect>,
     teclado: bool,
     /// O que está na frente, para só avisar o app quando muda.
     frente: (u32, bool),
@@ -302,11 +302,15 @@ impl Janela for Ilha {
         let Some(forma) = Self::forma() else { return };
         // fechada e parada, só um pedacinho da superfície tem desenho: a sombra vai até aqui
         cx.so_em = with_app(|a| (a.open.value <= 0.001 && a.osd.value <= 0.001 && a.game.is_none() && a.confete.is_none()).then(|| forma.inflate((a.cfg.shadow_size * 1.3 + 14.0) * cx.s))).flatten();
-        let area = Self::area(forma);
+        let mut area: Vec<Rect> = Self::area(forma).into_iter().collect();
+        if !area.is_empty() {
+            // o painel do lançador também recebe o mouse
+            area.extend(with_app(|a| a.launcher.as_ref()?.painel_lado().map(|lado| crate::launcher_painel::retangulo(forma, lado, a.r.scale))).flatten());
+        }
         if area != self.entrada || self.quadro.is_none() {
-            self.entrada = area;
+            self.entrada = area.clone();
             self.quadro.get_or_insert_with(Instant::now);
-            cx.entrada(area.into_iter().collect());
+            cx.entrada(area);
         }
         self.acerta(cx);
     }

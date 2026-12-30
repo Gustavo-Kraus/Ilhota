@@ -33,6 +33,7 @@ mod http;
 #[cfg(target_os = "linux")]
 mod icones;
 mod launcher;
+mod launcher_painel;
 mod launcher_sys;
 mod lyrics;
 mod media;

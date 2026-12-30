@@ -292,6 +292,7 @@ impl App {
             }
             if self.set_big && self.set_mix.value <= 0.0 {
                 self.set_big = false; // devolve a memória da janela grande
+                self.set_lat = false;
                 self.layout();
             }
             if self.open.value < 0.01 && self.hovering {

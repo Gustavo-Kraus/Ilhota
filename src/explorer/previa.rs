@@ -115,7 +115,8 @@ const TEXT_EXT: &[&str] = &[
     "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "ini", "cfg", "conf", "rs", "py", "js", "ts", "tsx", "jsx", "css", "scss", "html", "htm", "c", "h", "cpp", "hpp", "cs", "java", "go", "kt", "sh", "ps1", "bat", "cmd", "sql", "lua", "env", "gitignore",
 ];
 
-fn text_preview(e: &Entry) -> Option<Vec<String>> {
+/// Primeiras linhas, se for um arquivo de texto.
+pub(crate) fn text_preview(e: &Entry) -> Option<Vec<String>> {
     // aqui vale o conteúdo, não a extensão; e só arquivo comum (abrir um cano travaria)
     #[cfg(target_os = "linux")]
     if !std::fs::metadata(&e.path).is_ok_and(|m| m.is_file()) || matches!(e.ext.as_str(), "svg" | "pdf") {

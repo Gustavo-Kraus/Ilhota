@@ -52,6 +52,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `retrato.rs` `--snapshot`: casos das imagens de teste
 
 ## Lançador, atividades e integrações
+- `launcher_painel.rs` painel solto ao lado do lançador: mais usados, sugeridos e prévia (`Painel`, `Leitor` em threads, `desenhar`; `lado_livre` decide o lado, `set_lat` em `win_app.rs` abre o espaço)
 - `launcher.rs` busca, contas, conversões, comandos | `launcher_sys.rs` apps, índice, abrir, ícones
 - `activity.rs` atividades ao vivo de scripts | `api.rs` HTTP local 127.0.0.1:`api_port` (padrão 47821) e cliente do `--notify`
 - `extensoes.rs` extensões por pasta (`extensao.toml`) | `claude.rs` avisos do Claude Code

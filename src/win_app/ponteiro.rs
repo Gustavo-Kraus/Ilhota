@@ -528,10 +528,18 @@ impl App {
             Action::PhoneSend => self.phone_send(),
             Action::LaunchItem(i) => {
                 if let Some(l) = self.launcher.as_mut() {
-                    l.sel = i as usize;
+                    l.escolher(i as usize);
                 }
                 self.launcher_run(false);
             }
+            Action::LaunchApp(i) => {
+                if let Some(l) = self.launcher.as_mut() {
+                    l.painel.foco = Some(i as usize);
+                }
+                self.launcher_run(false);
+            }
+            Action::LaunchDo(2) => self.launcher_extra(lancador::LaunchExtra::Pin),
+            Action::LaunchDo(n) => self.launcher_run(n == 1),
             Action::ActButton(i, b) => {
                 if let Some(act) = self.act_list.get(i as usize) {
                     if let Some(btn) = act.buttons.get(b as usize) {

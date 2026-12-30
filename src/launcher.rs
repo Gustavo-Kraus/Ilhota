@@ -1114,6 +1114,18 @@ impl Usage {
         self.items.get(target).map_or(0, |u| (frecency(u.count, now - u.last) * 12.0).min(240.0) as i32)
     }
 
+    /// Programas para o painel do lançador: os `n` com mais peso e, fora eles e `fora`, os `m`
+    /// abertos por último.
+    pub fn apps(&self, n: usize, m: usize, fora: &[String], now: i64) -> (Vec<(&String, &Use)>, Vec<(&String, &Use)>) {
+        let mut v: Vec<(&String, &Use)> = self.items.iter().filter(|(_, u)| u.kind == 0).collect();
+        v.sort_by(|a, b| frecency(b.1.count, now - b.1.last).total_cmp(&frecency(a.1.count, now - a.1.last)).then_with(|| b.1.last.cmp(&a.1.last)));
+        let mut resto = v.split_off(n.min(v.len()));
+        resto.retain(|(t, _)| !fora.contains(t));
+        resto.sort_by_key(|(_, u)| std::cmp::Reverse(u.last));
+        resto.truncate(m);
+        (v, resto)
+    }
+
     /// Os N com mais peso, como resultados.
     pub fn top(&self, n: usize, now: i64) -> Vec<Item> {
         let mut v: Vec<(&String, &Use)> = self.items.iter().collect();
@@ -1412,6 +1424,8 @@ pub struct State {
     pub answer: Option<Answer>,
     /// PID do processo que espera o segundo Enter para ser encerrado.
     pub armed: Option<u32>,
+    /// Painel solto ao lado: mais usados ou a prévia.
+    pub painel: crate::launcher_painel::Painel,
 }
 
 /// Arquivos e pastas a indexar: só o útil de cada pasta (sem `.git`,

@@ -85,6 +85,8 @@ const HOTKEY_COLOR: i32 = 4;
 const HOTKEY_AUDIO: i32 = 5;
 /// O índice do lançador terminou de montar.
 const WM_LAUNCH_INDEX: u32 = WM_APP + 68;
+/// Chegou algo da prévia do lançador (`launcher_painel::Leitor`).
+const WM_LAUNCH_PREVIA: u32 = WM_APP + 91;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 /// Algo mudou no celular (KDE Connect).
 const WM_PHONE: u32 = WM_APP + 69;
@@ -270,6 +272,8 @@ struct App {
     size_mix: Tween,
     /// Janela no tamanho grande (painel aberto ou animando).
     set_big: bool,
+    /// Janela com espaço para o painel do lançador dos dois lados (a ilha segue no meio).
+    set_lat: bool,
     dragging: Option<u16>,
     /// Data de gravação do config.toml vista pelo vigia (o resto da pasta não recarrega a config).
     cfg_mtime: Option<std::time::SystemTime>,
@@ -327,6 +331,7 @@ struct App {
     /// Lançador aberto (Alt+Espaço).
     launcher: Option<launcher::State>,
     indexer: launcher_sys::Indexer,
+    leitor: launcher_painel::Leitor,
     /// Atalho do lançador que conseguiu registrar.
     launcher_key_text: String,
     /// Últimos textos copiados (só na memória).
@@ -511,16 +516,21 @@ impl App {
         let (w, h) = window_size(&self.cfg, s, self.set_big);
         #[cfg(target_os = "linux")]
         let (w, h) = self.r.mede(w, h); // os pixels são da janela, que muda junto
+        let m = Self::primary_rect();
+        let center = m.left + ((m.right - m.left) as f32 * self.cfg.position_x.clamp(0.0, 1.0)) as i32;
+        // o espaço do painel cresce igual dos dois lados (pode passar da tela): a ilha não anda
+        let extra = if self.set_lat { (launcher_painel::EXTRA * s).round() as i32 } else { 0 };
+        self.win_x = (center - w / 2).clamp(m.left, (m.right - w).max(m.left)) - extra;
+        self.win_y = m.top;
+        let w = w + extra * 2;
+        #[cfg(target_os = "linux")]
+        self.r.mede(w, h);
         #[cfg(windows)]
         {
             self.sr.set_scale(s);
             let _ = self.r.resize(w, h);
             let _ = self.sr.resize(w, h);
         }
-        let m = Self::primary_rect();
-        let center = m.left + ((m.right - m.left) as f32 * self.cfg.position_x.clamp(0.0, 1.0)) as i32;
-        self.win_x = (center - w / 2).clamp(m.left, (m.right - w).max(m.left));
-        self.win_y = m.top;
     }
 
     /// Onde a janela fica no modo jogo: no canto escolhido do monitor principal.
@@ -790,12 +800,16 @@ impl App {
                 ui::island_shape(&self.cfg, s, w, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, notice, self.lyrics_mix.value, self.set_mix.value, self.size_mix.value)
             };
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
-            (shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity)
+            let painel = self.launcher.as_ref().and_then(|l| l.painel_lado()).map(|lado| launcher_painel::forma(&shape, lado, s));
+            (shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity, painel)
         });
         self.r.begin();
         #[cfg(target_os = "linux")]
-        if let Some((shape, tam, op)) = &sombra {
+        if let Some((shape, tam, op, painel)) = &sombra {
             self.r.shadow(shape, *tam, *op);
+            if let Some(p) = painel {
+                self.r.shadow(p, *tam, *op * ((self.set_mix.value - 0.5) / 0.5).clamp(0.0, 1.0));
+            }
         }
         self.hits = ui::draw(&mut self.r, &frame);
         #[cfg(windows)]
@@ -808,8 +822,11 @@ impl App {
                 return;
             }
             self.sr.begin();
-            if let Some((shape, tam, op)) = &sombra {
+            if let Some((shape, tam, op, painel)) = &sombra {
                 self.sr.shadow(shape, *tam, *op);
+                if let Some(p) = painel {
+                    self.sr.shadow(p, *tam, *op * ((self.set_mix.value - 0.5) / 0.5).clamp(0.0, 1.0));
+                }
             }
             let _ = self.sr.present(self.shadow_hwnd, self.win_x, self.win_y);
         }

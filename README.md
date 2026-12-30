@@ -225,6 +225,9 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
   mostra o histórico do copiar (só na memória; ignora o que gerenciadores de senha
   marcam como privado) e roda comandos (`timer 10`, `foco`, `próxima`, `config`,
   `bloquear`). Enter abre, Ctrl+Enter mostra na pasta, Esc fecha.
+  Ao lado abre um painel com os programas que você mais usa e alguns sugeridos (→ entra
+  nele, ← volta); ao pesquisar, ele vira a prévia do item: miniatura, começo do texto, o que
+  tem na pasta, o resultado da conta. Se não couber na tela, o painel não aparece.
   Também: `? pergunta` (resposta curta do Claude na própria ilha; precisa da sua
   chave da API em `claude_api_key`), `som` / `saida fone` (troca a saída de som),
   `salvar layout trabalho` e `layout trabalho` (guarda e devolve a posição das

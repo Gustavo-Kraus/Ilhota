@@ -87,7 +87,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 64] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 66] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -118,6 +118,8 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         ("27-atividade", &island, 0.0, true, None),
         ("28-atividades", &island, 1.0, true, None),
         ("29-lancador", &island, 1.0, true, None),
+        ("29b-lancador-painel", &island, 1.0, false, None),
+        ("29c-lancador-arquivo", &notch, 1.0, false, None),
         ("30-celular", &island_phone, 1.0, true, None),
         ("31-rosto", &island, 0.0, false, None),
         ("32-rosto-feliz", &island, 0.0, false, None),
@@ -174,10 +176,44 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             phone::Notif { id: "3".into(), app: "Instagram".into(), title: "joao.silva".into(), text: "curtiu sua foto".into(), reply_id: None, clearable: true },
         ],
     }];
+    let painel_demo = {
+        let app = |t: &str, sub: &str| launcher::Item { kind: launcher::Kind::App, title: t.into(), sub: sub.into(), target: format!("demo:{t}") };
+        launcher_painel::Painel {
+            lado: Some(launcher_painel::Lado::Direita),
+            aprende: true,
+            usados: ["Visual Studio Code", "Navegador", "Spotify", "Discord", "Terminal", "Steam"].map(|t| app(t, "")).to_vec(),
+            sugeridos: vec![app("OBS Studio", "ontem"), app("Calculadora", "esta semana"), app("Speedtest", "semana passada")],
+            detalhe: launcher_painel::Detalhe { target: "x".into(), fatos: vec![("Aberto por aqui".into(), "41 vezes".into()), ("Última vez".into(), "hoje".into())], ..Default::default() },
+            ..Default::default()
+        }
+    };
     let launch_demo = {
         let idx = launcher::Index { apps: vec![launcher::Entry::new("Spotify".into(), "x".into(), false), launcher::Entry::new("Speedtest".into(), "y".into(), false)], files: vec![launcher::Entry::new("specs-ilhota.pdf".into(), "C:/Users/voce/Documents/specs-ilhota.pdf".into(), false)] };
         let q = "sp".to_string();
-        launcher::State { results: launcher::search(&q, &idx, &[]), caret: 2, query: q, sel: 0, answer: None, armed: None }
+        launcher::State { results: launcher::search(&q, &idx, &[]), caret: 2, query: q, sel: 0, answer: None, armed: None, painel: painel_demo.clone() }
+    };
+    let launch_vazio = launcher::State {
+        results: vec![
+            launcher::Item { kind: launcher::Kind::Folder, title: "Projetos".into(), sub: "Favorito".into(), target: "C:/Users/voce/Projetos".into() },
+            launcher::Item { kind: launcher::Kind::File, title: "specs-ilhota.pdf".into(), sub: "Recente".into(), target: "C:/Users/voce/Documents/specs-ilhota.pdf".into() },
+        ],
+        painel: launcher_painel::Painel { foco: Some(1), ..painel_demo.clone() },
+        ..Default::default()
+    };
+    let launch_arquivo = launcher::State {
+        query: "notas".into(),
+        caret: 5,
+        results: vec![launcher::Item { kind: launcher::Kind::File, title: "notas.md".into(), sub: "Documents".into(), target: "C:/Users/voce/Documents/notas.md".into() }],
+        painel: launcher_painel::Painel {
+            detalhe: launcher_painel::Detalhe {
+                target: "C:/Users/voce/Documents/notas.md".into(),
+                onde: "C:/Users/voce/Documents".into(),
+                fatos: vec![("Tamanho".into(), "2,1 KB".into()), ("Modificado".into(), "28/12/2026 17:20".into())],
+                linhas: ["# Reunião de quinta", "", "- levar a planilha de custos", "- cronograma novo", "- fechar a lista de convidados do evento", "", "Sala 2, às 15h"].map(String::from).to_vec(),
+            },
+            ..painel_demo.clone()
+        },
+        ..Default::default()
     };
     let ask_demo = launcher::State {
         query: "? como faço uma média móvel no DAX".into(),
@@ -221,8 +257,9 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             cfg
         };
         let theme = Theme::from(cfg);
-        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29-") || name.starts_with("42-") || name.starts_with("46-") || name.starts_with("74-") || name.starts_with("75-") || name.starts_with("76-");
+        let big = name.starts_with("16-") || name.starts_with("17-") || name.starts_with("18-") || name.starts_with("29") || name.starts_with("42-") || name.starts_with("46-") || name.starts_with("74-") || name.starts_with("75-") || name.starts_with("76-");
         let (w, h) = window_size(cfg, s, big);
+        let w = if name.starts_with("29") { w + (launcher_painel::EXTRA * s).round() as i32 * 2 } else { w };
         let mut sr = Renderer::new(w, h, s, &cfg.font_family)?;
         let media = if with_song { Some(&song) } else { None };
         let mut shelf_items = Vec::new();
@@ -276,7 +313,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             settings_mix: if big { 1.0 } else { 0.0 },
             settings: if name.starts_with("17-") { &set_b } else if name.starts_with("75-") { &set_busca } else if name.starts_with("76-") { &set_jogos } else { &set_a },
             compose: if name.starts_with("18-") { Some(&compose_demo) } else if name.starts_with("42-") { Some(&compose_edit) } else { None },
-            launcher: if name.starts_with("29-") { Some(&launch_demo) } else if name.starts_with("46-") { Some(&ask_demo) } else { None },
+            launcher: if name.starts_with("29-") { Some(&launch_demo) } else if name.starts_with("29b") { Some(&launch_vazio) } else if name.starts_with("29c") { Some(&launch_arquivo) } else if name.starts_with("46-") { Some(&ask_demo) } else { None },
             tour: name.starts_with("74-").then_some(1),
             phone: name.starts_with("30-").then(|| ui::PhoneView { devices: &phone_demo, my_name: "PC-do-Gustavo", reply: None }),
             claude: (name.starts_with("19-") || name.starts_with("20-")).then_some(ui::ClaudeView { project: "ilhota", text: "Editando main.rs", waiting: false, others: if name.starts_with("20-") { 1 } else { 0 } }),
@@ -347,6 +384,9 @@ BTC 275,5 mil  ▼7,9%"),
         if cfg.shadow {
             let shape = ui::island_shape(cfg, s, w as f32, p, frame.media_mix, frame.media_w, frame.osd, frame.osd_kind == OsdKind::Notice, frame.lyrics_mix, frame.settings_mix, frame.size_mix);
             sr.shadow(&shape, cfg.shadow_size * s, cfg.shadow_opacity);
+            if let Some(lado) = frame.launcher.and_then(|l| l.painel_lado()) {
+                sr.shadow(&launcher_painel::forma(&shape, lado, s), cfg.shadow_size * s, cfg.shadow_opacity);
+            }
         }
         ui::draw(&mut sr, &frame);
         sr.save_png(&format!("{dir}/{name}.png"))?;
