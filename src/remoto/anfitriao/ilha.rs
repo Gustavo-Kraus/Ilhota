@@ -204,7 +204,10 @@ pub fn menu(hwnd: HWND) {
                 let Some(a) = l.get(n - 2) else { return };
                 let t = format!("Remover {}?\n\nEle não vai mais conseguir acessar este PC. Para voltar, precisa de um código novo.", a.nome);
                 if MessageBoxW(None, &HSTRING::from(t), w!("Acesso remoto"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
-                    pedir(Pedido::Esquecer(a.chave.clone()));
+                    if !pedir(Pedido::Esquecer(a.chave.clone())) {
+                        let t = format!("{} não foi removido: o acesso remoto está desligado. Ligue nas Configurações e tente de novo.", a.nome);
+                        MessageBoxW(None, &HSTRING::from(t), w!("Acesso remoto"), MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+                    }
                 }
             }
         }

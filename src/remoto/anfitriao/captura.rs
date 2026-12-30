@@ -242,6 +242,8 @@ pub struct Captura {
     nv12: Nv12,
     cursor: Cursor,
     tela: (u32, u32),
+    /// Já veio uma imagem da tela (pode chegar só o cursor antes).
+    cheia: bool,
 }
 
 pub enum Falha {
@@ -293,6 +295,7 @@ impl Captura {
                 ctx,
                 dup,
                 tela,
+                cheia: false,
             })
         }
     }
@@ -317,14 +320,17 @@ impl Captura {
             self.dup.ReleaseFrame()?;
             feito?;
         }
-        self.montar();
-        Ok(true)
+        if self.cheia {
+            self.montar();
+        }
+        Ok(self.cheia)
     }
 
     fn pegar(&mut self, i: &DXGI_OUTDUPL_FRAME_INFO, r: Option<IDXGIResource>) -> R<()> {
         unsafe {
             if let (true, Some(r)) = (i.LastPresentTime != 0, r) {
                 self.ctx.CopyResource(&self.limpa.tex, &r.cast::<ID3D11Texture2D>()?);
+                self.cheia = true;
             }
             if i.LastMouseUpdateTime != 0 {
                 self.cursor.visivel = i.PointerPosition.Visible.as_bool();

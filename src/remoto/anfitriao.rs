@@ -89,7 +89,16 @@ pub fn rodar() -> i32 {
     };
     let montar = || -> Result<Arc<Servidor>, String> {
         // shortcut: só IPv4 (rede local e VPN); IPv6 e UPnP quando for usar pela internet sem VPN
-        let s = UdpSocket::bind(("0.0.0.0", super::PORTA)).map_err(|e| format!("a porta {} está ocupada ({e})", super::PORTA))?;
+        // desligar e ligar rápido: o processo anterior ainda pode estar saindo
+        let mut s = UdpSocket::bind(("0.0.0.0", super::PORTA));
+        for _ in 0..20 {
+            if s.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            s = UdpSocket::bind(("0.0.0.0", super::PORTA));
+        }
+        let s = s.map_err(|e| format!("a porta {} está ocupada ({e})", super::PORTA))?;
         let pareados = aparelhos(&arquivo()).into_iter().filter_map(|a| Some(Pareado { chave: unhex(&a.chave)?, nome: a.nome })).collect();
         let nome = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
         Servidor::novo(s, chaves()?, nome, pareados).map_err(|e| e.to_string())

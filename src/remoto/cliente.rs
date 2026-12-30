@@ -229,6 +229,36 @@ mod testes {
         assert!(ev.try_recv().is_err());
     }
 
+    /// Desligar o acesso com alguém vendo encerra a sessão dos dois lados.
+    #[test]
+    fn parar_com_sessao_aberta() {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host = s.local_addr().unwrap().to_string();
+        let (a, eu) = (Chaves::novas().unwrap(), Chaves::novas().unwrap());
+        let publica = a.publica.clone();
+        let srv = Servidor::novo(s, a, "P".into(), vec![Pareado { nome: "N".into(), chave: eu.publica.clone() }]).unwrap();
+        let (tx, ev) = channel();
+        let laco = std::thread::spawn({
+            let srv = srv.clone();
+            move || srv.rodar(|e| tx.send(e).unwrap())
+        });
+        let e = conectar(&eu, &publica, &host, 1).unwrap();
+        e.sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        e.item(&comecar(VERSAO));
+        assert!(matches!(ev.recv_timeout(Duration::from_secs(3)).unwrap(), Evento::Comecou { .. }));
+        srv.parar();
+        laco.join().unwrap();
+        assert_eq!(ev.try_iter().collect::<Vec<_>>(), [Evento::Acabou]);
+        let (mut b, ate) = ([0; 2048], Instant::now() + Duration::from_secs(2));
+        let mut tchau = false;
+        while !tchau && Instant::now() < ate {
+            if let Ok((n, de)) = e.sock.recv_from(&mut b) {
+                tchau = matches!(e.receber(&b[..n], de), Some(Msg::Itens(v)) if v.contains(&Item::Controle(Controle::Adeus)));
+            }
+        }
+        assert!(tchau);
+    }
+
     #[test]
     fn estranho_nao_recebe_resposta() {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
