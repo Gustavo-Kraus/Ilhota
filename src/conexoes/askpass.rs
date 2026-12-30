@@ -136,8 +136,11 @@ pub fn rodar(prompt: &str) -> i32 {
         use super::Cofre;
         super::WinCofre.ler(&id)
     };
-    #[cfg(not(windows))]
-    let segredo = || -> Option<String> { None };
+    #[cfg(target_os = "linux")]
+    let segredo = || {
+        use super::Cofre;
+        super::SistemaCofre.ler(&id)
+    };
     let conexao = super::carregar().into_iter().find(|c| c.id == id);
     let auth = conexao.as_ref().map(|c| c.auth);
     let host_conexao = conexao.map(|c| c.host);
@@ -150,7 +153,6 @@ pub fn rodar(prompt: &str) -> i32 {
         if let Some(r) = resposta_de_teste(&p, std::env::var("ILHOTA_SSH_TESTE_RESPOSTA").ok().as_deref()) {
             return Some(r);
         }
-        #[cfg(windows)]
         {
             if p == Pergunta::ChaveServidor {
                 let host = host_do_prompt(prompt).map(str::to_string).or_else(|| host_conexao.clone()).unwrap_or_default();
@@ -161,11 +163,6 @@ pub fn rodar(prompt: &str) -> i32 {
                 return if win::sim_nao(&msg) { Some("yes".into()) } else { Some("no".into()) };
             }
             win::pedir_texto(prompt, matches!(p, Pergunta::Senha | Pergunta::Frase))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (p, prompt, &host_conexao);
-            None
         }
     };
     match responder(prompt, &token, &std::env::temp_dir(), &segredo, &perguntar) {
@@ -179,6 +176,19 @@ pub fn rodar(prompt: &str) -> i32 {
             0
         }
         None => 1,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod win {
+    use crate::linux::pergunta::perguntar;
+
+    pub fn sim_nao(msg: &str) -> bool {
+        perguntar("Chave do servidor", msg, None, "Confiar").is_some()
+    }
+
+    pub fn pedir_texto(prompt: &str, mascarar: bool) -> Option<String> {
+        perguntar("Conexão SSH", prompt, Some(mascarar), "OK")
     }
 }
 

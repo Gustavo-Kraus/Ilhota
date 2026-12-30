@@ -21,9 +21,7 @@ fn tags_file() -> PathBuf {
     crate::config::dir().join("marcadores.txt")
 }
 
-fn key(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
-}
+use super::fs::{chave as key, existe, renomear};
 
 /// "3\tC:\pasta\arquivo.txt" por linha.
 pub fn parse_tags(s: &str) -> HashMap<String, u8> {
@@ -32,7 +30,7 @@ pub fn parse_tags(s: &str) -> HashMap<String, u8> {
             let (c, p) = l.split_once('\t')?;
             let c: u8 = c.trim().parse().ok().filter(|c| (*c as usize) < TAGS.len())?;
             let p = p.trim();
-            (!p.is_empty()).then(|| (p.to_lowercase(), c))
+            (!p.is_empty()).then(|| (key(Path::new(p)), c))
         })
         .collect()
 }
@@ -71,7 +69,7 @@ pub fn set_tag(paths: &[PathBuf], tag: Option<u8>) {
 /// Tudo que tem o marcador `c` e ainda existe.
 // ---------- limpeza de Downloads ----------
 
-const INSTALLERS: &[&str] = &["exe", "msi", "msix", "msixbundle", "appx", "appxbundle", "iso"];
+const INSTALLERS: &[&str] = if cfg!(windows) { &["exe", "msi", "msix", "msixbundle", "appx", "appxbundle", "iso"] } else { &["deb", "rpm", "exe", "msi", "iso"] };
 const ARCHIVES: &[&str] = &["zip", "rar", "7z"];
 const DAY: u64 = 864_000_000_000; // em unidades de 100 ns
 
@@ -116,7 +114,7 @@ pub fn cleanup_snoozed() -> bool {
 }
 
 pub fn tagged(c: u8) -> Vec<PathBuf> {
-    with_tags(|m| m.iter().filter(|(_, v)| **v == c).map(|(p, _)| PathBuf::from(p)).filter(|p| super::fs::is_shell(p) || p.exists()).collect())
+    with_tags(|m| m.iter().filter(|(_, v)| **v == c).map(|(p, _)| PathBuf::from(p)).filter(|p| super::fs::is_shell(p) || existe(p)).collect())
 }
 
 /// Marcadores que têm alguma coisa.
@@ -204,6 +202,7 @@ fn toggle_pinned(mut v: Vec<PathBuf>, p: &Path, pin: bool) -> Vec<PathBuf> {
 mod testes_fixados {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn fixar_e_desafixar() {
         let a = PathBuf::from(r"C:\Projetos");
@@ -245,7 +244,7 @@ pub fn batch_rename(items: &[PathBuf], base: &str) -> Result<Vec<(PathBuf, PathB
         return Err("Nome inválido".into());
     }
     let plan = batch_names(items, base);
-    if plan.iter().any(|(from, to)| to.exists() && !items.iter().any(|i| i == to) && from != to) {
+    if plan.iter().any(|(from, to)| existe(to) && !items.iter().any(|i| i == to) && from != to) {
         return Err("Já existe um arquivo com um desses nomes".into());
     }
     Ok(rename_pairs(&plan))
@@ -257,13 +256,13 @@ pub fn rename_pairs(plan: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
     let mut temp = Vec::new();
     for (k, (from, _)) in plan.iter().enumerate() {
         let t = from.with_file_name(format!(".ilhota-renomeando-{k}-{}", std::process::id()));
-        if std::fs::rename(from, &t).is_ok() {
+        if renomear(from, &t).is_ok() {
             temp.push((t, k));
         }
     }
     let mut ok = Vec::new();
     for (t, k) in temp {
-        if std::fs::rename(&t, &plan[k].1).is_ok() {
+        if renomear(&t, &plan[k].1).is_ok() {
             ok.push(plan[k].clone());
         } else {
             // o arquivo pode estar seguro por antivírus ou indexador: tenta mais algumas vezes
@@ -271,7 +270,7 @@ pub fn rename_pairs(plan: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
                 if tentativa > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                std::fs::rename(&t, &plan[k].0).is_ok()
+                renomear(&t, &plan[k].0).is_ok()
             });
             if !voltou {
                 crate::log(&format!("renomear em lote: {} ficou com o nome temporário", t.display()));
@@ -285,12 +284,12 @@ pub fn rename_pairs(plan: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
 
 /// O caminho, ou "nome (2).ext", "nome (3).ext"... se já existir.
 pub(super) fn unique(p: PathBuf) -> PathBuf {
-    if !p.exists() {
+    if !existe(&p) {
         return p;
     }
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|c| !c.exists()).unwrap_or(p)
+    (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|c| !existe(c)).unwrap_or(p)
 }
 
 // ---------- converter imagens ----------
@@ -303,6 +302,7 @@ pub fn is_image(p: &Path) -> bool {
 /// Converte para PNG (`png`) ou JPG; o original fica. Devolve o arquivo novo.
 /// Pixels BGRA (sem pré-multiplicar) viram BGR sobre fundo branco: o transparente
 /// sai branco no JPG, e não com a cor escondida (quase sempre preta).
+#[cfg(windows)]
 fn sobre_branco(bgra: &[u8]) -> Vec<u8> {
     bgra.chunks_exact(4)
         .flat_map(|p| {
@@ -312,6 +312,10 @@ fn sobre_branco(bgra: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+pub use super::miniaturas::converter as convert_image;
+
+#[cfg(windows)]
 pub fn convert_image(src: &Path, png: bool) -> Result<PathBuf, String> {
     use windows::core::HSTRING;
     use windows::Win32::Graphics::Imaging::*;
@@ -365,6 +369,7 @@ pub fn convert_image(src: &Path, png: bool) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn transparente_vira_branco_no_jpg() {
         assert_eq!(sobre_branco(&[0, 0, 0, 0]), vec![255, 255, 255]); // totalmente transparente
@@ -391,6 +396,7 @@ mod tests {
         assert_eq!(got, ["Setup.exe", "Jogo.zip"]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn names() {
         let items: Vec<PathBuf> = (0..12).map(|i| PathBuf::from(format!(r"C:\f\img{i}.JPG"))).collect();
@@ -401,6 +407,7 @@ mod tests {
         assert_eq!(one[0].1, PathBuf::from(r"C:\f\X (1)"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn tag_file() {
         let m = parse_tags("0\tC:\\A\\b.txt\n9\tC:\\x\nlixo\n4\tC:\\Fotos\n");
@@ -436,6 +443,7 @@ mod tests {
         bmp.extend_from_slice(&[0, 0, 255, 0]);
         let src = dir.join("ponto.bmp");
         std::fs::write(&src, bmp).unwrap();
+        #[cfg(windows)]
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }

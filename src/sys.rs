@@ -91,6 +91,14 @@ pub struct Sys {
     pub state: Arc<Mutex<State>>,
 }
 
+#[cfg(target_os = "linux")]
+#[path = "linux/sistema.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{bloquear, tela_de_energia};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{baterias_bt, proxy};
+
 #[cfg(windows)]
 impl Sys {
     pub fn start(hwnd: isize, notifications: bool) -> Sys {

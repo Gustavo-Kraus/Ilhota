@@ -2,19 +2,35 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 
+#[cfg(windows)]
 use windows::core::{w, Result, HSTRING, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_LAST_WRITE};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
+#[cfg(windows)]
+use windows::Win32::System::SystemInformation::GetLocalTime;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+#[cfg(windows)]
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[cfg(target_os = "linux")]
+use linux::ponte::{self as windows, Win32::Foundation::*, *};
 
 use config::Config;
 use media::{Cmd, Media, NowPlaying};
@@ -54,6 +70,7 @@ mod retrato;
 #[path = "win_app/inicio.rs"]
 mod inicio;
 
+#[cfg(windows)]
 use inicio::main;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -147,6 +164,7 @@ struct App {
     cfg: Config,
     theme: Theme,
     r: Renderer,
+    #[cfg(windows)]
     sr: Renderer,
     media: Media,
     now: Option<NowPlaying>,
@@ -162,6 +180,7 @@ struct App {
     osd_glyph: char,
     osd_title: String,
     osd_sub: String,
+    #[cfg(windows)]
     kb_hook: HHOOK,
     // Bluetooth, rede, notificações
     sys: sys::Sys,
@@ -391,6 +410,7 @@ static HOOK_DOCK: AtomicBool = AtomicBool::new(false);
 static HOOK_EXPLORER: AtomicBool = AtomicBool::new(false);
 const WM_WIN_E: u32 = WM_APP + 90;
 
+#[cfg(windows)]
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && HOOK_EXPLORER.load(Ordering::Relaxed) {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
@@ -488,19 +508,19 @@ impl App {
     fn layout(&mut self) {
         let s = self.scale();
         self.r.set_scale(s);
-        self.sr.set_scale(s);
         let (w, h) = window_size(&self.cfg, s, self.set_big);
-        let _ = self.r.resize(w, h);
-        let _ = self.sr.resize(w, h);
-        unsafe {
-            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            let m = mi.rcMonitor;
-            let center = m.left + ((m.right - m.left) as f32 * self.cfg.position_x.clamp(0.0, 1.0)) as i32;
-            self.win_x = (center - w / 2).clamp(m.left, (m.right - w).max(m.left));
-            self.win_y = m.top;
+        #[cfg(target_os = "linux")]
+        let (w, h) = self.r.mede(w, h); // os pixels são da janela, que muda junto
+        #[cfg(windows)]
+        {
+            self.sr.set_scale(s);
+            let _ = self.r.resize(w, h);
+            let _ = self.sr.resize(w, h);
         }
+        let m = Self::primary_rect();
+        let center = m.left + ((m.right - m.left) as f32 * self.cfg.position_x.clamp(0.0, 1.0)) as i32;
+        self.win_x = (center - w / 2).clamp(m.left, (m.right - w).max(m.left));
+        self.win_y = m.top;
     }
 
     /// Onde a janela fica no modo jogo: no canto escolhido do monitor principal.
@@ -525,7 +545,18 @@ impl App {
         Some((st.elapsed().as_secs_f32() * speed) % self.marquee_len.max(1.0))
     }
 
+    /// No Linux só marca: o desenho sai uma vez por quadro do monitor (`linux/ilha.rs`).
+    #[cfg(target_os = "linux")]
     fn paint(&mut self) {
+        linux::ilha::pintar();
+    }
+
+    #[cfg(windows)]
+    fn paint(&mut self) {
+        self.pinta_agora();
+    }
+
+    fn pinta_agora(&mut self) {
         self.push_dock_timer();
         if let Some(g) = &self.game {
             let fst = g.fps.as_ref().and_then(|f| f.stats(g.pid, 40));
@@ -548,19 +579,19 @@ impl App {
             };
             self.r.begin();
             ui::draw_strip(&mut self.r, &self.cfg, &self.theme, label.as_deref(), &st, &ex);
-            let (gx, gy) = self.strip_origin();
-            let _ = self.r.present(self.hwnd, gx, gy);
-            self.sr.begin();
-            let _ = self.sr.present(self.shadow_hwnd, gx, gy);
+            #[cfg(windows)]
+            {
+                let (gx, gy) = self.strip_origin();
+                let _ = self.r.present(self.hwnd, gx, gy);
+                self.sr.begin();
+                let _ = self.sr.present(self.shadow_hwnd, gx, gy);
+            }
             self.hits.clear();
             return;
         }
         let now = self.now.clone();
         let stats = self.sampler.current;
-        let now_ft = unsafe {
-            let f = GetSystemTimeAsFileTime();
-            ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
-        };
+        let now_ft = platform::filetime_now();
         let peek_only = self.cfg.auto_hide && !self.hovering && self.open.value <= 0.001 && !self.open.active && self.osd.value <= 0.001 && !self.osd.active;
         // modo seguro: o projeto e o trecho do comando/resposta do Claude não vão para a ilha ("Trabalhando")
         let seguro = obs::seguro();
@@ -675,6 +706,10 @@ impl App {
             &self.cfg
         };
         let (media_mix, claude_view, transfer_view, pill_timer, badge) = if face_only { (0.0, None, None, ui::Focus::default(), None) } else { (self.mix.value.max(self.claude_mix.value), claude_view, transfer_view, pill_timer, badge) };
+        #[cfg(target_os = "linux")]
+        let bateria = if self.tab == Tab::Battery { crate::linux::energia::ultimo() } else { None };
+        #[cfg(windows)]
+        let bateria: Option<std::sync::Arc<crate::bateria::Dados>> = None;
         let frame = ui::Frame {
             cfg: cfg_view,
             theme: &self.theme,
@@ -722,6 +757,7 @@ impl App {
             pill_timer,
             quick,
             batteries: &bats,
+            bateria: bateria.as_deref(),
             activities: &self.act_list,
             spotify: spot_on.then(|| ui::SpotView { liked: self.spot.liked, next: spot_next.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) }),
             face: face_view,
@@ -740,34 +776,45 @@ impl App {
             home: &self.home_now,
             football: football_text.as_deref(),
         };
-        self.r.begin();
-        self.hits = ui::draw(&mut self.r, &frame);
-        if let Err(e) = self.r.present(self.hwnd, self.win_x, self.win_y) {
-            eprintln!("present: {e:?}");
-        }
-
-        if self.skip_shadow {
-            self.update_live();
-            return;
-        }
-        // sombra numa janela separada que ignora o mouse
-        self.sr.begin();
-        if self.cfg.shadow && !peek_only {
-            let s = self.sr.scale;
+        // no Windows a sombra é outra janela, que ignora o mouse; no Linux sai no mesmo quadro
+        let sombra = (self.cfg.shadow && !peek_only).then(|| {
+            let (s, w) = (self.r.scale, self.r.width as f32);
+            let notice = self.osd_kind == OsdKind::Notice;
             let shape = if face_only {
-                ui::island_shape(cfg_view, s, self.sr.width as f32, self.open.value, 0.0, self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, 0.0, self.set_mix.value, self.size_mix.value)
+                ui::island_shape(cfg_view, s, w, self.open.value, 0.0, self.fit_w.value, self.osd.value, notice, 0.0, self.set_mix.value, self.size_mix.value)
             } else {
-                ui::island_shape(&self.cfg, s, self.sr.width as f32, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, self.osd_kind == OsdKind::Notice, self.lyrics_mix.value, self.set_mix.value, self.size_mix.value)
+                ui::island_shape(&self.cfg, s, w, self.open.value, self.mix.value.max(self.claude_mix.value), self.fit_w.value, self.osd.value, notice, self.lyrics_mix.value, self.set_mix.value, self.size_mix.value)
             };
             let k = 0.6 + 0.4 * self.open.value.clamp(0.0, 1.0);
-            self.sr.shadow(&shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity);
+            (shape, self.cfg.shadow_size * s * k, self.cfg.shadow_opacity)
+        });
+        self.r.begin();
+        #[cfg(target_os = "linux")]
+        if let Some((shape, tam, op)) = &sombra {
+            self.r.shadow(shape, *tam, *op);
         }
-        let _ = self.sr.present(self.shadow_hwnd, self.win_x, self.win_y);
+        self.hits = ui::draw(&mut self.r, &frame);
+        #[cfg(windows)]
+        {
+            if let Err(e) = self.r.present(self.hwnd, self.win_x, self.win_y) {
+                eprintln!("present: {e:?}");
+            }
+            if self.skip_shadow {
+                self.update_live();
+                return;
+            }
+            self.sr.begin();
+            if let Some((shape, tam, op)) = &sombra {
+                self.sr.shadow(shape, *tam, *op);
+            }
+            let _ = self.sr.present(self.shadow_hwnd, self.win_x, self.win_y);
+        }
         self.schedule_lyric();
         self.update_live();
     }
 }
 
+#[cfg(windows)]
 fn show_windows(main: HWND, shadow: HWND) {
     unsafe {
         let _ = ShowWindow(shadow, SW_SHOWNOACTIVATE);
@@ -807,6 +854,7 @@ struct Online {
     busy: std::collections::HashSet<String>,
 }
 
+#[cfg(windows)]
 fn foreground_exe(pid: u32) -> Option<String> {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
@@ -860,6 +908,7 @@ fn hotkeys_key(cfg: &Config) -> String {
     format!("{}|{}|{}|{}|{}", cfg.explorer_hotkey, cfg.launcher_hotkey, cfg.ocr_hotkey, cfg.color_hotkey, cfg.audio_out_hotkey)
 }
 
+#[cfg(windows)]
 /// Segundos sem mexer no mouse/teclado.
 fn idle_secs() -> u32 {
     unsafe {
@@ -909,6 +958,7 @@ fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u16)> {
     (mods.0 != 0).then_some((mods, key))
 }
 
+#[cfg(windows)]
 /// Coloca texto na área de transferência (link do Meet). Falso se não deu (outro app a está segurando).
 fn set_clipboard(text: &str) -> bool {
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -939,6 +989,7 @@ fn set_clipboard(text: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn clipboard_text() -> Option<String> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -1011,7 +1062,7 @@ mod tests {
 
     #[test]
     fn hotkeys() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+        use super::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
         assert_eq!(super::parse_hotkey("Alt+X"), Some((MOD_ALT, b'X' as u16)));
         assert_eq!(super::parse_hotkey("ctrl + shift + e"), Some((MOD_CONTROL | MOD_SHIFT, b'E' as u16)));
         assert_eq!(super::parse_hotkey("Alt+F4").map(|(_, k)| k), Some(0x73));

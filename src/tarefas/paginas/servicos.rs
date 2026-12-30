@@ -1,18 +1,19 @@
-//! Página "Serviços": lista os serviços do Windows e, sempre com confirmação,
+//! Página "Serviços": lista os serviços do sistema e, sempre com confirmação,
 //! inicia, para, reinicia, muda o tipo de inicialização e exclui.
 
 #[path = "../comum.rs"]
 pub mod comum;
-#[path = "../sis_servicos.rs"]
+#[cfg_attr(windows, path = "../sis_servicos.rs")]
+#[cfg_attr(not(windows), path = "../sis_servicos_linux.rs")]
 mod sis;
 
 use crate::render::{Align, Rect};
+use crate::platform::por_sistema;
 use crate::tarefas::base::*;
-use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina};
+use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina, VK_DELETE, VK_DOWN, VK_UP};
 use comum::Vigia;
 use sis::{Acao, Servico, Tipo};
 use std::time::Duration;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_DOWN, VK_UP};
 
 const INICIAR: u16 = 1;
 const PARAR: u16 = 2;
@@ -23,10 +24,16 @@ const EXCLUIR: u16 = 5;
 const TIPO: u16 = 10;
 /// Menu do filtro: `ESTADO + índice em FILTROS`.
 const ESTADO: u16 = 20;
-const TIPOS: [Tipo; 4] = [Tipo::Automatico, Tipo::Atrasado, Tipo::Manual, Tipo::Desativado];
+#[cfg(windows)]
+const TIPOS: &[Tipo] = &[Tipo::Automatico, Tipo::Atrasado, Tipo::Manual, Tipo::Desativado];
+#[cfg(not(windows))]
+const TIPOS: &[Tipo] = &[Tipo::Automatico, Tipo::Manual, Tipo::Desativado];
 const FILTROS: [&str; 3] = ["Todos", "Em execução", "Parados"];
 const PARADO: u32 = 1;
 const RODANDO: u32 = 4;
+// só no Linux
+const CONCLUIDO: u32 = 8;
+const FALHOU: u32 = 9;
 
 fn estado_nome(e: u32) -> &'static str {
     match e {
@@ -37,6 +44,8 @@ fn estado_nome(e: u32) -> &'static str {
         5 => "Retomando",
         6 => "Pausando",
         7 => "Pausado",
+        CONCLUIDO => "Concluído",
+        FALHOU => "Falhou",
         _ => "—",
     }
 }
@@ -74,7 +83,7 @@ impl Servicos {
                 let s = &self.lista[i];
                 let estado = match self.filtro {
                     1 => s.estado == RODANDO,
-                    2 => s.estado == PARADO,
+                    2 => s.estado == PARADO || s.estado == FALHOU,
                     _ => true,
                 };
                 estado && (b.is_empty() || [&s.titulo, &s.nome, &s.descricao].iter().any(|t| t.to_lowercase().contains(&b)) || (s.pid != 0 && s.pid.to_string() == b))
@@ -106,10 +115,11 @@ impl Servicos {
 
     fn pode(&self, acao: Acao) -> bool {
         self.selecionado().is_some_and(|s| match acao {
-            Acao::Iniciar => s.estado == PARADO && s.tipo != Tipo::Desativado,
+            Acao::Iniciar => (s.estado == PARADO || s.estado == FALHOU) && s.tipo != Tipo::Desativado,
             Acao::Parar | Acao::Reiniciar => s.estado == RODANDO,
-            Acao::Mudar(t) => s.tipo != t,
-            Acao::Excluir => true,
+            Acao::Mudar(t) => s.tipo != t && sis::muda_para(s.tipo, t),
+            // a unidade é do pacote: quem a tira é o gerenciador de pacotes
+            Acao::Excluir => cfg!(windows),
         })
     }
 
@@ -122,9 +132,9 @@ impl Servicos {
         let (nome, titulo) = (s.nome.clone(), s.titulo.clone());
         let (cab, texto) = match acao {
             Acao::Iniciar => ("Iniciar serviço", format!("Iniciar \"{titulo}\"?")),
-            Acao::Parar => ("Parar serviço", format!("Parar \"{titulo}\"? Programas que dependem dele podem falhar.")),
-            Acao::Reiniciar => ("Reiniciar serviço", format!("Reiniciar \"{titulo}\"?")),
-            Acao::Mudar(t) => ("Tipo de inicialização", format!("Mudar \"{titulo}\" para \"{}\"?", t.nome())),
+            Acao::Parar => ("Parar serviço", format!("Parar \"{titulo}\"? Programas que dependem dele podem falhar.{}", sis::risco(&nome))),
+            Acao::Reiniciar => ("Reiniciar serviço", format!("Reiniciar \"{titulo}\"?{}", sis::risco(&nome))),
+            Acao::Mudar(t) => ("Tipo de inicialização", format!("Mudar \"{titulo}\" para \"{}\"?{}", t.nome(), if t == Tipo::Desativado { sis::risco(&nome) } else { "" })),
             Acao::Excluir => {
                 let mut t = format!("Excluir o serviço \"{titulo}\" ({nome})? O serviço e a configuração dele saem do Windows e isso não pode ser desfeito.");
                 if s.binario.to_lowercase().contains("\\windows\\") || s.binario.to_lowercase().contains("%systemroot%") {
@@ -144,11 +154,13 @@ impl Servicos {
         let item = |id: u16, texto: &str, a: Acao| ItemMenu { ativo: self.pode(a), ..ItemMenu::novo(id as u32, texto) };
         let tipo = self.selecionado().map(|s| s.tipo);
         let mut v = vec![item(INICIAR, "Iniciar", Acao::Iniciar), item(PARAR, "Parar", Acao::Parar), item(REINICIAR, "Reiniciar", Acao::Reiniciar), ItemMenu::novo(0, "")];
-        for (i, t) in TIPOS.into_iter().enumerate() {
-            v.push(ItemMenu { marcado: tipo == Some(t), ..ItemMenu::novo((TIPO as usize + i) as u32, t.nome()) });
+        for (i, &t) in TIPOS.iter().enumerate() {
+            v.push(ItemMenu { marcado: tipo == Some(t), ativo: tipo.is_some_and(|a| a == t || sis::muda_para(a, t)), ..ItemMenu::novo((TIPO as usize + i) as u32, t.nome()) });
         }
-        v.push(ItemMenu::novo(0, ""));
-        v.push(item(EXCLUIR, "Excluir serviço", Acao::Excluir));
+        if cfg!(windows) {
+            v.push(ItemMenu::novo(0, ""));
+            v.push(item(EXCLUIR, "Excluir serviço", Acao::Excluir));
+        }
         v
     }
 
@@ -177,15 +189,15 @@ impl Pagina for Servicos {
         let v = self.visiveis();
         let rodando = self.lista.iter().filter(|s| s.estado == RODANDO).count();
         let contagem = if self.carregado { format!("{rodando} de {} em execução", self.lista.len()) } else { "Carregando…".into() };
-        let dentro = comum::cartao_com_rodape(ui, area, &contagem, "A maioria das mudanças em serviços exige administrador.", self.aviso.as_deref());
+        let dentro = comum::cartao_com_rodape(ui, area, &contagem, por_sistema("A maioria das mudanças em serviços exige administrador.", "Os do sistema pedem a senha de administrador; os do usuário, não."), self.aviso.as_deref());
         let col = |titulo, largura, alinhar| Coluna { titulo, total: None, largura, alinhar };
         let colunas = [
             col("Serviço", 242.0, Align::Left),
-            col("Nome", 148.0, Align::Left),
+            col("Nome", if cfg!(windows) { 148.0 } else { 210.0 }, Align::Left),
             col("PID", 62.0, Align::Right),
             col("Status", 110.0, Align::Left),
-            col("Tipo de inicialização", 240.0, Align::Left),
-            col("Descrição", 0.0, Align::Left),
+            col("Tipo de inicialização", if cfg!(windows) { 240.0 } else { 170.0 }, Align::Left),
+            col(por_sistema("Descrição", "Arquivo da unidade"), 0.0, Align::Left),
         ];
         let (lista, sel) = (&self.lista, &self.sel);
         ui.tabela(
@@ -204,7 +216,8 @@ impl Pagina for Servicos {
                 }
                 let bolinha = match s.estado {
                     RODANDO => cor::REDE,
-                    PARADO => cor::TEXTO3,
+                    PARADO | CONCLUIDO => cor::TEXTO3,
+                    FALHOU => cor::PERIGO,
                     _ => cor::DISCO,
                 };
                 ui.r.circle(cel[3].x + ui.px(3.0), linha.y + linha.h / 2.0, 3.5 * ui.r.scale, bolinha);
@@ -257,7 +270,7 @@ impl Pagina for Servicos {
             PARAR => self.pedir(Acao::Parar),
             REINICIAR => self.pedir(Acao::Reiniciar),
             EXCLUIR => self.pedir(Acao::Excluir),
-            i if (TIPO..TIPO + 4).contains(&i) => self.pedir(Acao::Mudar(TIPOS[(i - TIPO) as usize])),
+            i if (TIPO..TIPO + TIPOS.len() as u16).contains(&i) => self.pedir(Acao::Mudar(TIPOS[(i - TIPO) as usize])),
             i if (ESTADO..ESTADO + 3).contains(&i) => {
                 self.filtro = (i - ESTADO) as usize;
                 self.rol.pos = 0.0;
@@ -295,7 +308,7 @@ impl Pagina for Servicos {
     }
 
     fn dica_busca(&self) -> Option<&'static str> {
-        Some("Pesquisar por nome, descrição ou PID")
+        Some(por_sistema("Pesquisar por nome, descrição ou PID", "Pesquisar por nome, arquivo ou PID"))
     }
 
     fn busca(&mut self) -> Option<&mut String> {
@@ -314,7 +327,7 @@ impl Pagina for Servicos {
     }
 
     fn amostra(&mut self, _d: &Dados) {
-        if let Some(l) = self.vigia.passo(Duration::from_secs(2), sis::coletor) {
+        if let Some(l) = self.vigia.passo(Duration::from_secs(if cfg!(windows) { 2 } else { 4 }), sis::coletor) {
             self.receber_lista(l);
         }
     }
@@ -379,7 +392,8 @@ mod tests {
         p.dados_falsos();
         let d = Dados::default();
         assert!(matches!(p.clicar(Id::Botao(PARAR), &d), Efeito::Confirmar { .. }));
-        assert!(matches!(p.escolher((TIPO + 3) as u32, &d), Efeito::Confirmar { .. }));
+        assert!(matches!(p.escolher(TIPO as u32 + TIPOS.len() as u32 - 1, &d), Efeito::Confirmar { .. }));
+        #[cfg(windows)]
         assert!(matches!(p.escolher(EXCLUIR as u32, &d), Efeito::Confirmar { .. }));
     }
 }

@@ -340,7 +340,7 @@ impl Dock {
         let r = match kinds.get(i)? {
             Kind::Start => Some(Do::Main(1)),
             Kind::Files => Some(Do::Explorer),
-            Kind::Sep => None,
+            Kind::Sep | Kind::Battery => None,
             Kind::Trash => Some(Do::Launch("shell:RecycleBinFolder".to_string())),
             Kind::Tray => Some(Do::TrayPanel),
             Kind::Tasks => Some(Do::Main(10)),

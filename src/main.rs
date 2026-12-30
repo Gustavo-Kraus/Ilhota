@@ -11,6 +11,7 @@
 mod activity;
 mod api;
 mod claude;
+mod bateria;
 mod battery;
 mod compose;
 mod confete;
@@ -29,6 +30,8 @@ mod home;
 mod gcal;
 mod gputemp;
 mod http;
+#[cfg(target_os = "linux")]
+mod icones;
 mod launcher;
 mod launcher_sys;
 mod lyrics;
@@ -37,6 +40,7 @@ mod netspeed;
 mod notes;
 mod obs;
 mod phone;
+mod remoto;
 mod ping;
 #[allow(dead_code)]
 mod platform;
@@ -45,57 +49,53 @@ mod settings;
 mod tema;
 mod tour;
 mod stats;
-#[cfg(windows)]
 mod tarefas;
-#[cfg(windows)]
-mod paginas;
 mod sys;
 mod ui;
 mod update;
 mod weather;
+
+mod paginas;
+mod games;
+mod github;
+mod icon;
+mod layouts;
+mod saidas;
+mod shelf;
+mod spotify;
+mod transfer;
+mod explorer;
 
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
-mod ocr;
-#[cfg(windows)]
-mod layouts;
-#[cfg(windows)]
-mod games;
-#[cfg(windows)]
-mod dock_win;
-#[cfg(windows)]
 mod corsair;
 #[cfg(windows)]
-mod explorer;
+mod dock_win;
+#[cfg(target_os = "linux")]
+#[path = "dock_linux/mod.rs"]
+mod dock_win;
 #[cfg(windows)]
 mod fps;
 #[cfg(windows)]
-mod github;
-#[cfg(windows)]
-mod spotify;
-#[cfg(windows)]
 mod frames;
-#[cfg(windows)]
-mod privacy;
-#[cfg(windows)]
-mod shelf;
-#[cfg(windows)]
-mod transfer;
-#[cfg(windows)]
-mod icon;
 #[cfg(windows)]
 mod papel;
 #[cfg(windows)]
 mod install;
 #[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
+mod privacy;
+#[cfg(windows)]
 mod tray;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+use linux::{bandeja as tray, capturas as capture, fps, install, ocr, privacidade as privacy, quadros as frames, som as audio};
 
-#[cfg(windows)]
 include!("win_app.rs");
 
 #[cfg(target_os = "linux")]
@@ -103,6 +103,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if queda::comecar(&args) {
         return;
+    }
+    // askpass do ssh: a saída padrão é o cano por onde a resposta volta
+    if std::env::var_os("ILHOTA_SSH_ID").is_some() && args.len() == 2 {
+        std::process::exit(conexoes::askpass::rodar(&args[1]));
     }
     linux::main();
 }
@@ -174,11 +178,15 @@ fn edit_char(text: &mut String, caret: &mut usize, ch: u32) {
     *text = v.into_iter().collect();
 }
 
-/// Linux: texto da área de transferência (Wayland, pelo `wl-paste`).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn clipboard_text() -> Option<String> {
-    let o = std::process::Command::new("wl-paste").arg("-n").output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    linux::clip::texto()
+}
+
+/// Falso se não deu.
+#[cfg(target_os = "linux")]
+fn set_clipboard(text: &str) -> bool {
+    linux::clip::copiar(text)
 }
 
 #[cfg(test)]

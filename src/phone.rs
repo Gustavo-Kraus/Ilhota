@@ -168,11 +168,11 @@ struct Me {
     tcp_port: u16,
 }
 
-fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
     (s.len() % 2 == 0).then_some(())?;
     // get: arquivo estragado com acento não pode cortar no meio de uma letra (pânico)

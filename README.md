@@ -242,6 +242,9 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
     pelo próprio Windows), botão da bandeja (configurações rápidas, notificações, ícones da
     bandeja, Gerenciador de Tarefas) e relógio com bateria — clique abre um calendário com
     os próximos eventos da agenda.
+  - No Linux, a bateria do notebook tem ícone próprio ao lado do relógio (`dock_battery`) e
+    na ilha. O clique mostra quanto carregou e gastou por minuto, hora ou dia, consumo em
+    watts, tempo restante e saúde. O histórico é o do UPower (até 7 dias).
   - Gerenciador de tarefas próprio, no botão ao lado da bandeja (`dock_tasks`): processos
     (apps, árvore ou lista, com painel de detalhes; finalizar, suspender, prioridade), desempenho
     (CPU geral ou por núcleo, memória, discos, rede, GPU, bateria), serviços, inicialização,
@@ -253,7 +256,7 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
     com a lista de páginas ao lado, título e texto. Grava sozinha enquanto você digita, em
     `%APPDATA%\Ilhota\paginas` (um arquivo por página), e tem blocos (títulos, listas, tarefas, citação, subpáginas; menu pelo "/" ou "+"), lixeira com
     restauração, desfazer (Ctrl+Z), refazer
-    (Ctrl+Y ou Ctrl+Shift+Z) e copiar/colar. Só no Windows.
+    (Ctrl+Y ou Ctrl+Shift+Z) e copiar/colar.
   - Papéis de parede animados, no botão ao lado das Páginas (`dock_papeis`), no menu da
     bandeja ou no lançador ("papel de parede", "próximo papel", "pausar papel"): detalhes em
     [Papel de parede](#papel-de-parede). Só no Windows.
@@ -387,22 +390,25 @@ Release sem `.sig` ou com assinatura que não confere é ignorado.
 <details>
 <summary><b>🐧 Linux (KDE Plasma)</b></summary>
 
-Funciona no KDE Plasma (Wayland) e em compositores com `layer-shell` (Hyprland, Sway…).
-É o mesmo desenho do Windows, com o que já existe por lá:
+É a mesma Ilhota do Windows, com o mesmo código da ilha. Feita para o **KDE Plasma 6
+(Wayland)**, que é onde ela é testada; lista de janelas, atalhos globais, conta-gotas e
+layouts dependem do KWin.
 
-- Música de qualquer player MPRIS (Spotify, Firefox, Chromium, VLC, Elisa…): capa,
-  título, anterior / play-pause / próxima, barra de progresso clicável
-- Aba Hoje (clima), aba Letra (LRCLIB), CPU / RAM / bateria, relógio e o rostinho
-- Atualiza sozinha pelos Releases (`ilhota-linux-x86_64` + `.sha256` + `.sig`): no Linux
-  a troca acontece sem clique, assim que a versão é baixada e conferida (no Windows, o
-  aviso espera o clique)
+- A ilha inteira: música (MPRIS), letra, agenda, clima, controles, notificações, prateleira,
+  notas, atividades ao vivo, celular (KDE Connect), Discord, Conexões e o painel de configurações
+- Lançador, dock, explorador de arquivos, gerenciador de tarefas e Páginas
+- Atualiza sozinha pelos Releases (`ilhota-linux-x86_64` + `.sha256` + `.sig`), do mesmo jeito
+  do Windows
+- Configuração em `~/.config/ilhota/config.toml`; salvou, recarregou
 
-No Linux o equalizador é decorativo: não mede o áudio, então anima enquanto algo toca,
-mesmo em silêncio.
+O que muda no Linux:
 
-Ainda só no Windows: Bluetooth/rede, notificações, prateleira, celular, explorador,
-pop-ups de volume e o painel de configurações. No Linux a engrenagem abre o
-`~/.config/ilhota/config.toml` no editor; salvou, recarregou.
+- Alt+Espaço costuma ser do KRunner: nesse caso o lançador fica com Win+Alt+Espaço, e a ilha avisa
+- A dock não esconde o painel do Plasma: se ele fica embaixo, mude-o de lugar ou deixe-o ocultar
+  sozinho nas configurações do Plasma (ou desligue a dock nas da Ilhota)
+- Captura de tela usa o Spectacle; copiar texto da tela, o Tesseract (`tesseract-data-por`)
+- Não existem por lá: FPS nos jogos, fones Corsair pelo iCUE, contas do OneDrive e os menus que
+  programas do Windows põem no explorador
 
 Cada sistema tem o seu executável, compilado do mesmo código: `ilhota.exe` no Windows,
 `ilhota` no Linux (o código só do Windows nem entra no binário do Linux, e vice-versa).
@@ -428,8 +434,8 @@ Copia para `~/.local/bin/ilhota`, cria o atalho no menu e no início da sessão
 Ou baixe o `ilhota-linux-x86_64` do [último release](https://github.com/Gustavo-Kraus/Ilhota/releases/latest),
 `chmod +x` e rode com `--install`.
 
-Para testar: `ilhota --window` abre numa janela comum (compositor sem layer-shell),
-`ilhota --snapshot <pasta>` salva PNGs, `ILHOTA_DEBUG=1` mostra quadros por segundo.
+Para testar: `ilhota --snapshot <pasta>` salva PNGs; `ILHOTA_DIR=<pasta>` usa outra configuração
+sem mexer na sua.
 
 </details>
 

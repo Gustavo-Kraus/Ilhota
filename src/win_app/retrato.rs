@@ -4,6 +4,7 @@ use super::*;
 
 /// `ilhota --snapshot <pasta>`: desenha alguns estados em PNG, sem janela.
 pub(super) fn snapshot(dir: &str) -> Result<()> {
+    #[cfg(windows)]
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _ = std::fs::create_dir_all(dir);
     let s = 1.5;
@@ -29,10 +30,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
     let mut sys_st = sys::State { bt: Some(true), wifi: None, notif_access: true, ..Default::default() };
     sys_st.bt_devices.push(("1".into(), "MX Master 3S".into()));
     sys_st.net = sys::Net { connected: true, internet: true, wlan: false, name: "Ethernet".into(), bars: None };
-    let now_ft = unsafe {
-        let f = GetSystemTimeAsFileTime();
-        ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
-    };
+    let now_ft = platform::filetime_now();
     for (i, (app, title, body)) in [("WhatsApp", "Maria", "Chego em 10 minutos, pode descer"), ("Segurança do Windows", "Resumo do Microsoft Defender", "Nenhuma ameaça encontrada"), ("Outlook", "Reunião às 15h", "Sala 3 · Planejamento")].iter().enumerate() {
         sys_st.notifs.push(sys::Notif { id: i as u32, app: app.to_string(), title: title.to_string(), body: body.to_string(), time: now_ft - (i as i64 * 7 + 2) * 600_000_000 });
     }
@@ -89,7 +87,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         st.toggle(2);
         st.items
     };
-    let cases: [(&str, &Config, f32, bool, Option<f32>); 63] = [
+    let cases: [(&str, &Config, f32, bool, Option<f32>); 64] = [
         ("1-fechada-relogio", &island, 0.0, false, None),
         ("2-fechada-musica", &island, 0.0, true, None),
         ("3-fechada-rolando", &island, 0.0, true, Some(120.0)),
@@ -128,6 +126,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         ("35-controles-mixer", &island, 1.0, true, None),
         ("36-notas", &island, 1.0, false, None),
         ("72-ssh", &island, 1.0, false, None),
+        ("78-bateria", &island, 1.0, false, None),
         ("37-reuniao-fechada", &island, 0.0, false, None),
         ("38-reuniao-aberta", &island, 1.0, true, None),
         ("39-evento-chegando", &island, 0.0, true, None),
@@ -209,6 +208,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         }
         st.list
     };
+    let energia_demo = crate::bateria::exemplo();
     let bat_demo = vec![battery::Dev { name: "MX Master 3S".into(), pct: 50, kind: battery::Kind::Mouse }, battery::Dev { name: "HS80".into(), pct: 43, kind: battery::Kind::Headset }];
     let shelf_demo: Vec<std::path::PathBuf> = ["README.md", "Cargo.toml", "src", "config.default.toml", "docs"].iter().map(std::path::PathBuf::from).filter(|p| p.exists()).map(|p| std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)).collect();
     for (name, cfg, p, with_song, marquee) in cases {
@@ -229,6 +229,9 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
         if name.starts_with("23-") || name.starts_with("24-") {
             for p in &shelf_demo {
                 let key = format!("shelf:{}", p.display());
+                #[cfg(target_os = "linux")]
+                launcher_sys::poe_icone(&mut sr, &key, &p.to_string_lossy(), (48.0 * s) as u32);
+                #[cfg(windows)]
                 if let (Some(h), _) = explorer::shell::icon_and_type(p, p.is_dir(), true) {
                     sr.add_hicon(&key, h);
                     explorer::shell::destroy_icon(h);
@@ -252,7 +255,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             media,
             stats: &st,
             sys: &sys_st,
-            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("57-") { Tab::Controls } else if name.starts_with("51-") { Tab::Discord } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("72-") { Tab::Ssh } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") || name.starts_with("47-") || name.starts_with("53-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
+            tab: if name.starts_with("41-") { Tab::Controls } else if name.starts_with("30-") { Tab::Phone } else if name.starts_with("57-") { Tab::Controls } else if name.starts_with("51-") { Tab::Discord } else if name.starts_with("28-") { Tab::Activity } else if name.starts_with("18-") { Tab::Today } else if name.starts_with("9-") || name.starts_with("35-") { Tab::Controls } else if name.starts_with("36-") { Tab::Notes } else if name.starts_with("72-") { Tab::Ssh } else if name.starts_with("78-") { Tab::Battery } else if name.starts_with("10-") { Tab::Notifs } else if name.starts_with("14-") || name.starts_with("43-") || name.starts_with("47-") || name.starts_with("53-") { Tab::Today } else if name.starts_with("15-") { Tab::Lyrics } else if name.starts_with("23-") || name.starts_with("24-") { Tab::Shelf } else { Tab::Media },
             notif_scroll: 0,
             now_ft,
             clock: (14, 37, 2, 12, 3),
@@ -297,6 +300,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             pill_timer: if name.starts_with("26-") { ui::Focus { left: 272, running: true, active: true, ..Default::default() } } else { ui::Focus::default() },
             quick: if name.starts_with("9-") { ui::Quick { timer: Some((true, 272)), timer_min: 5, sw: Some((false, 83)) } } else { ui::Quick { timer: None, timer_min: 5, sw: None } },
             batteries: &bat_demo,
+            bateria: Some(&energia_demo),
             activities: if name.starts_with("28-") { &act_demo } else { &[] },
             spotify: if name.starts_with("5-") { Some(ui::SpotView { liked: Some(true), next: Some(("Outra música", "Artista")) }) } else { None },
             confetti: name.starts_with("73-").then_some(0.5),
@@ -472,19 +476,21 @@ BTC 275,5 mil  ▼7,9%"),
         }
     }
     // janela "Conexões" (dados falsos): 70-conexoes.png e 71-conexao-editar.png
-    conexoes::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    conexoes::janela::snapshot(dir).map_err(erro)?;
     // gerenciador de tarefas (dados falsos): 80 a 89
-    tarefas::janela::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    tarefas::janela::snapshot(dir).map_err(erro)?;
     // Páginas (dados falsos): 90 e 91
-    paginas::desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
-    paginas::quadro_desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    paginas::desenho::snapshot(dir).map_err(erro)?;
+    paginas::quadro_desenho::snapshot(dir).map_err(erro)?;
     // galeria de papéis de parede (dados falsos): 95 a 98
-    crate::papel::desenho::snapshot(dir).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147467259), e))?;
+    #[cfg(windows)]
+    crate::papel::desenho::snapshot(dir).map_err(erro)?;
     Ok(())
 }
 
 /// `ilhota --strip-snapshot <png>`: a faixa de FPS sobre um fundo.
 pub(super) fn strip_snapshot(out: &str) -> Result<()> {
+    #[cfg(windows)]
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let cfg = Config::default();
     let theme = Theme::from(&cfg);
@@ -496,4 +502,13 @@ pub(super) fn strip_snapshot(out: &str) -> Result<()> {
     let ex = ui::StripExtra { gpu_temp: Some(71), voice: Some(true), low: vec![("HS80".into(), 12)], msg: Some("Build terminou · 2:13".into()), gpu_util: None, vram: Some((6_550_000_000, 12_884_901_888)), low1: Some(58.0), frames, ping: Some(crate::ping::Medida { ms: 38, jitter: 4, perda: 0 }) };
     ui::draw_strip(&mut r, &cfg, &theme, Some("144 FPS"), &st, &ex);
     r.save_png(out)
+}
+
+#[cfg(windows)]
+fn erro(e: String) -> windows::core::Error {
+    windows::core::Error::new(windows::core::HRESULT(-2147467259), e)
+}
+#[cfg(target_os = "linux")]
+fn erro(e: String) -> String {
+    e
 }

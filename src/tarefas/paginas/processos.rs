@@ -4,10 +4,11 @@
 use crate::render::{Align, Color, Rect};
 use crate::tarefas::ajustes::Ajustes;
 use crate::tarefas::base::*;
-use crate::tarefas::coleta::{agir, atualizar, detalhes, empresa, encerrar, trazer_a_frente, Acao, Detalhes, Proc, PRIORIDADES, TEMPO_REAL};
-use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina};
+use crate::tarefas::coleta::{agir, atualizar, detalhes, empresa, encerrar, Acao, Alvo, Detalhes, Proc, PRIORIDADES, TEMPO_REAL};
+use crate::tarefas::pagina::{Dados, Efeito, ItemMenu, Pagina, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP};
+use super::servicos::comum::abrir_local;
+use crate::platform::por_sistema;
 use std::collections::{HashMap, HashSet, VecDeque};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP};
 
 // botões (`Id::Botao`)
 const FINALIZAR: u16 = 1;
@@ -32,6 +33,8 @@ const COPIAR_NOME: u32 = 27;
 const COPIAR_PID: u32 = 28;
 const COPIAR_CAMINHO: u32 = 29;
 const COPIAR_LINHA: u32 = 30;
+/// Linux: SIGKILL (no Windows, finalizar já é isso).
+const FORCAR: u32 = 31;
 /// + índice em `PRIORIDADES`.
 const PRIO: u32 = 100;
 
@@ -42,6 +45,8 @@ const FAIXA_H: f32 = 128.0;
 const PAINEL_W: f32 = 348.0;
 /// Janela mais estreita que isto não tem lugar para o painel.
 const PAINEL_MIN: f32 = 1100.0;
+
+const RISCO: &str = por_sistema("um processo do Windows. Finalizar pode travar ou desligar o computador", "um processo do sistema ou da sua sessão. Fechar pode travar o computador ou encerrar a sessão");
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum Col {
@@ -67,7 +72,7 @@ enum Visao {
 
 #[derive(Clone, PartialEq, Debug)]
 enum Sel {
-    /// Todos os processos do mesmo programa (exe em minúsculas).
+    /// Todos os processos do mesmo programa (`Proc::grupo`).
     Grupo(String),
     Proc(u32),
 }
@@ -95,10 +100,10 @@ impl Nums {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Item {
     pid: u32,
-    /// Nome do arquivo, como o Windows escreve.
+    /// Nome do arquivo.
     arquivo: String,
     titulo: String,
-    caminho: String,
+    icone: String,
     n: Nums,
     suspenso: bool,
     eficiencia: bool,
@@ -109,7 +114,7 @@ struct Item {
 
 impl Item {
     fn de(p: &Proc) -> Item {
-        Item { pid: p.pid, arquivo: p.exe.clone(), titulo: p.titulo.clone(), caminho: p.caminho.clone(), n: Nums::de(p), suspenso: p.suspenso, eficiencia: p.eficiencia, nivel: 0, aberto: false }
+        Item { pid: p.pid, arquivo: p.exe.clone(), titulo: p.titulo.clone(), icone: p.chave_icone().into(), n: Nums::de(p), suspenso: p.suspenso, eficiencia: p.eficiencia, nivel: 0, aberto: false }
     }
 }
 
@@ -152,7 +157,7 @@ pub struct Processos {
     /// amostra nova já tenha reordenado a lista.
     pintadas: Vec<Linha>,
     /// Alvos esperando o "Sim" da pergunta.
-    pendente: Option<(Pendente, Vec<(u32, String)>)>,
+    pendente: Option<(Pendente, Vec<Alvo>)>,
     /// Ficha do processo do painel: (pid, dados).
     ficha: Option<(u32, Detalhes)>,
     /// CPU e memória da seleção, para os mini gráficos.
@@ -169,11 +174,33 @@ fn sel_de(l: &Linha) -> Option<Sel> {
 }
 
 /// Fechar um destes derruba o Windows (ou a sessão): pede confirmação.
+#[cfg(windows)]
 pub fn critico(pid: u32, exe: &str) -> bool {
     pid <= 4 || ["system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "services.exe", "lsass.exe", "winlogon.exe", "dwm.exe"].contains(&exe.to_lowercase().as_str())
 }
 
+/// Fechar um destes derruba o sistema ou a sessão: pede confirmação.
+#[cfg(not(windows))]
+pub fn critico(pid: u32, exe: &str) -> bool {
+    const SESSAO: [&str; 20] = [
+        "kwin_wayland", "kwin_wayland_wrapper", "kwin_x11", "plasmashell", "ksmserver", "startplasma-wayland", "startplasma-x11", "kded6", "dbus-broker", "dbus-broker-launch", "dbus-daemon", "Xwayland", "Xorg", "sddm", "sddm-helper", "plasmalogin", "polkitd", "gnome-shell", "Hyprland", "sway",
+    ];
+    pid <= 2 || SESSAO.contains(&exe) || exe == "(sd-pam)" || exe.starts_with("systemd")
+}
+
+/// Do kernel, de outro usuário (sem caminho) ou peça interna do ambiente.
+#[cfg(not(windows))]
+fn do_sistema(p: &Proc) -> bool {
+    p.app == crate::tarefas::tipos::KERNEL || p.caminho.is_empty() || (p.app.is_empty() && p.caminho.starts_with("/usr/lib"))
+}
+
+/// A própria Ilhota (no Linux, também a que está aberta em outro processo).
+fn ilhota(a: &Alvo) -> bool {
+    a.0 == std::process::id() || (cfg!(not(windows)) && a.1 == "ilhota")
+}
+
 /// Componente do Windows (ou protegido, sem caminho); o Explorer e os consoles aparecem sempre.
+#[cfg(windows)]
 fn do_sistema(p: &Proc) -> bool {
     if ["explorer.exe", "cmd.exe", "conhost.exe", "openconsole.exe", "powershell.exe", "pwsh.exe"].contains(&p.exe.to_lowercase().as_str()) {
         return false;
@@ -182,7 +209,7 @@ fn do_sistema(p: &Proc) -> bool {
     p.caminho.is_empty() || p.caminho.to_lowercase().starts_with(&windir)
 }
 
-/// `f` é filho de `p`? O pai tem de ser mais velho: o Windows reaproveita PIDs.
+/// `f` é filho de `p`? O pai tem de ser mais velho: os PIDs são reaproveitados.
 fn filho_de(f: &Proc, p: &Proc) -> bool {
     f.pai == p.pid && f.pid != p.pid && p.criado <= f.criado
 }
@@ -208,6 +235,11 @@ fn area_de_transferencia(texto: String) -> Efeito {
 }
 
 impl Processos {
+    pub fn inicial() -> Processos {
+        // no Linux tudo descende do 1: a árvore já começa com ele aberto
+        Processos { ramos: (!cfg!(windows)).then_some(1).into_iter().collect(), ..Default::default() }
+    }
+
     fn ordenar(&self, a: (&str, u32, Nums), b: (&str, u32, Nums)) -> std::cmp::Ordering {
         // números: o maior primeiro; nome e PID: crescente
         let o = match self.col {
@@ -242,12 +274,12 @@ impl Processos {
         }
     }
 
-    /// Agrupa por exe e separa quem tem janela.
+    /// Agrupa por programa e separa quem tem janela.
     fn linhas_apps(&self, procs: &[&Proc], busca: &str) -> Vec<Linha> {
         let mut grupos: Vec<(String, Vec<&Proc>)> = Vec::new();
         let mut onde = HashMap::new();
         for p in procs {
-            let exe = p.exe.to_lowercase();
+            let exe = p.grupo();
             let i = *onde.entry(exe.clone()).or_insert_with(|| {
                 grupos.push((exe, Vec::new()));
                 grupos.len() - 1
@@ -330,20 +362,20 @@ impl Processos {
             .iter()
             .filter(|p| {
                 sel.iter().any(|s| match s {
-                    Sel::Grupo(e) => p.exe.to_lowercase() == *e,
+                    Sel::Grupo(e) => p.grupo() == *e,
                     Sel::Proc(id) => p.pid == *id,
                 })
             })
             .collect()
     }
 
-    /// Os processos que "Finalizar tarefa" fecharia: (pid, exe).
-    fn alvos(&self, procs: &[Proc]) -> Vec<(u32, String)> {
-        self.escolhidos(procs).into_iter().map(|p| (p.pid, p.exe.clone())).collect()
+    /// Os processos que "Finalizar tarefa" fecharia.
+    fn alvos(&self, procs: &[Proc]) -> Vec<Alvo> {
+        self.escolhidos(procs).into_iter().map(Proc::alvo).collect()
     }
 
     /// Os escolhidos e todos os descendentes.
-    fn arvore(&self, procs: &[Proc]) -> Vec<(u32, String)> {
+    fn arvore(&self, procs: &[Proc]) -> Vec<Alvo> {
         let filhos = filhos_por_pai(&procs.iter().collect::<Vec<_>>());
         let mut fila = self.escolhidos(procs);
         let mut vistos: HashSet<u32> = fila.iter().map(|p| p.pid).collect();
@@ -356,11 +388,11 @@ impl Processos {
             }
             i += 1;
         }
-        fila.into_iter().map(|p| (p.pid, p.exe.clone())).collect()
+        fila.into_iter().map(Proc::alvo).collect()
     }
 
     /// Guarda o pedido e pergunta, se `texto` disser o quê; senão, executa já.
-    fn pedir(&mut self, o_que: Pendente, alvos: Vec<(u32, String)>, titulo: &str, texto: Option<String>) -> Efeito {
+    fn pedir(&mut self, o_que: Pendente, alvos: Vec<Alvo>, titulo: &str, texto: Option<String>) -> Efeito {
         self.aviso = None;
         self.pendente = Some((o_que, alvos));
         match texto {
@@ -374,8 +406,7 @@ impl Processos {
             None => Efeito::Nada,
             Some((Pendente::Encerrar, mut alvos)) => {
                 // a Ilhota por último, senão os outros ficam sem fechar
-                let eu = std::process::id();
-                alvos.sort_by_key(|(pid, _)| *pid == eu);
+                alvos.sort_by_key(ilhota);
                 Efeito::Executar { codigo: FINALIZAR as u32, acao: Box::new(move || encerrar(&alvos)) }
             }
             Some((Pendente::Agir(a), alvos)) => Efeito::Executar { codigo: OUTRA, acao: Box::new(move || agir(&alvos, a)) },
@@ -389,10 +420,10 @@ impl Processos {
         if alvos.is_empty() {
             return Efeito::Nada;
         }
-        let sistema = alvos.iter().find(|(pid, exe)| critico(*pid, exe));
-        let ilhota = alvos.iter().any(|(pid, _)| *pid == std::process::id());
-        let texto = if let Some((_, exe)) = sistema {
-            Some(format!("\"{exe}\" é um processo do Windows. Finalizar pode travar ou desligar o computador e você perde o que não salvou.\n\nFinalizar mesmo assim?"))
+        let sistema = alvos.iter().find(|(pid, exe, _)| critico(*pid, exe));
+        let ilhota = alvos.iter().any(ilhota);
+        let texto = if let Some((_, exe, _)) = sistema {
+            Some(format!("\"{exe}\" é {RISCO} e você perde o que não salvou.\n\nFinalizar mesmo assim?"))
         } else if ilhota {
             Some("Isto fecha a própria Ilhota (ilha, dock e este gerenciador).\n\nFinalizar mesmo assim?".to_string())
         } else if arvore {
@@ -411,11 +442,11 @@ impl Processos {
         if alvos.is_empty() {
             return Efeito::Nada;
         }
-        let sistema = alvos.iter().any(|(pid, exe)| critico(*pid, exe));
-        let ilhota = alvos.iter().any(|(pid, _)| *pid == std::process::id());
+        let sistema = alvos.iter().any(|(pid, exe, _)| critico(*pid, exe));
+        let ilhota = alvos.iter().any(ilhota);
         // suspender a si mesma não teria volta; suspender o sistema trava tudo
         if a == Acao::Suspender && (sistema || ilhota) {
-            self.aviso = Some("Suspender processos do Windows ou a própria Ilhota travaria a tela".into());
+            self.aviso = Some(por_sistema("Suspender processos do Windows ou a própria Ilhota travaria a tela", "Suspender processos do sistema ou a própria Ilhota travaria a tela").into());
             return Efeito::Nada;
         }
         let nome = if alvos.len() == 1 { format!("\"{}\"", alvos[0].1) } else { format!("{} processos", alvos.len()) };
@@ -424,11 +455,27 @@ impl Processos {
         } else if a == Acao::Prioridade(TEMPO_REAL) {
             Some(format!("Prioridade em tempo real para {nome} pode travar o mouse, o teclado e o disco. Continuar?"))
         } else if sistema && a != Acao::Retomar {
-            Some(format!("{nome}: é um processo do Windows e a mudança pode deixar o sistema instável. Continuar?"))
+            Some(format!("{nome}: {} e a mudança pode deixar o sistema instável. Continuar?", por_sistema("é um processo do Windows", "faz parte do sistema")))
         } else {
             None
         };
-        self.pedir(Pendente::Agir(a), alvos, "Confirmar", texto)
+        #[cfg(not(windows))]
+        let texto = if a != Acao::Forcar {
+            texto
+        } else if sistema {
+            Some(format!("{nome}: é {RISCO} e você perde o que não salvou.\n\nForçar mesmo assim?"))
+        } else {
+            Some(format!("Forçar o encerramento de {nome}? Fecha na hora, sem chance de salvar."))
+        };
+        #[cfg(windows)]
+        let titulo = "Confirmar";
+        #[cfg(not(windows))]
+        let titulo = match a {
+            Acao::Forcar => "Forçar encerramento",
+            Acao::Suspender => "Suspender",
+            _ => "Mudar prioridade",
+        };
+        self.pedir(Pendente::Agir(a), alvos, titulo, texto)
     }
 
     fn marcada(&self, s: &Sel) -> bool {
@@ -515,7 +562,7 @@ impl Processos {
         match self.sel.as_ref()? {
             Sel::Proc(id) => procs.iter().find(|p| p.pid == *id),
             Sel::Grupo(e) => {
-                let mut v = procs.iter().filter(|p| p.exe.to_lowercase() == *e);
+                let mut v = procs.iter().filter(|p| p.grupo() == *e);
                 let primeiro = v.next()?;
                 Some(if primeiro.janela { primeiro } else { v.find(|p| p.janela).unwrap_or(primeiro) })
             }
@@ -536,7 +583,7 @@ impl Processos {
             }
             None => {
                 self.rol_painel.pos = 0.0;
-                Detalhes { empresa: empresa(&p.caminho), ..detalhes(p.pid, p.criado) }
+                Detalhes { empresa: empresa(p), ..detalhes(p.pid, p.criado) }
             }
         };
         self.ficha = Some((p.pid, nova));
@@ -669,7 +716,7 @@ impl Processos {
         let varios = self.marcados.len() > 1;
         let ficha = self.ficha.as_ref().filter(|f| f.0 == principal.pid).map(|f| f.1.clone()).unwrap_or_default();
         let lado = ui.px(40.0);
-        icone(ui, Rect::new(x, y + ui.px(2.0), lado, lado), &principal.caminho, &principal.titulo);
+        icone(ui, Rect::new(x, y + ui.px(2.0), lado, lado), principal.chave_icone(), &principal.titulo);
         let tx = x + lado + ui.px(14.0);
         let tw = (x + w - tx - ui.px(58.0)).max(0.0);
         let titulo = if varios { format!("{} selecionados", self.marcados.len()) } else { principal.titulo.clone() };
@@ -707,8 +754,15 @@ impl Processos {
         let traco = |s: Option<&str>| s.filter(|s| !s.is_empty()).unwrap_or("—").to_string();
         let prio = ficha.prioridade.and_then(|c| PRIORIDADES.iter().find(|p| p.0 == c)).map(|p| p.1);
         let es = ficha.prio_es.map(|v| ["Muito baixa", "Baixa", "Normal", "Alta", "Crítica"][(v as usize).min(4)]);
+        #[cfg(windows)]
         let mem = ficha.prio_memoria.map(|v| ["Muito baixa", "Muito baixa", "Baixa", "Média", "Abaixo do normal", "Normal"][(v as usize).min(5)]);
-        let linhas: [(&str, String); 16] = [
+        // divide o que é compartilhado entre os processos que usam
+        #[cfg(not(windows))]
+        let pss = match ficha.pss.load(std::sync::atomic::Ordering::Relaxed) {
+            0 | u64::MAX => "—".to_string(),
+            v => bytes(v as f64),
+        };
+        let linhas: Vec<(&str, String)> = vec![
             ("PID", principal.pid.to_string()),
             ("Processo pai", pai.map_or_else(|| "—".into(), |p| format!("{} ({})", p.exe, p.pid))),
             ("Processos filhos", filhos.to_string()),
@@ -717,12 +771,19 @@ impl Processos {
             ("Tempo de CPU", duracao(principal.tempo_cpu / 10_000_000)),
             ("Threads", inteiro(principal.threads as u64)),
             ("Nome de usuário", traco(Some(&ficha.usuario))),
+            #[cfg(windows)]
             ("Integridade", traco(ficha.integridade)),
             ("Arquitetura", traco(ficha.arquitetura)),
             ("Prioridade", traco(prio)),
             ("Prioridade de E/S", traco(es)),
+            #[cfg(windows)]
             ("Prioridade de memória", traco(mem)),
+            #[cfg(windows)]
             ("Modo de eficiência", if ficha.eficiencia { "Ligado" } else { "Desligado" }.into()),
+            #[cfg(not(windows))]
+            ("Memória proporcional", pss),
+            #[cfg(not(windows))]
+            ("Unidade", traco(Some(&ficha.unidade))),
             ("Caminho", traco(Some(&principal.caminho))),
             ("Linha de comando", traco(Some(&ficha.linha))),
         ];
@@ -790,7 +851,7 @@ impl Processos {
         if v.is_empty() {
             Efeito::Nada
         } else {
-            area_de_transferencia(v.join("\r\n"))
+            area_de_transferencia(v.join(NL))
         }
     }
 
@@ -804,9 +865,8 @@ impl Processos {
 }
 
 /// Ícone do programa ou, sem ele, a inicial.
-fn icone(ui: &mut Ui, ir: Rect, caminho: &str, titulo: &str) {
-    if ui.r.has_image(caminho) {
-        ui.r.draw_image(caminho, ir, 1.0);
+fn icone(ui: &mut Ui, ir: Rect, chave: &str, titulo: &str) {
+    if ui.icone_de(chave, ir) {
         return;
     }
     let raio = ui.px(3.0);
@@ -844,7 +904,7 @@ fn desenhar_linha(ui: &mut Ui, i: usize, linha: Rect, cel: &[Rect], l: &Linha) {
     }
     let ix = cel[0].x + ui.px(20.0) + recuo;
     let lado = ui.px(16.0);
-    icone(ui, Rect::new(ix, linha.y + ((linha.h - lado) / 2.0).round(), lado, lado), &item.caminho, &item.titulo);
+    icone(ui, Rect::new(ix, linha.y + ((linha.h - lado) / 2.0).round(), lado, lado), &item.icone, &item.titulo);
     let mut tx = ix + ui.px(24.0);
     let fim = cel[0].x + cel[0].w;
     let cy = linha.y + linha.h / 2.0;
@@ -926,7 +986,7 @@ impl Pagina for Processos {
             }
             Id::Botao(COPIAR_TUDO) => {
                 let v: Vec<String> = self.escolhidos(&d.procs).iter().map(|p| format!("{}\t{}\t{}\t{}", p.titulo, p.exe, p.pid, p.caminho)).collect();
-                return area_de_transferencia(v.join("\r\n"));
+                return area_de_transferencia(v.join(NL));
             }
             _ => return Efeito::Nada,
         }
@@ -963,6 +1023,9 @@ impl Pagina for Processos {
         if um {
             itens.push(ItemMenu::novo(FINALIZAR_ARVORE as u32, "Finalizar árvore"));
         }
+        if cfg!(not(windows)) {
+            itens.push(ItemMenu::novo(FORCAR, "Forçar encerramento..."));
+        }
         if matches!(self.pintadas.get(i), Some(Linha::Grupo { n, .. }) if *n > 1) || matches!(self.pintadas.get(i), Some(Linha::Filho { filhos, .. }) if *filhos > 0) {
             itens.push(ItemMenu::novo(EXPANDIR, "Expandir ou recolher"));
         }
@@ -974,9 +1037,11 @@ impl Pagina for Processos {
         if escolhidos.iter().any(|p| p.suspenso) {
             itens.push(ItemMenu::novo(RETOMAR, "Retomar"));
         }
+        #[cfg(windows)]
         itens.push(ItemMenu { marcado: escolhidos.iter().all(|p| p.eficiencia), ..ItemMenu::novo(EFICIENCIA, "Modo de eficiência") });
         itens.push(sep());
         if um {
+            #[cfg(windows)]
             itens.push(ItemMenu { ativo: p.janela, ..ItemMenu::novo(FRENTE, "Trazer janela à frente") });
             itens.push(ItemMenu { ativo: !p.caminho.is_empty(), ..ItemMenu::novo(LOCAL, "Abrir local do arquivo") });
         }
@@ -998,31 +1063,30 @@ impl Pagina for Processos {
             }
             PRIORIDADE => {
                 let atual = self.ficha.as_ref().and_then(|f| f.1.prioridade);
-                return Efeito::Menu(PRIORIDADES.iter().enumerate().map(|(k, (c, n))| ItemMenu { marcado: atual == Some(*c), ..ItemMenu::novo(PRIO + k as u32, n) }).collect());
+                #[cfg(windows)]
+                let pode = |_, _| true;
+                #[cfg(not(windows))]
+                let pode = crate::tarefas::coleta::pode_prioridade;
+                return Efeito::Menu(PRIORIDADES.iter().enumerate().map(|(k, (c, n))| ItemMenu { marcado: atual == Some(*c), ativo: pode(atual, *c), ..ItemMenu::novo(PRIO + k as u32, n) }).collect());
             }
             SUSPENDER => return self.acao(Acao::Suspender, d),
             RETOMAR => return self.acao(Acao::Retomar, d),
+            #[cfg(not(windows))]
+            FORCAR => return self.acao(Acao::Forcar, d),
+            #[cfg(windows)]
             EFICIENCIA => {
                 let liga = !self.escolhidos(&d.procs).iter().all(|p| p.eficiencia);
                 return self.acao(Acao::Eficiencia(liga), d);
             }
+            #[cfg(windows)]
             FRENTE => {
                 if let Some(pid) = self.principal(&d.procs).map(|p| p.pid) {
-                    return Efeito::Executar { codigo: OUTRA, acao: Box::new(move || trazer_a_frente(pid)) };
+                    return Efeito::Executar { codigo: OUTRA, acao: Box::new(move || crate::tarefas::coleta::trazer_a_frente(pid)) };
                 }
             }
             LOCAL => {
                 if let Some(c) = self.principal(&d.procs).map(|p| p.caminho.clone()).filter(|c| !c.is_empty()) {
-                    return Efeito::Executar {
-                        codigo: OUTRA,
-                        acao: Box::new(move || {
-                            let c = std::path::Path::new(&c);
-                            if let Some(pasta) = c.parent() {
-                                crate::explorer::open_folder(pasta, Some(c));
-                            }
-                            None
-                        }),
-                    };
+                    return Efeito::Executar { codigo: OUTRA, acao: Box::new(move || abrir_local(std::path::Path::new(&c), true)) };
                 }
             }
             COPIAR_NOME | COPIAR_PID | COPIAR_CAMINHO | COPIAR_LINHA => return self.copia(item, d),
@@ -1144,10 +1208,10 @@ impl Pagina for Processos {
         self.sel = Some(Sel::Proc(pid));
         match self.visao {
             Visao::Apps => {
-                self.abertos.insert(p.exe.to_lowercase());
+                self.abertos.insert(p.grupo());
                 // programa de um processo só não tem linha de filho
-                if d.procs.iter().filter(|o| o.exe.eq_ignore_ascii_case(&p.exe)).count() == 1 {
-                    self.sel = Some(Sel::Grupo(p.exe.to_lowercase()));
+                if d.procs.iter().filter(|o| o.grupo() == p.grupo()).count() == 1 {
+                    self.sel = Some(Sel::Grupo(p.grupo()));
                 }
             }
             Visao::Arvore => {
@@ -1189,6 +1253,7 @@ impl Pagina for Processos {
                 eficiencia: false,
                 linha: "\"C:\\Program Files\\Mozilla Firefox\\firefox.exe\"".into(),
                 criado: 1,
+                ..Default::default()
             },
         ));
     }
@@ -1266,7 +1331,7 @@ mod tests {
     #[test]
     fn acoes_de_risco_perguntam_antes() {
         let eu = std::process::id();
-        let d = Dados { procs: vec![p(900_001, "a.exe", 1, 0.0, false), p(900_002, "csrss.exe", 1, 0.0, false), p(eu, "ilhota.exe", 1, 0.0, false)], ..Default::default() };
+        let d = Dados { procs: vec![p(900_001, "a.exe", 1, 0.0, false), p(900_002, por_sistema("csrss.exe", "kwin_wayland"), 1, 0.0, false), p(eu, "ilhota.exe", 1, 0.0, false)], ..Default::default() };
         let mut v = Processos { sel: Some(Sel::Proc(900_001)), ..Default::default() };
         let pergunta = |e: Efeito| matches!(e, Efeito::Confirmar { .. });
         assert!(pergunta(v.acao(Acao::Suspender, &d)));
@@ -1285,7 +1350,10 @@ mod tests {
 
     #[test]
     fn criticos_e_unidades() {
+        #[cfg(windows)]
         assert!(critico(4, "System") && critico(800, "CSRSS.exe") && !critico(800, "firefox.exe"));
+        #[cfg(not(windows))]
+        assert!(critico(1, "x") && critico(800, "plasmashell") && critico(800, "systemd") && !critico(800, "firefox") && ilhota(&(800, "ilhota".into(), 0)));
         assert_eq!(bytes(1_932_735_283.0), "1,8 GB");
         assert_eq!(bytes(440_401_920.0), "420 MB");
         assert_eq!(bytes(1_572_864.0), "1,5 MB");

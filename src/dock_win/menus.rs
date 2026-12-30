@@ -23,22 +23,6 @@ pub(super) fn popup(hwnd: HWND, items: &[(usize, &str, bool)]) -> usize {
     }
 }
 
-/// Corta o texto com "…" para caber em `max` pixels.
-pub(super) fn fit_text(r: &mut Renderer, t: &str, max: f32, size: f32, bold: bool) -> String {
-    if r.text_width(t, size, bold) <= max {
-        return t.to_string();
-    }
-    let mut v: Vec<char> = t.chars().collect();
-    while v.len() > 1 {
-        v.pop();
-        let c = format!("{}…", v.iter().collect::<String>().trim_end());
-        if r.text_width(&c, size, bold) <= max {
-            return c;
-        }
-    }
-    "…".into()
-}
-
 /// Botão da bandeja: atalhos do Windows (a barra de tarefas está escondida).
 pub(super) fn tray_menu(hwnd: HWND) {
     with(|d| d.close_panel());

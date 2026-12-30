@@ -1,10 +1,6 @@
-//! Busca nas subpastas (uma thread entrega lotes), filtro e ordem da lista e o
-//! vigia que relê a pasta quando ela muda no disco.
+//! Busca nas subpastas (uma thread entrega lotes), filtro e ordem da lista.
 
 use super::*;
-use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE};
-use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForMultipleObjects, INFINITE};
 
 impl Explorer {
     // ---------- busca nas subpastas ----------
@@ -21,7 +17,7 @@ impl Explorer {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let inbox = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0usize, false)));
         let (c2, i2, roots) = (cancel.clone(), inbox.clone(), self.onedrive_roots.clone());
-        let (hwnd, q2) = (self.hwnd.0 as isize, q.clone());
+        let (avisa, q2) = (self.avisador(), q.clone());
         let _ = std::thread::Builder::new().name("explorer-search".into()).spawn(move || {
             use std::sync::atomic::Ordering;
             let mut stack = vec![root];
@@ -51,9 +47,7 @@ impl Explorer {
                     g.0.append(&mut batch);
                     g.1 = scanned;
                     drop(g);
-                    unsafe {
-                        let _ = PostMessageW(HWND(hwnd as _), WM_SEARCH, WPARAM(gen as usize), LPARAM(0));
-                    }
+                    avisa(WM_SEARCH, gen as usize);
                     last_post = std::time::Instant::now();
                 }
             }
@@ -62,9 +56,7 @@ impl Explorer {
             g.1 = scanned;
             g.2 = true;
             drop(g);
-            unsafe {
-                let _ = PostMessageW(HWND(hwnd as _), WM_SEARCH, WPARAM(gen as usize), LPARAM(0));
-            }
+            avisa(WM_SEARCH, gen as usize);
         });
         self.all.clear();
         self.clear_sel();
@@ -112,7 +104,11 @@ impl Explorer {
         if let Some(t) = self.types.get(&e.ext) {
             return t.clone();
         }
+        #[cfg(target_os = "linux")]
+        let ty = shell::nome_do_tipo(&e.path);
+        #[cfg(windows)]
         let (icon, ty) = shell::icon_and_type(&e.path, false, false);
+        #[cfg(windows)]
         if let Some(h) = icon {
             let key = format!("e:{}", e.ext);
             if !self.r.has_image(&key) {
@@ -139,7 +135,7 @@ impl Explorer {
         self.view = (0..self.all.len()).filter(|&k| (self.show_hidden || !self.all[k].hidden()) && (q.is_empty() || self.all[k].name.to_lowercase().contains(&q))).collect();
         self.groups.clear();
         if self.sort == SortKey::Modified && self.path.is_some() {
-            let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            let st = crate::platform::local_time();
             let today = (st.wYear as i32, st.wMonth as u32, st.wDay as u32);
             for (i, &k) in self.view.iter().enumerate() {
                 let g = fs::local_ymd(self.all[k].modified).map(|d| fs::date_group(d, today)).unwrap_or_else(|| "Sem data".into());
@@ -154,57 +150,5 @@ impl Explorer {
         if self.sel.is_some_and(|s| s >= n) {
             self.sel = None;
         }
-    }
-
-    /// Observa a pasta atual: criar/apagar/renomear arquivos atualiza a lista sozinha.
-    pub(super) fn watch(&mut self) {
-        if self.watch_stop != 0 {
-            solta_vigia(self.watch_stop);
-            self.watch_stop = 0;
-        }
-        // celular: não há pasta no disco para vigiar (não atualiza sozinho; F5 relê)
-        let Some(dir) = self.path.clone().filter(|p| !fs::is_shell(p)) else { return };
-        let Ok(stop) = (unsafe { CreateEventW(None, true, false, None) }) else { return };
-        // a thread usa a sua cópia do handle: fechar o da janela não tira o evento dela
-        let mut copia = HANDLE::default();
-        let copiou = unsafe { DuplicateHandle(GetCurrentProcess(), stop, GetCurrentProcess(), &mut copia, 0, false, DUPLICATE_SAME_ACCESS).is_ok() };
-        if !copiou {
-            unsafe {
-                let _ = CloseHandle(stop);
-            }
-            return;
-        }
-        self.watch_gen += 1;
-        let gen = self.watch_gen;
-        self.watch_stop = stop.0 as isize;
-        let (hwnd, copia_raw) = (self.hwnd.0 as isize, copia.0 as isize);
-        let _ = std::thread::Builder::new().name("explorer-watch".into()).spawn(move || unsafe {
-            let stop = HANDLE(copia_raw as _);
-            let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES;
-            if let Ok(ch) = FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, flags) {
-                loop {
-                    let r = WaitForMultipleObjects(&[ch, stop], false, INFINITE);
-                    if r.0 != 0 {
-                        break; // parou (trocou de pasta / fechou)
-                    }
-                    let _ = PostMessageW(HWND(hwnd as _), WM_DIRCHANGED, WPARAM(gen as usize), LPARAM(0));
-                    if FindNextChangeNotification(ch).is_err() {
-                        break;
-                    }
-                }
-                let _ = FindCloseChangeNotification(ch);
-            }
-            // fecha só a cópia desta thread; o evento some de vez quando a janela também fechar o seu
-            let _ = CloseHandle(stop);
-        });
-    }
-}
-
-/// Para um vigia: sinaliza o evento e fecha o handle da janela (a thread tem a sua cópia).
-pub(super) fn solta_vigia(stop: isize) {
-    unsafe {
-        let h = HANDLE(stop as _);
-        let _ = SetEvent(h);
-        let _ = CloseHandle(h);
     }
 }

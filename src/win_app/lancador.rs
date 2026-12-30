@@ -100,10 +100,16 @@ impl App {
             l.results.insert(0, it);
             l.results.truncate(launcher::MAX_RESULTS);
         }
+        #[cfg(windows)]
         if let Some(it) = l.results.iter_mut().find(|i| i.kind == launcher::Kind::Command(launcher::Cmd::PausarPapel)) {
             if crate::papel::guarda::estado().geral.pausado {
                 it.title = "Continuar papel".into();
             }
+        }
+        #[cfg(target_os = "linux")]
+        if l.query.trim().is_empty() {
+            l.results.truncate(launcher::MAX_RESULTS - 1);
+            l.results.push(launcher::energia_item());
         }
         l.sel = l.sel.min(l.results.len().saturating_sub(1));
         // ícones dos programas e arquivos que vão aparecer
@@ -112,6 +118,9 @@ impl App {
         for t in targets {
             let key = ui::launcher_icon_key(&t);
             if !self.r.has_image(&key) {
+                #[cfg(target_os = "linux")]
+                launcher_sys::poe_icone(&mut self.r, &key, &t, size.max(16) as u32);
+                #[cfg(windows)]
                 match launcher_sys::icon(&t, size.max(16)) {
                     Some(bmp) => {
                         self.r.add_hbitmap(&key, bmp);
@@ -216,7 +225,7 @@ impl App {
     fn launcher_extra(&mut self, what: LaunchExtra) {
         use launcher::Kind;
         let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
-        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with("shell:");
+        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with(launcher_sys::APP);
         if !is_path {
             return;
         }
@@ -256,11 +265,14 @@ impl App {
     fn launcher_copy(&mut self) {
         use launcher::Kind;
         let Some(item) = self.launcher.as_ref().and_then(|l| l.results.get(l.sel)).cloned() else { return };
-        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with("shell:");
+        let is_path = matches!(item.kind, Kind::File | Kind::Folder | Kind::App) && !item.target.starts_with(launcher_sys::APP);
         if is_path {
             let path = std::path::PathBuf::from(launcher_sys::resolve(&item.target));
-            let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            if crate::explorer::shell::invoke_verb(self.hwnd, &dir, &[path.clone()], "copy") {
+            #[cfg(target_os = "linux")]
+            let ok = crate::linux::ilha::copiar_arquivos(vec![path.clone()]);
+            #[cfg(windows)]
+            let ok = crate::explorer::shell::invoke_verb(self.hwnd, &path.parent().map(|p| p.to_path_buf()).unwrap_or_default(), &[path.clone()], "copy");
+            if ok {
                 self.close_launcher();
                 self.show_notice(ui::G_COPY, "Arquivo copiado".into(), item.title.chars().take(60).collect(), self.tab);
                 return;
@@ -280,6 +292,7 @@ impl App {
         self.show_notice(ui::G_COPY, "Copiado".into(), text.chars().take(60).collect(), self.tab);
     }
 
+    #[cfg(windows)]
     fn proximo_papel_no_monitor(&mut self) {
         use windows::Win32::Graphics::Gdi::PtInRect;
         use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -371,11 +384,16 @@ impl App {
                 }
                 Cmd::Explorer => explorer::toggle(self.theme.accent),
                 // criar a janela manda mensagens para a ilha: abre depois, fora deste &mut
+                #[cfg(windows)]
                 Cmd::Papeis => unsafe {
                     let _ = PostMessageW(self.hwnd, dock_win::WM_DOCK, WPARAM(12), LPARAM(0));
                 },
+                #[cfg(windows)]
                 Cmd::ProximoPapel => self.proximo_papel_no_monitor(),
+                #[cfg(windows)]
                 Cmd::PausarPapel => crate::papel::guarda::mudar(|e| e.geral.pausado = !e.geral.pausado),
+                #[cfg(target_os = "linux")]
+                Cmd::Papeis | Cmd::ProximoPapel | Cmd::PausarPapel => {}
                 Cmd::Shelf => {
                     self.tab = Tab::Shelf;
                     self.animate_to(1.0);
@@ -411,8 +429,13 @@ impl App {
                     }
                 }
                 Cmd::Lock => {
+                    #[cfg(windows)]
                     let _ = std::process::Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).spawn();
+                    #[cfg(target_os = "linux")]
+                    sys::bloquear();
                 }
+                #[cfg(target_os = "linux")]
+                Cmd::Energia => sys::tela_de_energia(),
                 Cmd::Ocr => self.start_ocr(),
                 Cmd::ColorPick => self.start_picker(),
                 Cmd::AudioOut(w) => self.switch_output(&w),
@@ -656,6 +679,7 @@ enum LaunchExtra {
 }
 
 /// O que foi copiado pediu para ficar fora de históricos (senhas etc.).
+#[cfg(windows)]
 fn clipboard_private() -> bool {
     use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
     unsafe {

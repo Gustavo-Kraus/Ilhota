@@ -8,8 +8,7 @@ impl Explorer {
     // ---------- entrada ----------
 
     pub(super) fn mouse_down(&mut self, x: f32, y: f32) {
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let (ctrl, shift) = self.ctrl_shift();
         let hit = self.hit(x, y);
         if let Some(Edit::Rename(_)) = self.edit {
             if !matches!(hit, Some(Hit::Row(i)) if Some(Edit::Rename(i)) == self.edit) {
@@ -51,9 +50,9 @@ impl Explorer {
                 }
                 _ => {}
             },
-            Some(Hit::Sort) => unsafe {
-                let _ = PostMessageW(self.hwnd, WM_SORTMENU, WPARAM(0), LPARAM(0));
-            },
+            Some(Hit::Sort) => self.avisador()(WM_SORTMENU, 0),
+            #[cfg(target_os = "linux")]
+            Some(Hit::Parar) => self.parar_trabalho(),
             Some(Hit::CleanNow) => self.cleanup_now(),
             Some(Hit::BasketMove) => self.basket_drop(true),
             Some(Hit::BasketCopy) => self.basket_drop(false),
@@ -130,7 +129,7 @@ impl Explorer {
                     self.sort = k;
                     self.desc = matches!(k, SortKey::Modified | SortKey::Size);
                 }
-                LAST_SORT.with(|m| *m.borrow_mut() = Some((self.sort, self.desc)));
+                *LAST_SORT.lock().unwrap() = Some((self.sort, self.desc));
                 let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
                 let focus = self.focused().map(|e| e.path.clone());
                 self.resort();
@@ -151,7 +150,7 @@ impl Explorer {
             Some(Hit::Content) => {
                 if !ctrl {
                     self.clear_sel();
-                    unsafe { SetTimer(self.hwnd, T_PREVIEW, 60, None) };
+                    self.timer(T_PREVIEW, 60);
                 }
             }
             Some(Hit::PickOk) => self.pick_confirmar(),
@@ -185,8 +184,7 @@ impl Explorer {
         }
         // clique simples num item que já fazia parte da seleção: fica só ele
         if let Some((px, py, i)) = self.press.take() {
-            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            let (ctrl, shift) = self.ctrl_shift();
             if !ctrl && !shift && (x - px).abs() < DRAG_START * self.s && (y - py).abs() < DRAG_START * self.s && self.multi.len() > 1 && self.multi.contains(&i) {
                 self.set_single(i);
             }
@@ -224,8 +222,15 @@ impl Explorer {
 
     fn toggle_view(&mut self) {
         self.mode = if self.mode == ViewMode::List { ViewMode::Grid } else { ViewMode::List };
-        LAST_MODE.with(|m| *m.borrow_mut() = Some(self.mode));
+        *LAST_MODE.lock().unwrap() = Some(self.mode);
         self.scroll = 0.0;
+        // os ícones vêm no tamanho certo para cada modo
+        #[cfg(target_os = "linux")]
+        for k in ["dir", "e:", "p:"] {
+            self.r.remove_prefix(k);
+        }
+        #[cfg(target_os = "linux")]
+        self.icones.nova_geracao();
         self.ensure_visible();
         self.invalidate();
     }
@@ -311,11 +316,9 @@ impl Explorer {
         }
         self.resort();
         // parou de digitar: procura nas subpastas também
-        unsafe {
-            let _ = KillTimer(self.hwnd, T_DEEP);
-            if self.search.trim().chars().count() >= 2 {
-                SetTimer(self.hwnd, T_DEEP, 600, None);
-            }
+        self.parar_timer(T_DEEP);
+        if self.search.trim().chars().count() >= 2 {
+            self.timer(T_DEEP, 600);
         }
     }
 
@@ -453,8 +456,7 @@ impl Explorer {
 
     /// Teclas especiais. Devolve true se tratou.
     pub(super) fn key(&mut self, vk: u16, alt: bool) -> bool {
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let (ctrl, shift) = self.ctrl_shift();
         if alt {
             match vk {
                 v if v == VK_LEFT.0 => self.go_back(),
@@ -462,7 +464,8 @@ impl Explorer {
                 v if v == VK_UP.0 => self.go_up(),
                 v if v == VK_RETURN.0 => {
                     if let Some(e) = self.focused() {
-                        shell::show_properties(self.hwnd, &e.path.clone());
+                        let p = e.path.clone();
+                        self.propriedades(&p);
                     }
                 }
                 v if v == 0x50 => self.set_preview_visible(!self.show_preview), // Alt+P (como o Explorer)
@@ -606,6 +609,7 @@ impl Explorer {
         true
     }
 
+    #[cfg(windows)]
     pub(super) fn resized(&mut self) {
         let mut rc = RECT::default();
         unsafe {

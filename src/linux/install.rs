@@ -28,7 +28,8 @@ fn menu_path() -> PathBuf {
 }
 
 fn pid_path() -> PathBuf {
-    data_dir().join("pid")
+    // config à parte (ILHOTA_DIR) é outra ilha: não disputa a trava com a instalada
+    if std::env::var_os("ILHOTA_DIR").is_some() { crate::config::dir() } else { data_dir() }.join("pid")
 }
 
 /// Caminho para o `Exec=`: entre aspas, com `"`, `` ` ``, `$`, `\` e `%` escapados
@@ -53,9 +54,53 @@ fn exec_quote(p: &Path) -> String {
 
 fn desktop_entry(exe: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Ilhota\nComment=Ilha dinâmica no topo da tela\nExec={}\nIcon=media-playback-start\nTerminal=false\nCategories=Utility;\nX-KDE-autostart-after=panel\n",
+        "[Desktop Entry]\nType=Application\nName=Ilhota\nComment=Ilha dinâmica no topo da tela\nExec={}\nIcon=media-playback-start\nTerminal=false\nCategories=Utility;\nX-KDE-autostart-after=panel\nX-KDE-Wayland-Interfaces=org_kde_plasma_window_management\n",
         exec_quote(exe)
     )
+}
+
+/// Pedido para fechar (SIGTERM, atualização).
+pub const WM_QUIT_APP: u32 = crate::platform::WM_APP + 99;
+
+/// Abrir junto com a sessão. Só a cópia instalada mexe nisso.
+pub fn set_autostart(on: bool) {
+    let p = autostart_path();
+    if !crate::update::is_installed_copy() {
+        return;
+    }
+    // a atualização só troca o executável: um atalho antigo não tem a permissão que o KWin
+    // exige para mostrar a lista de janelas
+    for a in [menu_path(), p.clone()] {
+        if std::fs::read_to_string(&a).is_ok_and(|t| !t.contains("X-KDE-Wayland-Interfaces")) {
+            let _ = std::fs::write(&a, desktop_entry(&bin_path()));
+        }
+    }
+    if on == p.exists() {
+        return;
+    }
+    let r = if on { std::fs::write(&p, desktop_entry(&bin_path())) } else { std::fs::remove_file(&p) };
+    if let Err(e) = r {
+        crate::log(&format!("início automático: {e}"));
+    }
+}
+
+/// SIGTERM e Ctrl+C fecham direito, salvando o que falta. Chamar antes de criar threads.
+pub fn sinais() {
+    unsafe {
+        let mut s: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut s);
+        libc::sigaddset(&mut s, libc::SIGTERM);
+        libc::sigaddset(&mut s, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &s, std::ptr::null_mut());
+        let _ = std::thread::Builder::new().name("sinais".into()).spawn(move || {
+            let mut n = 0;
+            libc::sigwait(&s, &mut n);
+            crate::platform::post(0, WM_QUIT_APP, 0, 0);
+            // a ilha travou: não fica presa
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            std::process::exit(1);
+        });
+    }
 }
 
 /// PID da Ilhota que está rodando agora (se for mesmo ela).

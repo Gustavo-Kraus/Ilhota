@@ -2,11 +2,12 @@
 //! os gráficos e números do escolhido; na CPU, também um gráfico por núcleo.
 
 use crate::render::{with_alpha, Align, Color, Rect};
+use crate::platform::por_sistema;
 use crate::tarefas::base::*;
+use crate::tarefas::casca::{ARQUIVOS, MEM_KERNEL};
 use crate::tarefas::coleta::{gpu_principal, Bateria, Disco, Gpu, Rede, MOTORES};
-use crate::tarefas::pagina::{Dados, Efeito, Pagina};
+use crate::tarefas::pagina::{Dados, Efeito, Pagina, VK_DOWN, VK_UP};
 use std::collections::VecDeque;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
 
 /// `Id::Item`: seletor da CPU; o trilho começa em `TRILHO`.
 const GERAL: u16 = 10;
@@ -94,11 +95,12 @@ fn tempo(s: u32) -> String {
 
 fn situacao(b: &Bateria) -> String {
     if !b.na_tomada {
-        b.restante_s.map_or_else(|| "Na bateria".into(), |s| format!("{} restantes", tempo(s)))
+        b.restante_s.map_or_else(|| crate::platform::por_sistema("Na bateria", "Na\u{a0}bateria").into(), |s| format!("{} restantes", tempo(s)))
     } else if b.carga >= 0.995 {
         "Carregada".into()
     } else {
-        "Na tomada".into()
+        // espaço que não quebra: o número grande separa a unidade no espaço comum
+        crate::platform::por_sistema("Na tomada", "Na\u{a0}tomada").into()
     }
 }
 
@@ -242,7 +244,7 @@ fn numeros(r: Recurso, d: &Dados) -> Numeros {
                 ("Velocidade", if t.cpu_ghz > 0.0 { ghz(t.cpu_ghz) } else { traco.clone() }),
                 ("Processos", inteiro(t.processos as u64)),
                 ("Threads", inteiro(t.threads as u64)),
-                ("Identificadores", inteiro(t.identificadores as u64)),
+                (ARQUIVOS, inteiro(t.identificadores as u64)),
                 ("Tempo ligado", duracao(t.ligado_ha)),
             ];
             let cache = |b: u64| if b == 0 { "—".to_string() } else { bytes(b as f64) };
@@ -271,8 +273,11 @@ fn numeros(r: Recurso, d: &Dados) -> Numeros {
                 ("Disponível", bytes(t.mem_total.saturating_sub(t.mem_usada) as f64)),
                 ("Confirmada", format!("{} / {}", bytes(t.confirmada as f64), bytes(t.limite as f64))),
                 ("Em cache", bytes(t.em_cache as f64)),
-                ("Pool paginado", bytes(t.pool_paginado as f64)),
+                (MEM_KERNEL, bytes(t.pool_paginado as f64)),
             ];
+            if let Some((usada, total)) = t.troca {
+                n.grandes.push(("Troca", format!("{} / {}", bytes(usada as f64), bytes(total as f64))));
+            }
             par(&mut n, "Velocidade", f.mem_mhz.map_or_else(|| traco.clone(), |m| format!("{m} MHz")));
             par(&mut n, "Slots usados", f.slots.map_or_else(|| traco.clone(), |(u, tot)| format!("{u} de {tot}")));
             par(&mut n, "Formato", f.formato.map_or_else(|| traco.clone(), Into::into));
@@ -289,7 +294,7 @@ fn numeros(r: Recurso, d: &Dados) -> Numeros {
             ];
             par(&mut n, "Capacidade", if x.capacidade > 0 { bytes(x.capacidade as f64) } else { traco.clone() });
             par(&mut n, "Tipo", x.tipo.clone());
-            par(&mut n, "Volumes", if x.letras.is_empty() { traco.clone() } else { x.letras.clone() });
+            par(&mut n, por_sistema("Volumes", "Montado em"), if x.letras.is_empty() { traco.clone() } else { x.letras.clone() });
             par(&mut n, "Temperatura", x.temp.map_or_else(|| traco.clone(), |c| format!("{c} °C")));
         }
         Recurso::Rede(id) => {
@@ -297,7 +302,7 @@ fn numeros(r: Recurso, d: &Dados) -> Numeros {
             n.grandes = vec![("Recebimento", taxa(x.baixar)), ("Envio", taxa(x.enviar))];
             par(&mut n, "Adaptador", x.adaptador.clone());
             par(&mut n, "Tipo", x.tipo.clone());
-            par(&mut n, "Velocidade do link", bits(x.velocidade));
+            par(&mut n, "Velocidade do link", if x.velocidade > 0 { bits(x.velocidade) } else { traco.clone() });
             n.pares.push(("Endereço físico", x.mac.clone(), true));
             n.pares.extend(x.ipv4.iter().take(3).map(|ip| ("Endereço IPv4", ip.clone(), true)));
             n.pares.extend(x.ipv6.iter().take(3).map(|ip| ("Endereço IPv6", ip.clone(), true)));
@@ -312,7 +317,7 @@ fn numeros(r: Recurso, d: &Dados) -> Numeros {
             ];
             par(&mut n, "Dedicada total", bytes(x.dedicada_total as f64));
             par(&mut n, "Compartilhada total", bytes(x.compartilhada_total as f64));
-            par(&mut n, "Versão do driver", if x.driver.is_empty() { traco.clone() } else { x.driver.clone() });
+            par(&mut n, por_sistema("Versão do driver", "Driver"), if x.driver.is_empty() { traco.clone() } else { x.driver.clone() });
         }
         Recurso::Bateria => {
             let Some(b) = &t.bateria else { return n };

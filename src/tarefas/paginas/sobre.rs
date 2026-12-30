@@ -36,7 +36,7 @@ fn diagnostico(d: &Dados) -> String {
         format!("Atualização: {} ms", d.intervalo_ms),
         format!("Histórico: {}", if d.ajustes.gravar { format!("ligado, {} dias", d.ajustes.retencao_dias) } else { "desligado".into() }),
     ]
-    .join("\r\n")
+    .join(NL)
 }
 
 impl Pagina for Sobre {

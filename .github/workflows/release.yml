@@ -99,6 +99,7 @@ jobs:
           ILHOTA_SIGN_KEY: ${{ secrets.ILHOTA_SIGN_KEY }}
         run: |
           test -n "$ILHOTA_SIGN_KEY" || { echo "::error::falta o segredo ILHOTA_SIGN_KEY; veja packaging/LEIA-ME-assinatura.md"; exit 1; }
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release
       - run: cargo build --release

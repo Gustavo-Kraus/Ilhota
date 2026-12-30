@@ -56,7 +56,7 @@ impl Explorer {
             self.preview_kind = PreviewKind::Folder(Box::new(folder_peek(&e.path, &self.onedrive_roots, self.show_hidden)));
         } else if e.cloud == Cloud::Online && !allow_download {
             self.preview_kind = PreviewKind::Cloud;
-        } else if let Some(p) = shell::Preview::open(self.hwnd, &e.path, &e.ext, self.preview_host_rect()) {
+        } else if let Some(p) = self.previa_do_sistema(&e) {
             self.preview = Some(p);
             self.preview_kind = PreviewKind::Handler;
         } else if let Some(lines) = text_preview(&e) {
@@ -110,12 +110,20 @@ impl Explorer {
     }
 }
 
+#[cfg(windows)]
 const TEXT_EXT: &[&str] = &[
     "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "ini", "cfg", "conf", "rs", "py", "js", "ts", "tsx", "jsx", "css", "scss", "html", "htm", "c", "h", "cpp", "hpp", "cs", "java", "go", "kt", "sh", "ps1", "bat", "cmd", "sql", "lua", "env", "gitignore",
 ];
 
 fn text_preview(e: &Entry) -> Option<Vec<String>> {
+    // aqui vale o conteúdo, não a extensão; e só arquivo comum (abrir um cano travaria)
+    #[cfg(target_os = "linux")]
+    if !std::fs::metadata(&e.path).is_ok_and(|m| m.is_file()) || matches!(e.ext.as_str(), "svg" | "pdf") {
+        return None;
+    }
+    #[cfg(windows)]
     let ext = if e.ext.is_empty() { e.name.trim_start_matches('.').to_lowercase() } else { e.ext.clone() };
+    #[cfg(windows)]
     if !TEXT_EXT.contains(&ext.as_str()) || e.size > 4 * 1024 * 1024 {
         return None;
     }
@@ -124,6 +132,10 @@ fn text_preview(e: &Entry) -> Option<Vec<String>> {
     let mut buf = vec![0u8; 64 * 1024];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
+    #[cfg(target_os = "linux")]
+    if !shell::parece_texto(&buf) {
+        return None;
+    }
     let text = String::from_utf8_lossy(&buf);
     Some(text.lines().take(400).map(|l| l.replace('\t', "    ")).collect())
 }

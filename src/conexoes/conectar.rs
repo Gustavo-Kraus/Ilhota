@@ -130,7 +130,6 @@ fn tem_wt() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(windows)]
 fn novo_token() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CONTADOR: AtomicU64 = AtomicU64::new(0);
@@ -192,42 +191,15 @@ fn abrir_rdp(c: &Conexao, senha: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Abre a aba (SSH) ou o mstsc (RDP) e marca o último uso. Casca fina sobre `plano`.
-#[cfg(windows)]
+/// Abre o terminal (SSH) ou a área de trabalho remota (RDP) e marca o último uso.
 pub fn conectar(id: &str) -> Result<(), String> {
-    use super::cofre::{Cofre, WinCofre};
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-
     let mut lista = super::carregar();
     let c = lista
         .iter()
         .find(|c| c.id == id)
         .cloned()
         .ok_or_else(|| "conexão não encontrada".to_string())?;
-    if c.rdp() {
-        validar(&c)?;
-        abrir_rdp(&c, WinCofre.ler(&c.id))?;
-    } else {
-        let exe = std::env::current_exe().map_err(|e| format!("exe: {e}"))?;
-        match plano(&c, &exe, &novo_token(), tem_wt())? {
-            Abrir::Terminal { args } => {
-                Command::new("wt.exe")
-                    .raw_arg(linha_wt(&args))
-                    .spawn()
-                    .map_err(|e| format!("wt.exe: {e}"))?;
-            }
-            Abrir::Console { linha } => {
-                // raw_arg: o cmd.exe não entende o escape de aspas do Rust.
-                Command::new("cmd.exe")
-                    .raw_arg(format!("/d /c \"{linha}\""))
-                    .creation_flags(CREATE_NEW_CONSOLE)
-                    .spawn()
-                    .map_err(|e| format!("cmd.exe: {e}"))?;
-            }
-        }
-    }
+    abrir(&c)?;
     if let Some(x) = lista.iter_mut().find(|x| x.id == id) {
         x.ultimo_uso = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -235,7 +207,159 @@ pub fn conectar(id: &str) -> Result<(), String> {
             .unwrap_or(0);
     }
     super::salvar(&lista)?;
-    crate::log(&format!("{}: conectando em {}", if c.rdp() { "rdp" } else { "ssh" }, titulo(&c)));
+    crate::log(&format!("{}: conectando em {}", c.sigla(), titulo(&c)));
+    Ok(())
+}
+
+/// Casca fina sobre `plano`.
+#[cfg(windows)]
+fn abrir(c: &Conexao) -> Result<(), String> {
+    use super::cofre::{Cofre, WinCofre};
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    if c.pc() {
+        return Err("Ver outro PC pela Ilhota ainda só funciona no Linux.".into());
+    }
+    if c.rdp() {
+        validar(c)?;
+        return abrir_rdp(c, WinCofre.ler(&c.id));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("exe: {e}"))?;
+    match plano(c, &exe, &novo_token(), tem_wt())? {
+        Abrir::Terminal { args } => {
+            Command::new("wt.exe")
+                .raw_arg(linha_wt(&args))
+                .spawn()
+                .map_err(|e| format!("wt.exe: {e}"))?;
+        }
+        Abrir::Console { linha } => {
+            // raw_arg: o cmd.exe não entende o escape de aspas do Rust.
+            Command::new("cmd.exe")
+                .raw_arg(format!("/d /c \"{linha}\""))
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+                .map_err(|e| format!("cmd.exe: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// O ssh roda no terminal padrão; a senha só passa pelo askpass, nunca pela linha de comando.
+#[cfg(target_os = "linux")]
+fn abrir(c: &Conexao) -> Result<(), String> {
+    use crate::linux::terminal;
+    validar(c)?;
+    if c.rdp() {
+        return abrir_rdp(c);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("programa da Ilhota: {e}"))?;
+    if c.pc() {
+        // programa à parte: vídeo a 60 quadros não divide nada com a ilha, e uma queda não a leva junto
+        let mut filho = std::process::Command::new(exe).args(["--remoto", &c.id]).spawn().map_err(|e| format!("Ilhota: {e}"))?;
+        let _ = std::thread::spawn(move || filho.wait());
+        return Ok(());
+    }
+    let args: Vec<String> = std::iter::once("ssh".to_string()).chain(ssh_args(c)).collect();
+    let mut cmd = terminal::comando(Some(&titulo(c)), None, &args).ok_or("Não achei um terminal instalado.")?;
+    cmd.env("SSH_ASKPASS", exe).env("SSH_ASKPASS_REQUIRE", "force").env("ILHOTA_SSH_ID", &c.id).env("ILHOTA_SSH_TOKEN", novo_token());
+    terminal::soltar(cmd).map_err(|e| format!("terminal: {e}"))
+}
+
+/// `--remoto <id>`: pareia na primeira vez, abre o PC em tela cheia e volta quando ele fecha.
+#[cfg(target_os = "linux")]
+pub fn rodar_pc(id: &str) {
+    if let Err(e) = tentar_pc(id) {
+        crate::log(&format!("remoto: {e}"));
+        crate::linux::pergunta::perguntar("PC remoto", &e, None, "Fechar");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tentar_pc(id: &str) -> Result<(), String> {
+    use super::cofre::{Cofre, SistemaCofre};
+    use crate::linux::pergunta::perguntar;
+    use crate::phone::{hex, unhex};
+    use crate::remoto::{cifra::Chaves, cliente, visitante};
+    let mut c = super::carregar().into_iter().find(|c| c.id == id && c.pc()).ok_or("Conexão não encontrada.")?;
+    // a chave deste PC, criada uma vez: "secreta publica"
+    const COFRE: &str = "pc-remoto";
+    let guardada = SistemaCofre.ler(COFRE).and_then(|s| {
+        let (a, b) = s.split_once(' ')?;
+        Some(Chaves { secreta: unhex(a)?, publica: unhex(b)? })
+    });
+    let chaves = match guardada {
+        Some(k) => k,
+        None => {
+            let k = Chaves::novas()?;
+            SistemaCofre.gravar(COFRE, &format!("{} {}", hex(&k.secreta), hex(&k.publica)))?;
+            // chave nova: nenhum pareamento antigo vale
+            c.chave.clear();
+            k
+        }
+    };
+    loop {
+        if c.chave.is_empty() {
+            let texto = format!("Na Ilhota do outro PC, ligue o acesso remoto e digite aqui o código que ela mostrar.\nEndereço: {}", c.host);
+            let Some(cod) = perguntar("Parear com o PC", &texto, Some(false), "Parear") else { return Ok(()) };
+            let nome = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+            c.chave = hex(&cliente::parear(&chaves, &cod, &c.host, c.porta, nome.trim())?.chave);
+            // relê: a lista pode ter mudado enquanto a pergunta estava aberta
+            let mut l = super::carregar();
+            l.iter_mut().filter(|x| x.id == id).for_each(|x| x.chave = c.chave.clone());
+            super::salvar(&l)?;
+        }
+        let anfitriao = unhex(&c.chave).unwrap_or_default();
+        match cliente::conectar(&chaves, &anfitriao, &c.host, c.porta) {
+            Ok(enlace) => return visitante::rodar(visitante::Pedido { titulo: titulo(&c), enlace, log: crate::log }),
+            // quem esqueceu este PC não responde nada: daqui não dá para saber se é isso ou se está desligado
+            Err(e) => match perguntar("PC remoto", &format!("{e} Se este computador foi removido da lista dele, pareie de novo."), None, "Parear de novo") {
+                Some(_) => c.chave.clear(),
+                None => return Ok(()),
+            },
+        }
+    }
+}
+
+/// Comando do FreeRDP para copiar (sem a senha).
+#[cfg(target_os = "linux")]
+pub fn rdp_linha(c: &Conexao) -> String {
+    format!("xfreerdp3 {}", rdp_args_linux(c).join(" "))
+}
+
+#[cfg(target_os = "linux")]
+fn rdp_args_linux(c: &Conexao) -> Vec<String> {
+    let mut v = rdp_args(c);
+    if !c.usuario.is_empty() {
+        v.push(format!("/u:{}", c.usuario));
+    }
+    // confia no certificado da primeira vez e recusa se ele mudar depois
+    v.extend(["/cert:tofu".into(), "/dynamic-resolution".into(), "+clipboard".into()]);
+    v
+}
+
+/// Tudo vai pela entrada padrão do FreeRDP: a senha não aparece na lista de processos.
+#[cfg(target_os = "linux")]
+fn abrir_rdp(c: &Conexao) -> Result<(), String> {
+    use super::cofre::{Cofre, SistemaCofre};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let exe = ["xfreerdp3", "xfreerdp"].iter().find_map(|n| crate::linux::terminal::no_path(n)).ok_or("Para abrir RDP, instale o pacote freerdp.")?;
+    let mut args = rdp_args_linux(c);
+    let senha = match SistemaCofre.ler(&c.id).filter(|s| !s.is_empty()) {
+        Some(s) => s,
+        None => crate::linux::pergunta::perguntar(&titulo(c), &format!("Senha de {} em {}", c.usuario, c.host), Some(true), "Conectar").ok_or("Conexão cancelada.")?,
+    };
+    if senha.contains(['\n', '\r']) {
+        return Err("A senha salva tem quebra de linha.".into());
+    }
+    args.push(format!("/p:{senha}"));
+    let mut filho = Command::new(exe).arg("/args-from:stdin").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("FreeRDP: {e}"))?;
+    if let Some(mut i) = filho.stdin.take() {
+        i.write_all(args.join("\n").as_bytes()).map_err(|e| format!("FreeRDP: {e}"))?;
+    }
+    let _ = std::thread::spawn(move || filho.wait());
     Ok(())
 }
 

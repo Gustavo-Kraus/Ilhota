@@ -212,6 +212,8 @@ pub struct Config {
     pub dock_papeis: bool,
     /// Relógio (e bateria) na ponta; clique abre o calendário.
     pub dock_clock: bool,
+    /// Bateria do notebook ao lado do relógio; clique abre os detalhes (Linux).
+    pub dock_battery: bool,
     /// Grupos de apps: "Trabalho = C:.exe, C:.exe; Jogos = ...".
     pub dock_groups: String,
     /// Reflexo dos ícones na base.
@@ -520,6 +522,7 @@ impl Default for Config {
             dock_paginas: true,
             dock_papeis: true,
             dock_clock: true,
+            dock_battery: true,
             dock_groups: String::new(),
             dock_reflection: true,
             dock_genie: true,

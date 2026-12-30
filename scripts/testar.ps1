@@ -53,6 +53,8 @@ Passo 'Testes de unidade' 'cargo test --release' | Out-Null
 # 3. Linux (se o alvo estiver instalado)
 $alvos = & cmd /c "rustup target list --installed 2>&1" | Out-String
 if ($alvos -match 'x86_64-unknown-linux-gnu') {
+    $env:PKG_CONFIG_ALLOW_CROSS = "1"
+    $env:PKG_CONFIG = Join-Path $PSScriptRoot "pkg-config-falso.cmd"
     Passo 'Linux (cargo check)' 'cargo check --target x86_64-unknown-linux-gnu' | Out-Null
 } else {
     Write-Host "== Linux: alvo x86_64-unknown-linux-gnu não instalado, pulando" -ForegroundColor Yellow

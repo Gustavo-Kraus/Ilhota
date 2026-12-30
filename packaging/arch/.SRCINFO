@@ -1,0 +1,21 @@
+pkgbase = ilhota
+	pkgdesc = Ilha dinâmica leve no topo da tela (KDE Plasma / Wayland)
+	pkgver = 0.10.0
+	pkgrel = 1
+	url = https://github.com/Gustavo-Kraus/Ilhota
+	arch = x86_64
+	license = LicenseRef-unknown
+	makedepends = cargo
+	depends = gcc-libs
+	depends = glibc
+	depends = libxkbcommon
+	optdepends = xdg-utils: abrir links e arquivos
+	optdepends = libpulse: volume, saídas de som e equalizador
+	optdepends = spectacle: captura de tela
+	optdepends = tesseract-data-por: copiar texto da tela
+	optdepends = kdeconnect: aba do celular
+	optdepends = freerdp: conexões de área de trabalho remota
+	source = ilhota-0.10.0.tar.gz::https://github.com/Gustavo-Kraus/Ilhota/archive/refs/tags/v0.10.0.tar.gz
+	sha256sums = a9feee126180cc83ad546df3d2a553c523a6e701f60e075025fee7b2634f2f0c
+
+pkgname = ilhota

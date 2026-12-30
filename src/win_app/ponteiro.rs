@@ -36,7 +36,7 @@ impl App {
         self.outside_ticks += 1;
         if self.outside_ticks >= 2 {
             self.outside_ticks = 0;
-            log("vigia: mouse fora da ilha sem aviso do Windows, fechando");
+            log("vigia: mouse fora da ilha sem aviso do sistema, fechando");
             self.mouse_leave();
         }
     }
@@ -74,7 +74,9 @@ impl App {
             }
         }
         if !self.tracking {
+            #[cfg(windows)]
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            #[cfg(windows)]
             unsafe {
                 let _ = TrackMouseEvent(&mut tme);
             }
@@ -151,6 +153,12 @@ impl App {
     }
 
     /// Sempre o monitor principal: a ilha não migra para outro monitor (isso seria recurso novo).
+    #[cfg(target_os = "linux")]
+    pub(super) fn primary_rect() -> RECT {
+        crate::linux::ilha::tela()
+    }
+
+    #[cfg(windows)]
     pub(super) fn primary_rect() -> RECT {
         unsafe {
             let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -426,6 +434,10 @@ impl App {
                 if tab == Tab::Controls {
                     self.refresh_mixer();
                 }
+                #[cfg(target_os = "linux")]
+                if tab == Tab::Battery {
+                    crate::linux::energia::atualizar(crate::linux::energia::repintar_ilha);
+                }
                 if tab == Tab::Ssh {
                     self.ssh_recarregar();
                 }
@@ -433,6 +445,11 @@ impl App {
                     self.cal.send(gcal::Cmd::Refresh); // tenta de novo na hora
                 }
                 self.paint();
+            }
+            Action::Battery(alvo) => {
+                if crate::bateria::clicar(alvo) {
+                    self.paint();
+                }
             }
             Action::ToggleBt => self.sys.send(sys::Cmd::ToggleBt),
             Action::ToggleWifi => self.sys.send(sys::Cmd::ToggleWifi),

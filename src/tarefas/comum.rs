@@ -58,6 +58,7 @@ impl<T: Send + 'static> Vigia<T> {
                 let (tx, rx) = channel::<bool>();
                 let saida = self.saida.clone();
                 let _ = std::thread::Builder::new().name("tarefas-pagina".into()).spawn(move || {
+                    #[cfg(windows)]
                     let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
                     let mut coletar = criar();
                     while let Ok(mut tudo) = rx.recv() {
@@ -87,8 +88,26 @@ impl<T: Send + 'static> Vigia<T> {
 fn avisar_janela() {
     let h = AVISAR.load(Ordering::Relaxed);
     if h != 0 {
+        #[cfg(windows)]
         crate::platform::post(h, WM_PAGINA, 0, 0);
+        #[cfg(not(windows))]
+        crate::linux::janelas::avisar(crate::tarefas::janela::CHAVE, WM_PAGINA, 0, 0);
     }
+}
+
+/// Abre a pasta de `arquivo` com ele selecionado.
+#[cfg(windows)]
+pub fn abrir_local(arquivo: &std::path::Path, selecionar: bool) -> Option<String> {
+    if let Some(pasta) = arquivo.parent() {
+        crate::explorer::open_folder(pasta, selecionar.then_some(arquivo));
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn abrir_local(arquivo: &std::path::Path, _selecionar: bool) -> Option<String> {
+    crate::launcher_sys::reveal(&arquivo.to_string_lossy());
+    None
 }
 
 const RODAPE_H: f32 = 36.0;
@@ -144,40 +163,46 @@ pub fn ordem(s: &str) -> String {
         .collect()
 }
 
-/// Mensagem em português para um erro do Windows.
-pub fn mensagem(codigo: u32) -> String {
-    match codigo {
-        // 317: o que o SetTcpEntry devolve sem elevação
-        5 | 317 => "precisa de administrador".into(),
-        2 | 1060 => "não existe mais".into(),
-        1051 => "há serviços em execução que dependem deste".into(),
-        1056 => "já está em execução".into(),
-        1058 => "o serviço está desativado".into(),
-        1062 => "já está parado".into(),
-        1072 => "já está marcado para exclusão".into(),
-        c => format!("erro {c} do Windows"),
-    }
-}
+#[cfg(windows)]
+pub use do_windows::*;
 
-/// `mensagem` a partir de um erro do windows-rs.
-pub fn erro(e: windows::core::Error) -> String {
-    let h = e.code().0 as u32;
-    if h >> 16 == 0x8007 {
-        mensagem(h & 0xffff)
-    } else {
-        e.message()
+#[cfg(windows)]
+mod do_windows {
+    /// Mensagem em português para um erro do Windows.
+    pub fn mensagem(codigo: u32) -> String {
+        match codigo {
+            // 317: o que o SetTcpEntry devolve sem elevação
+            5 | 317 => "precisa de administrador".into(),
+            2 | 1060 => "não existe mais".into(),
+            1051 => "há serviços em execução que dependem deste".into(),
+            1056 => "já está em execução".into(),
+            1058 => "o serviço está desativado".into(),
+            1062 => "já está parado".into(),
+            1072 => "já está marcado para exclusão".into(),
+            c => format!("erro {c} do Windows"),
+        }
     }
-}
 
-/// Texto UTF-16 terminado em zero → `String`.
-///
-/// # Safety
-/// `p` nulo ou apontando para UTF-16 terminado em zero.
-pub unsafe fn texto_de(p: windows::core::PWSTR) -> String {
-    if p.is_null() {
-        String::new()
-    } else {
-        p.to_string().unwrap_or_default()
+    /// `mensagem` a partir de um erro do windows-rs.
+    pub fn erro(e: windows::core::Error) -> String {
+        let h = e.code().0 as u32;
+        if h >> 16 == 0x8007 {
+            mensagem(h & 0xffff)
+        } else {
+            e.message()
+        }
+    }
+
+    /// Texto UTF-16 terminado em zero → `String`.
+    ///
+    /// # Safety
+    /// `p` nulo ou apontando para UTF-16 terminado em zero.
+    pub unsafe fn texto_de(p: windows::core::PWSTR) -> String {
+        if p.is_null() {
+            String::new()
+        } else {
+            p.to_string().unwrap_or_default()
+        }
     }
 }
 
@@ -185,12 +210,17 @@ pub unsafe fn texto_de(p: windows::core::PWSTR) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn erros_em_portugues() {
         assert_eq!(mensagem(5), "precisa de administrador");
         assert_eq!(mensagem(317), "precisa de administrador");
         let negado = windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0005u32 as i32));
         assert_eq!(erro(negado), "precisa de administrador");
+    }
+
+    #[test]
+    fn ordem_sem_acento() {
         assert!(ordem("Áudio") < ordem("Windows") && ordem("Serviço") == "servico");
     }
 }

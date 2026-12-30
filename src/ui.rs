@@ -28,6 +28,8 @@ pub enum Tab {
     Discord,
     /// Conexões SSH salvas (um clique conecta).
     Ssh,
+    /// Detalhes da bateria do notebook (clique na bateria do rodapé; não tem botão próprio).
+    Battery,
     Settings,
 }
 
@@ -46,6 +48,7 @@ impl Tab {
             Tab::Notes => "notes",
             Tab::Discord => "discord",
             Tab::Ssh => "ssh",
+            Tab::Battery => "battery",
             Tab::Settings => "settings",
         }
     }
@@ -53,7 +56,7 @@ impl Tab {
 
 /// A aba abre no tamanho grande (lista)?
 pub fn is_list_tab(cfg: &Config, tab: Tab) -> bool {
-    tab == Tab::Ssh || cfg.list_tabs.iter().any(|n| n.trim().eq_ignore_ascii_case(tab.key()))
+    matches!(tab, Tab::Ssh | Tab::Battery) || cfg.list_tabs.iter().any(|n| n.trim().eq_ignore_ascii_case(tab.key()))
 }
 
 /// Quanto a aba Hoje cresce para a fileira dos próximos dias.
@@ -278,15 +281,18 @@ pub enum Action {
     DiscordForget,
     /// Liga/desliga a entidade N do Home Assistant.
     HomeToggle(u8),
+    /// Painel da bateria: faixa de tempo ou coluna do gráfico.
+    Battery(crate::bateria::Alvo),
 }
 
 impl Action {
     /// Página das Configurações do Windows para o clique com o botão direito.
     pub fn settings_page(&self) -> Option<&'static str> {
+        use crate::platform::por_sistema;
         match self {
-            Action::ToggleBt => Some("ms-settings:bluetooth"),
-            Action::ToggleWifi | Action::OpenNet => Some("ms-settings:network-status"),
-            Action::Tab(Tab::Notifs) | Action::OpenNotifSettings | Action::NotifRemove(_) | Action::NotifClear => Some("ms-settings:notifications"),
+            Action::ToggleBt => Some(por_sistema("ms-settings:bluetooth", "systemsettings:kcm_bluetooth")),
+            Action::ToggleWifi | Action::OpenNet => Some(por_sistema("ms-settings:network-status", "systemsettings:kcm_networkmanagement")),
+            Action::Tab(Tab::Notifs) | Action::OpenNotifSettings | Action::NotifRemove(_) | Action::NotifClear => Some(por_sistema("ms-settings:notifications", "systemsettings:kcm_notifications")),
             _ => None,
         }
     }
@@ -386,6 +392,8 @@ pub struct Frame<'a> {
     pub quick: Quick,
     /// Bateria dos aparelhos (fone, mouse, controle).
     pub batteries: &'a [crate::battery::Dev],
+    /// Histórico da bateria do notebook (só com a aba dela aberta).
+    pub bateria: Option<&'a crate::bateria::Dados>,
     pub spotify: Option<SpotView<'a>>,
     pub activities: &'a [crate::activity::Activity],
     pub launcher: Option<&'a crate::launcher::State>,
@@ -1268,6 +1276,16 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             Tab::Phone => draw_phone(r, f, &ctx, body, &mut hits),
             Tab::Notes => draw_notes(r, f, &ctx, body, &mut hits),
             Tab::Discord => draw_discord(r, f, &ctx, body, &mut hits),
+            Tab::Battery => {
+                let sobre = match f.hovered {
+                    Some(Action::Battery(x)) => Some(x),
+                    _ => None,
+                };
+                let alvos = crate::bateria::painel(r, body, f.bateria, with_alpha(t.fg, a_big), accent, sobre);
+                if ctx.live {
+                    hits.extend(alvos.into_iter().map(|(c, x)| (c, Action::Battery(x))));
+                }
+            }
             Tab::Settings => {}
         }
 
@@ -1286,6 +1304,12 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
         let tx0 = body.x + body.w - tabs_w;
         // tudo que fica à esquerda termina antes deste ponto
         let limit = tx0 - if tabs_w > 0.0 { 10.0 * s } else { 0.0 };
+        // bateria: logo depois dos medidores, que lhe guardam o lugar
+        let bat = f.stats.battery.filter(|_| cfg.modules.battery).map(|b| {
+            let txt = format!("{}%", b.percent);
+            let w = 14.0 * s + r.text_width(&txt, 11.5 * s, true) + 1.0 * s;
+            (b, txt, w)
+        });
         if let Some(cv) = f.call {
             // em chamada: app e tempo, botão do microfone, câmera
             r.circle(x + 4.0 * s, fy + fh / 2.0, 4.0 * s, with_alpha(RED, a_big));
@@ -1315,16 +1339,46 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
             if let Some(g) = f.stats.gpu {
                 meters.push(("GPU", g));
             }
-            // com barra se couber; senão só "CPU 23%"; o que não cabe some
-            let full = meters.len() as f32 * (104.0 + 10.0) * s <= limit - body.x;
-            let mw = if full { 104.0 * s } else { 66.0 * s };
-            for (label, val) in meters {
-                if x + mw > limit {
-                    break;
+            // com barra se couber; senão só "CPU 23%"; senão um em cima do outro
+            let limite = limit - bat.as_ref().map_or(0.0, |b| b.2 + 5.0 * s);
+            let n = meters.len() as f32;
+            let full = n * (104.0 + 10.0) * s <= limite - x;
+            if full || n * (66.0 + 10.0) * s <= limite - x {
+                for (label, val) in meters {
+                    x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, a_big, x, fy, fh, label, val) };
+                    x += 10.0 * s;
                 }
-                x = if full { meter(r, t, accent, a_big, x, fy, fh, label, val) } else { meter_compact(r, t, a_big, x, fy, fh, label, val) };
-                x += 10.0 * s;
+            } else {
+                let lw = 47.0 * s;
+                for par in meters.chunks(2) {
+                    if x + lw > limite {
+                        break;
+                    }
+                    let lh = 14.0 * s;
+                    let y0 = fy + (fh - lh * par.len() as f32) / 2.0;
+                    for (i, (label, val)) in par.iter().enumerate() {
+                        let y = y0 + i as f32 * lh;
+                        r.text(label, Rect::new(x, y, 26.0 * s, lh), 10.0 * s, dim, Align::Left, true);
+                        r.text(&format!("{:.0}%", val * 100.0), Rect::new(x + 25.0 * s, y, 28.0 * s, lh), 10.5 * s, if *val > CARGA_ALTA { with_alpha(RED, a_big) } else { fg }, Align::Left, false);
+                    }
+                    x += lw + 5.0 * s;
+                }
             }
+        }
+        if let Some((b, txt, w)) = bat.filter(|b| x + b.2 <= limit) {
+            let br = Rect::new(x - 5.0 * s, fy + (fh - 24.0 * s) / 2.0, w + 8.0 * s, 24.0 * s);
+            let act = Action::Tab(Tab::Battery);
+            // no Windows ainda não há histórico para mostrar
+            let abre = cfg!(target_os = "linux");
+            if abre && (f.tab == Tab::Battery || f.hovered == Some(act)) {
+                r.round_rect(br, 9.0 * s, with_alpha(t.track, a_big * if f.tab == Tab::Battery { 1.6 } else { 1.0 }));
+            }
+            crate::bateria::icone(r, Rect::new(x, fy + (fh - 18.0 * s) / 2.0, 10.0 * s, 18.0 * s), b.percent as f32, b.charging, fg);
+            r.text(&txt, Rect::new(x + 14.0 * s, fy, w, fh), 11.5 * s, fg, Align::Left, true);
+            if abre && a_big > 0.9 {
+                hits.push((br, act));
+            }
+            x += w + 12.0 * s;
         }
         if let (Some((down, up)), None) = (f.net, f.call) {
             let txt = format!("↓{} ↑{}", rate_short(down), rate_short(up));
@@ -1334,20 +1388,6 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                 x += w + 10.0 * s;
             }
         }
-        if cfg.modules.battery && x + 76.0 * s <= limit {
-            if let Some(b) = f.stats.battery {
-                if b.charging {
-                    r.icon(G_PLUG, Rect::new(x, fy, 14.0 * s, fh), 11.0 * s, with_alpha(accent, a_big));
-                    x += 16.0 * s;
-                } else {
-                    r.text("BAT", Rect::new(x, fy, 28.0 * s, fh), 11.0 * s, dim, Align::Left, true);
-                    x += 28.0 * s;
-                }
-                r.text(&format!("{}%", b.percent), Rect::new(x, fy, 40.0 * s, fh), 11.5 * s, fg, Align::Left, false);
-                x += 44.0 * s;
-            }
-        }
-
         if tabs.len() > 1 {
             let phone_alert = f.phone.is_some_and(|p| p.devices.iter().any(|d| d.ringing.is_some() || d.pairing.is_some()));
             for (i, (tb, g)) in tabs.iter().enumerate() {
@@ -2239,6 +2279,8 @@ fn draw_launcher(r: &mut Renderer, t: &Theme, accent: Color, isl: Rect, a: f32, 
                     Cmd::Explorer => '\u{E8B7}',
                     Cmd::Shelf => G_SHELF,
                     Cmd::Lock => '\u{E72E}',
+                    #[cfg(target_os = "linux")]
+                    Cmd::Energia => G_POWER,
                     Cmd::Capture => G_CAPTURE,
                     Cmd::Profile(_) | Cmd::Tema(_) => G_CONTROLS,
                     Cmd::Join => G_CAM,
@@ -2681,7 +2723,7 @@ pub fn visible_tabs(cfg: &Config, activity: bool) -> Vec<(Tab, char)> {
         (Tab::Phone, G_PHONE, cfg.phone),
         (Tab::Notes, G_NOTES, cfg.notes),
         (Tab::Discord, G_HEADSET, cfg.discord),
-        (Tab::Ssh, G_SSH, cfg!(windows) && cfg.ssh),
+        (Tab::Ssh, G_SSH, cfg.ssh),
         (Tab::Settings, G_SETTINGS, true),
     ]
     .into_iter()

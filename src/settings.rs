@@ -116,7 +116,7 @@ const PW: Kind = Kind::Text { secret: true };
 const DK: usize = DOCK_CAT;
 
 const MODE: &[(&str, &str)] = &[("island", "Ilha"), ("notch", "Notch")];
-const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", "Windows")];
+const WHEEL: &[(&str, &str)] = &[("app", "App tocando"), ("system", crate::platform::por_sistema("Windows", "Sistema"))];
 const FULLSCREEN: &[(&str, &str)] = &[("strip", "Faixa de FPS"), ("hide", "Esconder")];
 const STRIP_POS: &[(&str, &str)] = &[("top-left", "↖"), ("top", "↑"), ("top-right", "↗"), ("bottom-left", "↙"), ("bottom", "↓"), ("bottom-right", "↘")];
 const DOCK_THEME: &[(&str, &str)] = &[("ilha", "Ilha"), ("escuro", "Escuro"), ("claro", "Claro"), ("vidro", "Vidro"), ("musica", "Música")];
@@ -215,13 +215,13 @@ pub const ITEMS: &[Item] = &[
     sec(AVI, "Volume e brilho"),
     it(AVI, "osd_volume", "Pop-up de volume", T),
     it(AVI, "osd_brightness", "Pop-up de brilho", T),
-    it(AVI, "replace_volume_keys", "Esconder o pop-up do Windows", T).h("Ao mudar o volume pelo teclado, aparece só o da ilha"),
+    it(AVI, "replace_volume_keys", crate::platform::por_sistema("Esconder o pop-up do Windows", "Esconder o pop-up do sistema"), T).h("Ao mudar o volume pelo teclado, aparece só o da ilha"),
     it(AVI, "osd_ms", "Tempo do pop-up (ms)", sl(500.0, 5000.0, 100.0)),
     it(AVI, "wheel_volume", "Roda do mouse muda o volume", T).h("Girando a roda com o mouse em cima da ilha"),
     it(AVI, "wheel_target", "Volume de", Kind::Choice(WHEEL)).se("wheel_volume"),
     sec(AVI, "Avisos na ilha"),
     it(AVI, "notice_ms", "Tempo do aviso (ms)", sl(1000.0, 10000.0, 250.0)),
-    it(AVI, "notice_notifications", "Notificações do Windows", T),
+    it(AVI, "notice_notifications", crate::platform::por_sistema("Notificações do Windows", "Notificações do sistema"), T),
     it(AVI, "notice_bluetooth", "Bluetooth conectou ou saiu", T),
     it(AVI, "notice_privacy", "Câmera e microfone em uso", T),
     it(AVI, "battery_notices", "Bateria do fone e do controle", T),
@@ -315,16 +315,17 @@ pub const ITEMS: &[Item] = &[
     it(DK, "dock_reserve", "Janelas maximizadas param em cima da dock", T).se("dock"),
     it(DK, "dock_running", "Mostrar apps abertos não fixados", T).se("dock"),
     it(DK, "dock_labels", "Nome do app ao passar o mouse", T).se("dock"),
-    it(DK, "dock_peek", "Miniaturas das janelas ao parar o mouse", T).se("dock"),
+    it(DK, "dock_peek", crate::platform::por_sistema("Miniaturas das janelas ao parar o mouse", "Lista das janelas ao parar o mouse"), T).se("dock"),
     it(DK, "dock_badges", "Número de notificações no ícone", T).se("dock"),
     it(DK, "dock_progress", "Barra de progresso no ícone", T).se("dock").h("Downloads, cópias e jogos baixando"),
     it(DK, "dock_hotkeys", "Win+1…9 abre o app da dock", T).se("dock"),
     sec(DK, "Botões"),
     it(DK, "dock_launcher", "Lançador da Ilhota no começo", T).se("dock"),
     it(DK, "dock_files", "Explorador da Ilhota ao lado", T).se("dock"),
-    it(DK, "dock_tray", "Bandeja (Wi-Fi, som, ícones do Windows)", T).se("dock"),
+    it(DK, "dock_tray", "Bandeja (Wi-Fi, som, ícones do sistema)", T).se("dock"),
     it(DK, "dock_tasks", "Botão do gerenciador de tarefas", T).se("dock"),
     it(DK, "dock_clock", "Relógio (clique abre o calendário)", T).se("dock"),
+    it(DK, "dock_battery", "Bateria do notebook (clique abre os detalhes)", T).se("dock"),
     it(DK, "dock_desktop", "Mostrar a área de trabalho", T).se("dock"),
     it(DK, "dock_trash", "Lixeira na ponta", T).se("dock"),
     it(DK, "dock_paginas", "Botão das Páginas", T).se("dock"),
@@ -382,7 +383,7 @@ pub const ITEMS: &[Item] = &[
     it(INTEG, "api_enabled", "API local para scripts", T).h("Scripts e extensões mostram avisos na ilha · desligar vale ao reiniciar"),
     it(INTEG, "api_port", "Porta (reinicie a Ilhota)", Kind::Number).se("api_enabled"),
     // ---------- Sistema ----------
-    it(SIST, "start_with_windows", "Iniciar com o Windows", T),
+    it(SIST, "start_with_windows", crate::platform::por_sistema("Iniciar com o Windows", "Iniciar com o sistema"), T),
     it(SIST, "auto_update", "Atualizar sozinha", T),
     it(SIST, "profile", "Perfil", Kind::Choice(PROFILE)).h("Trabalho e Jogo mostram só as abas escolhidas no arquivo"),
     it(SIST, "layout_launch", "Layout de janelas abre o que falta", T),
@@ -538,7 +539,7 @@ impl View {
 }
 
 pub fn items_in(cat: usize) -> impl Iterator<Item = (usize, &'static Item)> {
-    ITEMS.iter().enumerate().filter(move |(_, it)| it.cat == cat)
+    ITEMS.iter().enumerate().filter(move |(_, it)| it.cat == cat && !de_outro_sistema(it))
 }
 
 /// Linha do conteúdo: subtítulo, nome da aba (nos resultados da busca) ou opção.
@@ -582,6 +583,15 @@ fn dobra(s: &str) -> String {
         .collect()
 }
 
+/// Opções de um sistema só. No Windows a bateria da dock segue no relógio; no Linux o
+/// Wayland não deixa ler o FPS dos outros nem esconder o aviso de volume e o painel do Plasma.
+fn de_outro_sistema(it: &Item) -> bool {
+    if cfg!(windows) {
+        return it.key == "dock_battery";
+    }
+    ["replace_volume_keys", "dock_hide_taskbar"].contains(&it.key) || matches!(it.kind, Kind::Button(Btn::FpsPermission))
+}
+
 /// O que aparece no conteúdo: a aba atual (sem as opções que dependem de outra
 /// desligada) ou, com busca, as opções de todas as abas que batem com o texto.
 fn rows(j: &Value, v: &View) -> Vec<Row> {
@@ -599,7 +609,7 @@ fn rows(j: &Value, v: &View) -> Vec<Row> {
                 }
                 continue;
             }
-            if !dep_ok(j, it.dep) {
+            if !dep_ok(j, it.dep) || de_outro_sistema(it) {
                 continue;
             }
             if !q.is_empty() {
@@ -767,7 +777,7 @@ pub fn draw(r: &mut Renderer, cfg: &Config, t: &Theme, isl: Rect, alpha: f32, v:
                 let gap = 4.0 * s;
                 // cresce para a esquerda quando os nomes não cabem
                 let widest = opts.iter().map(|(_, l)| r.text_width(l, 11.5 * s, true)).fold(0.0, f32::max) + 20.0 * s;
-                let cw = (widest * n + gap * (n - 1.0)).clamp(ctl.w, row.w * 0.6);
+                let cw = (widest * n + gap * (n - 1.0)).min(row.w * 0.6).max(ctl.w);
                 let ctl = Rect::new(ctl.x + ctl.w - cw, ctl.y, cw, ctl.h);
                 let w = (ctl.w - gap * (n - 1.0)) / n;
                 for (k, (value, label)) in opts.iter().enumerate() {
@@ -954,6 +964,21 @@ fn preview(r: &mut Renderer, cfg: &Config, t: &Theme, area: Rect, a: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ao fechar, a página ainda é desenhada enquanto o painel encolhe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desenha_em_painel_estreito() {
+        let cfg = Config::default();
+        let mut r = Renderer::new(1000, 700, 1.25, "").unwrap();
+        let t = Theme::from(&cfg);
+        for cat in 0..CATS.len() {
+            let v = View { cat, ..Default::default() };
+            for w in (100..1000).step_by(20) {
+                draw(&mut r, &cfg, &t, Rect::new(0.0, 0.0, w as f32, 690.0), 1.0, &v, None, true);
+            }
+        }
+    }
 
     #[test]
     fn get_set_roundtrip() {

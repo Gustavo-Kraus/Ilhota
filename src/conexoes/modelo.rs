@@ -26,7 +26,7 @@ fn tipo_padrao() -> String {
 pub struct Conexao {
     pub id: String,
     #[serde(default = "tipo_padrao")]
-    pub tipo: String, // "ssh" ou "rdp"
+    pub tipo: String, // "ssh", "rdp" ou "pc"
     pub nome: String,
     #[serde(default)]
     pub grupo: String,
@@ -50,6 +50,28 @@ impl Conexao {
     /// Área de Trabalho Remota (mstsc), em vez de SSH.
     pub fn rdp(&self) -> bool {
         self.tipo == "rdp"
+    }
+
+    /// Outro PC com a Ilhota (remoto/).
+    pub fn pc(&self) -> bool {
+        self.tipo == "pc"
+    }
+
+    /// Selo e subtítulo.
+    pub fn sigla(&self) -> &'static str {
+        match self.tipo.as_str() {
+            "rdp" => "RDP",
+            "pc" => "PC",
+            _ => "SSH",
+        }
+    }
+}
+
+pub fn porta_do_tipo(tipo: &str) -> u16 {
+    match tipo {
+        "rdp" => 3389,
+        "pc" => crate::remoto::PORTA,
+        _ => 22,
     }
 }
 
@@ -181,10 +203,11 @@ pub fn validar(c: &Conexao) -> Result<(), String> {
     if c.host.starts_with('-') {
         return Err("Host inválido: não pode começar com hífen.".into());
     }
+    // o PC aceita mais de um endereço (o de casa e o de fora), separados por vírgula
     if !c
         .host
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']') || (c.pc() && matches!(ch, ',' | ' ')))
     {
         return Err("Host inválido: use só letras, números, ponto, hífen e dois-pontos.".into());
     }
@@ -192,9 +215,12 @@ pub fn validar(c: &Conexao) -> Result<(), String> {
         return Err("Porta inválida: use um valor de 1 a 65535.".into());
     }
     // ":" no host sem colchetes: "host:porta" digitado com porta fora da faixa (ou inválida) não pode virar host
+    if c.pc() {
+        return Ok(());
+    }
     let dois_pontos = c.host.matches(':').count();
     if dois_pontos == 1 || (c.rdp() && dois_pontos > 0 && !c.host.starts_with('[')) {
-        return Err("Porta inválida, ou IPv6 no RDP sem colchetes: use host:porta ou [endereço]:porta.".into());
+        return Err("Porta inválida, ou IPv6 sem colchetes: use host:porta ou [endereço]:porta.".into());
     }
     // RDP: o usuário é opcional (o mstsc pergunta) e não há chave
     if c.rdp() {

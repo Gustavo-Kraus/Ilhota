@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 mod dispositivos;
 mod processo;
 
-pub use dispositivos::{principal as gpu_principal, Bateria, Composicao, Disco, Ficha, Gpu, Rede, MOTORES};
-pub use processo::{agir, atualizar, detalhes, empresa, trazer_a_frente, Acao, Detalhes, PRIORIDADES, TEMPO_REAL};
+pub use super::tipos::*;
+pub use processo::{agir, atualizar, detalhes, empresa, trazer_a_frente, Acao, PRIORIDADES, TEMPO_REAL};
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, TRUE, WPARAM};
@@ -21,79 +21,6 @@ use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-#[derive(Clone, Debug, Default)]
-pub struct Proc {
-    pub pid: u32,
-    /// Nome do arquivo ("firefox.exe").
-    pub exe: String,
-    /// Nome bonito ("Firefox").
-    pub titulo: String,
-    pub caminho: String,
-    /// 0..1 de todos os núcleos.
-    pub cpu: f32,
-    pub mem: u64,
-    /// Tem janela aberta: vai em "Aplicativos".
-    pub janela: bool,
-    pub pai: u32,
-    /// FILETIME da criação; distingue um PID reaproveitado.
-    pub criado: i64,
-    /// Tempo de CPU acumulado, em 100 ns.
-    pub tempo_cpu: u64,
-    pub ler: f64,
-    pub gravar: f64,
-    /// 0..1 no motor de vídeo mais ocupado.
-    pub gpu: f32,
-    pub suspenso: bool,
-    pub eficiencia: bool,
-    pub threads: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Totais {
-    pub cpu: f32,
-    pub cpu_nome: String,
-    pub nucleos: usize,
-    /// Uso (0..1) de cada processador lógico.
-    pub por_nucleo: Vec<f32>,
-    pub mem_usada: u64,
-    pub mem_total: u64,
-    pub confirmada: u64,
-    pub limite: u64,
-    /// Cache do sistema e pool paginado do kernel.
-    pub em_cache: u64,
-    pub pool_paginado: u64,
-    /// 0..1 do tempo em que o disco esteve ocupado.
-    pub disco_ativo: f32,
-    pub disco_ler: f64,
-    pub disco_gravar: f64,
-    pub net_baixar: f64,
-    pub net_enviar: f64,
-    pub gpu: Option<f32>,
-    pub gpu_temp: Option<u32>,
-    pub vram: Option<(u64, u64)>,
-    pub processos: u32,
-    pub threads: u32,
-    pub identificadores: u32,
-    pub ligado_ha: u64,
-    /// Parte da CPU gasta no modo kernel (0..1).
-    pub kernel: f32,
-    pub cpu_ghz: f64,
-    pub discos: Vec<Disco>,
-    pub redes: Vec<Rede>,
-    pub gpus: Vec<Gpu>,
-    pub bateria: Option<Bateria>,
-    pub composicao: Composicao,
-    pub ficha: Arc<Ficha>,
-}
-
-#[derive(Default)]
-pub struct Amostra {
-    pub procs: Vec<Proc>,
-    pub tot: Totais,
-    /// Ícones ainda não entregues: (caminho, HICON). Quem recebe destrói.
-    pub icones: Vec<(String, isize)>,
-}
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -226,12 +153,12 @@ fn suspenso(pid: u32) -> Option<bool> {
 
 /// Fecha os processos (pid, exe). O nome é conferido antes (o PID pode ter sido
 /// reaproveitado). Devolve o aviso do que não fechou.
-pub fn encerrar(alvos: &[(u32, String)]) -> Option<String> {
+pub fn encerrar(alvos: &[Alvo]) -> Option<String> {
     let vivos = || -> HashMap<u32, String> { listar().into_iter().map(|p| (p.0, p.1)).collect() };
     let antes = vivos();
     let mut fechados = 0;
     let mut falhas: Vec<(u32, &str)> = Vec::new();
-    for (pid, exe) in alvos {
+    for (pid, exe, _) in alvos {
         if antes.get(pid) != Some(exe) {
             continue;
         }
@@ -256,7 +183,7 @@ pub fn encerrar(alvos: &[(u32, String)]) -> Option<String> {
     }
     match falhas.first() {
         Some((_, exe)) => Some(format!("{exe}: precisa de administrador")),
-        None if fechados == 0 && !alvos.iter().any(|(pid, e)| antes.get(pid) == Some(e)) => Some("Esse processo já fechou".into()),
+        None if fechados == 0 && !alvos.iter().any(|(pid, e, _)| antes.get(pid) == Some(e)) => Some("Esse processo já fechou".into()),
         None => None,
     }
 }
@@ -419,6 +346,7 @@ impl Coletor {
                 exe,
                 titulo,
                 caminho: cam,
+                app: String::new(),
             });
         }
         // processos que fecharam saem do cache
@@ -557,9 +485,9 @@ mod tests {
         let pid = filho.id();
         let exe = super::listar().into_iter().find(|p| p.0 == pid).expect("o ping está na lista").1;
         // nome diferente (PID reaproveitado): não fecha e avisa
-        assert!(super::encerrar(&[(pid, "outro.exe".into())]).is_some());
+        assert!(super::encerrar(&[(pid, "outro.exe".into(), 0)]).is_some());
         assert!(filho.try_wait().unwrap().is_none());
-        assert_eq!(super::encerrar(&[(pid, exe)]), None);
+        assert_eq!(super::encerrar(&[(pid, exe, 0)]), None);
         assert!(!filho.wait().unwrap().success());
     }
 

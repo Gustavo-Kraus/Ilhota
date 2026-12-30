@@ -1,4 +1,4 @@
-//! Cofre de senhas das conexões (Windows Credential Manager).
+//! Cofre de senhas das conexões (Windows Credential Manager; Secret Service no Linux).
 //! O segredo nunca é logado nem impresso.
 
 use super::Conexao;
@@ -92,6 +92,23 @@ impl Cofre for WinCofre {
         unsafe {
             let _ = CredDeleteW(PCWSTR(alvo.as_ptr()), CRED_TYPE_GENERIC, 0);
         }
+    }
+}
+
+/// Cofre do sistema no Linux (Secret Service: KWallet, GNOME Keyring).
+#[cfg(target_os = "linux")]
+pub struct SistemaCofre;
+
+#[cfg(target_os = "linux")]
+impl Cofre for SistemaCofre {
+    fn ler(&self, id: &str) -> Option<String> {
+        crate::linux::segredos::ler(&alvo(id))
+    }
+    fn gravar(&self, id: &str, segredo: &str) -> Result<(), String> {
+        crate::linux::segredos::gravar(&alvo(id), segredo)
+    }
+    fn apagar(&self, id: &str) {
+        crate::linux::segredos::apagar(&alvo(id));
     }
 }
 

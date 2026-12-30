@@ -41,15 +41,18 @@ mod menus;
 mod painel;
 mod vidro;
 
-pub use apps::{pins, toggle_pin};
+pub use apps::toggle_pin;
+#[allow(unused_imports)]
+pub use crate::dock::{clock_text, groups, month_grid, pins, title_count, Agenda, Status};
+use crate::dock::{app_matches, fit_text, folder_parse, folder_pin, link_https, recent_files, MONTHS_LONG};
 // fora de `apps` só os testes usam: o caminho `dock_win::` continua valendo
 #[allow(unused_imports)]
 pub use apps::{appx_family, manifest_app_id};
 pub use ilha::{bring, folder_key, nudge, nudge_download, open_nth, set_agenda, set_media, set_status, set_timer, BROWSERS};
-use apps::{activate, app_key, app_name, big_icon, copy_into, file_image, folder_parse, folder_pin, launch, launch_args, lnk_target, norm, open_with, pin_form, recent_files, repair_path, to_trash, trash_has_items, trash_icon, win_key, window_icon, window_title};
+use apps::{activate, app_key, app_name, big_icon, copy_into, file_image, launch, launch_args, lnk_target, norm, open_with, pin_form, repair_path, to_trash, trash_has_items, trash_icon, win_key, window_icon, window_title};
 use arrastar::DropT;
 use janela::{blur_proc, genie_proc, panel_proc, proc_};
-use menus::{confirma_forcar, context_menu, fit_text, is_own_exe, kill_exe, live_preview, own_explorer, popup, tray_apps, tray_menu};
+use menus::{confirma_forcar, context_menu, is_own_exe, kill_exe, live_preview, own_explorer, popup, tray_apps, tray_menu};
 use vidro::{make_blur, Glass};
 
 /// Para a janela principal: wp 1 = abrir o lançador, 2 = configurações da dock,
@@ -190,43 +193,6 @@ impl App {
     }
 }
 
-/// Casa um nome solto ("Spotify.exe", "WhatsApp", "Google Chrome") com o app.
-fn app_matches(stem: &str, name: &str, hint: &str) -> bool {
-    if hint.trim().is_empty() {
-        return false;
-    }
-    // hint curto ("e", "a") não pode casar com qualquer nome que tenha essa letra
-    (stem.len() >= 3 && hint.contains(stem)) || (name.len() >= 3 && (hint.contains(name) || (hint.len() >= 3 && name.contains(hint))))
-}
-
-/// O que a ilha manda: notificações por app e barras de progresso.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Status {
-    /// (nome do app da notificação, quantas)
-    pub badges: Vec<(String, u32)>,
-    /// (quem mostra — chave do app ou nome do exe, em ordem de preferência —, fração; `None` = sem total)
-    pub progress: Vec<(Vec<String>, Option<f32>)>,
-    /// Apps usando câmera / microfone agora.
-    pub cam: Vec<String>,
-    pub mic: Vec<String>,
-}
-
-/// "(3) WhatsApp", "[12] Caixa de entrada" → o número.
-pub fn title_count(t: &str) -> u32 {
-    let t = t.trim_start();
-    let close = match t.chars().next() {
-        Some('(') => ')',
-        Some('[') => ']',
-        _ => return 0,
-    };
-    let Some(end) = t[1..].find(close) else { return 0 };
-    let inner = t[1..1 + end].trim().trim_end_matches('+');
-    if inner.is_empty() || inner.len() > 4 || !inner.chars().all(|c| c.is_ascii_digit()) {
-        return 0;
-    }
-    inner.parse().unwrap_or(0)
-}
-
 #[derive(Clone)]
 struct Media {
     app: String,
@@ -234,56 +200,6 @@ struct Media {
     art: Option<Arc<Vec<u8>>>,
     art_id: u64,
     playing: bool,
-}
-
-/// Grupos da config: "Trabalho = code, chrome; Jogos = steam, discord".
-pub fn groups(s: &str) -> Vec<(String, Vec<String>)> {
-    s.split([';', '\n'])
-        .filter_map(|g| {
-            let (name, list) = g.split_once('=')?;
-            let name = name.trim();
-            let items: Vec<String> = list.split([',', '|']).map(|x| x.trim().trim_matches('"').to_string()).filter(|x| !x.is_empty()).collect();
-            (!name.is_empty() && !items.is_empty()).then(|| (name.to_string(), items))
-        })
-        .collect()
-}
-
-/// Um evento da agenda para o calendário do relógio.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Agenda {
-    pub title: String,
-    /// "hoje 15:00", "amanhã 9:00".
-    pub when: String,
-    pub link: String,
-}
-
-const WEEKDAYS: [&str; 7] = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
-const MONTHS: [&str; 12] = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
-const MONTHS_LONG: [&str; 12] = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
-
-/// Texto do relógio: "18:42\nqui, 4 dez" (com bateria: "4 dez · 87%").
-pub fn clock_text(h: u16, mi: u16, wd: u16, day: u16, month: u16, battery: Option<u8>) -> String {
-    let mon = MONTHS[(month.clamp(1, 12) - 1) as usize];
-    match battery {
-        Some(b) => format!("{h}:{mi:02}\n{day} {mon} · {b}%"),
-        None => format!("{h}:{mi:02}\n{}, {day} {mon}", WEEKDAYS[(wd % 7) as usize]),
-    }
-}
-
-/// Dias do mês e em que dia da semana ele começa (0 = domingo).
-pub fn month_grid(year: i32, month: u32) -> (u32, u32) {
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        _ if leap => 29,
-        _ => 28,
-    };
-    // Zeller (Sakamoto)
-    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let y = if month < 3 { year - 1 } else { year };
-    let wd = (y + y / 4 - y / 100 + y / 400 + T[(month as usize - 1) % 12] + 1).rem_euclid(7);
-    (days, wd as u32)
 }
 
 /// Animação "gênio": o retângulo da janela escorre para dentro/fora do ícone.

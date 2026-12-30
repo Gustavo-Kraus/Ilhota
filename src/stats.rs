@@ -33,6 +33,9 @@ pub fn na_bateria() -> bool {
     unsafe { GetSystemPowerStatus(&mut p) }.is_ok() && p.ACLineStatus == 0
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::linux::stats::Sampler;
+
 #[cfg(windows)]
 #[derive(Default)]
 pub struct Sampler {

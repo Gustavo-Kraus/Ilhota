@@ -495,7 +495,7 @@ impl App {
             Ok(_) => self.show_notice(ui::G_INFO, "Nenhum texto no recorte".into(), "Tente uma área maior ou com mais contraste".into(), self.tab),
             Err(e) => {
                 log(&format!("ocr: falhou: {e}"));
-                self.show_notice(ui::G_WARN, "Não consegui ler o texto".into(), "Instale um idioma com reconhecimento de texto no Windows".into(), self.tab);
+                self.show_notice(ui::G_WARN, "Não consegui ler o texto".into(), crate::platform::por_sistema("Instale um idioma com reconhecimento de texto no Windows", "Instale tesseract e tesseract-data-por").into(), self.tab);
             }
         }
     }
@@ -508,7 +508,7 @@ impl App {
                 log(&format!("som: saída -> {}", list[i].name));
                 self.show_notice(ui::G_SPEAKER, "Saída de som".into(), list[i].name.clone(), Tab::Controls);
             }
-            Some(_) => self.show_notice(ui::G_WARN, "Não deu para trocar a saída".into(), "O Windows recusou".into(), Tab::Controls),
+            Some(_) => self.show_notice(ui::G_WARN, "Não deu para trocar a saída".into(), "O sistema recusou".into(), Tab::Controls),
             None if want.trim().is_empty() => self.show_notice(ui::G_SPEAKER, "Só tem uma saída de som".into(), list.iter().find(|o| o.default).map(|o| o.name.clone()).unwrap_or_default(), Tab::Controls),
             None => self.show_notice(ui::G_SPEAKER, format!("Não achei \"{want}\""), list.iter().map(|o| o.name.clone()).collect::<Vec<_>>().join(" · ").chars().take(70).collect(), Tab::Controls),
         }
@@ -548,7 +548,36 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn start_picker(&mut self) {
+        if self.picker.is_none() {
+            self.picker = Some(self.hwnd);
+            crate::linux::capturas::cor();
+        }
+    }
+
+    /// No Linux quem escolhe (e cancela) é a lupa do próprio KWin.
+    #[cfg(target_os = "linux")]
+    pub(super) fn picker_done(&mut self, _: bool) {}
+
+    /// A cor escolhida, ou `None` se desistiu.
+    pub(super) fn cor_escolhida(&mut self, cor: Option<(u8, u8, u8)>) {
+        self.picker = None;
+        if let Some((r, g, b)) = cor {
+            let hex = format!("#{r:02X}{g:02X}{b:02X}");
+            set_clipboard(&hex);
+            log(&format!("conta-gotas: {hex}"));
+            self.show_notice(ui::G_COLOR, format!("{hex} copiado"), format!("rgb({r}, {g}, {b})"), self.tab);
+            self.swatch = Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]);
+        } else {
+            self.swatch = None;
+            unsafe { SetTimer(self.hwnd, T_OSD, 200, None) };
+        }
+        self.paint();
+    }
+
     /// Conta-gotas: janela invisível na tela toda que pega o clique.
+    #[cfg(windows)]
     pub(super) fn start_picker(&mut self) {
         if self.picker.is_some() {
             return;
@@ -575,6 +604,7 @@ impl App {
     }
 
     /// Cor sob o mouse: (r, g, b).
+    #[cfg(windows)]
     fn pixel_under_mouse() -> (u8, u8, u8) {
         unsafe {
             let mut p = POINT::default();
@@ -586,6 +616,7 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
     fn picker_update(&mut self) {
         if self.picker.is_none() {
             return;
@@ -602,6 +633,7 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn picker_done(&mut self, copy: bool) {
         let Some(hw) = self.picker.take() else { return };
         let (r, g, b) = Self::pixel_under_mouse();
@@ -609,17 +641,7 @@ impl App {
             let _ = KillTimer(self.hwnd, T_PICKER);
             let _ = DestroyWindow(hw);
         }
-        if copy {
-            let hex = format!("#{r:02X}{g:02X}{b:02X}");
-            set_clipboard(&hex);
-            log(&format!("conta-gotas: {hex}"));
-            self.show_notice(ui::G_COLOR, format!("{hex} copiado"), format!("rgb({r}, {g}, {b})"), self.tab);
-            self.swatch = Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]);
-        } else {
-            self.swatch = None;
-            unsafe { SetTimer(self.hwnd, T_OSD, 200, None) };
-        }
-        self.paint();
+        self.cor_escolhida(copy.then_some((r, g, b)));
     }
 
     /// Selo da ilha fechada: chamada (vermelho) > timer > evento chegando.
@@ -759,17 +781,27 @@ impl App {
 
     /// Mudou a energia: ligar o carregador anima a carga.
     pub(super) fn power_changed(&mut self) {
-        use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-        let mut st = SYSTEM_POWER_STATUS::default();
-        if unsafe { GetSystemPowerStatus(&mut st) }.is_err() {
-            return;
-        }
-        let has_battery = st.BatteryFlag != 128 && st.BatteryFlag != 255 && st.BatteryLifePercent <= 100;
-        let ac = st.ACLineStatus == 1;
+        #[cfg(windows)]
+        let (bateria, ac) = {
+            use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+            let mut st = SYSTEM_POWER_STATUS::default();
+            if unsafe { GetSystemPowerStatus(&mut st) }.is_err() {
+                return;
+            }
+            let tem = st.BatteryFlag != 128 && st.BatteryFlag != 255 && st.BatteryLifePercent <= 100;
+            (tem.then_some(st.BatteryLifePercent), st.ACLineStatus == 1)
+        };
+        #[cfg(target_os = "linux")]
+        let (bateria, ac) = crate::linux::stats::energia();
+        #[cfg(target_os = "linux")]
+        dock_win::energia_mudou();
         let was = self.ac_online.replace(ac);
-        if has_battery && ac && was == Some(false) && !self.hidden && self.game.is_none() {
-            self.sampler.sample();
-            self.show_osd(OsdKind::Charge, st.BatteryLifePercent as f32 / 100.0, false);
+        let Some(pct) = bateria else { return };
+        self.sampler.sample();
+        if ac && was == Some(false) && !self.hidden && self.game.is_none() {
+            self.show_osd(OsdKind::Charge, pct as f32 / 100.0, false);
+        } else if !self.animating() {
+            self.paint();
         }
     }
 
@@ -789,6 +821,7 @@ impl App {
     }
 
     fn start_snip(&mut self) {
+        #[cfg(windows)]
         if !self.cfg.launcher_clipboard {
             unsafe {
                 let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(self.hwnd);
@@ -796,7 +829,10 @@ impl App {
         }
         self.capture_pending = Some(Instant::now());
         self.animate_to(0.0);
+        #[cfg(windows)]
         open_uri("ms-screenclip:");
+        #[cfg(target_os = "linux")]
+        crate::linux::capturas::recortar();
     }
 
     /// Lê a imagem da captura e guarda na Prateleira. `false` = ainda não chegou.
@@ -941,6 +977,7 @@ pub(super) fn morning_text(hour: u32, events: &[gcal::Event], wx: Option<&weathe
     (title, parts.join(" · "))
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {

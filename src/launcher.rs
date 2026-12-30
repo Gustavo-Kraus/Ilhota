@@ -26,6 +26,9 @@ pub enum Cmd {
     Explorer,
     Shelf,
     Lock,
+    /// Tela do Plasma com desligar, reiniciar, suspender e sair.
+    #[cfg(target_os = "linux")]
+    Energia,
     Capture,
     /// "normal", "trabalho" ou "jogo".
     Profile(&'static str),
@@ -942,6 +945,15 @@ fn proc_items(q: &str) -> Option<Vec<Item>> {
     Some(out)
 }
 
+#[cfg(target_os = "linux")]
+const ENERGIA: (&str, &str) = ("Desligar, reiniciar ou sair", "Pede confirmação");
+
+/// Fica no fim da lista enquanto nada foi digitado.
+#[cfg(target_os = "linux")]
+pub fn energia_item() -> Item {
+    Item { kind: Kind::Command(Cmd::Energia), title: ENERGIA.0.into(), sub: ENERGIA.1.into(), target: String::new() }
+}
+
 /// Comandos da ilha: (palavras, título, comando).
 fn builtin() -> Vec<(&'static [&'static str], &'static str, &'static str, Cmd)> {
     let mut v: Vec<(&'static [&'static str], &'static str, &'static str, Cmd)> = vec![
@@ -959,6 +971,8 @@ fn builtin() -> Vec<(&'static [&'static str], &'static str, &'static str, Cmd)> 
         (&["conexoes", "ssh", "servidores", "remoto"], "Conexões", "Servidores SSH salvos", Cmd::Conexoes),
         (&["prateleira", "shelf"], "Prateleira", "Arquivos guardados na ilha", Cmd::Shelf),
         (&["bloquear", "lock"], "Bloquear o computador", "", Cmd::Lock),
+        #[cfg(target_os = "linux")]
+        (&["desligar", "reiniciar", "suspender", "sair", "energia", "shutdown", "reboot", "logout"], ENERGIA.0, ENERGIA.1, Cmd::Energia),
         (&["captura", "capturar", "print", "recorte", "screenshot"], "Capturar a tela", "Recorte que vai para a Prateleira", Cmd::Capture),
         (&["entrar", "reuniao", "join", "chamada"], "Entrar na reunião", "A que está começando (Meet, Teams, Zoom)", Cmd::Join),
         (&["ocr", "texto", "extrair"], "Copiar texto da tela", "Selecione uma área: o texto vai para a área de transferência", Cmd::Ocr),
@@ -1170,7 +1184,7 @@ pub fn connection_items(q: &str, lista: &[crate::conexoes::Conexao]) -> Vec<Item
         .take(4)
         .map(|i| {
             let c = &lista[i];
-            Item { kind: Kind::Command(Cmd::Ssh(c.id.clone())), title: crate::conexoes::conectar::titulo(c), sub: format!("{} · {}", if c.rdp() { "RDP" } else { "SSH" }, crate::conexoes::desenho::detalhe(c)), target: String::new() }
+            Item { kind: Kind::Command(Cmd::Ssh(c.id.clone())), title: crate::conexoes::conectar::titulo(c), sub: format!("{} · {}", c.sigla(), crate::conexoes::desenho::detalhe(c)), target: String::new() }
         })
         .collect()
 }
@@ -1448,6 +1462,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desligar_acha_a_tela_de_energia() {
+        for q in ["desl", "reiniciar", "sair"] {
+            assert!(commands(q).iter().any(|i| i.kind == Kind::Command(Cmd::Energia)), "{q}");
+        }
+    }
 
     #[test]
     fn pins_and_spotify() {

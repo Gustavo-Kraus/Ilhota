@@ -8,6 +8,7 @@ use std::collections::HashSet;
 impl Explorer {
     // ---------- comandos do shell ----------
 
+    #[cfg(windows)]
     pub(super) fn verb(&mut self, verb: &str, on_selection: bool) {
         let Some(folder) = self.path.clone() else { return };
         // dentro de celular: recortar, excluir e renomear não têm volta (sem Lixeira)
@@ -29,12 +30,16 @@ impl Explorer {
             return;
         }
         if shell::invoke_verb(self.hwnd, &folder, &items, verb) {
-            unsafe { SetTimer(self.hwnd, T_REFRESH, 300, None) };
+            self.timer(T_REFRESH, 300);
         }
     }
 
     pub(super) fn begin_rename(&mut self) {
         if self.path.as_deref().is_some_and(fs::is_shell) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.path.as_deref().is_some_and(|p| lixeira::base_de(p).is_some()) {
             return;
         }
         let Some(i) = self.sel else { return };
@@ -56,7 +61,11 @@ impl Explorer {
             self.invalidate();
             return;
         }
-        match shell::rename(self.hwnd, &e.path, &new) {
+        #[cfg(windows)]
+        let r = shell::rename(self.hwnd, &e.path, &new);
+        #[cfg(target_os = "linux")]
+        let r = shell::rename(&e.path, &new);
+        match r {
             Ok(()) => {
                 let novo = e.path.with_file_name(&new);
                 self.offer_undo(format!("\"{}\" virou \"{new}\"", e.name), UndoOp::Renamed(vec![(novo.clone(), e.path.clone())]));
@@ -85,6 +94,7 @@ impl Explorer {
         self.show_list(basket(), "na cesta (escolha uma pasta e use \"Mover para cá\")".into(), "cesta".into());
     }
 
+    #[cfg(windows)]
     pub(super) fn basket_drop(&mut self, mv: bool) {
         let Some(dest) = self.path.clone() else { return };
         // sem diferença de caixa no Windows (a barra de endereço mantém a caixa digitada)
@@ -103,7 +113,7 @@ impl Explorer {
     /// `what` completa a barra de status ("12 itens {what}").
     pub(super) fn show_list(&mut self, paths: Vec<PathBuf>, what: String, query: String) {
         if self.path.is_none() {
-            let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+            let home = fs::casa();
             self.navigate(home, true);
         }
         self.stop_deep();
@@ -116,8 +126,8 @@ impl Explorer {
         }
         for (dir, want) in by_dir {
             if let Ok(list) = fs::list(&dir, &self.onedrive_roots) {
-                let want: HashSet<String> = want.iter().map(|w| w.to_string_lossy().to_ascii_lowercase()).collect();
-                entries.extend(list.into_iter().filter(|e| want.contains(&e.path.to_string_lossy().to_ascii_lowercase())));
+                let want: HashSet<String> = want.iter().map(|w| fs::chave(w)).collect();
+                entries.extend(list.into_iter().filter(|e| want.contains(&fs::chave(&e.path))));
             }
         }
         self.watch_gen += 1;
@@ -220,6 +230,11 @@ impl Explorer {
         if items.is_empty() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if items.iter().any(|p| p.parent() != Some(folder)) {
+            self.error = Some("Os itens estão em pastas diferentes".into());
+            return;
+        }
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
         self.arquivo = Some(slot.clone());
         self.error = Some(
@@ -229,7 +244,7 @@ impl Explorer {
             }
             .into(),
         );
-        let (hwnd, folder, items) = (self.hwnd.0 as isize, folder.to_path_buf(), items.to_vec());
+        let (avisa, folder, items) = (self.avisador(), folder.to_path_buf(), items.to_vec());
         let _ = std::thread::Builder::new().name("explorer-arquivo".into()).spawn(move || {
             let r = match pedido {
                 Pedido::Compactar(f) => arquivos::compactar(f, &folder, &items),
@@ -239,9 +254,7 @@ impl Explorer {
                 *g = Some((pedido, r));
             }
             // se a janela já fechou, a mensagem se perde e o Arc cai junto com o explorador
-            unsafe {
-                let _ = PostMessageW(HWND(hwnd as _), WM_ARQUIVO, WPARAM(0), LPARAM(0));
-            }
+            avisa(WM_ARQUIVO, 0);
         });
     }
 
@@ -349,8 +362,8 @@ fn pin_label(items: &[PathBuf], pinned: &[PathBuf]) -> Option<&'static str> {
     if p.parent().is_none() || !p.is_dir() {
         return None;
     }
-    let k = p.to_string_lossy().to_lowercase();
-    Some(if pinned.iter().any(|x| x.to_string_lossy().to_lowercase() == k) { "Desafixar da lateral" } else { "Fixar na lateral" })
+    let k = fs::chave(p);
+    Some(if pinned.iter().any(|x| fs::chave(x) == k) { "Desafixar da lateral" } else { "Fixar na lateral" })
 }
 
 #[cfg(test)]
@@ -365,7 +378,7 @@ mod testes_fixar {
         assert_eq!(pin_label(&[dir.clone()], &[dir.clone()]), Some("Desafixar da lateral"));
         assert_eq!(pin_label(&[file], &[]), None);
         assert_eq!(pin_label(&[dir.clone(), dir.clone()], &[]), None);
-        assert_eq!(pin_label(&[PathBuf::from("C:\\")], &[]), None);
+        assert_eq!(pin_label(&[PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" })], &[]), None);
         assert_eq!(pin_label(&[], &[]), None);
     }
 }
