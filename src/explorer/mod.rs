@@ -987,7 +987,8 @@ fn destino(t: &str) -> Destino {
         return Destino::Computador;
     }
     // o shell do Windows recusa "/" (caminho copiado do Git Bash, por exemplo)
-    let p = PathBuf::from(expand_env(t).replace('/', "\\"));
+    let t = expand_env(t);
+    let p = PathBuf::from(if cfg!(windows) { t.replace('/', "\\") } else { t });
     if p.is_dir() {
         Destino::Pasta(p)
     } else if p.exists() {
