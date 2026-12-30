@@ -293,6 +293,7 @@ pub(super) fn snapshot(dir: &str) -> Result<()> {
             } else {
                 None
             },
+            remoto: false,
             privacy: if name.starts_with("21-") { (false, true) } else if name.starts_with("22-") { (true, true) } else { (false, false) },
             shelf: &shelf_items,
             ssh: &ssh_demo,

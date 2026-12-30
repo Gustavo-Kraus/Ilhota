@@ -750,6 +750,10 @@ impl App {
             claude_mix: if face_only { 0.0 } else { self.claude_mix.value },
             live: self.live_on.then(|| ui::Live { t: self.live_start.elapsed().as_secs_f32(), eq: self.eq }),
             transfer: transfer_view.as_ref().map(|(gl, n, p, d, o)| ui::TransferView { glyph: *gl, name: n, pct: *p, detail: d, others: *o }),
+            #[cfg(windows)]
+            remoto: crate::remoto::anfitriao::ilha::vendo().is_some(),
+            #[cfg(target_os = "linux")]
+            remoto: false,
             privacy: (self.cfg.privacy_dots && !self.in_use.cam.is_empty(), self.cfg.privacy_dots && !self.in_use.mic.is_empty()),
             shelf: &shelf_view,
             ssh: &ssh_view,

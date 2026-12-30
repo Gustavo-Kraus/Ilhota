@@ -134,6 +134,11 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `desenho.rs` desenho puro da galeria, a lista de controles (`linhas_do_papel`, `linhas_gerais`, `mexer`) e as imagens 95–98
 - `video.rs` vídeo em laço com duas cópias do `IMFMediaEngine` (troca, dissolução, volume, velocidade)
 
+## PC remoto (`src/remoto/`, desenho em `docs/remoto.md`)
+- Comum: `cifra confiavel mensagens video enlace servidor cliente` | só Linux: `visitante vaapi`
+- `anfitriao.rs` processo `--anfitriao` (só Windows): sessão, vídeo no ritmo do visitante, `remoto.json` (pareados), chave no cofre do Windows
+- `anfitriao/`: `ilha.rs` lado da ilha (`aplicar` pela opção `remote_host`, avisos por `WM_REMOTO`, menu de aparelhos) | `captura.rs` tela + cursor → NV12 | `nvenc.rs` HEVC na NVIDIA | `som.rs` WASAPI | `entrada.rs` evdev → `SendInput`
+
 ## Linux (`src/linux/`)
 - `mod.rs` app (layer-shell) | `mpris.rs` música | `stats.rs` CPU/memória/bateria
 - `install.rs` instalação em ~/.local | `snapshot.rs` `--snapshot`

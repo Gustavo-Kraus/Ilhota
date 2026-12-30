@@ -45,6 +45,8 @@ pub enum Btn {
     FpsPermission,
     Spotify,
     Tema,
+    RemotoParear,
+    RemotoAparelhos,
 }
 
 #[derive(Clone, Copy)]
@@ -379,6 +381,10 @@ pub const ITEMS: &[Item] = &[
     it(INTEG, "claude_model", "Modelo", TX),
     sec(INTEG, "SSH e RDP"),
     it(INTEG, "ssh", "Aba de conexões salvas", T),
+    sec(INTEG, "Acesso remoto"),
+    it(INTEG, "remote_host", "Permitir controlar este PC", T).h("Pela Ilhota de um computador com Linux que você parear"),
+    it(INTEG, "", "Parear um computador", Kind::Button(Btn::RemotoParear)).h("Mostra um código que vale por 2 minutos").se("remote_host"),
+    it(INTEG, "", "Computadores pareados", Kind::Button(Btn::RemotoAparelhos)).h("Desconectar ou remover").se("remote_host"),
     sec(INTEG, "API local"),
     it(INTEG, "api_enabled", "API local para scripts", T).h("Scripts e extensões mostram avisos na ilha · desligar vale ao reiniciar"),
     it(INTEG, "api_port", "Porta (reinicie a Ilhota)", Kind::Number).se("api_enabled"),
@@ -589,7 +595,9 @@ fn de_outro_sistema(it: &Item) -> bool {
     if cfg!(windows) {
         return it.key == "dock_battery";
     }
-    ["replace_volume_keys", "dock_hide_taskbar"].contains(&it.key) || matches!(it.kind, Kind::Button(Btn::FpsPermission))
+    ["replace_volume_keys", "dock_hide_taskbar", "dock_papeis", "own_file_dialog", "remote_host"].contains(&it.key)
+        || (it.kind == Kind::Section && it.label == "Acesso remoto")
+        || matches!(it.kind, Kind::Button(Btn::FpsPermission | Btn::RemotoParear | Btn::RemotoAparelhos))
 }
 
 /// O que aparece no conteúdo: a aba atual (sem as opções que dependem de outra
@@ -824,6 +832,8 @@ pub fn draw(r: &mut Renderer, cfg: &Config, t: &Theme, isl: Rect, alpha: f32, v:
                         tema
                     }
                     Btn::Calendar => v.calendar_label.as_str(),
+                    Btn::RemotoParear => "Mostrar código",
+                    Btn::RemotoAparelhos => "Ver lista",
                     Btn::OpenFile => "Abrir arquivo",
                     Btn::Defaults if v.defaults_armed => "Clique de novo",
                     Btn::Defaults => "Restaurar",

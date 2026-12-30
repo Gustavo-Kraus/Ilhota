@@ -382,6 +382,8 @@ pub struct Frame<'a> {
     pub transfer: Option<TransferView<'a>>,
     /// (câmera, microfone) em uso agora.
     pub privacy: (bool, bool),
+    /// Alguém está usando este PC pelo acesso remoto.
+    pub remoto: bool,
     pub shelf: &'a [ShelfItem],
     /// Conexões SSH (aba SSH), mais usadas primeiro.
     pub ssh: &'a [SshItem],
@@ -1172,6 +1174,9 @@ pub fn draw(r: &mut Renderer, f: &Frame) -> Vec<(Rect, Action)> {
                     r.pop_clip();
                 }
             }
+        }
+        if f.remoto {
+            r.circle(isl.x + 5.5 * s, isl.y + isl.h / 2.0, 2.8 * s, with_alpha([1.0, 0.27, 0.23, 1.0], a_line));
         }
         let (cam, mic) = f.privacy;
         if cam || mic {

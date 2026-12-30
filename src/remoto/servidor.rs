@@ -35,7 +35,10 @@ pub enum Evento {
 struct Dentro {
     enlace: Arc<Enlace>,
     nome: String,
+    chave: Vec<u8>,
     comecou: bool,
+    /// Mandada embora por este lado: não vale mais nada, e `rodar` avisa que acabou.
+    cair: bool,
 }
 
 pub struct Servidor {
@@ -76,12 +79,19 @@ impl Servidor {
 
     /// Tira um PC da lista; se for ele que está vendo, a sessão cai.
     pub fn esquecer(&self, chave: &[u8]) {
-        let mut l = self.pareados.lock().unwrap();
-        let nome = l.iter().find(|p| p.chave == chave).map(|p| p.nome.clone());
-        l.retain(|p| p.chave != chave);
-        let mut d = self.dentro.lock().unwrap();
-        if d.as_ref().is_some_and(|d| Some(&d.nome) == nome.as_ref()) {
-            *d = None;
+        self.pareados.lock().unwrap().retain(|p| p.chave != chave);
+        self.derrubar(|d| d.chave == chave);
+    }
+
+    /// Encerra a sessão de quem está vendo; ele continua pareado.
+    pub fn desconectar(&self) {
+        self.derrubar(|_| true);
+    }
+
+    fn derrubar(&self, quem: impl Fn(&Dentro) -> bool) {
+        if let Some(d) = self.dentro.lock().unwrap().as_mut().filter(|d| quem(d)) {
+            d.enlace.item(&Item::Controle(Controle::Adeus));
+            d.cair = true;
         }
     }
 
@@ -90,7 +100,7 @@ impl Servidor {
     }
 
     fn enlace(&self) -> Option<Arc<Enlace>> {
-        self.dentro.lock().unwrap().as_ref().filter(|d| d.comecou).map(|d| d.enlace.clone())
+        self.dentro.lock().unwrap().as_ref().filter(|d| d.comecou && !d.cair).map(|d| d.enlace.clone())
     }
 
     /// Manda um quadro comprimido (Annex B; VPS, SPS e PPS junto dos quadros-chave).
@@ -132,10 +142,10 @@ impl Servidor {
             if tique.elapsed() >= Duration::from_millis(5) {
                 tique = Instant::now();
                 pendentes.retain(|p| p.enlace.vivo());
-                let e = self.dentro.lock().unwrap().as_ref().map(|d| d.enlace.clone());
-                if let Some(e) = e {
+                let e = self.dentro.lock().unwrap().as_ref().map(|d| (d.enlace.clone(), d.cair));
+                if let Some((e, cair)) = e {
                     e.tique();
-                    if !e.vivo() {
+                    if cair || !e.vivo() {
                         self.sair(&mut ev);
                     }
                 }
@@ -156,15 +166,21 @@ impl Servidor {
         let (tipo, id) = cabeca(p)?;
         match tipo {
             Tipo::Dados => {
-                let atual = self.dentro.lock().unwrap().as_ref().filter(|d| d.enlace.id() == id).map(|d| d.enlace.clone());
+                let atual = self.dentro.lock().unwrap().as_ref().filter(|d| d.enlace.id() == id).map(|d| (d.enlace.clone(), d.cair));
                 let m = match atual {
-                    Some(e) => e.receber(p, de)?,
+                    Some((_, true)) => return None,
+                    Some((e, _)) => e.receber(p, de)?,
                     None => {
                         // primeiro pacote de uma sessão nova: agora sim ela vale
                         let i = pendentes.iter().position(|d| d.enlace.id() == id)?;
                         let m = pendentes[i].enlace.receber(p, de)?;
+                        let d = pendentes.swap_remove(i);
+                        // removido entre o aperto e este pacote
+                        if !self.pareados.lock().unwrap().iter().any(|x| x.chave == d.chave) {
+                            return None;
+                        }
                         self.sair(ev);
-                        *self.dentro.lock().unwrap() = Some(pendentes.swap_remove(i));
+                        *self.dentro.lock().unwrap() = Some(d);
                         m
                     }
                 };
@@ -179,7 +195,7 @@ impl Servidor {
                 if pendentes.len() == PENDENTES {
                     pendentes.remove(0);
                 }
-                pendentes.push(Dentro { enlace: Arc::new(Enlace::novo(self.sock.clone(), de, a.sessao().ok()?)), nome, comecou: false });
+                pendentes.push(Dentro { enlace: Arc::new(Enlace::novo(self.sock.clone(), de, a.sessao().ok()?)), nome, chave, comecou: false, cair: false });
                 let _ = self.sock.send_to(&r, de);
             }
             Tipo::Parear1 => {

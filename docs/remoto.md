@@ -59,7 +59,9 @@ Taxa: 50 Mbps em casa e 20 Mbps fora a 1080p60, ajustada pela perda e pelo atras
   `servidor::Servidor` é a rede inteira do anfitrião (escuta, pareamento, sessão, reenvio); quem captura só chama
   `quadro()` e `som()` e recebe `Evento`.
 - Visitante (`src/remoto/visitante*.rs`, Linux): conexão, VA-API, janela, entrada e som.
-- Anfitrião (`src/remoto/anfitriao*.rs`, Windows): captura, NVENC, `SendInput` e som (WASAPI loopback).
+- Anfitrião (`src/remoto/anfitriao*.rs`, Windows): captura, NVENC, `SendInput` e som (WASAPI loopback). Roda no processo `--anfitriao`,
+  que a ilha abre com `remote_host = true`. Ficou de fora: H.264, UPnP, IPv6, controle de jogo e tela girada.
+  Teste ao vivo: `cargo test transmissao_ao_vivo -- --ignored --nocapture` (só em 127.0.0.1).
   Só crates em Rust puro: a máquina não tem compilador C nem dlltool; `nvEncodeAPI64.dll` é carregada em tempo de execução.
 - Máquinas: anfitrião RTX 3050, 1920x1080 a 180 Hz; visitante Radeon Vega 8 (HEVC e H.264), 1920x1080 a 60 Hz.
   O anfitrião captura na frequência do visitante, pegando sempre o quadro mais novo.

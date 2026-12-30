@@ -390,6 +390,17 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             with_app(|a| a.calendar_changed());
         }
         #[cfg(windows)]
+        crate::remoto::anfitriao::ilha::WM_REMOTO if wp.0 == 1 => crate::remoto::anfitriao::ilha::menu(hwnd),
+        #[cfg(windows)]
+        crate::remoto::anfitriao::ilha::WM_REMOTO => {
+            while let Some((titulo, sub)) = crate::remoto::anfitriao::ilha::aviso() {
+                with_app(|a| {
+                    let tab = a.tab;
+                    a.show_notice(ui::G_INFO, titulo, sub, tab);
+                });
+            }
+        }
+        #[cfg(windows)]
         crate::papel::motor::WM_PAPEL => {
             if let Some((titulo, sub)) = crate::papel::guarda::aviso(wp.0, lp.0 as usize) {
                 with_app(|a| {
@@ -500,6 +511,8 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 queda::saindo();
                 #[cfg(windows)]
                 crate::papel::guarda::encerrar();
+                #[cfg(windows)]
+                crate::remoto::anfitriao::ilha::encerrar();
             }
         }
         WM_DESTROY => {
@@ -509,6 +522,8 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             queda::saindo();
             #[cfg(windows)]
             crate::papel::guarda::encerrar();
+            #[cfg(windows)]
+            crate::remoto::anfitriao::ilha::encerrar();
             dock_win::shutdown();
             HOOK_ON.store(false, Ordering::Relaxed);
             #[cfg(windows)]

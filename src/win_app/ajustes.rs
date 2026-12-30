@@ -270,6 +270,14 @@ impl App {
                         fps::request_permission();
                         self.show_notice(ui::G_INFO, "Permissão de FPS".into(), "Aceite no Windows e depois saia e entre na conta".into(), self.tab);
                     }
+                    #[cfg(windows)]
+                    settings::Kind::Button(settings::Btn::RemotoParear) => {
+                        if !crate::remoto::anfitriao::ilha::parear() {
+                            self.show_notice(ui::G_INFO, "Acesso remoto".into(), "Ainda não está ligado".into(), self.tab);
+                        }
+                    }
+                    #[cfg(windows)]
+                    settings::Kind::Button(settings::Btn::RemotoAparelhos) => crate::remoto::anfitriao::ilha::pedir_menu(self.hwnd.0 as isize),
                     settings::Kind::Button(settings::Btn::Calendar) => {
                         if self.cal_state.connected {
                             self.cal.send(gcal::Cmd::Disconnect);
@@ -614,7 +622,10 @@ impl App {
         self.layout();
         explorer::set_defaults(self.cfg.own_explorer, self.theme.accent);
         #[cfg(windows)]
-        explorer::seletor::ON.store(self.cfg.own_file_dialog, Ordering::Relaxed);
+        {
+            explorer::seletor::ON.store(self.cfg.own_file_dialog, Ordering::Relaxed);
+            crate::remoto::anfitriao::ilha::aplicar(self.hwnd.0 as isize, self.cfg.remote_host);
+        }
         self.update_hook();
         if hotkey_changed {
             self.hotkey_text = hotkeys_key(&self.cfg);

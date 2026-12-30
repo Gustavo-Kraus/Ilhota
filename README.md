@@ -124,6 +124,15 @@ papel de parede do Windows não é alterado. Nesta fase há:
 No lançador, "próximo papel" troca o do monitor onde está o mouse e "pausar papel" pausa ou
 continua.
 
+## Acesso remoto
+Veja e controle o PC com Windows pela Ilhota de um computador com Linux, com som. Vem desligado.
+
+1. No Windows: Configurações → Integrações → **Permitir controlar este PC**. Se o firewall do Windows perguntar, permita só em redes privadas.
+2. Clique em **Mostrar código** e digite o código na Ilhota do Linux. Ele vale por 2 minutos e uma vez só.
+3. Um ponto vermelho fica na ilha enquanto alguém está usando o PC. Em **Ver lista** você desconecta ou remove um computador.
+
+Precisa de placa NVIDIA no Windows e funciona na rede local ou por VPN (porta UDP 47810). Tudo vai cifrado, direto entre os dois. Ainda não dá para usar controle de jogo, nem mexer em programas abertos como administrador, nos avisos de permissão e na tela de bloqueio do Windows.
+
 ## Instalar
 
 1. Baixe o [`ilhota.exe`](https://github.com/Gustavo-Kraus/Ilhota/releases/latest/download/ilhota.exe).

@@ -446,6 +446,10 @@ pub(super) fn main() -> Result<()> {
     if args.get(1).is_some_and(|a| a.starts_with("--papel")) {
         std::process::exit(crate::papel::motor::rodar(&args));
     }
+    // idem o anfitrião do PC remoto
+    if args.get(1).is_some_and(|a| a == "--anfitriao") {
+        std::process::exit(crate::remoto::anfitriao::rodar());
+    }
     // gancho de quedas o quanto antes; "--depois-da-queda" espera a velha sair e segue
     if queda::comecar(&args) {
         return Ok(());
@@ -619,6 +623,8 @@ pub(super) fn main() -> Result<()> {
         // monitor do gerenciador de tarefas, se ficou ligado
         crate::tarefas::monitor::restaurar();
         crate::papel::guarda::iniciar(hwnd.0 as isize);
+        let remoto = with_app(|a| a.cfg.remote_host).unwrap_or(false);
+        crate::remoto::anfitriao::ilha::aplicar(hwnd.0 as isize, remoto);
 
         let mut msg = MSG::default();
         loop {

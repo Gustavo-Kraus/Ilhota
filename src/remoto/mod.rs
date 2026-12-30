@@ -2,6 +2,8 @@
 //! Aqui fica o que os dois lados usam: cifra, mensagens, canal confiável e montagem do vídeo.
 #![allow(dead_code)] // sai quando o visitante (Linux) e o anfitrião (Windows) usarem
 
+#[cfg(windows)]
+pub mod anfitriao;
 pub mod cifra;
 pub mod cliente;
 pub mod confiavel;

@@ -191,6 +191,44 @@ mod testes {
         assert!(ev.try_recv().is_err());
     }
 
+    /// Remover quem está vendo avisa uma vez só; remover outro de mesmo nome não derruba ninguém.
+    #[test]
+    fn esquecer_durante_a_sessao() {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host = s.local_addr().unwrap().to_string();
+        let (a, eu, outro) = (Chaves::novas().unwrap(), Chaves::novas().unwrap(), Chaves::novas().unwrap());
+        let publica = a.publica.clone();
+        let p = |c: &Chaves| Pareado { nome: "Notebook".into(), chave: c.publica.clone() };
+        let srv = Servidor::novo(s, a, "P".into(), vec![p(&outro), p(&eu)]).unwrap();
+        let (tx, ev) = channel();
+        let laco = std::thread::spawn({
+            let srv = srv.clone();
+            move || srv.rodar(|e| tx.send(e).unwrap())
+        });
+        let espera = || ev.recv_timeout(Duration::from_secs(3)).unwrap();
+        let entra = || {
+            let e = conectar(&eu, &publica, &host, 1).unwrap();
+            e.item(&comecar(VERSAO));
+            assert!(matches!(espera(), Evento::Comecou { .. }));
+            e
+        };
+        let e = entra();
+        srv.esquecer(&outro.publica);
+        e.item(&Item::Tecla(30, true));
+        assert_eq!(espera(), Evento::Item(Item::Tecla(30, true)));
+        srv.desconectar();
+        assert_eq!(espera(), Evento::Acabou);
+        // desconectado ainda pode voltar; esquecido, não
+        let e = entra();
+        srv.esquecer(&eu.publica);
+        assert_eq!(espera(), Evento::Acabou);
+        e.item(&Item::Tecla(30, true));
+        std::thread::sleep(Duration::from_millis(60));
+        srv.parar();
+        laco.join().unwrap();
+        assert!(ev.try_recv().is_err());
+    }
+
     #[test]
     fn estranho_nao_recebe_resposta() {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
