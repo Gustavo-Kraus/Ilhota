@@ -397,7 +397,7 @@ BTC 275,5 mil  ▼7,9%"),
             items
         };
         let (w, h) = (1400.0f32, m.window_h() + 20.0 * s);
-        for name in ["58-dock", "59-dock-lupa", "60-dock-musica", "61-dock-claro-arrastando", "62-dock-extras", "63-dock-indicadores"] {
+        for name in ["58-dock", "59-dock-lupa", "60-dock-musica", "61-dock-claro-arrastando", "62-dock-extras", "62b-dock-vidro", "63-dock-indicadores"] {
             let mut items = base();
             let mut hover = None;
             let mut drag = None;
@@ -434,7 +434,7 @@ BTC 275,5 mil  ▼7,9%"),
                     items.push(it(dock::Kind::Desktop, "Mostrar a área de trabalho", 0));
                     hover = Some(4usize);
                 }
-                "62-dock-extras" => {
+                "62-dock-extras" | "62b-dock-vidro" => {
                     // grupo, disco com mini player, lixeira, Páginas, papéis, bandeja e relógio
                     items[1].minis = vec!["a".into(), "Steam".into(), "Code".into()];
                     items[4].cover = Some(0.7);
@@ -453,7 +453,8 @@ BTC 275,5 mil  ▼7,9%"),
                         let mut tr = Renderer::new(8, 8, 1.0, &cfg.font_family)?;
                         tr.art_color(7, &art)
                     };
-                    (bg, fg, opacity, highlight) = dock::theme_colors("musica", theme.bg, theme.fg, cfg.dock_opacity, col);
+                    let tema = if name == "62b-dock-vidro" { "vidro" } else { "musica" };
+                    (bg, fg, opacity, highlight) = dock::theme_colors(tema, theme.bg, theme.fg, cfg.dock_opacity, col);
                 }
                 _ => {}
             }

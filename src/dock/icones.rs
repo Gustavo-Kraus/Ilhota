@@ -35,7 +35,8 @@ impl Folha<'_> {
 /// dock). `false` = esse botão não tem ícone aqui.
 pub fn desenhar(r: &mut Renderer, kind: Kind, ir: Rect, alpha: f32, forma: Color, fundo: Color) -> bool {
     let forma = [forma[0], forma[1], forma[2], 1.0];
-    let fundo = [fundo[0], fundo[1], fundo[2], 1.0];
+    // no tema vidro o fundo e o texto são brancos: o detalhe sumiria
+    let fundo = if fundo[..3] == forma[..3] { [0.07, 0.07, 0.08, 1.0] } else { [fundo[0], fundo[1], fundo[2], 1.0] };
     let mut f = Folha { r, x: ir.x, y: ir.y, k: ir.w / 100.0, a: alpha };
     match kind {
         // lupa

@@ -1390,8 +1390,8 @@ mod tests {
         st.write_all(packet("kdeconnect.notification", json!({"id": "n1", "appName": "WhatsApp", "title": "Ana", "text": "oi!", "ticker": "Ana: oi!", "isClearable": true, "requestReplyId": "rr1"})).as_bytes()).unwrap();
         st.flush().unwrap();
         assert!(wait(&|s| s.devices.first().is_some_and(|d| d.paired && d.battery == Some((64, true)) && d.notifs.len() == 1)));
-        let ev = svc.state.lock().unwrap().events.clone();
-        assert!(ev.iter().any(|e| matches!(e, Event::Notif { title, .. } if title == "Ana")));
+        // o aviso entra logo depois da notificação
+        assert!(wait(&|s| s.events.iter().any(|e| matches!(e, Event::Notif { title, .. } if title == "Ana"))));
         // responder
         svc.send(Cmd::Reply { device: pid.into(), reply_id: "rr1".into(), text: "já vou".into() });
         let l = read_line(&mut st, &mut buf, Duration::from_secs(5)).unwrap();
