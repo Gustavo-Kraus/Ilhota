@@ -302,7 +302,7 @@ not_game_apps = "resolve, mstsc, msrdc, vmconnect, vmware, vmware-vmx, virtualbo
 fullscreen_mode = "strip"
 # Canto da faixa de FPS: "top-left", "top", "top-right", "bottom-left", "bottom", "bottom-right".
 strip_position = "top-left"
-# o que a faixa mostra: 1% low, gráfico dos quadros, CPU, GPU (uso e °C), VRAM, RAM
+# o que a faixa mostra: 1% low, gráfico dos quadros, CPU e GPU (uso e °C), VRAM, RAM
 strip_low = true
 strip_graph = true
 strip_cpu = true

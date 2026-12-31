@@ -53,16 +53,22 @@ impl App {
         if self.game.as_ref().is_some_and(|g| g.pid == pid) {
             return;
         }
-        let (fps, err) = match fps::Fps::start() {
-            Ok(f) => (Some(f), None),
-            Err(e) => (None, Some(e)),
-        };
-        // desliga a sessão antiga antes (se trocou de jogo)
+        // desliga a sessão antiga antes (se trocou de jogo): as duas têm o mesmo nome, e
+        // fechar a antiga depois de abrir a nova derrubava a nova
         self.game = None;
+        let (fps, msg) = match fps::Fps::start() {
+            Ok(f) => (Some(f), None),
+            Err(e) => (None, e.aviso().map(|m| {
+                log(&format!("FPS: a leitura não abriu: {e:?}"));
+                (m, Instant::now() + std::time::Duration::from_secs(8))
+            })),
+        };
         let nvml = gputemp::Gpu::open();
         let gpu_temp = nvml.as_ref().and_then(|n| n.temp());
+        let cpu = cputemp::Cpu::open();
+        let cpu_temp = cpu.temp();
         let name = foreground_exe(pid).map(|n| game_name(&n)).unwrap_or_default();
-        self.game = Some(Game { pid, fps, err, nvml, gpu_temp, gpu_util: None, vram: None, ping: Some(ping::Ping::start(pid)), voice: None, msg: None, ticks: 0, name, started: Instant::now(), fps_sum: 0.0, fps_n: 0, low_sum: 0.0, low_n: 0 });
+        self.game = Some(Game { pid, fps, nvml, gpu_temp, cpu, cpu_temp, gpu_util: None, vram: None, ping: Some(ping::Ping::start(pid)), voice: None, msg, ticks: 0, name, started: Instant::now(), fps_sum: 0.0, fps_n: 0, low_sum: 0.0, low_n: 0 });
         unsafe {
             // o clique passa direto para o jogo
             #[cfg(windows)]
@@ -122,6 +128,7 @@ impl App {
                 }
             }
             g.gpu_temp = g.nvml.as_ref().and_then(|n| n.temp());
+            g.cpu_temp = g.cpu.temp();
             g.gpu_util = g.nvml.as_ref().and_then(|n| n.util());
             g.vram = if self.cfg.strip_vram { g.nvml.as_ref().and_then(|n| n.vram()) } else { None };
             self.sampler.sample();

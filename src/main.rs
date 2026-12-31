@@ -28,6 +28,7 @@ mod quotes;
 mod queda;
 mod home;
 mod gcal;
+mod cputemp;
 mod gputemp;
 mod http;
 #[cfg(target_os = "linux")]

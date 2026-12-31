@@ -65,7 +65,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 ## Sistema
 - `media.rs` tocando agora | `audio.rs` volume, brilho, saídas | `sys.rs` Bluetooth, rede, notificações
 - `battery.rs` bateria Bluetooth | `corsair.rs` headset Corsair | `stats.rs` CPU/RAM/bateria
-- `netspeed.rs` velocidade da rede | `gputemp.rs` GPU | `fps.rs` FPS via ETW | `ping.rs` ping do jogo
+- `netspeed.rs` velocidade da rede | `gputemp.rs` GPU | `cputemp.rs` temperatura do processador (Core Temp ou zona térmica; Linux hwmon) | `fps.rs` FPS via ETW | `ping.rs` ping do jogo
 - `games.rs` downloads Steam/Epic | `transfer.rs` downloads e cópias | `shelf.rs` caminhos guardados na prateleira
 - `capture.rs` recorte para PNG | `ocr.rs` texto da tela | `layouts.rs` layouts de janelas
 - `privacy.rs` câmera/microfone em uso
@@ -109,7 +109,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - **Fazer uma página:** edite o arquivo dela; dados de teste em `Pagina::dados_falsos` (o `--snapshot` não chama `amostra`, e `Default` não pode ler o sistema).
 
 ## Páginas (`src/paginas/`, botão da dock)
-- `mod.rs` módulos | `modelo.rs` página, editor (cursor, seleção, desfazer) e `limites` de emoji/acento
+- `mod.rs` módulos | `cores.rs` paleta `Pal` tirada do tema da ilha (cores e fonte; `no_quadro` adapta as cores dos desenhos ao fundo, `papel` é a do PNG exportado; `mudar_tema` da janela troca ao vivo) | `modelo.rs` página, editor (cursor, seleção, desfazer) e `limites` de emoji/acento
 - `quadro.rs` modelo puro do desenho: `Forma`, `Camera`, `Quadro` (hit-test, laço, mover, redimensionar, girar (`angulo`, `girar_sel`, `caixa_girada`), setas presas, desfazer, grupos, duplicar, alinhar, `para_texto`/`de_texto`), `contorno`, `rabisco`
 - `campo.rs` campo de texto puro (`Campo`: uma `String`, cursor, seleção, desfazer)
 - `quadro_desenho.rs` desenho puro da página de desenho (barra, painel, `desenhar`, `alcas`, texto nas formas: `Edicao`, `lugar_texto` (com `ao_local`/`na_tela` por causa do giro), `medir_texto`, imagem 91; o giro usa `Renderer::push_rotacao`/`pop_rotacao`) | `quadro_gesto.rs` mouse e teclado do desenho (puro)
@@ -117,7 +117,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `blocos.rs` tipos de bloco, menu e prefixos markdown | `blocos_ui.rs` visíveis, recuo, barra aninhada (puro) | `menu_blocos.rs` "+", alça, menu de blocos e de ações, arrastar
 - `armazem.rs` um `<id>.json` por página e `indice.json` em `<config>/paginas/`
 - `desenho.rs` desenho puro (barra lateral com ícone do tipo e página de texto), clique→posição, linhas visuais, rolagem, imagem de teste
-- `janela.rs` janela Win32: `Doc` (páginas, gravação), `Aberta` (texto ou desenho, que usa `Gesto`), menu do tipo, teclado, mouse, caret, edição de texto nas formas (`editar`/`terminar_edicao`: um passo de desfazer); `ilhota --paginas` abre só ela (testes, sem o mutex)
+- `janela.rs` janela Win32: `Doc` (páginas, gravação), `Aberta` (texto ou desenho, que usa `Gesto`), aninhar páginas (`mover_pagina`, `adicionar_subpagina`, `mudar_links`: o `pai` vale, o bloco `Página` acompanha), menu do tipo, teclado, mouse, caret, edição de texto nas formas (`editar`/`terminar_edicao`: um passo de desfazer); `ilhota --paginas` abre só ela (testes, sem o mutex)
 
 ## Papel de parede (`src/papel/`)
 - `guarda.rs` lado da ilha: `Estado` em memória (`mudar`, `estado`, `situacao`), abre, vigia e fecha o `--papel` (`tentar_de_novo` reabre um motor novo); duas quedas em 1 min desligam; `iniciar` limpa downloads e cópias pela metade; `no_job`/`matar` cuidam dos filhos

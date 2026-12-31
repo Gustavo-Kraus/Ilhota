@@ -239,7 +239,7 @@ pub const ITEMS: &[Item] = &[
     sec(JOGO, "Faixa de FPS"),
     it(JOGO, "strip_low", "1% low", T).se("fullscreen_mode=strip").h("Média dos piores quadros; mostra os travamentos"),
     it(JOGO, "strip_graph", "Gráfico dos quadros", T).se("fullscreen_mode=strip"),
-    it(JOGO, "strip_cpu", "CPU", T).se("fullscreen_mode=strip"),
+    it(JOGO, "strip_cpu", "CPU (uso e °C)", T).se("fullscreen_mode=strip").h("°C só se o PC informar; senão, com o Core Temp aberto"),
     it(JOGO, "strip_gpu", "GPU (uso e °C)", T).se("fullscreen_mode=strip"),
     it(JOGO, "strip_vram", "Memória de vídeo", T).se("fullscreen_mode=strip"),
     it(JOGO, "strip_ram", "RAM", T).se("fullscreen_mode=strip"),

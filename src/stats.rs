@@ -41,29 +41,29 @@ pub use crate::linux::stats::Sampler;
 pub struct Sampler {
     last: Option<(u64, u64)>, // (idle, total)
     pub current: Snapshot,
-    gpu: Option<Gpu>,
+    gpu: Option<Contador>,
     gpu_failed: bool,
     /// "% Processor Utility": o número do Gerenciador de Tarefas. Em alguns PCs o
     /// GetSystemTimes fica em 1-2% com a máquina ocupada; ele vira só reserva.
-    cpu_pdh: Option<Gpu>,
+    cpu_pdh: Option<Contador>,
     cpu_failed: bool,
 }
 
 #[cfg(windows)]
 /// Contador "GPU Engine" do Windows (o mesmo do Gerenciador de Tarefas). Nome em
 /// inglês: o PDH traduz para o idioma do sistema.
-struct Gpu {
+pub struct Contador {
     query: isize,
     counter: isize,
 }
 
 #[cfg(windows)]
-impl Gpu {
-    fn open() -> Option<Gpu> {
-        Gpu::open_path(windows::core::w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"))
+impl Contador {
+    fn open() -> Option<Contador> {
+        Contador::open_path(windows::core::w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"))
     }
 
-    fn open_path(path: windows::core::PCWSTR) -> Option<Gpu> {
+    pub fn open_path(path: windows::core::PCWSTR) -> Option<Contador> {
         use windows::Win32::System::Performance::*;
         unsafe {
             let mut q = 0isize;
@@ -76,11 +76,12 @@ impl Gpu {
                 return None;
             }
             let _ = PdhCollectQueryData(q); // primeira leitura é a base
-            Some(Gpu { query: q, counter: c })
+            Some(Contador { query: q, counter: c })
         }
     }
 
-    fn read(&self) -> Option<f32> {
+    /// O valor de cada instância (vazio = nenhuma).
+    pub fn valores(&self) -> Option<Vec<f64>> {
         use windows::Win32::System::Performance::*;
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
@@ -89,7 +90,7 @@ impl Gpu {
             let (mut size, mut count) = (0u32, 0u32);
             let _ = PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
             if size == 0 {
-                return Some(0.0);
+                return Some(Vec::new());
             }
             // u64 garante alinhamento de PDH_FMT_COUNTERVALUE_ITEM_W (size segue em bytes)
             let mut buf = vec![0u64; (size as usize + 7) / 8];
@@ -98,14 +99,18 @@ impl Gpu {
                 return None;
             }
             let list = std::slice::from_raw_parts(items, count as usize);
-            let sum: f64 = list.iter().map(|it| it.FmtValue.Anonymous.doubleValue).filter(|v| v.is_finite()).sum();
-            Some((sum / 100.0).clamp(0.0, 1.0) as f32)
+            Some(list.iter().map(|it| it.FmtValue.Anonymous.doubleValue).filter(|v| v.is_finite()).collect())
         }
+    }
+
+    /// A soma das porcentagens, em 0..1.
+    fn read(&self) -> Option<f32> {
+        Some((self.valores()?.iter().sum::<f64>() / 100.0).clamp(0.0, 1.0) as f32)
     }
 }
 
 #[cfg(windows)]
-impl Drop for Gpu {
+impl Drop for Contador {
     fn drop(&mut self) {
         unsafe {
             let _ = windows::Win32::System::Performance::PdhCloseQuery(self.query);
@@ -137,7 +142,7 @@ impl Sampler {
             self.last = Some((idle, total));
         }
         if self.cpu_pdh.is_none() && !self.cpu_failed {
-            self.cpu_pdh = Gpu::open_path(windows::core::w!("\\Processor Information(_Total)\\% Processor Utility"));
+            self.cpu_pdh = Contador::open_path(windows::core::w!("\\Processor Information(_Total)\\% Processor Utility"));
             self.cpu_failed = self.cpu_pdh.is_none();
         }
         if let Some(v) = self.cpu_pdh.as_ref().and_then(|c| c.read()) {
@@ -159,7 +164,7 @@ impl Sampler {
         }
 
         if self.gpu.is_none() && !self.gpu_failed {
-            self.gpu = Gpu::open();
+            self.gpu = Contador::open();
             self.gpu_failed = self.gpu.is_none();
         }
         s.gpu = self.gpu.as_ref().and_then(|g| g.read());

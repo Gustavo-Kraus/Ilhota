@@ -570,14 +570,12 @@ impl App {
         self.push_dock_timer();
         if let Some(g) = &self.game {
             let fst = g.fps.as_ref().and_then(|f| f.stats(g.pid, 40));
-            let label = match (&g.fps, g.err) {
-                (Some(_), _) => Some(fst.as_ref().map(|v| format!("{:.0} FPS", v.fps)).unwrap_or_else(|| "— FPS".into())),
-                (None, Some(fps::Error::AccessDenied)) => None, // sem permissão: só CPU/GPU/RAM
-                _ => None,
-            };
+            // sem a leitura (o motivo saiu em `msg` ao entrar no jogo): só CPU/GPU/RAM
+            let label = g.fps.as_ref().map(|_| fst.as_ref().map(|v| format!("{:.0} FPS", v.fps)).unwrap_or_else(|| "— FPS".into()));
             let st = self.sampler.current;
             let ex = ui::StripExtra {
                 gpu_temp: g.gpu_temp,
+                cpu_temp: g.cpu_temp,
                 voice: g.voice,
                 low: if self.cfg.battery_notices { self.bat_list.iter().filter(|b| b.pct <= 15).map(|b| (b.name.clone(), b.pct)).collect() } else { Vec::new() },
                 msg: g.msg.as_ref().map(|(m, _)| m.clone()),
@@ -903,9 +901,10 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 struct Game {
     pid: u32,
     fps: Option<fps::Fps>,
-    err: Option<fps::Error>,
     nvml: Option<gputemp::Gpu>,
     gpu_temp: Option<u32>,
+    cpu: cputemp::Cpu,
+    cpu_temp: Option<u32>,
     gpu_util: Option<f32>,
     vram: Option<(u64, u64)>,
     /// Mede o ping do servidor enquanto o modo jogo existe.

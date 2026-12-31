@@ -14,6 +14,13 @@ pub struct Stats {
     pub frames: Vec<f32>,
 }
 
+impl Error {
+    /// Aqui nunca há FPS: não é um problema para avisar.
+    pub fn aviso(self) -> Option<String> {
+        None
+    }
+}
+
 pub struct Fps;
 
 impl Fps {

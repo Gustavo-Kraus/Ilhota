@@ -109,6 +109,16 @@ pub enum Error {
     Other(u32),
 }
 
+impl Error {
+    /// O que a faixa mostra por alguns segundos (ela corta em 60 letras).
+    pub fn aviso(self) -> Option<String> {
+        Some(match self {
+            Error::AccessDenied => "Sem permissão de FPS: libere em Configurações › Jogos".into(),
+            Error::Other(n) => format!("O Windows não abriu a leitura de FPS (erro {n})"),
+        })
+    }
+}
+
 /// Monta o bloco de propriedades da sessão (estrutura + nome logo depois).
 fn props() -> Vec<u8> {
     let name: Vec<u16> = SESSION.encode_utf16().chain(std::iter::once(0)).collect();
@@ -236,6 +246,13 @@ impl Fps {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aviso_cabe_na_faixa() {
+        for e in [super::Error::AccessDenied, super::Error::Other(u32::MAX)] {
+            assert!(e.aviso().unwrap().chars().count() <= 60);
+        }
+    }
+
     #[test]
     fn stats_low_and_frames() {
         // 1000 ticks/s; 5 s a 100 FPS (10 ms) com um engasgo de 50 ms a cada segundo

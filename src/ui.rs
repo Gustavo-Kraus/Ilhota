@@ -460,6 +460,8 @@ const VERMELHO_ALERTA: Color = [1.0, 0.42, 0.38, 1.0];
 /// Limiares de alerta: GPU quente (°C), GPU crítica, carga alta e carga crítica.
 const GPU_QUENTE_C: u32 = 80;
 const GPU_CRITICA_C: u32 = 83;
+/// Processador aguenta mais que a placa; em notebook, 90 °C jogando é comum.
+const CPU_CRITICA_C: u32 = 95;
 const CARGA_ALTA: f32 = 0.85;
 const CARGA_CRITICA: f32 = 0.9;
 /// Cor de destaque quando o tema ainda não tem uma.
@@ -3077,6 +3079,8 @@ fn draw_today(r: &mut Renderer, f: &Frame, c: &Ctx, body: Rect, hits: &mut Vec<(
 pub struct StripExtra {
     /// °C da GPU.
     pub gpu_temp: Option<u32>,
+    /// °C do processador.
+    pub cpu_temp: Option<u32>,
     /// Em chamada no Discord: `Some(alguém falando)`.
     pub voice: Option<bool>,
     /// Aparelhos com bateria fraca.
@@ -3120,7 +3124,9 @@ pub fn draw_strip(r: &mut Renderer, cfg: &Config, t: &Theme, fps: Option<&str>, 
     let pct = |v: f32| format!("{:.0}%", v * 100.0);
     let warn = |v: f32| if v > CARGA_CRITICA { VERMELHO_ALERTA } else { t.fg };
     if cfg.strip_cpu {
-        parts.push((format!("CPU {}", pct(st.cpu)), warn(st.cpu)));
+        let graus = ex.cpu_temp.map_or(String::new(), |c| format!(" {c}°"));
+        let cor = if ex.cpu_temp.is_some_and(|c| c >= CPU_CRITICA_C) { red } else { warn(st.cpu) };
+        parts.push((format!("CPU {}{graus}", pct(st.cpu)), cor));
     }
     if cfg.strip_gpu {
         match (st.gpu.or(ex.gpu_util), ex.gpu_temp) {

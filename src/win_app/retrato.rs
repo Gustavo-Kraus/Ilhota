@@ -541,7 +541,7 @@ pub(super) fn strip_snapshot(out: &str) -> Result<()> {
     r.begin();
     r.round_rect(render::Rect::new(0.0, 0.0, 1300.0, 60.0), 0.0, [0.25, 0.32, 0.22, 1.0]);
     let frames: Vec<f32> = (0..40).map(|i| if i % 13 == 7 { 19.0 } else { 6.9 + (i % 5) as f32 * 0.3 }).collect();
-    let ex = ui::StripExtra { gpu_temp: Some(71), voice: Some(true), low: vec![("HS80".into(), 12)], msg: Some("Build terminou · 2:13".into()), gpu_util: None, vram: Some((6_550_000_000, 12_884_901_888)), low1: Some(58.0), frames, ping: Some(crate::ping::Medida { ms: 38, jitter: 4, perda: 0 }) };
+    let ex = ui::StripExtra { gpu_temp: Some(71), cpu_temp: Some(68), voice: Some(true), low: vec![("HS80".into(), 12)], msg: Some("Build terminou · 2:13".into()), gpu_util: None, vram: Some((6_550_000_000, 12_884_901_888)), low1: Some(58.0), frames, ping: Some(crate::ping::Medida { ms: 38, jitter: 4, perda: 0 }) };
     ui::draw_strip(&mut r, &cfg, &theme, Some("144 FPS"), &st, &ex);
     r.save_png(out)
 }
