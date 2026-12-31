@@ -201,7 +201,8 @@ unsafe fn atender(h: HWND) -> bool {
 unsafe fn abrir(d: Dialogo) {
     let antes = LAST_PATH.lock().unwrap().clone();
     *LAST_PATH.lock().unwrap() = d.pasta.clone().or_else(|| antes.clone());
-    let criada = create(*ACCENT.lock().unwrap());
+    let accent = *ACCENT.lock().unwrap();
+    let criada = create(accent);
     *LAST_PATH.lock().unwrap() = antes;
     if let Err(e) = criada {
         crate::log(&format!("seletor não abriu: {e:?}"));

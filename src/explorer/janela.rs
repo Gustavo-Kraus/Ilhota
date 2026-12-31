@@ -110,6 +110,8 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
         };
         let _ = RegisterDragDrop(hwnd, &dnd::Target::new(hwnd));
         let onedrive = fs::onedrive_roots();
+        // uma trava só, fora do `Explorer { .. }`: lá dentro ela duraria até o fim e a segunda travaria a janela para sempre
+        let ordem = *LAST_SORT.lock().unwrap();
         let mut e = Explorer {
             hwnd,
             pick: None,
@@ -125,8 +127,8 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             all: Vec::new(),
             view: Vec::new(),
             drives: Vec::new(),
-            sort: LAST_SORT.lock().unwrap().map_or(SortKey::Modified, |s| s.0),
-            desc: LAST_SORT.lock().unwrap().map_or(true, |s| s.1),
+            sort: ordem.map_or(SortKey::Modified, |s| s.0),
+            desc: ordem.map_or(true, |s| s.1),
             show_hidden: false,
             mode: LAST_MODE.lock().unwrap().unwrap_or(ViewMode::List),
             types: HashMap::new(),

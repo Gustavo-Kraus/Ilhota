@@ -37,6 +37,12 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release
       - run: cargo build --release
+      # a janela do explorador já saiu travada num release: aqui ela abre de verdade
+      - name: O explorador abre
+        shell: bash
+        run: |
+          timeout 90 target/release/ilhota.exe --explorer-snapshot explorador.png "$(cygpath -w "$PWD/src")" || { echo "::error::o explorador não abriu"; exit 1; }
+          test -s explorador.png
       - name: Preparar arquivos
         shell: bash
         run: |
