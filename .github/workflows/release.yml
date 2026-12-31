@@ -41,7 +41,7 @@ jobs:
       - name: O explorador abre
         shell: bash
         run: |
-          timeout 90 target/release/ilhota.exe --explorer-snapshot explorador.png "$(cygpath -w "$PWD/src")" || { echo "::error::o explorador não abriu"; exit 1; }
+          /usr/bin/timeout 90 target/release/ilhota.exe --explorer-snapshot explorador.png "$(cygpath -w "$PWD/src")" || { echo "::error::o explorador não abriu (código $?; 124 = travou)"; exit 1; }
           test -s explorador.png
       - name: Preparar arquivos
         shell: bash
