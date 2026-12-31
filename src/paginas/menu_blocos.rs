@@ -3,7 +3,8 @@
 //! para reordenar. Tudo puro: a janela só liga mouse e teclado a estas funções.
 
 use super::blocos::{TipoBloco, MENU};
-use super::desenho::{faixas, rect_cursor, rgb, Acao, Vista, APAGADO, BORDA, FUNDO, LATERAL, SELECIONADO, SOBRE, TEXTO, VERMELHO};
+use super::cores::{rgb, Pal};
+use super::desenho::{faixas, rect_cursor, Acao, Vista, LATERAL};
 use super::modelo::Editor;
 use crate::render::{with_alpha, Align, Color, Rect, Renderer};
 
@@ -21,9 +22,6 @@ const ACOES_L: f32 = 190.0;
 const ACAO_H: f32 = 32.0;
 const VIRAR_L: f32 = 240.0;
 const VIRAR_H: f32 = 28.0;
-const AZUL: Color = rgb(0x2383E2);
-const ICONE: Color = rgb(0x5F5E5B);
-const MOCK: Color = rgb(0xD9D7D2);
 
 /// Menu de ações da alça aberto em (x, y), sobre a `linha`; `virar`: lista de tipos à mostra.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -235,11 +233,11 @@ fn descricao(t: TipoBloco) -> &'static str {
 
 // ---------- desenho ----------
 
-fn caixa(r: &mut Renderer, rc: Rect) {
+fn caixa(r: &mut Renderer, pal: &Pal, rc: Rect) {
     let s = r.scale;
     r.round_rect(Rect::new(rc.x, rc.y + 3.0 * s, rc.w, rc.h), 8.0 * s, [0.0, 0.0, 0.0, 0.07]);
-    r.round_rect(rc.inflate(1.0 * s), 9.0 * s, BORDA);
-    r.round_rect(rc, 8.0 * s, FUNDO);
+    r.round_rect(rc.inflate(1.0 * s), 9.0 * s, pal.borda);
+    r.round_rect(rc, 8.0 * s, pal.barra);
 }
 
 /// Ícone do tipo numa grade de 18×18 a partir de (x, y).
@@ -291,17 +289,17 @@ pub fn icone_tipo(r: &mut Renderer, t: TipoBloco, x: f32, y: f32, cor: Color) {
 
 /// "+" e alça do bloco sob o mouse (ou do menu aberto, ou do arrasto), mais a linha de inserção
 /// e o bloco levado pelo arrasto.
-pub fn alcas(r: &mut Renderer, destaque: Color, ed: &Editor, v: &mut Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
+pub fn alcas(r: &mut Renderer, pal: &Pal, ed: &Editor, v: &mut Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
     let s = r.scale;
     let (col_x, largura, linhas) = faixas(r, ed, v);
     if let Some(a) = v.ui.arrastando {
         if let Some(&(y, h)) = linhas.get(a.linha) {
             let fim = ed.fim_do_bloco(a.linha);
             let fundo = linhas.get(fim).map_or(y + h, |&(y2, h2)| y2 + h2);
-            r.round_rect(Rect::new(col_x - 4.0 * s, y - 2.0 * s, largura + 8.0 * s, fundo - y + 4.0 * s), 4.0 * s, with_alpha(destaque, 0.1));
+            r.round_rect(Rect::new(col_x - 4.0 * s, y - 2.0 * s, largura + 8.0 * s, fundo - y + 4.0 * s), 4.0 * s, with_alpha(pal.destaque, 0.1));
         }
         if destino(ed, a.linha, a.vao).is_some() {
-            r.round_rect(Rect::new(col_x, y_do_vao(&linhas, a.vao, s) - 1.5 * s, largura, 3.0 * s), 1.5 * s, AZUL);
+            r.round_rect(Rect::new(col_x, y_do_vao(&linhas, a.vao, s) - 1.5 * s, largura, 3.0 * s), 1.5 * s, pal.destaque);
         }
     }
     let l = v.ui.arrastando.map(|a| a.linha).or(v.ui.acoes.map(|a| a.linha)).or(v.ui.sobre);
@@ -312,20 +310,20 @@ pub fn alcas(r: &mut Renderer, destaque: Color, ed: &Editor, v: &mut Vista, hove
     let (mais, alca) = botoes(col_x, y, s);
     for (rc, a) in [(mais, Acao::Inserir(l)), (alca, Acao::Alca(l))] {
         if hover == Some(a) {
-            r.round_rect(rc, 4.0 * s, SELECIONADO);
+            r.round_rect(rc, 4.0 * s, pal.selecionado);
         }
         hits.push((rc, a));
     }
     let (c, d) = (mais.x + mais.w / 2.0, mais.y + mais.h / 2.0);
-    r.round_rect(Rect::new(c - 5.5 * s, d - 0.8 * s, 11.0 * s, 1.6 * s), 0.8 * s, APAGADO);
-    r.round_rect(Rect::new(c - 0.8 * s, d - 5.5 * s, 1.6 * s, 11.0 * s), 0.8 * s, APAGADO);
+    r.round_rect(Rect::new(c - 5.5 * s, d - 0.8 * s, 11.0 * s, 1.6 * s), 0.8 * s, pal.apagado);
+    r.round_rect(Rect::new(c - 0.8 * s, d - 5.5 * s, 1.6 * s, 11.0 * s), 0.8 * s, pal.apagado);
     for (k, j) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (1.0, 1.0)] {
-        r.circle(alca.x + alca.w / 2.0 + k * 2.8 * s, alca.y + alca.h / 2.0 + j * 4.5 * s, 1.35 * s, APAGADO);
+        r.circle(alca.x + alca.w / 2.0 + k * 2.8 * s, alca.y + alca.h / 2.0 + j * 4.5 * s, 1.35 * s, pal.apagado);
     }
 }
 
 /// Menu de blocos (do "/" e do "+") abaixo do cursor, com a prévia do item ao lado.
-pub fn menu(r: &mut Renderer, ed: &Editor, v: &mut Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
+pub fn menu(r: &mut Renderer, pal: &Pal, ed: &Editor, v: &mut Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
     let Some(itens) = v.menu_itens(ed) else {
         v.ui.area_menu = None;
         return;
@@ -354,68 +352,68 @@ pub fn menu(r: &mut Renderer, ed: &Editor, v: &mut Vista, hover: Option<Acao>, h
     let abaixo = c.y + c.h + 6.0 * s;
     let y = if abaixo + alt <= h - margem { abaixo } else { (c.y - 6.0 * s - alt).max(margem) };
     let rc = Rect::new(x, y, larg, alt);
-    caixa(r, rc);
+    caixa(r, pal, rc);
     v.ui.area_menu = Some(rc);
     hits.push((rc, Acao::Nada));
     let mut topo_y = y + pad;
     if campo {
         let f = Rect::new(x + pad, topo_y, larg - 2.0 * pad, filtro_h - 4.0 * s);
-        r.round_rect(f.inflate(1.0 * s), 6.0 * s, BORDA);
-        r.round_rect(f, 6.0 * s, FUNDO);
+        r.round_rect(f.inflate(1.0 * s), 6.0 * s, pal.borda);
+        r.round_rect(f, 6.0 * s, pal.fundo);
         let digitado = v.filtro_texto(ed).unwrap_or_default();
-        let (texto, cor) = if digitado.is_empty() { ("Digite para filtrar…".to_string(), APAGADO) } else { (digitado, TEXTO) };
+        let (texto, cor) = if digitado.is_empty() { ("Digite para filtrar…".to_string(), pal.apagado) } else { (digitado, pal.texto) };
         r.text(&texto, Rect::new(f.x + 10.0 * s, f.y, f.w - 20.0 * s, f.h), 14.0 * s, cor, Align::Left, false);
         topo_y += filtro_h;
     }
     if n == 0 {
-        r.text("Nenhum resultado", Rect::new(x + pad + 10.0 * s, topo_y, larg - 2.0 * pad, LINHA * s), 14.0 * s, APAGADO, Align::Left, false);
+        r.text("Nenhum resultado", Rect::new(x + pad + 10.0 * s, topo_y, larg - 2.0 * pad, LINHA * s), 14.0 * s, pal.apagado, Align::Left, false);
     }
     let mut sob = None;
     for (linha, (k, t)) in itens.iter().enumerate().skip(topo).take(vis).enumerate() {
         let a = Acao::Menu(k);
         let rl = Rect::new(x + pad, topo_y + linha as f32 * LINHA * s, larg - 2.0 * pad - 6.0 * s, LINHA * s);
         if k == sel {
-            r.round_rect(rl, 5.0 * s, SELECIONADO);
+            r.round_rect(rl, 5.0 * s, pal.selecionado);
         } else if hover == Some(a) {
-            r.round_rect(rl, 5.0 * s, SOBRE);
+            r.round_rect(rl, 5.0 * s, pal.sobre);
         }
         if hover == Some(a) {
             sob = Some(*t);
         }
-        icone_tipo(r, *t, rl.x + 8.0 * s, rl.y + (rl.h - 18.0 * s) / 2.0, ICONE);
-        r.text(t.nome(), Rect::new(rl.x + 36.0 * s, rl.y, rl.w - 90.0 * s, rl.h), 14.0 * s, TEXTO, Align::Left, false);
-        r.text(atalho_do_tipo(*t), Rect::new(rl.x + rl.w - 70.0 * s, rl.y, 62.0 * s, rl.h), 12.0 * s, APAGADO, Align::Right, false);
+        icone_tipo(r, *t, rl.x + 8.0 * s, rl.y + (rl.h - 18.0 * s) / 2.0, pal.icone);
+        r.text(t.nome(), Rect::new(rl.x + 36.0 * s, rl.y, rl.w - 90.0 * s, rl.h), 14.0 * s, pal.texto, Align::Left, false);
+        r.text(atalho_do_tipo(*t), Rect::new(rl.x + rl.w - 70.0 * s, rl.y, 62.0 * s, rl.h), 12.0 * s, pal.apagado, Align::Right, false);
         hits.push((rl, a));
     }
     if n > vis {
         // barra de rolagem fina à direita
         let trilho = Rect::new(x + larg - pad - 4.0 * s, topo_y, 3.0 * s, vis as f32 * LINHA * s);
         let (alt_b, ini) = (trilho.h * vis as f32 / n as f32, trilho.h * topo as f32 / n as f32);
-        r.round_rect(Rect::new(trilho.x, trilho.y + ini, trilho.w, alt_b), 1.5 * s, MOCK);
+        r.round_rect(Rect::new(trilho.x, trilho.y + ini, trilho.w, alt_b), 1.5 * s, pal.divisoria);
     }
     let base = y + alt - rodape;
-    r.round_rect(Rect::new(x + pad, base, larg - 2.0 * pad, 1.0 * s), 0.0, BORDA);
-    r.text("Fechar menu", Rect::new(x + pad + 10.0 * s, base, 140.0 * s, rodape), 12.0 * s, APAGADO, Align::Left, false);
-    r.text("esc", Rect::new(x + larg - pad - 70.0 * s, base, 62.0 * s, rodape), 12.0 * s, APAGADO, Align::Right, false);
+    r.round_rect(Rect::new(x + pad, base, larg - 2.0 * pad, 1.0 * s), 0.0, pal.borda);
+    r.text("Fechar menu", Rect::new(x + pad + 10.0 * s, base, 140.0 * s, rodape), 12.0 * s, pal.apagado, Align::Left, false);
+    r.text("esc", Rect::new(x + larg - pad - 70.0 * s, base, 62.0 * s, rodape), 12.0 * s, pal.apagado, Align::Right, false);
     if previa {
         if let Some(&t) = sob.as_ref().or_else(|| itens.get(sel)) {
             let pr = Rect::new(x + larg + 8.0 * s, y, PREVIA_L * s, PREVIA_H * s);
-            caixa(r, pr);
+            caixa(r, pal, pr);
             hits.push((pr, Acao::Nada));
-            mini(r, t, Rect::new(pr.x + 8.0 * s, pr.y + 8.0 * s, pr.w - 16.0 * s, 104.0 * s));
-            r.text(t.nome(), Rect::new(pr.x + 14.0 * s, pr.y + 118.0 * s, pr.w - 28.0 * s, 24.0 * s), 14.0 * s, TEXTO, Align::Left, true);
-            r.text_wrap_left(descricao(t), Rect::new(pr.x + 14.0 * s, pr.y + 142.0 * s, pr.w - 28.0 * s, 34.0 * s), 12.0 * s, APAGADO, false);
-            r.text(t.dica(), Rect::new(pr.x + 14.0 * s, pr.y + 174.0 * s, pr.w - 28.0 * s, 20.0 * s), 11.0 * s, rgb(0xB4B2AD), Align::Left, false);
+            mini(r, pal, t, Rect::new(pr.x + 8.0 * s, pr.y + 8.0 * s, pr.w - 16.0 * s, 104.0 * s));
+            r.text(t.nome(), Rect::new(pr.x + 14.0 * s, pr.y + 118.0 * s, pr.w - 28.0 * s, 24.0 * s), 14.0 * s, pal.texto, Align::Left, true);
+            r.text_wrap_left(descricao(t), Rect::new(pr.x + 14.0 * s, pr.y + 142.0 * s, pr.w - 28.0 * s, 34.0 * s), 12.0 * s, pal.apagado, false);
+            r.text(t.dica(), Rect::new(pr.x + 14.0 * s, pr.y + 174.0 * s, pr.w - 28.0 * s, 20.0 * s), 11.0 * s, pal.apagado, Align::Left, false);
         }
     }
 }
 
 /// Mini-desenho do bloco, dentro de `rc`.
-fn mini(r: &mut Renderer, t: TipoBloco, rc: Rect) {
+fn mini(r: &mut Renderer, pal: &Pal, t: TipoBloco, rc: Rect) {
     let s = r.scale;
-    r.round_rect(rc, 6.0 * s, rgb(0xF7F6F3));
+    r.round_rect(rc, 6.0 * s, pal.fundo);
     let (x, mut y) = (rc.x + 16.0 * s, rc.y + 16.0 * s);
-    let barra = |r: &mut Renderer, x: f32, y: f32, w: f32| r.round_rect(Rect::new(x, y, w * s, 6.0 * s), 3.0 * s, MOCK);
+    let barra = |r: &mut Renderer, x: f32, y: f32, w: f32| r.round_rect(Rect::new(x, y, w * s, 6.0 * s), 3.0 * s, pal.divisoria);
     match t {
         TipoBloco::Paragrafo => {
             for w in [170.0, 140.0, 156.0] {
@@ -430,7 +428,7 @@ fn mini(r: &mut Renderer, t: TipoBloco, rc: Rect) {
                 TipoBloco::Titulo3 => ("Título 3", 17.0),
                 _ => ("Título 4", 14.0),
             };
-            r.text(nome, Rect::new(x, y - 4.0 * s, rc.w - 32.0 * s, 32.0 * s), tam * s, TEXTO, Align::Left, true);
+            r.text(nome, Rect::new(x, y - 4.0 * s, rc.w - 32.0 * s, 32.0 * s), tam * s, pal.texto, Align::Left, true);
             barra(r, x, y + 40.0 * s, 160.0);
             barra(r, x, y + 56.0 * s, 120.0);
         }
@@ -438,12 +436,12 @@ fn mini(r: &mut Renderer, t: TipoBloco, rc: Rect) {
             for (i, w) in [120.0, 150.0, 100.0].into_iter().enumerate() {
                 let (cy, ix) = (y + 4.0 * s, x + 4.0 * s);
                 match t {
-                    TipoBloco::Marcador => r.circle(ix + 2.0 * s, cy, 2.0 * s, TEXTO),
-                    TipoBloco::Numerada => r.text(&format!("{}.", i + 1), Rect::new(x - 4.0 * s, y - 6.0 * s, 20.0 * s, 16.0 * s), 11.0 * s, TEXTO, Align::Right, false),
+                    TipoBloco::Marcador => r.circle(ix + 2.0 * s, cy, 2.0 * s, pal.texto),
+                    TipoBloco::Numerada => r.text(&format!("{}.", i + 1), Rect::new(x - 4.0 * s, y - 6.0 * s, 20.0 * s, 16.0 * s), 11.0 * s, pal.texto, Align::Right, false),
                     _ => {
                         let c = Rect::new(ix - 2.0 * s, cy - 6.0 * s, 12.0 * s, 12.0 * s);
-                        r.round_rect(c, 3.0 * s, if i == 0 { AZUL } else { ICONE });
-                        r.round_rect(c.inflate(-1.3 * s), 2.0 * s, if i == 0 { AZUL } else { FUNDO });
+                        r.round_rect(c, 3.0 * s, if i == 0 { pal.destaque } else { pal.icone });
+                        r.round_rect(c.inflate(-1.3 * s), 2.0 * s, if i == 0 { pal.destaque } else { pal.fundo });
                     }
                 }
                 barra(r, x + 24.0 * s, y + 1.0 * s, w);
@@ -451,7 +449,7 @@ fn mini(r: &mut Renderer, t: TipoBloco, rc: Rect) {
             }
         }
         TipoBloco::Alternar => {
-            r.fill_poly(&[(x + 2.0 * s, y - 1.0 * s), (x + 2.0 * s, y + 9.0 * s), (x + 9.0 * s, y + 4.0 * s)], TEXTO);
+            r.fill_poly(&[(x + 2.0 * s, y - 1.0 * s), (x + 2.0 * s, y + 9.0 * s), (x + 9.0 * s, y + 4.0 * s)], pal.texto);
             barra(r, x + 18.0 * s, y + 1.0 * s, 110.0);
             for k in 1..3 {
                 barra(r, x + 36.0 * s, y + (1.0 + 18.0 * k as f32) * s, 100.0 - 20.0 * k as f32);
@@ -459,56 +457,56 @@ fn mini(r: &mut Renderer, t: TipoBloco, rc: Rect) {
         }
         TipoBloco::Pagina => {
             let p = |a: f32, b: f32| (x + a * s, y + b * s);
-            r.stroke_poly(&[p(0.0, 0.0), p(10.0, 0.0), p(14.0, 4.0), p(14.0, 20.0), p(0.0, 20.0)], true, 1.4 * s, ICONE, 0);
+            r.stroke_poly(&[p(0.0, 0.0), p(10.0, 0.0), p(14.0, 4.0), p(14.0, 20.0), p(0.0, 20.0)], true, 1.4 * s, pal.icone, 0);
             barra(r, x + 24.0 * s, y + 7.0 * s, 110.0);
         }
         TipoBloco::Chamada => {
             let caixa = Rect::new(x - 6.0 * s, y - 4.0 * s, rc.w - 20.0 * s, 44.0 * s);
-            r.round_rect(caixa, 4.0 * s, rgb(0xEFEEEB));
+            r.round_rect(caixa, 4.0 * s, pal.sobre);
             r.circle(caixa.x + 16.0 * s, caixa.y + 16.0 * s, 6.0 * s, rgb(0xF2C94C));
             barra(r, caixa.x + 32.0 * s, caixa.y + 8.0 * s, 110.0);
             barra(r, caixa.x + 32.0 * s, caixa.y + 24.0 * s, 80.0);
         }
         TipoBloco::Citacao => {
-            r.round_rect(Rect::new(x, y - 2.0 * s, 3.0 * s, 28.0 * s), 1.5 * s, TEXTO);
+            r.round_rect(Rect::new(x, y - 2.0 * s, 3.0 * s, 28.0 * s), 1.5 * s, pal.texto);
             barra(r, x + 14.0 * s, y + 2.0 * s, 150.0);
             barra(r, x + 14.0 * s, y + 18.0 * s, 110.0);
         }
         TipoBloco::Codigo => {
             let caixa = Rect::new(x - 6.0 * s, y - 6.0 * s, rc.w - 20.0 * s, 56.0 * s);
-            r.round_rect(caixa, 4.0 * s, rgb(0xEAE9E5));
+            r.round_rect(caixa, 4.0 * s, pal.selecionado);
             barra(r, caixa.x + 12.0 * s, caixa.y + 10.0 * s, 70.0);
             barra(r, caixa.x + 28.0 * s, caixa.y + 26.0 * s, 100.0);
             barra(r, caixa.x + 12.0 * s, caixa.y + 42.0 * s, 40.0);
         }
         TipoBloco::Divisoria => {
             barra(r, x, y, 120.0);
-            r.round_rect(Rect::new(x, y + 20.0 * s, rc.w - 32.0 * s, 1.5 * s), 0.0, MOCK);
+            r.round_rect(Rect::new(x, y + 20.0 * s, rc.w - 32.0 * s, 1.5 * s), 0.0, pal.divisoria);
             barra(r, x, y + 34.0 * s, 150.0);
         }
     }
 }
 
 /// Menu de ações da alça (Duplicar, Excluir, Virar em…) e a lista de tipos de "Virar em".
-pub fn acoes(r: &mut Renderer, ed: &Editor, v: &Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
+pub fn acoes(r: &mut Renderer, pal: &Pal, ed: &Editor, v: &Vista, hover: Option<Acao>, hits: &mut Vec<(Rect, Acao)>) {
     let Some(a) = v.ui.acoes else { return };
     let s = r.scale;
     let (w, h) = (r.width as f32, r.height as f32);
     let (pad, margem) = (6.0 * s, 8.0 * s);
     let (larg, alt) = (ACOES_L * s, 3.0 * ACAO_H * s + 2.0 * pad);
     let rc = Rect::new(a.x.min(w - larg - margem).max(margem), a.y.min(h - alt - margem).max(margem), larg, alt);
-    caixa(r, rc);
+    caixa(r, pal, rc);
     hits.push((rc, Acao::Nada));
-    for (k, (nome, cor)) in [("Duplicar", TEXTO), ("Excluir", VERMELHO), ("Virar em", TEXTO)].into_iter().enumerate() {
+    for (k, (nome, cor)) in [("Duplicar", pal.texto), ("Excluir", pal.vermelho), ("Virar em", pal.texto)].into_iter().enumerate() {
         let ac = Acao::AcaoBloco(k);
         let rl = Rect::new(rc.x + pad, rc.y + pad + k as f32 * ACAO_H * s, rc.w - 2.0 * pad, ACAO_H * s);
         if hover == Some(ac) || (k == 2 && a.virar) {
-            r.round_rect(rl, 5.0 * s, SOBRE);
+            r.round_rect(rl, 5.0 * s, pal.sobre);
         }
         r.text(nome, Rect::new(rl.x + 10.0 * s, rl.y, rl.w - 30.0 * s, rl.h), 14.0 * s, cor, Align::Left, false);
         if k == 2 {
             let (cx, cy) = (rl.x + rl.w - 14.0 * s, rl.y + rl.h / 2.0);
-            r.stroke_poly(&[(cx - 2.0 * s, cy - 4.0 * s), (cx + 2.0 * s, cy), (cx - 2.0 * s, cy + 4.0 * s)], false, 1.4 * s, APAGADO, 0);
+            r.stroke_poly(&[(cx - 2.0 * s, cy - 4.0 * s), (cx + 2.0 * s, cy), (cx - 2.0 * s, cy + 4.0 * s)], false, 1.4 * s, pal.apagado, 0);
         }
         hits.push((rl, ac));
     }
@@ -518,20 +516,20 @@ pub fn acoes(r: &mut Renderer, ed: &Editor, v: &Vista, hover: Option<Acao>, hits
     let (larg2, alt2) = (VIRAR_L * s, MENU.len() as f32 * VIRAR_H * s + 2.0 * pad);
     let x2 = if rc.x + rc.w + 4.0 * s + larg2 + margem <= w { rc.x + rc.w + 4.0 * s } else { (rc.x - 4.0 * s - larg2).max(margem) };
     let r2 = Rect::new(x2, rc.y.min(h - alt2 - margem).max(margem), larg2, alt2);
-    caixa(r, r2);
+    caixa(r, pal, r2);
     hits.push((r2, Acao::Nada));
     let atual = ed.tipo(a.linha);
     for (k, t) in MENU.into_iter().enumerate() {
         let ac = Acao::Virar(k);
         let rl = Rect::new(r2.x + pad, r2.y + pad + k as f32 * VIRAR_H * s, r2.w - 2.0 * pad, VIRAR_H * s);
         if hover == Some(ac) {
-            r.round_rect(rl, 5.0 * s, SOBRE);
+            r.round_rect(rl, 5.0 * s, pal.sobre);
         }
-        icone_tipo(r, t, rl.x + 8.0 * s, rl.y + (rl.h - 18.0 * s) / 2.0, ICONE);
-        r.text(t.nome(), Rect::new(rl.x + 36.0 * s, rl.y, rl.w - 60.0 * s, rl.h), 14.0 * s, TEXTO, Align::Left, false);
+        icone_tipo(r, t, rl.x + 8.0 * s, rl.y + (rl.h - 18.0 * s) / 2.0, pal.icone);
+        r.text(t.nome(), Rect::new(rl.x + 36.0 * s, rl.y, rl.w - 60.0 * s, rl.h), 14.0 * s, pal.texto, Align::Left, false);
         if t == atual {
             let (cx, cy) = (rl.x + rl.w - 16.0 * s, rl.y + rl.h / 2.0);
-            r.stroke_poly(&[(cx - 4.0 * s, cy), (cx - 1.0 * s, cy + 3.0 * s), (cx + 4.0 * s, cy - 3.0 * s)], false, 1.5 * s, TEXTO, 0);
+            r.stroke_poly(&[(cx - 4.0 * s, cy), (cx - 1.0 * s, cy + 3.0 * s), (cx + 4.0 * s, cy - 3.0 * s)], false, 1.5 * s, pal.texto, 0);
         }
         hits.push((rl, ac));
     }

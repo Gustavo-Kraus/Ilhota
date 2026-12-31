@@ -13,9 +13,6 @@ pub const RECUO_NIVEL: f32 = 28.0;
 pub const RECUO_BARRA: f32 = 14.0;
 pub const ALTURA_PAGINA: f32 = 28.0;
 
-pub const CHAMADA_FUNDO: Color = [0.945, 0.945, 0.937, 1.0];
-pub const CODIGO_FUNDO: Color = [0.969, 0.965, 0.953, 1.0];
-
 /// Folgas de um bloco, antes da escala: `esq` e `dir` dentro da coluna (somam ao recuo do
 /// nível), `topo` e `baixo` entre a borda do bloco e o texto.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

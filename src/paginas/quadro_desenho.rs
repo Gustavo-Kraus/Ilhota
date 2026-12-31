@@ -6,6 +6,7 @@
 //! px = canto de `area` + `camera.tela(p) * s`.
 
 use super::campo::Campo;
+use super::cores::{Pal, TINTA};
 use super::quadro::{angulo_de, caixa, caixa_girada, contorno, girar, nome_de_imagem_ok, rabisco, Caixa, Camera, Figura, Forma, Ponto, Quadro, Traco};
 use crate::render::{with_alpha, Align, Color, Rect, Renderer, Shape, TextoLayout};
 use std::path::{Path, PathBuf};
@@ -191,19 +192,7 @@ const GIRO: f32 = 20.0;
 const FONTE: &str = "Ink Free";
 const LETRA: f32 = 20.0;
 
-const fn rgb(c: u32) -> Color {
-    [(c >> 16) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0]
-}
-
-const BRANCO: Color = rgb(0xFFFFFF);
-const TINTA: Color = rgb(0x1E1E1E);
-const CINZA: Color = rgb(0x9A9AA0);
-const BORDA: Color = rgb(0xE6E6EA);
-const SOBRE: Color = rgb(0xF1F0FF);
-const MARCADO: Color = rgb(0xE0DFFF);
-const ROXO: Color = rgb(0x6965DB);
-
-const CORES: [u32; 5] = [0x1E1E1E, 0xE03131, 0x2F9E44, 0x1971C2, 0xF08C00];
+const CORES: [u32; 5] = [TINTA, 0xE03131, 0x2F9E44, 0x1971C2, 0xF08C00];
 const FUNDOS: [Option<u32>; 5] = [None, Some(0xFFC9C9), Some(0xB2F2BB), Some(0xA5D8FF), Some(0xFFEC99)];
 const NOTA_PADRAO: u32 = 0xFFEC99;
 
@@ -243,25 +232,25 @@ pub fn alcas(area: Rect, s: f32, camera: Camera, quadro: &Quadro) -> Vec<(Rect, 
 /// Desenha a tela de desenho em `area` (chame depois de `r.begin()`; não apresenta).
 /// Devolve as áreas clicáveis em ordem de prioridade: vale a primeira que contém o ponto
 /// (barras e painéis, depois as alças, por último a tela inteira).
-pub fn desenhar(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) -> Vec<(Rect, AcaoQuadro)> {
+pub fn desenhar(r: &mut Renderer, pal: &Pal, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) -> Vec<(Rect, AcaoQuadro)> {
     let s = r.scale;
     let mut hits = Vec::new();
     v.giro_sel = quadro.angulo_sel();
     r.push_clip(area);
-    r.round_rect(area, 0.0, BRANCO);
-    formas(r, area, quadro, v);
-    cursor_do_texto(r, area, quadro, v);
+    r.round_rect(area, 0.0, pal.fundo);
+    formas(r, pal, area, quadro, v);
+    cursor_do_texto(r, pal, area, quadro, v);
     // escrevendo, a moldura e as alças saem da frente
     let alcas = if v.edicao.is_some() { Vec::new() } else { alcas(area, s, v.camera, quadro) };
     if v.edicao.is_none() {
-        selecao(r, area, quadro, v, &alcas);
+        selecao(r, pal, area, quadro, v, &alcas);
     }
-    barra(r, area, v, &mut hits);
+    barra(r, pal, area, v, &mut hits);
     let mut do_painel = Vec::new();
     if v.ferramenta.desenha() || !quadro.sel.is_empty() {
-        painel(r, area, quadro, v, &mut do_painel);
+        painel(r, pal, area, quadro, v, &mut do_painel);
     }
-    rodape(r, area, v, &mut hits);
+    rodape(r, pal, area, v, &mut hits);
     // o rodapé é pintado por cima do painel (janela baixa): o clique é dele
     hits.append(&mut do_painel);
     r.pop_clip();
@@ -272,7 +261,7 @@ pub fn desenhar(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuad
 
 // ---------- formas ----------
 
-fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
+fn formas(r: &mut Renderer, pal: &Pal, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
     let s = r.scale;
     let camera = v.camera;
     let z = camera.zoom * s;
@@ -295,11 +284,11 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
         let (giro, meio) = (angulo_de(f), ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0));
         if f.figura == Figura::Imagem {
             r.push_rotacao(meio, giro);
-            imagem(r, &v.pasta, &f.arquivo, Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1), alfa);
+            imagem(r, pal, &v.pasta, &f.arquivo, Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1), alfa);
             r.pop_rotacao();
             continue;
         }
-        let tinta = with_alpha(rgb(f.cor), alfa);
+        let tinta = with_alpha(pal.no_quadro(f.cor), alfa);
         let limpos = contorno(f, z);
         if f.figura == Figura::Nota {
             if let Some((c, _)) = limpos.first() {
@@ -308,12 +297,12 @@ fn formas(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &mut VistaQuadro) {
                 r.shadow(&sombra, 7.0 * z, 0.22 * alfa);
                 r.pop_rotacao();
                 let c: Vec<Ponto> = c.iter().map(tela).collect();
-                r.fill_poly(&c, with_alpha(rgb(f.fundo.unwrap_or(NOTA_PADRAO)), alfa));
+                r.fill_poly(&c, with_alpha(pal.no_quadro(f.fundo.unwrap_or(NOTA_PADRAO)), alfa));
             }
         } else {
             if let (Some(fundo), Some((c, true))) = (f.fundo, limpos.first()) {
                 let c: Vec<Ponto> = c.iter().map(tela).collect();
-                r.fill_poly(&c, with_alpha(rgb(fundo), alfa));
+                r.fill_poly(&c, with_alpha(pal.no_quadro(fundo), alfa));
             }
             let a_mao = f.rabisco && f.figura != Figura::Caneta;
             // duas passadas dão o traço duplo; tracejado e pontilhado ficariam borrados
@@ -363,7 +352,7 @@ pub fn chave_imagem(path: &Path) -> String {
 }
 
 /// A imagem na caixa `q`; nome ruim, arquivo ausente ou corrompido viram um aviso.
-fn imagem(r: &mut Renderer, pasta: &Path, arquivo: &str, q: Rect, alfa: f32) {
+fn imagem(r: &mut Renderer, pal: &Pal, pasta: &Path, arquivo: &str, q: Rect, alfa: f32) {
     if !pasta.as_os_str().is_empty() && nome_de_imagem_ok(arquivo) {
         let path = pasta.join(arquivo);
         let chave = chave_imagem(&path);
@@ -375,9 +364,9 @@ fn imagem(r: &mut Renderer, pasta: &Path, arquivo: &str, q: Rect, alfa: f32) {
             return;
         }
     }
-    r.round_rect(q, 0.0, with_alpha(BORDA, alfa));
-    r.stroke_poly(&cantos(q), true, r.scale, with_alpha(CINZA, alfa), 1);
-    r.text("Imagem indisponível", q, 12.0 * r.scale, with_alpha(TINTA, alfa), Align::Center, false);
+    r.round_rect(q, 0.0, with_alpha(pal.borda, alfa));
+    r.stroke_poly(&cantos(q), true, r.scale, with_alpha(pal.apagado, alfa), 1);
+    r.text("Imagem indisponível", q, 12.0 * r.scale, with_alpha(pal.texto, alfa), Align::Center, false);
 }
 
 /// Onde o texto de uma forma de caixa fica na tela: centrado nela, na largura que não vaza.
@@ -440,7 +429,7 @@ pub fn cursor_na_forma(r: &mut Renderer, area: Rect, camera: Camera, quadro: &Qu
 }
 
 /// Seleção e cursor do texto em edição.
-fn cursor_do_texto(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro) {
+fn cursor_do_texto(r: &mut Renderer, pal: &Pal, area: Rect, quadro: &Quadro, v: &VistaQuadro) {
     let Some(e) = &v.edicao else { return };
     let Some((c, t, o)) = cursor_na_forma(r, area, v.camera, quadro, e) else { return };
     let Some(f) = quadro.formas.iter().find(|f| f.id == e.id) else { return };
@@ -448,11 +437,11 @@ fn cursor_do_texto(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadr
     r.push_rotacao(lugar.centro, lugar.angulo);
     if let Some((de, ate)) = e.campo.selecao() {
         for q in t.selecao(de, ate) {
-            r.round_rect(Rect::new(o.0 + q.x, o.1 + q.y, q.w, q.h), 0.0, with_alpha(ROXO, 0.3));
+            r.round_rect(Rect::new(o.0 + q.x, o.1 + q.y, q.w, q.h), 0.0, with_alpha(pal.destaque, 0.3));
         }
     }
     if e.aceso {
-        r.round_rect(Rect::new(c.x, c.y, (1.5 * r.scale).max(1.0), c.h), 0.0, TINTA);
+        r.round_rect(Rect::new(c.x, c.y, (1.5 * r.scale).max(1.0), c.h), 0.0, pal.texto);
     }
     r.pop_rotacao();
 }
@@ -461,44 +450,44 @@ fn cantos(q: Rect) -> [Ponto; 4] {
     [(q.x, q.y), (q.x + q.w, q.y), (q.x + q.w, q.y + q.h), (q.x, q.y + q.h)]
 }
 
-fn selecao(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, alcas: &[(Rect, AcaoQuadro)]) {
+fn selecao(r: &mut Renderer, pal: &Pal, area: Rect, quadro: &Quadro, v: &VistaQuadro, alcas: &[(Rect, AcaoQuadro)]) {
     let s = r.scale;
     let sozinha = linha_sozinha(quadro).is_some();
     if let Some(m) = moldura(area, s, v.camera, quadro).filter(|_| !sozinha) {
         let c = (m.x + m.w / 2.0, m.y + m.h / 2.0);
         let girados: Vec<Ponto> = cantos(m).iter().map(|&p| girar(p, c, quadro.angulo_sel())).collect();
-        r.stroke_poly(&girados, true, 1.0 * s, ROXO, 1);
+        r.stroke_poly(&girados, true, 1.0 * s, pal.destaque, 1);
     }
     for &(q, a) in alcas {
         let (borda, dentro) = (q.w / 2.0, q.inflate(-1.2 * s));
         // quadradinho nas caixas, bolinha nas pontas e no giro
         let redonda = sozinha || a == AcaoQuadro::Girar;
-        r.round_rect(q, if redonda { borda } else { 2.5 * s }, ROXO);
-        r.round_rect(dentro, if redonda { dentro.w / 2.0 } else { 1.5 * s }, BRANCO);
+        r.round_rect(q, if redonda { borda } else { 2.5 * s }, pal.destaque);
+        r.round_rect(dentro, if redonda { dentro.w / 2.0 } else { 1.5 * s }, pal.fundo);
     }
     if let Some((a, b)) = v.laco {
         let (a, b) = (para_tela(v.camera, area, s, a), para_tela(v.camera, area, s, b));
         let q = Rect::new(a.0.min(b.0), a.1.min(b.1), (b.0 - a.0).abs(), (b.1 - a.1).abs());
-        r.round_rect(q, 0.0, with_alpha(ROXO, 0.08));
-        r.stroke_poly(&cantos(q), true, 1.0 * s, ROXO, 0);
+        r.round_rect(q, 0.0, with_alpha(pal.destaque, 0.08));
+        r.stroke_poly(&cantos(q), true, 1.0 * s, pal.destaque, 0);
     }
 }
 
 // ---------- interface ----------
 
-/// Cartão branco flutuante.
-fn ilha(r: &mut Renderer, q: Rect) {
+/// Cartão flutuante.
+fn ilha(r: &mut Renderer, pal: &Pal, q: Rect) {
     let s = r.scale;
     let raio = 10.0 * s;
     r.shadow(&Shape { rect: q, top_r: raio, bottom_r: raio, ear_r: 0.0 }, 8.0 * s, 0.18);
-    r.round_rect(q.inflate(1.0), raio + 1.0, BORDA);
-    r.round_rect(q, raio, BRANCO);
+    r.round_rect(q.inflate(1.0), raio + 1.0, pal.borda);
+    r.round_rect(q, raio, pal.barra);
 }
 
 /// Fundo de um botão (marcado ou sob o mouse) e a área dele.
-fn botao(r: &mut Renderer, q: Rect, a: AcaoQuadro, marcado: bool, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
+fn botao(r: &mut Renderer, pal: &Pal, q: Rect, a: AcaoQuadro, marcado: bool, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
     if marcado || v.hover == Some(a) {
-        r.round_rect(q, 7.0 * r.scale, if marcado { MARCADO } else { SOBRE });
+        r.round_rect(q, 7.0 * r.scale, if marcado { pal.marcado } else { pal.selecionado });
     }
     hits.push((q, a));
 }
@@ -561,24 +550,24 @@ fn icone(r: &mut Renderer, f: Ferramenta, c: Ponto, cor: Color) {
     }
 }
 
-fn barra(r: &mut Renderer, area: Rect, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
+fn barra(r: &mut Renderer, pal: &Pal, area: Rect, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
     let s = r.scale;
     // 37: com o botão de imagem, a barra ainda cabe na janela mínima
     let (lado, vao, borda, risca) = (37.0 * s, 2.0 * s, 4.0 * s, 9.0 * s);
     let n = FERRAMENTAS.len() as f32 + 2.0;
     let largura = n * lado + (n - 1.0) * vao + risca + 2.0 * borda;
     let q = Rect::new((area.x + (area.w - largura) / 2.0).round(), area.y + 12.0 * s, largura, lado + 2.0 * borda);
-    ilha(r, q);
+    ilha(r, pal, q);
     let mut x = q.x + borda;
     let y = q.y + borda;
     let rotulo = |r: &mut Renderer, b: Rect, t: &str, marcado: bool| {
-        let cor = if marcado { ROXO } else { CINZA };
+        let cor = if marcado { pal.destaque } else { pal.apagado };
         r.text(t, Rect::new(b.x, b.y + b.h - 12.0 * s, b.w - 3.0 * s, 11.0 * s), 8.5 * s, cor, Align::Right, false);
     };
 
     let b = Rect::new(x, y, lado, lado);
-    botao(r, b, AcaoQuadro::Travar, v.travada, v, hits);
-    let cor = if v.travada { ROXO } else { TINTA };
+    botao(r, pal, b, AcaoQuadro::Travar, v.travada, v, hits);
+    let cor = if v.travada { pal.destaque } else { pal.texto };
     let c = (b.x + lado / 2.0, b.y + 16.0 * s);
     risco(r, c, cor, true, &[(5.0, 9.0), (15.0, 9.0), (15.0, 17.0), (5.0, 17.0)]);
     // aberto solta a haste de um lado
@@ -589,33 +578,33 @@ fn barra(r: &mut Renderer, area: Rect, v: &VistaQuadro, hits: &mut Vec<(Rect, Ac
     risco(r, c, cor, false, &haste);
     rotulo(r, b, "Q", v.travada);
     x += lado + vao;
-    r.round_rect(Rect::new(x + risca / 2.0 - vao, y + 8.0 * s, s.max(1.0), lado - 16.0 * s), 0.0, BORDA);
+    r.round_rect(Rect::new(x + risca / 2.0 - vao, y + 8.0 * s, s.max(1.0), lado - 16.0 * s), 0.0, pal.borda);
     x += risca;
 
     for (f, letra, numero) in FERRAMENTAS {
         let b = Rect::new(x, y, lado, lado);
         let marcado = v.ferramenta == f;
-        botao(r, b, AcaoQuadro::Ferramenta(f), marcado, v, hits);
-        icone(r, f, (b.x + lado / 2.0, b.y + 16.0 * s), if marcado { ROXO } else { TINTA });
+        botao(r, pal, b, AcaoQuadro::Ferramenta(f), marcado, v, hits);
+        icone(r, f, (b.x + lado / 2.0, b.y + 16.0 * s), if marcado { pal.destaque } else { pal.texto });
         let t = numero.map_or_else(|| letra.to_string(), |n| format!("{letra} {n}"));
         rotulo(r, b, &t, marcado);
         x += lado + vao;
     }
     // inserir imagem: uma ação, não uma ferramenta
     let b = Rect::new(x, y, lado, lado);
-    botao(r, b, AcaoQuadro::Imagem, false, v, hits);
+    botao(r, pal, b, AcaoQuadro::Imagem, false, v, hits);
     let c = (b.x + lado / 2.0, b.y + 19.0 * s);
-    risco(r, c, TINTA, true, &[(3.0, 4.0), (17.0, 4.0), (17.0, 16.0), (3.0, 16.0)]);
-    risco(r, c, TINTA, false, &[(3.0, 14.0), (8.0, 9.0), (12.0, 13.0), (14.0, 11.0), (17.0, 14.0)]);
-    risco(r, c, TINTA, true, &arco((13.0, 7.5), 1.3, 1.3, 0.0, 337.5));
+    risco(r, c, pal.texto, true, &[(3.0, 4.0), (17.0, 4.0), (17.0, 16.0), (3.0, 16.0)]);
+    risco(r, c, pal.texto, false, &[(3.0, 14.0), (8.0, 9.0), (12.0, 13.0), (14.0, 11.0), (17.0, 14.0)]);
+    risco(r, c, pal.texto, true, &arco((13.0, 7.5), 1.3, 1.3, 0.0, 337.5));
     hits.push((q, AcaoQuadro::Painel));
     let dica = Rect::new(area.x, q.y + q.h + 6.0 * s, area.w, 18.0 * s);
-    r.text(v.ferramenta.dica(), dica, 12.0 * s, CINZA, Align::Center, false);
+    r.text(v.ferramenta.dica(), dica, 12.0 * s, pal.apagado, Align::Center, false);
 }
 
 const PAINEL: f32 = 188.0;
 
-fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
+fn painel(r: &mut Renderer, pal: &Pal, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
     let s = r.scale;
     // mostra o estilo da primeira selecionada; sem seleção, o das próximas formas
     let marcada = quadro.formas.iter().find(|f| quadro.sel.contains(&f.id));
@@ -624,32 +613,32 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
     let secoes = if marcada.is_some() { 9.0 + f32::from(u8::from(alinha)) } else { 7.0 };
     // shortcut: janela baixa corta o painel; rolar ou compactar se incomodar
     let q = Rect::new(area.x + 12.0 * s, area.y + 90.0 * s, PAINEL * s, (secoes * 52.0 + 14.0) * s);
-    ilha(r, q);
+    ilha(r, pal, q);
     let x = q.x + 12.0 * s;
     let mut y = q.y + 10.0 * s;
     let (lado, passo) = (28.0 * s, 34.0 * s);
     let titulo = |r: &mut Renderer, y: &mut f32, t: &str| {
-        r.text(t, Rect::new(x, *y, q.w - 24.0 * s, 16.0 * s), 11.5 * s, TINTA, Align::Left, false);
+        r.text(t, Rect::new(x, *y, q.w - 24.0 * s, 16.0 * s), 11.5 * s, pal.texto, Align::Left, false);
         *y += 18.0 * s;
     };
     let casa = |i: usize, y: f32| Rect::new(x + i as f32 * passo, y, lado, lado);
     let meio = |b: Rect| (b.x + b.w / 2.0, b.y + b.h / 2.0);
 
-    // amostra de cor: anel roxo na escolhida
+    // amostra de cor: anel na cor de destaque na escolhida
     let amostra = |r: &mut Renderer, b: Rect, a: AcaoQuadro, cor: Option<u32>, marcada: bool, hits: &mut Vec<(Rect, AcaoQuadro)>| {
         if marcada || v.hover == Some(a) {
-            r.round_rect(b.inflate(2.5 * s), 7.0 * s, if marcada { ROXO } else { MARCADO });
-            r.round_rect(b.inflate(1.2 * s), 6.0 * s, BRANCO);
+            r.round_rect(b.inflate(2.5 * s), 7.0 * s, if marcada { pal.destaque } else { pal.marcado });
+            r.round_rect(b.inflate(1.2 * s), 6.0 * s, pal.barra);
         }
         let dentro = b.inflate(-1.5 * s);
         match cor {
-            Some(c) => r.round_rect(dentro, 4.0 * s, rgb(c)),
+            Some(c) => r.round_rect(dentro, 4.0 * s, pal.no_quadro(c)),
             None => {
                 // transparente: risco vermelho num quadrado vazio
-                r.round_rect(dentro, 4.0 * s, BORDA);
-                r.round_rect(dentro.inflate(-s), 3.0 * s, BRANCO);
+                r.round_rect(dentro, 4.0 * s, pal.borda);
+                r.round_rect(dentro.inflate(-s), 3.0 * s, pal.barra);
                 let (a, z) = ((dentro.x + 3.0 * s, dentro.y + dentro.h - 3.0 * s), (dentro.x + dentro.w - 3.0 * s, dentro.y + 3.0 * s));
-                r.stroke_poly(&[a, z], false, 1.5 * s, rgb(0xE03131), 0);
+                r.stroke_poly(&[a, z], false, 1.5 * s, pal.vermelho, 0);
             }
         }
         hits.push((b, a));
@@ -668,30 +657,30 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
 
     // botão de opção, com fundo cinza para parecer clicável
     let opcao = |r: &mut Renderer, b: Rect, a: AcaoQuadro, marcada: bool, hits: &mut Vec<(Rect, AcaoQuadro)>| {
-        r.round_rect(b, 7.0 * s, rgb(0xF4F4F6));
-        botao(r, b, a, marcada, v, hits);
+        r.round_rect(b, 7.0 * s, pal.sobre);
+        botao(r, pal, b, a, marcada, v, hits);
         meio(b)
     };
 
     titulo(r, &mut y, "Espessura");
     for (i, (w, grossura)) in [(1.0, 1.2), (2.0, 2.6), (4.0, 4.5)].into_iter().enumerate() {
         let c = opcao(r, casa(i, y), AcaoQuadro::Espessura(w), e.espessura == w, hits);
-        r.stroke_poly(&[(c.0 - 7.0 * s, c.1), (c.0 + 7.0 * s, c.1)], false, grossura * s, TINTA, 0);
+        r.stroke_poly(&[(c.0 - 7.0 * s, c.1), (c.0 + 7.0 * s, c.1)], false, grossura * s, pal.texto, 0);
     }
     y += 34.0 * s;
     titulo(r, &mut y, "Estilo do traço");
     for (i, t) in [Traco::Continuo, Traco::Tracejado, Traco::Pontilhado].into_iter().enumerate() {
         let c = opcao(r, casa(i, y), AcaoQuadro::Traco(t), e.traco == t, hits);
-        r.stroke_poly(&[(c.0 - 8.0 * s, c.1), (c.0 + 8.0 * s, c.1)], false, 2.0 * s, TINTA, t as u8);
+        r.stroke_poly(&[(c.0 - 8.0 * s, c.1), (c.0 + 8.0 * s, c.1)], false, 2.0 * s, pal.texto, t as u8);
     }
     y += 34.0 * s;
     titulo(r, &mut y, "Desenho: limpo ou à mão");
     for (i, a_mao) in [false, true].into_iter().enumerate() {
         let c = opcao(r, casa(i, y), AcaoQuadro::Rabisco(a_mao), e.rabisco == a_mao, hits);
         if a_mao {
-            risco(r, c, TINTA, false, &[(3.0, 12.0), (5.0, 9.0), (7.0, 8.0), (9.0, 10.0), (11.0, 12.0), (13.0, 12.0), (15.0, 10.0), (17.0, 8.0)]);
+            risco(r, c, pal.texto, false, &[(3.0, 12.0), (5.0, 9.0), (7.0, 8.0), (9.0, 10.0), (11.0, 12.0), (13.0, 12.0), (15.0, 10.0), (17.0, 8.0)]);
         } else {
-            risco(r, c, TINTA, false, &[(3.0, 10.0), (17.0, 10.0)]);
+            risco(r, c, pal.texto, false, &[(3.0, 10.0), (17.0, 10.0)]);
         }
     }
     y += 34.0 * s;
@@ -702,9 +691,9 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
             let mut p = vec![(5.0, 16.0)];
             p.extend(arco((12.0, 11.0), 7.0, 7.0, 180.0, 270.0));
             p.push((16.0, 4.0));
-            risco(r, c, TINTA, false, &p);
+            risco(r, c, pal.texto, false, &p);
         } else {
-            risco(r, c, TINTA, false, &[(5.0, 16.0), (5.0, 4.0), (16.0, 4.0)]);
+            risco(r, c, pal.texto, false, &[(5.0, 16.0), (5.0, 4.0), (16.0, 4.0)]);
         }
     }
     y += 34.0 * s;
@@ -712,7 +701,7 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
     for (i, o) in [0.2, 0.4, 0.6, 0.8, 1.0].into_iter().enumerate() {
         let b = casa(i, y);
         opcao(r, b, AcaoQuadro::Opacidade(o), (e.opacidade - o).abs() < 0.05, hits);
-        r.text(&format!("{:.0}", o * 100.0), b, 11.0 * s, TINTA, Align::Center, false);
+        r.text(&format!("{:.0}", o * 100.0), b, 11.0 * s, pal.texto, Align::Center, false);
     }
     y += 34.0 * s;
     if marcada.is_some() {
@@ -723,32 +712,32 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
             let c = opcao(r, casa(i, y), a, false, hits);
             let (sentido, barra) = (if i < 2 { 1.0 } else { -1.0 }, i == 0 || i == 3);
             let em = |dx: f32, dy: f32| (10.0 + dx, 10.0 + dy * sentido);
-            risco(r, c, TINTA, false, &[em(0.0, -6.0), em(0.0, 3.0)]);
-            risco(r, c, TINTA, false, &[em(-4.0, -1.0), em(0.0, 3.0), em(4.0, -1.0)]);
+            risco(r, c, pal.texto, false, &[em(0.0, -6.0), em(0.0, 3.0)]);
+            risco(r, c, pal.texto, false, &[em(-4.0, -1.0), em(0.0, 3.0), em(4.0, -1.0)]);
             if barra {
-                risco(r, c, TINTA, false, &[em(-6.0, 6.5), em(6.0, 6.5)]);
+                risco(r, c, pal.texto, false, &[em(-6.0, 6.5), em(6.0, 6.5)]);
             }
         }
         y += 34.0 * s;
         titulo(r, &mut y, "Ações");
         let quadrado = |x: f32, y: f32, l: f32| [(x, y), (x + l, y), (x + l, y + l), (x, y + l)];
         let c = opcao(r, casa(0, y), AcaoQuadro::Duplicar, false, hits);
-        risco(r, c, TINTA, true, &quadrado(3.0, 3.0, 10.0));
-        risco(r, c, TINTA, true, &quadrado(7.0, 7.0, 10.0));
+        risco(r, c, pal.texto, true, &quadrado(3.0, 3.0, 10.0));
+        risco(r, c, pal.texto, true, &quadrado(7.0, 7.0, 10.0));
         let mut i = 1;
         if quadro.pode_agrupar() {
             let c = opcao(r, casa(i, y), AcaoQuadro::Agrupar, false, hits);
             // dois quadrados dentro de uma moldura
-            risco(r, c, TINTA, true, &quadrado(2.0, 2.0, 16.0));
-            risco(r, c, TINTA, true, &quadrado(5.0, 5.0, 5.0));
-            risco(r, c, TINTA, true, &quadrado(10.0, 10.0, 5.0));
+            risco(r, c, pal.texto, true, &quadrado(2.0, 2.0, 16.0));
+            risco(r, c, pal.texto, true, &quadrado(5.0, 5.0, 5.0));
+            risco(r, c, pal.texto, true, &quadrado(10.0, 10.0, 5.0));
             i += 1;
         }
         if quadro.formas.iter().any(|f| f.grupo.is_some() && quadro.sel.contains(&f.id)) {
             let c = opcao(r, casa(i, y), AcaoQuadro::Desagrupar, false, hits);
             // os dois soltos
-            risco(r, c, TINTA, true, &quadrado(3.0, 3.0, 6.0));
-            risco(r, c, TINTA, true, &quadrado(11.0, 11.0, 6.0));
+            risco(r, c, pal.texto, true, &quadrado(3.0, 3.0, 6.0));
+            risco(r, c, pal.texto, true, &quadrado(11.0, 11.0, 6.0));
         }
         if alinha {
             y += 34.0 * s;
@@ -761,10 +750,10 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
                 let em = |a: f32, b: f32| if modo < 3 { (a, b) } else { (b, a) };
                 let p = f32::from(modo % 3);
                 let guia = 4.0 + 6.0 * p;
-                risco(r, c, TINTA, false, &[em(guia, 3.0), em(guia, 17.0)]);
+                risco(r, c, pal.texto, false, &[em(guia, 3.0), em(guia, 17.0)]);
                 for (altura, largo) in [(7.0, 10.0), (13.0, 6.0)] {
                     let de = guia - largo * p / 2.0;
-                    risco(r, c, ROXO, false, &[em(de, altura), em(de + largo, altura)]);
+                    risco(r, c, pal.destaque, false, &[em(de, altura), em(de + largo, altura)]);
                 }
             }
         }
@@ -773,45 +762,45 @@ fn painel(r: &mut Renderer, area: Rect, quadro: &Quadro, v: &VistaQuadro, hits: 
 }
 
 /// Zoom e desfazer/refazer, embaixo à esquerda.
-fn rodape(r: &mut Renderer, area: Rect, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
+fn rodape(r: &mut Renderer, pal: &Pal, area: Rect, v: &VistaQuadro, hits: &mut Vec<(Rect, AcaoQuadro)>) {
     let s = r.scale;
     let (lado, y) = (34.0 * s, area.y + area.h - 46.0 * s);
     let zoom = Rect::new(area.x + 12.0 * s, y, 2.0 * lado + 56.0 * s, lado);
-    ilha(r, zoom);
+    ilha(r, pal, zoom);
     let meio = |b: Rect| (b.x + b.w / 2.0, b.y + b.h / 2.0);
     let menos = Rect::new(zoom.x, y, lado, lado);
     let valor = Rect::new(menos.x + lado, y, 56.0 * s, lado);
     let mais = Rect::new(valor.x + valor.w, y, lado, lado);
-    botao(r, menos, AcaoQuadro::ZoomMenos, false, v, hits);
-    risco(r, meio(menos), TINTA, false, &[(5.0, 10.0), (15.0, 10.0)]);
-    botao(r, valor, AcaoQuadro::ZoomZero, false, v, hits);
-    r.text(&format!("{:.0}%", v.camera.zoom * 100.0), valor, 12.0 * s, TINTA, Align::Center, false);
-    botao(r, mais, AcaoQuadro::ZoomMais, false, v, hits);
-    risco(r, meio(mais), TINTA, false, &[(5.0, 10.0), (15.0, 10.0)]);
-    risco(r, meio(mais), TINTA, false, &[(10.0, 5.0), (10.0, 15.0)]);
+    botao(r, pal, menos, AcaoQuadro::ZoomMenos, false, v, hits);
+    risco(r, meio(menos), pal.texto, false, &[(5.0, 10.0), (15.0, 10.0)]);
+    botao(r, pal, valor, AcaoQuadro::ZoomZero, false, v, hits);
+    r.text(&format!("{:.0}%", v.camera.zoom * 100.0), valor, 12.0 * s, pal.texto, Align::Center, false);
+    botao(r, pal, mais, AcaoQuadro::ZoomMais, false, v, hits);
+    risco(r, meio(mais), pal.texto, false, &[(5.0, 10.0), (15.0, 10.0)]);
+    risco(r, meio(mais), pal.texto, false, &[(10.0, 5.0), (10.0, 15.0)]);
 
     let hist = Rect::new(zoom.x + zoom.w + 10.0 * s, y, 2.0 * lado, lado);
-    ilha(r, hist);
+    ilha(r, pal, hist);
     for (i, a) in [AcaoQuadro::Desfazer, AcaoQuadro::Refazer].into_iter().enumerate() {
         let b = Rect::new(hist.x + i as f32 * lado, y, lado, lado);
-        botao(r, b, a, false, v, hits);
+        botao(r, pal, b, a, false, v, hits);
         // seta curva; a de refazer é a de desfazer no espelho
         let lado_x = |x: f32| if i == 0 { x } else { 20.0 - x };
         let mut curva = vec![(lado_x(4.0), 8.0)];
         curva.extend(arco((12.0, 12.5), 4.5, 4.5, 270.0, 450.0).into_iter().map(|(x, y)| (lado_x(x), y)));
         curva.push((lado_x(8.0), 17.0));
-        risco(r, meio(b), TINTA, false, &curva);
-        risco(r, meio(b), TINTA, false, &[(lado_x(7.5), 4.5), (lado_x(4.0), 8.0), (lado_x(7.5), 11.5)]);
+        risco(r, meio(b), pal.texto, false, &curva);
+        risco(r, meio(b), pal.texto, false, &[(lado_x(7.5), 4.5), (lado_x(4.0), 8.0), (lado_x(7.5), 11.5)]);
     }
     hits.push((zoom, AcaoQuadro::Painel));
     hits.push((hist, AcaoQuadro::Painel));
 
     let png = Rect::new(hist.x + hist.w + 10.0 * s, y, lado, lado);
-    ilha(r, png);
-    botao(r, png, AcaoQuadro::Exportar, false, v, hits);
-    risco(r, meio(png), TINTA, false, &[(10.0, 3.0), (10.0, 12.0)]);
-    risco(r, meio(png), TINTA, false, &[(6.0, 8.5), (10.0, 12.5), (14.0, 8.5)]);
-    risco(r, meio(png), TINTA, false, &[(4.0, 13.0), (4.0, 17.0), (16.0, 17.0), (16.0, 13.0)]);
+    ilha(r, pal, png);
+    botao(r, pal, png, AcaoQuadro::Exportar, false, v, hits);
+    risco(r, meio(png), pal.texto, false, &[(10.0, 3.0), (10.0, 12.0)]);
+    risco(r, meio(png), pal.texto, false, &[(6.0, 8.5), (10.0, 12.5), (14.0, 8.5)]);
+    risco(r, meio(png), pal.texto, false, &[(4.0, 13.0), (4.0, 17.0), (16.0, 17.0), (16.0, 13.0)]);
     hits.push((png, AcaoQuadro::Painel));
 }
 
@@ -852,9 +841,10 @@ pub fn exportar(lista: Vec<Forma>, pasta: PathBuf, destino: &Path) -> Result<(),
     let mut tmp = destino.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    let pal = &Pal::papel();
     r.begin();
-    r.round_rect(area, 0.0, BRANCO);
-    formas(&mut r, area, &q, &mut v);
+    r.round_rect(area, 0.0, pal.fundo);
+    formas(&mut r, pal, area, &q, &mut v);
     let gravado = r
         .save_png(&tmp.to_string_lossy())
         .map_err(erro)
@@ -911,12 +901,17 @@ pub fn snapshot(dir: &str) -> Result<(), String> {
     let (w, h) = ((LARGURA - LATERAL) * s, ALTURA * s);
     let mut r = Renderer::new(w as i32, h as i32, s, "Segoe UI Variable Text").map_err(|e| format!("{e:?}"))?;
     let q = dados_falsos();
-    let mut v = VistaQuadro { hover: Some(AcaoQuadro::Ferramenta(Ferramenta::Losango)), ..Default::default() };
-    // cada quadro termina no save_png; o primeiro aquece as fontes
-    for _ in 0..2 {
-        r.begin();
-        desenhar(&mut r, Rect::new(0.0, 0.0, w, h), &q, &mut v);
-        r.save_png(&format!("{dir}/91-desenho.png")).map_err(|e| format!("{e:?}"))?;
+    // 91b e 91c: num tema com outra fonte e num claro
+    for (nome, tema) in [("91-desenho", "Padrão"), ("91b-desenho-retro", "Retrô"), ("91c-desenho-claro", "Claro")] {
+        let pal = Pal::de_fabrica(tema);
+        r.set_font(&pal.fonte);
+        let mut v = VistaQuadro { hover: Some(AcaoQuadro::Ferramenta(Ferramenta::Losango)), ..Default::default() };
+        // cada quadro termina no save_png; o primeiro aquece as fontes
+        for _ in 0..2 {
+            r.begin();
+            desenhar(&mut r, &pal, Rect::new(0.0, 0.0, w, h), &q, &mut v);
+            r.save_png(&format!("{dir}/{nome}.png")).map_err(|e| format!("{e:?}"))?;
+        }
     }
     Ok(())
 }
@@ -955,7 +950,7 @@ mod tests {
         let mut q = dados_falsos();
         let mut v = VistaQuadro::default();
         r.begin();
-        let hits = desenhar(&mut r, area, &q, &mut v);
+        let hits = desenhar(&mut r, &Pal::papel(), area, &q, &mut v);
         let em = |p: Ponto| hits.iter().find(|(rc, _)| rc.contains(p.0, p.1)).map(|h| h.1);
         for (f, ..) in FERRAMENTAS {
             let (rc, _) = hits.iter().find(|h| h.1 == AcaoQuadro::Ferramenta(f)).unwrap();
@@ -980,7 +975,7 @@ mod tests {
         assert_eq!(v.textos.len(), q.formas.iter().filter(|f| !f.texto.is_empty()).count());
         let mut vazio = Quadro::novo(Vec::new());
         vazio.sel.clear();
-        desenhar(&mut r, area, &vazio, &mut v);
+        desenhar(&mut r, &Pal::papel(), area, &vazio, &mut v);
         assert!(v.textos.is_empty() && r.end_pixels().is_some());
         assert!(alcas(area, s, v.camera, &vazio).is_empty());
     }
@@ -1013,12 +1008,13 @@ mod tests {
         let f = Forma { pontos: vec![(50.0, 100.0), (250.0, 140.0)], texto: "WWWWWWWW".into(), angulo: std::f32::consts::FRAC_PI_2, ..Default::default() };
         let q = Quadro::novo(vec![f]);
         let mut v = VistaQuadro::default();
+        let pal = &Pal::papel();
         let mut escuros = |x: std::ops::Range<usize>, y: std::ops::Range<usize>| {
             let mut n = 0;
             for _ in 0..2 {
                 r.begin();
-                r.round_rect(area, 0.0, BRANCO);
-                formas(&mut r, area, &q, &mut v);
+                r.round_rect(area, 0.0, pal.fundo);
+                formas(&mut r, pal, area, &q, &mut v);
                 let px = r.end_pixels().unwrap();
                 n = y.clone().flat_map(|j| x.clone().map(move |i| (i, j))).filter(|&(i, j)| px[(j * 300 + i) * 4] < 100).count();
             }
@@ -1039,7 +1035,7 @@ mod tests {
         let mut v = VistaQuadro::default();
         let mut hits = |q: &Quadro| {
             r.begin();
-            let h = desenhar(&mut r, area, q, &mut v);
+            let h = desenhar(&mut r, &Pal::papel(), area, q, &mut v);
             assert!(r.end_pixels().is_some());
             h
         };
@@ -1068,7 +1064,7 @@ mod tests {
         let area = Rect::new(LATERAL, 0.0, LARGURA_MIN - 16.0 - LATERAL, 400.0);
         let mut v = VistaQuadro { ferramenta: Ferramenta::Retangulo, ..Default::default() };
         r.begin();
-        let hits = desenhar(&mut r, area, &Quadro::novo(Vec::new()), &mut v);
+        let hits = desenhar(&mut r, &Pal::papel(), area, &Quadro::novo(Vec::new()), &mut v);
         for (rc, a) in &hits {
             if matches!(a, AcaoQuadro::Travar | AcaoQuadro::Ferramenta(_) | AcaoQuadro::Imagem) {
                 assert!(rc.x >= area.x && rc.x + rc.w <= area.x + area.w, "{a:?}");

@@ -120,8 +120,8 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         // botão das Páginas: idem (CreateWindow e SetForegroundWindow mandam mensagens de volta)
         dock_win::WM_DOCK if wp.0 == 11 => {
-            let accent = with_app(|a| a.theme.accent).unwrap_or(ui::COR_DESTAQUE_PADRAO);
-            crate::paginas::janela::abrir(accent);
+            let pal = with_app(|a| crate::paginas::cores::Pal::do_config(&a.cfg)).unwrap_or_else(|| crate::paginas::cores::Pal::do_config(&config::load().0));
+            crate::paginas::janela::abrir(pal);
         }
         // botão dos Papéis de parede e comando do lançador: idem
         #[cfg(windows)]

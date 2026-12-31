@@ -1,6 +1,7 @@
 //! Janela das Páginas no Linux: entrega os eventos para `logica.rs` e mostra menus e avisos.
 
 use super::armazem;
+use super::cores::Pal;
 use super::desenho::{ALTURA, LARGURA, LARGURA_MIN};
 use super::logica::{nome_png, Aberta, Clique, Comando, Doc, Estado};
 use super::modelo::Tipo as TipoPagina;
@@ -9,7 +10,7 @@ use super::quadro_gesto::{Cursor as CursorQuadro, Mods};
 use crate::linux::janelas::{self, Botao, Conteudo, Cursor, Cx, Evento, Janela, Opcoes, Tipo};
 use crate::linux::menu::{escolher_tipo, salvar_arquivo, Confirma, Item, Menu, Resposta};
 use crate::linux::terminal;
-use crate::render::{Color, Renderer};
+use crate::render::Renderer;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -27,18 +28,20 @@ const PISCA_POR: Duration = Duration::from_secs(10);
 
 const A_DIALOGO: u32 = 1;
 const A_SALVAR: u32 = 2;
+const A_TEMA: u32 = 3;
 
 const C_FECHAR: u32 = 1;
 const C_SUBSTITUIR: u32 = 2;
 
 /// Resposta do seletor de arquivos, que roda noutra thread: a página que pediu e o caminho.
 static ESCOLHIDO: Mutex<Option<(String, bool, Option<PathBuf>)>> = Mutex::new(None);
+/// O tema novo, à espera da thread das janelas.
+static TEMA: Mutex<Option<Pal>> = Mutex::new(None);
 /// Quem está esperando em `salvar_tudo`.
 static SALVO: Mutex<Option<Sender<()>>> = Mutex::new(None);
 
 struct Tela {
     e: Estado,
-    accent: Color,
     menu: Option<Menu>,
     confirma: Option<Confirma>,
     /// Um seletor de arquivos por vez.
@@ -68,7 +71,7 @@ fn travar() -> Result<Option<std::fs::File>, ()> {
 }
 
 /// Mostra a janela; abre se ainda não existe.
-pub fn abrir(accent: Color) {
+pub fn abrir(pal: Pal) {
     let trava = if janelas::aberta(CHAVE) { Ok(None) } else { travar() };
     let Ok(trava) = trava else {
         crate::log("paginas: já estão abertas em outra Ilhota");
@@ -82,8 +85,7 @@ pub fn abrir(accent: Color) {
         (r.width, r.height) = (cx.w as i32, cx.h as i32);
         let ciclo = terminal::kde("kdeglobals", "KDE", "CursorBlinkRate").and_then(|v| v.parse().ok()).unwrap_or(1000u32);
         Box::new(Tela {
-            e: Estado::novo(Doc::novo(armazem::pasta(), r), accent),
-            accent,
+            e: Estado::novo(Doc::novo(armazem::pasta(), r), pal),
             menu: None,
             confirma: None,
             escolhendo: false,
@@ -95,6 +97,14 @@ pub fn abrir(accent: Color) {
             _trava: trava,
         })
     });
+}
+
+/// O tema da ilha mudou: a janela aberta acompanha.
+pub fn mudar_tema(pal: Pal) {
+    if janelas::aberta(CHAVE) {
+        *TEMA.lock().unwrap() = Some(pal);
+        janelas::avisar(CHAVE, A_TEMA, 0, 0);
+    }
 }
 
 /// Grava o que estiver pendente antes de o programa sair. Não chamar da thread das janelas.
@@ -184,6 +194,10 @@ impl Tela {
     }
 
     fn colou(&mut self, c: Conteudo) {
+        // a resposta pode chegar com um bloco ou uma página na mão
+        if self.e.arrastando_item() {
+            return;
+        }
         let imagens: Vec<&PathBuf> = c.arquivos.iter().filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(e_extensao_de_imagem)).collect();
         if matches!(self.e.d.aberta, Aberta::Desenho { .. }) && !self.e.d.tem_cursor() {
             if !imagens.is_empty() {
@@ -331,10 +345,10 @@ impl Janela for Tela {
         self.e.desenhar();
         self.e.d.r.troca_tela(r);
         if let Some(m) = &mut self.menu {
-            m.desenhar(r, self.accent);
+            m.desenhar(r, self.e.pal.destaque);
         }
         if let Some(c) = &mut self.confirma {
-            c.desenhar(r, self.accent);
+            c.desenhar(r, self.e.pal.destaque);
         }
     }
 
@@ -365,6 +379,11 @@ impl Janela for Tela {
                 self.e.focar(f);
             }
             Evento::Aviso(A_DIALOGO, ..) => self.escolheu(),
+            Evento::Aviso(A_TEMA, ..) => {
+                if let Some(p) = TEMA.lock().unwrap().take() {
+                    self.e.mudar_tema(p);
+                }
+            }
             Evento::Aviso(A_SALVAR, ..) => {
                 self.e.encerrar();
                 if let Some(t) = SALVO.lock().unwrap().take() {
@@ -440,7 +459,7 @@ impl Janela for Tela {
                 self.e.teclar(vk as u16, m, true);
             }
             Evento::Letra(c) => {
-                if !self.e.arrastando_alca() && self.e.d.letra(c) {
+                if !self.e.arrastando_item() && self.e.d.letra(c) {
                     self.e.mudou(true);
                 }
             }

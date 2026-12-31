@@ -5,6 +5,7 @@ pub mod blocos;
 pub mod blocos_ui;
 #[allow(dead_code)]
 pub mod campo;
+pub mod cores;
 pub mod desenho;
 #[cfg(windows)]
 pub mod janela;

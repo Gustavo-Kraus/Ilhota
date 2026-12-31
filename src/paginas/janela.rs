@@ -1,6 +1,7 @@
 //! Janela das Páginas no Windows: uma só instância, entrega as mensagens para `logica.rs`.
 
 use super::armazem;
+use super::cores::Pal;
 use super::desenho::{ALTURA, LARGURA, LARGURA_MIN};
 use super::logica::{nome_png, Clique, Comando, Doc, Estado};
 use super::modelo::Tipo;
@@ -11,7 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -68,7 +69,7 @@ fn aberta() -> Option<HWND> {
 }
 
 /// Mostra e foca a janela; abre se ainda não existe. Chamar na thread principal.
-pub fn abrir(accent: Color) {
+pub fn abrir(pal: Pal) {
     if let Some(hwnd) = aberta() {
         unsafe {
             if IsIconic(hwnd).as_bool() {
@@ -78,9 +79,27 @@ pub fn abrir(accent: Color) {
         }
         return;
     }
-    if let Err(e) = criar(accent) {
+    if let Err(e) = criar(pal) {
         crate::log(&format!("paginas: a janela não abriu: {e:?}"));
     }
+}
+
+/// A barra de título do Windows nas cores da barra lateral.
+fn legenda(hwnd: HWND, pal: &Pal) {
+    let bgr = |c: Color| c[..3].iter().rev().fold(0u32, |n, v| n << 8 | (v.clamp(0.0, 1.0) * 255.0).round() as u32);
+    let (escuro, fundo, texto) = (BOOL::from(pal.escuro()), bgr(pal.barra), bgr(pal.texto));
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &escuro as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &fundo as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &texto as *const _ as _, 4);
+    }
+}
+
+/// O tema da ilha mudou: a janela aberta acompanha. Chamar na thread principal.
+pub fn mudar_tema(pal: Pal) {
+    let Some(hwnd) = aberta() else { return };
+    legenda(hwnd, &pal);
+    com(hwnd, |e| e.mudar_tema(pal));
 }
 
 /// Grava o que estiver pendente. O app sai por `TerminateProcess` e esta janela não
@@ -103,7 +122,7 @@ pub fn rodar() {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
     }
     SOZINHA.set(true);
-    abrir(crate::ui::COR_DESTAQUE_PADRAO);
+    abrir(Pal::do_config(&crate::config::load().0));
     if aberta().is_none() {
         return;
     }
@@ -116,7 +135,7 @@ pub fn rodar() {
     }
 }
 
-fn criar(accent: Color) -> windows::core::Result<()> {
+fn criar(pal: Pal) -> windows::core::Result<()> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         let ico = crate::icon::hicon(GetSystemMetrics(SM_CXICON).max(32));
@@ -146,17 +165,14 @@ fn criar(accent: Color) -> windows::core::Result<()> {
         let x = work.left + ((work.right - work.left) - w) / 2;
         let y = work.top + ((work.bottom - work.top) - h) / 2;
         let hwnd = CreateWindowExW(WS_EX_APPWINDOW, w!("IlhotaPaginas"), w!("Páginas · Ilhota"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h, None, None, hinst, None)?;
-        let escuro = BOOL(0);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &escuro as *const _ as _, 4);
-        let legenda: u32 = 0x00F3F6F7; // #F7F6F3 em BGR
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &legenda as *const _ as _, 4);
+        legenda(hwnd, &pal);
 
         let s = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let r = Renderer::new((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1), s, "Segoe UI Variable Text")?;
         let d = Doc::novo(armazem::pasta(), r);
-        let e = Estado::novo(d, accent);
+        let e = Estado::novo(d, pal);
         JANELA.with(|j| *j.borrow_mut() = Some((hwnd.0 as isize, Rc::new(RefCell::new(e)))));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -432,7 +448,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CHAR => {
             com(hwnd, |e| {
-                if !e.arrastando_alca() && e.d.digitar(wp.0 as u16) {
+                if !e.arrastando_item() && e.d.digitar(wp.0 as u16) {
                     e.mudou(true);
                 }
             });

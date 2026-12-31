@@ -79,6 +79,49 @@ struct Estado {
     ancora: Option<Pos>,
 }
 
+fn abre(b: &Bloco, id: &str) -> bool {
+    b.tipo == TipoBloco::Pagina && b.dado == id
+}
+
+impl Estado {
+    fn ligar(&mut self, id: &str) -> bool {
+        let b = &mut self.pagina.blocos;
+        if b.iter().any(|b| abre(b, id)) {
+            return false;
+        }
+        // o parágrafo vazio do fim continua sendo o último, para seguir escrevendo
+        let sobra = b.last().is_some_and(|u| u.tipo == TipoBloco::Paragrafo && u.texto.is_empty());
+        let linha = b.len() + usize::from(!sobra);
+        b.insert(linha - 1, Bloco { tipo: TipoBloco::Pagina, dado: id.into(), ..Default::default() });
+        for p in [Some(&mut self.cursor), self.ancora.as_mut()].into_iter().flatten() {
+            p.linha += usize::from(p.linha >= linha);
+        }
+        true
+    }
+
+    fn desligar(&mut self, id: &str) -> bool {
+        let b = &mut self.pagina.blocos;
+        if !b.iter().any(|b| abre(b, id)) {
+            return false;
+        }
+        self.ancora = None;
+        let l = self.cursor.linha;
+        if l > 0 && abre(&b[l - 1], id) {
+            self.cursor.car = 0;
+        }
+        self.cursor.linha -= b[..l.saturating_sub(1)].iter().filter(|b| abre(b, id)).count();
+        b.retain(|b| !abre(b, id));
+        if b.is_empty() {
+            b.push(Bloco::default());
+        }
+        normalizar(b);
+        if self.cursor.linha > b.len() {
+            self.cursor = Pos { linha: b.len(), car: 0 };
+        }
+        true
+    }
+}
+
 pub struct Editor {
     pub pagina: Pagina,
     pub cursor: Pos,
@@ -450,6 +493,30 @@ impl Editor {
         self.cursor = Pos { linha: fim + 1, car: self.tamanho(fim + 1) };
         self.ancora = None;
         self.agrupa = false;
+    }
+
+    /// Põe no fim o bloco `Página` que abre `id`, se ainda não há um.
+    pub fn ligar_pagina(&mut self, id: &str) -> bool {
+        self.em_todo_passo(|e| e.ligar(id))
+    }
+
+    /// Tira os blocos `Página` que abrem `id`; os blocos recuados embaixo deles ficam.
+    pub fn desligar_pagina(&mut self, id: &str) -> bool {
+        self.em_todo_passo(|e| e.desligar(id))
+    }
+
+    /// Muda a página e os passos de desfazer e refazer: o link acompanha o lugar da subpágina, que
+    /// o Ctrl+Z não desfaz. `true` se a página de agora mudou.
+    fn em_todo_passo(&mut self, f: impl Fn(&mut Estado) -> bool) -> bool {
+        for e in self.passado.iter_mut().chain(&mut self.futuro) {
+            f(e);
+        }
+        let mut e = self.estado();
+        let mudou = f(&mut e);
+        if mudou {
+            self.voltar(e);
+        }
+        mudou
     }
 
     /// Leva o bloco com seus filhos para a linha `destino` (onde o bloco fica depois de mover).

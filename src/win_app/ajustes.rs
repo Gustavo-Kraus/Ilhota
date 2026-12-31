@@ -621,6 +621,7 @@ impl App {
         }
         self.layout();
         explorer::set_defaults(self.cfg.own_explorer, self.theme.accent);
+        crate::paginas::janela::mudar_tema(crate::paginas::cores::Pal::do_config(&self.cfg));
         #[cfg(windows)]
         {
             explorer::seletor::ON.store(self.cfg.own_file_dialog, Ordering::Relaxed);

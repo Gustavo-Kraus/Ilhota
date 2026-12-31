@@ -63,7 +63,7 @@ pub fn main() {
         }
         Some("--tarefas") => return crate::tarefas::janela::rodar(),
         Some("--paginas") => {
-            crate::paginas::janela::abrir(cor());
+            crate::paginas::janela::abrir(crate::paginas::cores::Pal::do_config(&crate::config::load().0));
             return janelas::esperar();
         }
         Some("--dock") => return crate::dock_win::sozinha(crate::config::load().0),

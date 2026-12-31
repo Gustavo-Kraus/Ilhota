@@ -7,6 +7,7 @@
 use super::armazem;
 use super::blocos_ui as bu;
 use super::campo::Campo;
+use super::cores::Pal;
 use super::blocos::{TipoBloco, MENU};
 use super::menu_blocos::{self, Acoes, Arrastando};
 use super::desenho::*;
@@ -15,7 +16,7 @@ use super::quadro::{caixa, e_extensao_de_imagem, nome_de_imagem_ok, para_texto, 
 use super::quadro_desenho::{self, AcaoQuadro, Edicao, Ferramenta, VistaQuadro};
 use super::quadro_gesto::{Cursor as CursorQuadro, Efeito, Gesto, Mods};
 use crate::conexoes::modelo::novo_id;
-use crate::render::{Color, Rect, Renderer};
+use crate::render::{Rect, Renderer};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -388,7 +389,8 @@ impl Doc {
     /// A aberta como vai para o arquivo.
     pub fn pagina_aberta(&self) -> Pagina {
         match &self.aberta {
-            Aberta::Texto(ed) => ed.pagina.clone(),
+            // o `pai` é o da lista: o desfazer guarda a página inteira e traria um antigo
+            Aberta::Texto(ed) => Pagina { pai: self.paginas[self.v.atual].pai.clone(), ..ed.pagina.clone() },
             Aberta::Desenho { quadro, titulo, .. } => Pagina {
                 id: self.paginas[self.v.atual].id.clone(),
                 titulo: titulo.texto().into(),
@@ -489,7 +491,7 @@ impl Doc {
         // `abrir_pagina` não grava quando `i` já é a aberta
         let ok = self.paginas[self.v.atual].id == id && self.salvar();
         if !ok {
-            self.falha("a página não foi gravada; nada foi excluído nem duplicado".into());
+            self.falha("a página não foi gravada; nada mais mudou".into());
         }
         ok.then_some(self.v.atual)
     }
@@ -592,6 +594,12 @@ impl Doc {
         if !self.salvar() {
             return false;
         }
+        self.abrir_filha(sub);
+        true
+    }
+
+    /// Põe na lista a subpágina já gravada, a abre e a deixa à vista na barra.
+    fn abrir_filha(&mut self, sub: Pagina) {
         self.paginas.push(sub);
         self.salvar_ordem();
         self.abrir_pagina(self.paginas.len() - 1);
@@ -599,6 +607,98 @@ impl Doc {
         let linhas = bu::arvore(&self.paginas, &self.v.recolhidas);
         if let Some(k) = linhas.iter().position(|l| l.0 == self.v.atual) {
             self.v.rolagem_lista = rolagem_lista_ate(&self.r, self.v.rolagem_lista, k, linhas.len());
+        }
+    }
+
+    /// "Adicionar subpágina" no menu da página `i`: cria a filha, com o link no fim da mãe, e a abre.
+    fn adicionar_subpagina(&mut self, i: usize) {
+        let Some(i) = self.ir_para_pagina(i) else { return };
+        if !self.ter_arquivo(i) {
+            return;
+        }
+        let mae = self.paginas[i].id.clone();
+        let sub = Pagina { pai: Some(mae.clone()), ..pagina_nova() };
+        if let Err(e) = armazem::salvar(&self.dir, &sub) {
+            self.falha(format!("não consegui criar a subpágina ({e})"));
+            return;
+        }
+        self.mudar_links(&mae, |ed| ed.ligar_pagina(&sub.id));
+        self.abrir_filha(sub);
+    }
+
+    /// A página vazia recém-criada só existe na memória: com uma filha (ou um pai) ela precisa do arquivo.
+    fn ter_arquivo(&mut self, i: usize) -> bool {
+        if !self.nova || i != self.v.atual {
+            return true;
+        }
+        if let Err(e) = armazem::salvar(&self.dir, &self.paginas[i]) {
+            self.falha(format!("não consegui gravar ({e})"));
+            return false;
+        }
+        self.nova = false;
+        self.salvar_ordem();
+        true
+    }
+
+    /// Muda os blocos da página de texto `id` e a grava, aberta ou não. Num desenho não há links.
+    fn mudar_links(&mut self, id: &str, f: impl FnOnce(&mut Editor) -> bool) {
+        let Some(i) = self.paginas.iter().position(|p| p.id == id && p.tipo == Tipo::Texto) else { return };
+        if i == self.v.atual {
+            let Aberta::Texto(ed) = &mut self.aberta else { return };
+            if f(ed) {
+                (self.v.menu, self.v.ui.acoes) = (None, None);
+                self.editado();
+                // falhando, continua suja e o timer tenta de novo
+                self.salvar();
+            }
+            return;
+        }
+        let mut ed = Editor::novo(self.paginas[i].clone());
+        if f(&mut ed) {
+            match armazem::salvar(&self.dir, &ed.pagina) {
+                Ok(()) => self.paginas[i] = ed.pagina,
+                Err(e) => self.falha(format!("não consegui gravar o link da subpágina ({e})")),
+            }
+        }
+    }
+
+    /// Soltar a página `i` em `alvo` muda alguma coisa e não a põe dentro dela mesma ou de uma filha.
+    fn pode_mover(&self, i: usize, alvo: Soltar) -> bool {
+        let Some(p) = self.paginas.get(i) else { return false };
+        match alvo {
+            Soltar::Raiz => p.pai.is_some(),
+            Soltar::Dentro(j) => self.paginas.get(j).is_some_and(|m| {
+                m.id != p.id && p.pai.as_ref() != Some(&m.id) && !bu::descendentes(&self.paginas, &p.id).contains(&m.id)
+            }),
+        }
+    }
+
+    /// Põe a página `i` dentro de outra, ou na raiz. As subpáginas dela vão junto (apontam para ela).
+    fn mover_pagina(&mut self, i: usize, alvo: Soltar) -> bool {
+        self.terminar_edicao();
+        if !self.pode_mover(i, alvo) || !self.salvar() || !self.ter_arquivo(i) {
+            return false;
+        }
+        let mae = match alvo {
+            Soltar::Raiz => None,
+            Soltar::Dentro(j) if self.ter_arquivo(j) => Some(self.paginas[j].id.clone()),
+            Soltar::Dentro(_) => return false,
+        };
+        // primeiro o `pai`, que é o que vale: falhando aqui, nada mudou
+        // shortcut: se só a gravação do link da mãe falhar, avisa e o link fica desatualizado; refazer no timer se acontecer
+        let nova = Pagina { pai: mae.clone(), ..self.paginas[i].clone() };
+        if let Err(e) = armazem::salvar(&self.dir, &nova) {
+            self.falha(format!("não consegui mover a página ({e})"));
+            return false;
+        }
+        let antiga = std::mem::replace(&mut self.paginas[i], nova).pai;
+        let id = self.paginas[i].id.clone();
+        if let Some(m) = &mae {
+            self.mudar_links(m, |ed| ed.ligar_pagina(&id));
+            self.v.recolhidas.remove(m);
+        }
+        if let Some(a) = antiga {
+            self.mudar_links(&a, |ed| ed.desligar_pagina(&id));
         }
         true
     }
@@ -989,6 +1089,8 @@ struct Arrasto {
     texto: bool,
     /// Apertou a alça do bloco (linha): arrastar reordena, soltar sem mexer abre as ações.
     alca: Option<(usize, (f32, f32))>,
+    /// Apertou uma página da barra lateral: arrastar a põe dentro de outra, soltar sem mexer a abre.
+    pagina: Option<(usize, (f32, f32))>,
 }
 
 /// O que a janela faz depois de um clique, já fora do empréstimo.
@@ -1002,7 +1104,7 @@ pub enum Clique {
 }
 
 pub struct Estado {
-    destaque: Color,
+    pub pal: Pal,
     pub d: Doc,
     /// Áreas da barra lateral e da página de texto: vale a última que contém o ponto.
     hits: Vec<(Rect, Acao)>,
@@ -1022,8 +1124,22 @@ pub struct Estado {
 }
 
 impl Estado {
-    pub fn novo(d: Doc, destaque: Color) -> Estado {
-        Estado { destaque, d, hits: Vec::new(), hits_quadro: Vec::new(), titulo: None, hover: None, arrasto: None, foco: false, sujo: true, pisca: None, gravar_em: None }
+    pub fn novo(mut d: Doc, pal: Pal) -> Estado {
+        d.r.set_font(&pal.fonte);
+        Estado { pal, d, hits: Vec::new(), hits_quadro: Vec::new(), titulo: None, hover: None, arrasto: None, foco: false, sujo: true, pisca: None, gravar_em: None }
+    }
+
+    /// O tema da ilha mudou com a janela aberta.
+    pub fn mudar_tema(&mut self, pal: Pal) {
+        if pal == self.pal {
+            return;
+        }
+        if pal.fonte != self.pal.fonte {
+            self.d.r.set_font(&pal.fonte);
+            self.d.v.esquecer_textos();
+        }
+        self.pal = pal;
+        self.sujo = true;
     }
 
     fn invalidar(&mut self) {
@@ -1038,7 +1154,7 @@ impl Estado {
         self.titulo = None;
         let cursor = match &mut d.aberta {
             Aberta::Texto(ed) => {
-                self.hits = desenhar(&mut d.r, self.destaque, &d.paginas, ed, &mut d.v, self.hover);
+                self.hits = desenhar(&mut d.r, &self.pal, &d.paginas, ed, &mut d.v, self.hover);
                 let fim = d.v.fim_de_linha;
                 Some(rect_cursor(&mut d.r, ed, &mut d.v, ed.cursor, fim))
             }
@@ -1048,11 +1164,11 @@ impl Estado {
                 }
                 d.r.begin();
                 self.hits.clear();
-                barra(&mut d.r, &d.paginas, titulo.texto(), &mut d.v, self.hover, &mut self.hits);
-                self.hits_quadro = quadro_desenho::desenhar(&mut d.r, area, quadro, vista);
+                barra(&mut d.r, &self.pal, &d.paginas, titulo.texto(), &mut d.v, self.hover, &mut self.hits);
+                self.hits_quadro = quadro_desenho::desenhar(&mut d.r, &self.pal, area, quadro, vista);
                 self.titulo = rect_titulo(area, d.r.scale, &self.hits_quadro);
-                let c = self.titulo.map(|rc| titulo_desenho(&mut d.r, rc, titulo, self.destaque, d.no_titulo, d.v.cursor_visivel));
-                sobrepor(&mut d.r, &d.v, self.hover, &mut self.hits);
+                let c = self.titulo.map(|rc| titulo_desenho(&mut d.r, rc, titulo, &self.pal, d.no_titulo, d.v.cursor_visivel));
+                sobrepor(&mut d.r, &self.pal, &d.v, self.hover, &mut self.hits);
                 c.filter(|_| d.no_titulo)
             }
         };
@@ -1194,7 +1310,7 @@ impl Estado {
         if !matches!(alvo, Some(Alvo::Lado(Acao::Opcao(_) | Acao::Restaurar(_) | Acao::DeVez(_) | Acao::Nada))) {
             (self.d.v.menu_pag, self.d.v.lixeira, self.d.v.confirmar) = (None, None, None);
         }
-        let mut arrasto = Arrasto { px: (x, y), meio: None, texto: false, alca: None };
+        let mut arrasto = Arrasto { px: (x, y), meio: None, texto: false, alca: None, pagina: None };
         // dentro do texto o clique move o cursor; fora, encerra antes de chegar a qualquer outro
         if matches!(alvo, Some(Alvo::Quadro(AcaoQuadro::Quadro))) && self.d.na_edicao(x, y) {
             self.d.apontar_na_forma(x, y, m.shift);
@@ -1213,7 +1329,9 @@ impl Estado {
                 ir(ed, &mut self.d.v, p, m.shift);
                 self.arrasto = Some(arrasto);
             }
-            Alvo::Lado(Acao::Pagina(i) | Acao::Subpagina(i)) => {
+            // abre ao soltar: até lá pode virar arrasto
+            Alvo::Lado(Acao::Pagina(i)) => self.arrasto = Some(Arrasto { pagina: Some((i, (x, y))), ..arrasto }),
+            Alvo::Lado(Acao::Subpagina(i)) => {
                 self.gravar();
                 self.d.abrir_pagina(i);
                 self.trocou_de_pagina();
@@ -1234,10 +1352,10 @@ impl Estado {
             Alvo::Lado(Acao::Opcao(k)) => {
                 if let Some((i, ..)) = self.d.v.menu_pag.take() {
                     self.gravar();
-                    if k == 0 {
-                        self.d.duplicar(i);
-                    } else {
-                        self.d.excluir(i);
+                    match k {
+                        0 => self.d.duplicar(i),
+                        2 => self.d.adicionar_subpagina(i),
+                        _ => self.d.excluir(i),
                     }
                     self.trocou_de_pagina();
                 }
@@ -1405,7 +1523,7 @@ impl Estado {
         if antes.is_none() {
             return false;
         }
-        self.arrasto = Some(Arrasto { px: (x, y), meio: antes, texto: false, alca: None });
+        self.arrasto = Some(Arrasto { px: (x, y), meio: antes, texto: false, alca: None, pagina: None });
         self.efeito(e);
         self.invalidar();
         true
@@ -1422,6 +1540,24 @@ impl Estado {
             self.soltar_alca(l, x, y);
             return true;
         }
+        if let Some((i, _)) = a.pagina {
+            match self.d.v.arrasto_pag.take() {
+                None => {
+                    self.gravar();
+                    self.d.abrir_pagina(i);
+                    self.trocou_de_pagina();
+                }
+                Some(_) => {
+                    if let Some(alvo) = self.soltaria(i, x, y) {
+                        self.d.mover_pagina(i, alvo);
+                        // o que não deu para gravar fica para o timer
+                        self.gravar();
+                    }
+                }
+            }
+            self.mudou(false);
+            return true;
+        }
         let e = self.d.no_desenho(|g, q, v, area, s| {
             let e = g.soltar(q, v, (x, y), area, s, m);
             if let Some(f) = a.meio {
@@ -1434,6 +1570,18 @@ impl Estado {
             self.invalidar();
         }
         true
+    }
+
+    /// Onde a página `i` cairia, solta em (x, y).
+    fn soltaria(&self, i: usize, x: f32, y: f32) -> Option<Soltar> {
+        let alvo = match self.alvo_em(x, y) {
+            Some(Alvo::Lado(Acao::Pagina(j) | Acao::Recolher(j) | Acao::Mais(j))) => Soltar::Dentro(j),
+            // o vazio da lista ou o "Tirar de dentro", que toma o lugar do "+ Nova página"
+            Some(Alvo::Lado(Acao::Nova)) => Soltar::Raiz,
+            None if (0.0..LATERAL * self.d.r.scale).contains(&x) && y >= 0.0 && y < self.d.r.height as f32 => Soltar::Raiz,
+            _ => return None,
+        };
+        self.d.pode_mover(i, alvo).then_some(alvo)
     }
 
     /// Soltou a alça: sem ter arrastado abre o menu de ações; arrastando, move o bloco para o vão.
@@ -1457,7 +1605,7 @@ impl Estado {
     /// Perdeu o foco ou a captura: fecha o arrasto e o gesto.
     pub fn cancelar(&mut self) {
         self.d.fechar_menu();
-        self.d.v.ui.arrastando = None;
+        (self.d.v.ui.arrastando, self.d.v.arrasto_pag) = (None, None);
         self.d.terminar_edicao();
         let meio = self.arrasto.take().and_then(|a| a.meio);
         self.d.no_desenho(|g, q, v, _, _| {
@@ -1481,6 +1629,19 @@ impl Estado {
                     if let (Aberta::Texto(ed), true) = (&self.d.aberta, longe || self.d.v.ui.arrastando.is_some()) {
                         let vao = menu_blocos::vao_sob(&mut self.d.r, ed, &mut self.d.v, y);
                         self.d.v.ui.arrastando = Some(Arrastando { linha: l, vao });
+                        self.invalidar();
+                    }
+                } else if let Some((i, (x0, y0))) = a.pagina {
+                    // shortcut: a lista só rola pela roda durante o arrasto; rolar na borda se incomodar
+                    if self.d.v.arrasto_pag.is_some() || (x - x0).hypot(y - y0) > 5.0 * self.d.r.scale {
+                        let titulo = match (self.d.v.arrasto_pag.take(), &self.d.aberta) {
+                            (Some(d), _) => d.titulo,
+                            (None, Aberta::Texto(ed)) if i == self.d.v.atual => ed.texto(0).into(),
+                            (None, Aberta::Desenho { titulo, .. }) if i == self.d.v.atual => titulo.texto().into(),
+                            _ => self.d.paginas[i].titulo.clone(),
+                        };
+                        self.d.v.arrasto_pag = Some(ArrastoPagina { i, titulo, alvo: self.soltaria(i, x, y), x, y });
+                        self.hover = None;
                         self.invalidar();
                     }
                 } else if a.texto {
@@ -1534,6 +1695,9 @@ impl Estado {
 
     /// O cursor do mouse em (x, y).
     pub fn cursor(&mut self, x: f32, y: f32) -> CursorQuadro {
+        if self.arrasto.is_some_and(|a| a.pagina.is_some()) {
+            return if self.d.v.arrasto_pag.is_some() { CursorQuadro::Mao } else { CursorQuadro::Seta };
+        }
         let texto = self.arrasto.map_or_else(|| matches!(self.alvo_em(x, y), Some(Alvo::Quadro(AcaoQuadro::Quadro))) && self.d.na_edicao(x, y), |a| a.texto);
         if texto {
             return CursorQuadro::Texto;
@@ -1571,18 +1735,19 @@ impl Estado {
         self.arrasto.is_some()
     }
 
-    pub fn arrastando_alca(&self) -> bool {
-        self.arrasto.is_some_and(|a| a.alca.is_some())
+    /// Um bloco (pela alça) ou uma página da barra lateral está na mão.
+    pub fn arrastando_item(&self) -> bool {
+        self.arrasto.is_some_and(|a| a.alca.is_some() || a.pagina.is_some())
     }
 
     /// WM_KEYDOWN/WM_KEYUP. `Some`: um comando de texto, para rodar fora do empréstimo.
     /// Com cursor ativo o gesto não vê tecla: letra de atalho é só letra.
     pub fn teclar(&mut self, vk: u16, m: Mods, solta: bool) -> Option<Comando> {
-        // com a alça na mão o teclado não edita (a soltura moveria outro bloco); Esc desiste
-        if self.arrastando_alca() {
+        // com a alça ou uma página na mão o teclado não edita (a soltura moveria outro bloco); Esc desiste
+        if self.arrastando_item() {
             if vk == ESC && !solta {
                 // a captura sai no botão solto (aqui dentro o WM_CAPTURECHANGED se perderia)
-                (self.arrasto, self.d.v.ui.arrastando) = (None, None);
+                (self.arrasto, self.d.v.ui.arrastando, self.d.v.arrasto_pag) = (None, None, None);
                 self.mudou(false);
             }
             return None;
@@ -2123,6 +2288,139 @@ mod tests {
         assert!(armazem::listar_lixeira(&t.0).is_empty());
         let linhas = bu::arvore(&d.paginas, &d.v.recolhidas);
         assert_eq!(linhas.iter().map(|l| l.1).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    /// Quatro páginas gravadas: a (texto), b dentro de a, c dentro de b, d (desenho).
+    fn familia(t: &Tmp) -> Doc {
+        let link = |id: &str| crate::paginas::modelo::Bloco { tipo: TipoBloco::Pagina, dado: id.into(), ..Default::default() };
+        let texto = |s: &str| crate::paginas::modelo::Bloco { texto: s.into(), ..Default::default() };
+        let pg = |id: &str, pai: Option<&str>, blocos| Pagina { id: id.into(), titulo: id.into(), pai: pai.map(Into::into), blocos, ..Default::default() };
+        let filho = crate::paginas::modelo::Bloco { nivel: 1, ..texto("recuado") };
+        for p in [
+            pg("a", None, vec![texto("antes"), link("b"), filho, texto("depois")]),
+            pg("b", Some("a"), vec![link("c")]),
+            pg("c", Some("b"), vec![texto("fim")]),
+            Pagina { tipo: Tipo::Desenho, ..pg("d", None, Vec::new()) },
+        ] {
+            armazem::salvar(&t.0, &p).unwrap();
+        }
+        armazem::salvar_indice(&t.0, &["a", "b", "c", "d"].map(String::from)).unwrap();
+        Doc::novo(t.0.clone(), renderer())
+    }
+
+    /// (id, pai, links, textos) do que está no disco.
+    fn no_disco(t: &Tmp, id: &str) -> (Option<String>, Vec<String>, Vec<String>) {
+        let p = armazem::listar(&t.0).into_iter().find(|p| p.id == id).unwrap();
+        let links = p.blocos.iter().filter(|b| b.tipo == TipoBloco::Pagina).map(|b| b.dado.clone()).collect();
+        (p.pai, links, p.blocos.iter().filter(|b| !b.texto.is_empty()).map(|b| b.texto.clone()).collect())
+    }
+
+    #[test]
+    fn mover_pagina_leva_filhas_links_e_grava() {
+        let t = tmp();
+        let mut d = familia(&t);
+        // ciclos, ela mesma e o lugar onde já está
+        for (i, alvo) in [(0, Soltar::Dentro(0)), (0, Soltar::Dentro(1)), (0, Soltar::Dentro(2)), (1, Soltar::Dentro(0)), (0, Soltar::Raiz), (0, Soltar::Dentro(9)), (9, Soltar::Raiz)] {
+            assert!(!d.mover_pagina(i, alvo), "{i} {alvo:?}");
+        }
+        // b (com c) sai de a, que está aberta: o link some, o resto do texto fica
+        ir_a(&mut d, 4);
+        assert!(d.mover_pagina(1, Soltar::Raiz));
+        assert_eq!(no_disco(&t, "a"), (None, vec![], vec!["antes".into(), "recuado".into(), "depois".into()]));
+        assert_eq!((d.ed().cursor.linha, d.ed().texto(3)), (3, "depois"));
+        assert_eq!(no_disco(&t, "b").0, None);
+        assert_eq!(bu::arvore(&d.paginas, &d.v.recolhidas).iter().map(|l| (l.0, l.1)).collect::<Vec<_>>(), [(0, 0), (1, 0), (2, 1), (3, 0)]);
+        // o Ctrl+Z desfaz o texto da mãe, mas não traz o link de volta
+        escrever(&mut d, "y");
+        d.executar(Comando::Desfazer);
+        d.executar(Comando::Desfazer);
+        d.suja = true;
+        assert!(d.salvar());
+        assert_eq!(no_disco(&t, "a"), (None, vec![], vec!["antes".into(), "recuado".into(), "depois".into()]));
+        // de volta: um link só, no fim
+        assert!(d.mover_pagina(1, Soltar::Dentro(0)));
+        assert_eq!(no_disco(&t, "a").1, ["b"]);
+        assert_eq!(no_disco(&t, "b"), (Some("a".into()), vec!["c".into()], vec![]));
+        // a aberta muda de lugar e um desfazer dela não traz o pai antigo de volta
+        d.abrir_pagina(2);
+        ir_a(&mut d, 1);
+        escrever(&mut d, "x");
+        assert!(d.mover_pagina(2, Soltar::Dentro(0)));
+        d.executar(Comando::Desfazer);
+        d.suja = true;
+        assert!(d.salvar());
+        assert_eq!(no_disco(&t, "c"), (Some("a".into()), vec![], vec!["fim".into()]));
+        assert_eq!((no_disco(&t, "a").1, no_disco(&t, "b").1), (vec!["b".into(), "c".into()], vec![]));
+        // desenho como mãe: sem link, só o pai
+        assert!(d.mover_pagina(1, Soltar::Dentro(3)));
+        assert_eq!((no_disco(&t, "b").0.as_deref(), no_disco(&t, "a").1), (Some("d"), vec!["c".to_string()]));
+        // relido do disco, está tudo igual
+        assert_eq!(armazem::listar(&t.0).iter().map(|p| p.pai.clone()).collect::<Vec<_>>(), d.paginas.iter().map(|p| p.pai.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mover_e_adicionar_com_a_pagina_ainda_sem_arquivo_ou_sem_gravar() {
+        let t = tmp();
+        let mut d = familia(&t);
+        // uma vazia recém-criada passa a existir quando ganha um pai ou uma filha
+        d.nova_pagina(Tipo::Desenho);
+        assert!(d.nova && d.mover_pagina(0, Soltar::Dentro(4)) && !d.nova);
+        d.abrir_pagina(0);
+        assert_eq!((d.paginas.len(), armazem::listar(&t.0).len()), (5, 5));
+        // adicionar pelo menu: link na mãe, filha aberta e gravada
+        d.adicionar_subpagina(1);
+        let sub = d.paginas[5].id.clone();
+        assert_eq!((d.v.atual, no_disco(&t, &sub).0.as_deref()), (5, Some("b")));
+        assert_eq!(no_disco(&t, "b").1, ["c".to_string(), sub]);
+        // o disco recusa: nada muda na lista
+        let trava = t.0.join("c.json.tmp");
+        std::fs::create_dir(&trava).unwrap();
+        assert!(!d.mover_pagina(2, Soltar::Raiz));
+        assert_eq!((d.paginas[2].pai.as_deref(), no_disco(&t, "b").1.len()), (Some("b"), 2));
+        std::fs::remove_dir(&trava).unwrap();
+    }
+
+    #[test]
+    fn arrastar_na_barra_move_e_clique_simples_abre() {
+        let t = tmp();
+        let mut e = Estado::novo(familia(&t), Pal::papel());
+        let m = Mods::default();
+        let meio = |e: &mut Estado, a: Acao| {
+            e.desenhar();
+            e.d.r.end_pixels();
+            let rc = e.hits.iter().find(|h| h.1 == a).unwrap().0;
+            (rc.x + rc.w / 2.0, rc.y + rc.h / 2.0)
+        };
+        // clique com a mão tremendo um pouco: só abre, e só ao soltar
+        let (x, y) = meio(&mut e, Acao::Pagina(1));
+        assert_eq!(e.apertar(x, y, m, false), Clique::Capturar);
+        e.mexer(x + 2.0, y + 2.0, m);
+        assert!(e.d.v.atual == 0 && e.d.v.arrasto_pag.is_none());
+        assert!(e.soltar(false, x + 2.0, y + 2.0, m));
+        assert_eq!((e.d.v.atual, e.d.paginas[1].pai.as_deref()), (1, Some("a")));
+        // c para dentro do desenho, com o alvo realçado; a página aberta não muda
+        let ((x, y), (x2, y2)) = (meio(&mut e, Acao::Pagina(2)), meio(&mut e, Acao::Pagina(3)));
+        e.apertar(x, y, m, false);
+        e.mexer(x2, y2, m);
+        assert_eq!(e.d.v.arrasto_pag.as_ref().unwrap().alvo, Some(Soltar::Dentro(3)));
+        e.soltar(false, x2, y2, m);
+        assert_eq!((e.d.v.atual, e.d.paginas[2].pai.as_deref()), (1, Some("d")));
+        // Esc desiste; soltar no vazio da lista ou no "Tirar de dentro" volta para a raiz
+        let ((x, y), nova) = (meio(&mut e, Acao::Pagina(2)), meio(&mut e, Acao::Nova));
+        for (fim, esc, pai) in [(nova, true, Some("d")), ((600.0, 300.0), false, Some("d")), ((100.0, 400.0), false, None)] {
+            e.apertar(x, y, m, false);
+            e.mexer(fim.0, fim.1, m);
+            if esc {
+                e.teclar(ESC, m, false);
+            }
+            e.soltar(false, fim.0, fim.1, m);
+            assert_eq!((e.d.paginas[2].pai.as_deref(), e.d.v.arrasto_pag.is_some()), (pai, false), "{fim:?}");
+        }
+        let (x, y) = meio(&mut e, Acao::Pagina(1));
+        e.apertar(x, y, m, false);
+        e.mexer(nova.0, nova.1, m);
+        e.soltar(false, nova.0, nova.1, m);
+        assert_eq!(e.d.paginas[1].pai, None);
     }
 
     #[test]
