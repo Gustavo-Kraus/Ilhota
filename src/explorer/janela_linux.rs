@@ -374,6 +374,10 @@ impl Tela {
             text: String::new(),
             caret: 0,
             search: String::new(),
+            filtros: Vec::new(),
+            painel_filtros: false,
+            subpastas: false,
+            etiqueta_saiu: None,
             show_preview: true,
             preview: None,
             preview_path: None,
@@ -382,6 +386,8 @@ impl Tela {
             digitado: None,
             pasta_ruim: None,
             lendo: None,
+            procura: None,
+            cesta_vai: None,
             espiando: None,
             onedrive_roots: Vec::new(),
             side: Default::default(),
@@ -403,7 +409,7 @@ impl Tela {
             crumb_paths: Vec::new(),
             sort_btn: Rect::default(),
             win_press: None,
-            basket: basket(),
+            basket: basket_raw(),
             phones_gen: PHONE_GEN.load(Relaxed),
             phones: phones(),
             trabalhos: Default::default(),
@@ -473,6 +479,9 @@ impl Tela {
         if h.is_none() && y < TABS_H * self.e.s {
             // vazio da faixa das abas: é a barra de título
             return if cliques == 2 { cx.maximizar() } else { cx.mover() };
+        }
+        if cliques == 2 && self.e.sobra_de_etiqueta() {
+            return;
         }
         self.apertado = true;
         if cliques == 2 && matches!(h, Some(Hit::Row(_) | Hit::Drive(_) | Hit::PeekItem(_))) {
@@ -877,7 +886,7 @@ impl Tela {
             T_PREVIEW => e.update_preview(false),
             T_GIRAR => e.invalidate(),
             T_UNDO => e.undo_tick(),
-            T_DEEP if e.edit == Some(Edit::Search) && e.deep.is_none() && e.search.trim().chars().count() >= 2 => e.start_deep(),
+            T_DEEP if e.edit == Some(Edit::Search) && e.deep.is_none() && e.busca_basta() => e.start_deep(),
             T_FAIXA if self.faixa.is_some() => self.estica(),
             T_ERRO => {
                 e.erro_venceu();

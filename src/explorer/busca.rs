@@ -21,19 +21,21 @@ impl Explorer {
     // ---------- busca nas subpastas ----------
 
     pub(super) fn start_deep(&mut self) {
-        let q = self.search.trim().to_lowercase();
+        let busca = self.busca();
+        let q = busca.nome.clone();
         let Some(root) = self.path.clone() else { return };
-        if q.is_empty() {
+        if busca.vazia() {
             return;
         }
         self.stop_deep();
+        self.procura = None;
         self.lendo = None; // a lista agora é a dos resultados
         self.watch_gen += 1;
         let gen = self.watch_gen;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let inbox = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0usize, false)));
         let (c2, i2, roots) = (cancel.clone(), inbox.clone(), self.onedrive_roots.clone());
-        let (avisa, q2) = (self.avisador(), q.clone());
+        let avisa = self.avisador();
         let _ = std::thread::Builder::new().name("explorer-search".into()).spawn(move || {
             use std::sync::atomic::Ordering;
             fs::prioridade_baixa();
@@ -53,7 +55,7 @@ impl Explorer {
                         if e.is_dir && e.attrs & 0x400 == 0 {
                             stack.push(e.path.clone());
                         }
-                        if found < MAX_ACHADOS && fs::casa_busca(&e.name.to_lowercase(), &q2) {
+                        if found < MAX_ACHADOS && busca.casa(&e) {
                             found += 1;
                             batch.push(e);
                         }
@@ -79,7 +81,7 @@ impl Explorer {
         self.clear_sel();
         self.scroll = 0.0;
         self.close_preview();
-        self.deep = Some(Deep { query: q, gen, cancel, inbox, scanned: 0, done: false, label: None });
+        self.deep = Some(Deep { query: q, gen, cancel, inbox, scanned: 0, done: false, conferindo: None, label: None });
         self.resort();
         self.invalidate();
     }
@@ -202,8 +204,8 @@ impl Explorer {
         let ty = |e: &Entry| types.get(&e.ext).filter(|_| !e.is_dir).map_or("", |t| t.as_str());
         fs::sort(&mut self.all, self.sort, self.desc, &ty);
         // mesmo corte do início da busca nas subpastas (start_deep), senão a lista esvazia
-        let q = self.search.trim().to_lowercase();
-        self.view = (0..self.all.len()).filter(|&k| (self.show_hidden || !self.all[k].hidden()) && (q.is_empty() || fs::casa_busca(&self.all[k].name.to_lowercase(), &q))).collect();
+        let busca = self.busca();
+        self.view = (0..self.all.len()).filter(|&k| (self.show_hidden || !self.all[k].hidden()) && (busca.vazia() || busca.casa(&self.all[k]))).collect();
         self.groups.clear();
         if self.sort == SortKey::Modified && self.path.is_some() {
             let st = crate::platform::local_time();

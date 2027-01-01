@@ -132,6 +132,7 @@ impl Explorer {
             return;
         }
         self.look = on;
+        self.painel_filtros &= !on;
         self.close_preview();
         self.preview_path = None;
         self.update_preview(false);

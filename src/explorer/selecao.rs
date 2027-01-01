@@ -48,6 +48,7 @@ impl Explorer {
     /// O usuário escolheu (ou largou) um item: o que ia ser selecionado quando a pasta
     /// lenta chegasse não toma o lugar, senão o próximo comando pegaria o arquivo errado.
     pub(super) fn esquece_espera(&mut self) {
+        self.procura = None;
         if let Some(l) = &mut self.lendo {
             l.depois = Depois::default();
         }

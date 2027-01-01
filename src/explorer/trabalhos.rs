@@ -529,9 +529,8 @@ impl Explorer {
         }
     }
 
-    pub(super) fn basket_drop(&mut self, mv: bool) {
-        let Some(dest) = self.path.clone() else { return };
-        let itens: Vec<PathBuf> = basket().into_iter().filter(|p| p.parent() != Some(&dest)).collect();
+    pub(super) fn soltar_cesta(&mut self, cesta: Vec<PathBuf>, dest: PathBuf, mv: bool) {
+        let itens: Vec<PathBuf> = cesta.into_iter().filter(|p| p.parent() != Some(&dest)).collect();
         self.transferir(itens, dest, mv, true);
     }
 

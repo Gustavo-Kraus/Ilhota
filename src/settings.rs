@@ -574,7 +574,7 @@ fn dep_ok(j: &Value, dep: &str) -> bool {
 }
 
 /// Minúsculas e sem acento, para a busca achar "musica" em "Música".
-fn dobra(s: &str) -> String {
+pub(crate) fn dobra(s: &str) -> String {
     s.chars()
         .flat_map(char::to_lowercase)
         .map(|c| match c {

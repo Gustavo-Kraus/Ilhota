@@ -35,9 +35,10 @@ impl Explorer {
         let banner_h = if self.cleanup.is_some() { 64.0 * s } else { 0.0 };
         let banner = Rect::new(content.x, content.y, content.w, banner_h);
         let head_h = if self.grid() || self.path.is_none() { 0.0 } else { HEAD_H * s };
-        let header = Rect::new(content.x, content.y + banner_h, content.w, head_h);
-        let list = Rect::new(content.x, header.y + head_h, content.w, content.h - head_h - banner_h);
-        Layout { tabs, tool, cmd, side, card, content, banner, header, list, preview, status }
+        let etiquetas = Rect::new(content.x, content.y + banner_h, content.w, if self.filtros.is_empty() { 0.0 } else { 44.0 * s });
+        let header = Rect::new(content.x, etiquetas.y + etiquetas.h, content.w, head_h);
+        let list = Rect::new(content.x, header.y + head_h, content.w, content.h - head_h - banner_h - etiquetas.h);
+        Layout { etiquetas, tabs, tool, cmd, side, card, content, banner, header, list, preview, status }
     }
 
     pub(super) fn columns(&self, l: &Layout) -> Cols {
@@ -325,6 +326,7 @@ impl Explorer {
         let cy = l.cmd.y + (l.cmd.h - ch) / 2.0 - 2.0 * s;
         let mut x = 10.0 * s;
         let mut tip: Option<(Rect, &str)> = None;
+        let mut filtros_dir = l.cmd.w;
         {
             let label = "Nova pasta";
             let w = self.r.text_width(label, 12.5 * s, false) + 40.0 * s;
@@ -405,6 +407,28 @@ impl Explorer {
             self.r.icon('\u{E70D}', Rect::new(r.x + w - 20.0 * s, r.y, 14.0 * s, r.h), 7.0 * s, dim);
             hits.push((r, Hit::Sort));
             self.sort_btn = r;
+            // filtros: só o ícone quando falta espaço
+            let n = self.filtros.len();
+            let label = if n > 0 { format!("Filtros · {n}") } else { "Filtros".into() };
+            let tw = self.r.text_width(&label, 12.5 * s, n > 0);
+            let cabe = rx - tw - 54.0 * s > x;
+            let w = if cabe { tw + 42.0 * s } else { 36.0 * s };
+            let r = Rect::new(rx - w - 4.0 * s, cy, w, ch);
+            // janela mínima: não cobre os comandos (Ctrl+Shift+F abre igual)
+            if r.x < x {
+            } else if n > 0 || self.painel_filtros {
+                self.r.round_rect(r, 8.0 * s, with_alpha(accent, if self.hover == Some(Hit::Filtros) { 0.32 } else { 0.22 }));
+            } else if self.hover == Some(Hit::Filtros) {
+                self.r.round_rect(r, 8.0 * s, hover_c);
+            }
+            if r.x >= x {
+                self.r.icon('\u{E71C}', Rect::new(r.x + 8.0 * s, r.y, 20.0 * s, r.h), 11.0 * s, accent);
+                hits.push((r, Hit::Filtros));
+            }
+            if cabe {
+                self.r.text(&label, Rect::new(r.x + 32.0 * s, r.y, w - 34.0 * s, r.h), 12.5 * s, fg, Align::Left, n > 0);
+            }
+            filtros_dir = r.x + r.w;
         }
 
         // ----- barra lateral -----
@@ -512,6 +536,7 @@ impl Explorer {
             }
         }
 
+        self.desenhar_etiquetas(l.etiquetas, &mut hits);
         if let Some((items, bytes)) = &self.cleanup {
             let b = Rect::new(l.banner.x + 12.0 * s, l.banner.y + 10.0 * s, l.banner.w - 24.0 * s, l.banner.h - 16.0 * s);
             self.r.round_rect(b, 10.0 * s, with_alpha(accent, 0.12));
@@ -773,8 +798,10 @@ impl Explorer {
             let msg = match &self.error {
                 Some(e) => e.clone(),
                 None if self.lendo.is_some() => "Carregando…".into(),
+                None if self.procura.is_some() || self.deep.as_ref().is_some_and(|d| !d.done && d.label.is_some()) => "Carregando…".into(),
                 None if self.deep.as_ref().is_some_and(|d| !d.done) => "Procurando nas subpastas…".into(),
-                None if !self.search.is_empty() => "Nenhum item corresponde à pesquisa".into(),
+                None if self.deep.is_none() && !self.filtros.is_empty() => "Nada nesta pasta com estes filtros".into(),
+                None if !self.search.is_empty() || !self.filtros.is_empty() => "Nenhum item corresponde à pesquisa".into(),
                 None => "Esta pasta está vazia".into(),
             };
             self.r.text(&msg, Rect::new(l.list.x, l.list.y + 40.0 * s, l.list.w, 30.0 * s), 13.0 * s, dim, Align::Center, false);
@@ -796,17 +823,26 @@ impl Explorer {
         let mut st = format!("{count} {}", if count == 1 { "item" } else { "itens" });
         if let Some(d) = &self.deep {
             st = if let Some(lb) = &d.label {
-                format!("{count} {} {lb}", if count == 1 { "item" } else { "itens" })
+                format!("{count} {} {lb}{}", if count == 1 { "item" } else { "itens" }, if d.done { "" } else { "   ·   Carregando…" })
             } else if d.done {
                 let fim = if self.all.len() >= busca::MAX_ACHADOS { "só os primeiros: refine a busca".into() } else { plural(d.scanned, "pasta", "pastas") };
-                format!("{count} resultado(s) para \"{}\" nas subpastas ({fim})", d.query)
+                format!("{count} {}{} nas subpastas ({fim})", if count == 1 { "resultado" } else { "resultados" }, if d.query.is_empty() { String::new() } else { format!(" para \"{}\"", d.query) })
             } else {
-                format!("Procurando \"{}\"…  {count} até agora, {} pastas vistas", d.query, d.scanned)
+                format!("Procurando{}…  {count} até agora, {} pastas vistas", if d.query.is_empty() { String::new() } else { format!(" \"{}\"", d.query) }, d.scanned)
             };
         }
         // a pasta pedida demora: diz qual é (a atual segue na tela)
         if let Some((p, true)) = self.lendo.as_ref().and_then(|l| l.abrir.as_ref()) {
             st = format!("Abrindo {}…", p.file_name().map_or(p.to_string_lossy(), |n| n.to_string_lossy()));
+        }
+        if let Some(p) = &self.procura {
+            st = format!("Procurando {}…", p.texto);
+        }
+        if self.cesta_vai.is_some() {
+            st.push_str("   ·   Conferindo os itens da cesta…");
+        }
+        if let Some(t) = filtros::separa(&self.search, filtros::hoje()).2 {
+            st.push_str(&format!("   ·   Não entendi \"{t}\""));
         }
         let ns = self.multi.len();
         if ns > 0 && !computer {
@@ -888,6 +924,17 @@ impl Explorer {
             let w = self.r.text_width(&label, 11.5 * s, false) + 12.0 * s;
             st_right -= w;
             self.r.text(&label, Rect::new(st_right, l.status.y, w, l.status.h), 11.5 * s, fg, Align::Left, false);
+        }
+        // espaço livre do disco desta pasta (o mesmo número da barra lateral: não vai ao disco)
+        let livre = self.path.as_ref().filter(|_| self.pick.is_none()).and_then(|p| self.side_drives.iter().filter(|d| d.total > 0 && p.starts_with(&d.root)).max_by_key(|d| d.root.as_os_str().len()));
+        if let Some(d) = livre {
+            let t = format!("{} livres", fs::size_text(d.free));
+            let w = self.r.text_width(&t, 11.5 * s, false) + 14.0 * s;
+            // some antes de apertar o resto
+            if st_right - w - l.status.x > self.r.text_width(&st, 11.5 * s, false) + 40.0 * s {
+                st_right -= w;
+                self.r.text(&t, Rect::new(st_right, l.status.y, w, l.status.h), 11.5 * s, dim, Align::Left, false);
+            }
         }
         self.r.text(&st, Rect::new(l.status.x + 14.0 * s, l.status.y, st_right - l.status.x - 28.0 * s, l.status.h), 11.5 * s, dim, Align::Left, false);
 
@@ -1086,6 +1133,17 @@ impl Explorer {
             hits.push((close, Hit::UndoClose));
         }
 
+        // no fim: por cima de tudo, menos da prévia do Windows, que é outra janela
+        let dir = if l.preview.w > 0.0 { filtros_dir.min(l.card.x + l.card.w - 8.0 * s) } else { filtros_dir };
+        if let Some(p) = self.desenhar_painel_filtros(dir, l.cmd.y + l.cmd.h, &mut hits) {
+            // soltar em cima do painel não pode cair na pasta escondida embaixo dele
+            drop_map.retain_mut(|(r, _)| {
+                if r.x < p.x + p.w && r.x + r.w > p.x && r.y < p.y + p.h && r.y + r.h > p.y {
+                    r.w = p.x - r.x; // sobra a parte à esquerda, se houver
+                }
+                r.w > 0.0
+            });
+        }
         self.publicar_alvos(drop_map, self.path.clone().map(|p| (l.content, p)));
         self.hits = hits;
     }

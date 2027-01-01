@@ -145,6 +145,10 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             caret: 0,
             text_all: false,
             search: String::new(),
+            filtros: Vec::new(),
+            painel_filtros: false,
+            subpastas: false,
+            etiqueta_saiu: None,
             show_preview: true,
             preview: None,
             preview_path: None,
@@ -154,6 +158,8 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             digitado: None,
             pasta_ruim: None,
             lendo: None,
+            procura: None,
+            cesta_vai: None,
             espiando: None,
             mudou: None,
             onedrive_roots: onedrive.iter().map(|(_, p)| p.clone()).collect(),
@@ -178,7 +184,7 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             crumb_paths: Vec::new(),
             sort_btn: Rect::new(0.0, 0.0, 0.0, 0.0),
             win_press: None,
-            basket: basket(),
+            basket: basket_raw(),
             phones_gen: PHONE_GEN.load(std::sync::atomic::Ordering::Relaxed),
             phones: phones(),
         };
@@ -531,7 +537,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_DEEP => {
                     let _ = KillTimer(hwnd, T_DEEP);
                     with_win(hwnd, |e| {
-                        if e.edit == Some(Edit::Search) && e.deep.is_none() && e.search.trim().chars().count() >= 2 {
+                        if e.edit == Some(Edit::Search) && e.deep.is_none() && e.busca_basta() {
                             e.start_deep();
                         }
                     });

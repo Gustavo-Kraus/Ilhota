@@ -4,7 +4,7 @@
 use super::*;
 #[cfg(windows)]
 use super::janela::caption_ht;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 /// Quanto a janela espera uma pasta antes de mostrar "Carregando" e seguir viva. Quase
@@ -220,25 +220,34 @@ impl Explorer {
         if fs::is_shell(dir) {
             return Ok(fs::list(dir, &self.onedrive_roots));
         }
+        let (d, roots) = (dir.to_path_buf(), self.onedrive_roots.clone());
+        self.em_fundo(move || fs::list(&d, &roots))
+    }
+
+    /// Roda numa thread o que pode ficar preso no disco ou na rede. `Err`: passou do tempo de
+    /// espera; a resposta chega depois pelo canal, com WM_LISTA (`lista_chegou` confere).
+    pub(super) fn em_fundo<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Receiver<T>> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let (d, roots, avisa) = (dir.to_path_buf(), self.onedrive_roots.clone(), self.avisador());
+        let avisa = self.avisador();
+        let f = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
+        let g = f.clone();
         let th = std::thread::Builder::new().name("explorer-lista".into()).spawn(move || {
-            let _ = tx.send(fs::list(&d, &roots));
+            let Some(f) = g.lock().unwrap().take() else { return };
+            let _ = tx.send(f());
             avisa(WM_LISTA, 0);
         });
+        // sem thread: faz aqui mesmo
         if th.is_err() {
-            return Ok(fs::list(dir, &self.onedrive_roots));
+            if let Some(f) = f.lock().unwrap().take() {
+                return Ok(f());
+            }
         }
         // o desenho de teste precisa da lista pronta
         #[cfg(windows)]
         let espera = if OFFSCREEN.with(|o| o.get()) { Duration::from_secs(60) } else { ESPERA };
         #[cfg(target_os = "linux")]
         let espera = ESPERA;
-        match rx.recv_timeout(espera) {
-            Ok(r) => Ok(r),
-            Err(RecvTimeoutError::Timeout) => Err(rx),
-            Err(RecvTimeoutError::Disconnected) => Ok(Err("Não deu para ler a pasta".into())),
-        }
+        rx.recv_timeout(espera).map_err(|_| rx)
     }
 
     fn esperar(&mut self, rx: Receiver<Lista>, abrir: Option<(PathBuf, bool)>) {
@@ -270,6 +279,34 @@ impl Explorer {
     /// Confere se chegou o que estava sendo lido (pasta ou prévia de pasta).
     pub(super) fn lista_chegou(&mut self) {
         self.espiada_chegou();
+        if let Some(d) = self.procura.as_ref().and_then(|p| match p.rx.try_recv() {
+            Err(TryRecvError::Empty) => None,
+            r => Some(r.unwrap_or(Destino::Nada)),
+        }) {
+            if let Some(p) = self.procura.take() {
+                self.chegou_destino(d, p.texto, p.abrir);
+                self.invalidate();
+            }
+        }
+        match self.cesta_vai.as_ref().map(|c| c.0.try_recv()) {
+            Some(Ok(mut itens)) => {
+                if let Some((_, dest, mv)) = self.cesta_vai.take() {
+                    let agora = basket_raw(); // pode ter sido esvaziada enquanto isso
+                    itens.retain(|p| agora.contains(p));
+                    self.soltar_cesta(itens, dest, mv);
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.cesta_vai = None,
+            _ => {}
+        }
+        if let Some(r) = self.deep.as_ref().and_then(|d| d.conferindo.as_ref()).map(|rx| rx.try_recv()) {
+            if r != Err(TryRecvError::Empty) {
+                if let Some(d) = &mut self.deep {
+                    d.conferindo = None;
+                }
+                self.tira_sumidos(r.unwrap_or_default());
+            }
+        }
         let r = match self.lendo.as_ref().map(|l| l.rx.try_recv()) {
             Some(Ok(r)) => Some(r),
             Some(Err(TryRecvError::Disconnected)) => Some(Err("Não deu para ler a pasta".into())),
@@ -288,7 +325,7 @@ impl Explorer {
             }
             self.quando_listar(l.depois);
         }
-        if self.lendo.is_some() || self.espiando.is_some() {
+        if self.lendo.is_some() || self.espiando.is_some() || self.procura.is_some() || self.cesta_vai.is_some() || self.deep.as_ref().is_some_and(|d| d.conferindo.is_some()) {
             self.timer(T_LISTA, 500);
         }
     }
@@ -302,6 +339,7 @@ impl Explorer {
         if to.as_deref().is_some_and(|p| self.montar(p)) {
             return;
         }
+        self.procura = None;
         self.lendo = None;
         let Some(p) = to else { return self.entrar(None, push, Ok(Vec::new())) };
         match self.ler(&p) {
@@ -359,6 +397,9 @@ impl Explorer {
             self.drives = fs::drives();
         }
         self.search.clear();
+        self.filtros.clear();
+        self.painel_filtros = false;
+        self.subpastas = false;
         if matches!(self.edit, Some(Edit::Search) | Some(Edit::Rename(_))) {
             self.edit = None;
         }
@@ -420,11 +461,16 @@ impl Explorer {
         }
         if self.deep.is_some() {
             // na busca nas subpastas a lista é de resultados: só tira o que foi apagado daqui
-            let m = self.marcas();
-            self.all.retain(|e| fs::is_shell(&e.path) || fs::existe(&e.path));
-            self.reordena();
-            self.remarca(m);
-            self.invalidate();
+            let itens: Vec<PathBuf> = self.all.iter().map(|e| e.path.clone()).filter(|p| !fs::is_shell(p)).collect();
+            match self.em_fundo(move || itens.into_iter().filter(|p| !fs::existe(p)).collect()) {
+                Ok(sumidos) => self.tira_sumidos(sumidos),
+                Err(rx) => {
+                    if let Some(d) = &mut self.deep {
+                        d.conferindo = Some(rx);
+                    }
+                    self.timer(T_LISTA, 500);
+                }
+            }
             return;
         }
         // uma leitura por vez: com a pasta lenta, os pedidos não se acumulam
@@ -440,6 +486,14 @@ impl Explorer {
             Ok(r) => self.relida(r),
             Err(rx) => self.esperar(rx, None),
         }
+    }
+
+    fn tira_sumidos(&mut self, sumidos: std::collections::HashSet<PathBuf>) {
+        let m = self.marcas();
+        self.all.retain(|e| !sumidos.contains(&e.path));
+        self.reordena();
+        self.remarca(m);
+        self.invalidate();
     }
 
     /// A pasta atual foi lida de novo: troca a lista sem perder seleção nem edição.
@@ -719,11 +773,102 @@ mod testes {
         });
     }
 
+    #[test]
+    fn endereco_que_demora_e_lista_que_perde_itens() {
+        com_janela("procura", &["a.txt", "b.txt"], |e, dir| {
+            let pede = |e: &mut Explorer, abrir| {
+                let (tx, rx) = channel();
+                e.procura = Some(Procura { rx, texto: "x".into(), abrir });
+                tx
+            };
+            pede(e, false).send(Destino::Arquivo(dir.join("b.txt"))).unwrap();
+            e.lista_chegou();
+            assert_eq!((foco(e), e.procura.is_none()), ("b.txt", true));
+            // começou a digitar na busca: o "não encontrei" não toma o campo
+            let tx = pede(e, false);
+            e.edit = Some(Edit::Search);
+            tx.send(Destino::Nada).unwrap();
+            e.lista_chegou();
+            assert!(e.edit == Some(Edit::Search) && e.error.is_some());
+            // foi para outro lugar: a resposta atrasada não leva de volta
+            let tx = pede(e, false);
+            e.refresh();
+            e.navigate(Some(dir.to_path_buf()), true);
+            assert!(tx.send(Destino::Computador).is_err());
+            // cesta e marcadores: o que não existe mais sai da lista
+            e.show_list(vec![dir.join("a.txt"), dir.join("b.txt"), dir.join("nao")], "na cesta".into(), "cesta".into());
+            assert!(e.view.len() == 2 && e.deep.as_ref().unwrap().done);
+            std::fs::remove_file(dir.join("a.txt")).unwrap();
+            e.refresh();
+            assert_eq!(e.all.len(), 1);
+        });
+    }
+
+    #[test]
+    fn filtros_na_janela() {
+        com_janela("filtros", &["praia.jpg", "praia.txt", "conta.pdf"], |e, dir| {
+            std::fs::create_dir(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("sub").join("neve.png"), "").unwrap();
+            e.refresh();
+            let nomes = |e: &Explorer| e.view.iter().map(|&k| e.all[k].name.clone()).collect::<Vec<_>>();
+            let clica = |e: &mut Explorer, h: Hit| {
+                e.draw();
+                let _ = e.r.save_png(&dir.join("q.tmp").to_string_lossy());
+                let r = e.hits.iter().rev().find(|x| x.1 == h).unwrap_or_else(|| panic!("sem {h:?}")).0;
+                e.mouse_down(r.x + r.w / 2.0, r.y + r.h / 2.0);
+            };
+            clica(e, Hit::Filtros);
+            clica(e, Hit::Filtro(0)); // imagens
+            assert_eq!(nomes(e), ["praia.jpg"]);
+            assert!(e.painel_filtros, "escolher não fecha o painel");
+            // com subpastas, pela thread
+            clica(e, Hit::FiltroOnde(true));
+            let gen = e.deep.as_ref().unwrap().gen;
+            for _ in 0..200 {
+                e.deep_arrived(gen);
+                if e.deep.as_ref().unwrap().done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(nomes(e), ["neve.png", "praia.jpg"]);
+            clica(e, Hit::FiltroOnde(false));
+            assert_eq!(nomes(e), ["praia.jpg"]);
+            // o clique no fundo do painel não chega na lista; fora dele, fecha
+            // o que foi escolhido em "onde" continua valendo ao trocar de filtro
+            clica(e, Hit::FiltroOnde(true));
+            clica(e, Hit::Filtro(0));
+            assert!(e.deep.is_none() && e.filtros.is_empty() && e.subpastas);
+            clica(e, Hit::Filtro(0));
+            assert!(e.deep.is_some());
+            clica(e, Hit::FiltroOnde(false));
+            e.draw();
+            let _ = e.r.save_png(&dir.join("q.tmp").to_string_lossy());
+            let p = e.hits.iter().find(|x| x.1 == Hit::FiltroFundo).unwrap().0;
+            e.mouse_down(p.x + 4.0, p.y + p.h / 2.0);
+            assert!(e.painel_filtros && e.filtros.len() == 1);
+            e.mouse_down(p.x - 4.0, p.y + p.h - 4.0);
+            assert!(!e.painel_filtros);
+            clica(e, Hit::FiltroTira(0));
+            assert!(e.filtros.is_empty() && e.sobra_de_etiqueta());
+            // digitado: vira etiqueta no espaço, e o nome continua valendo
+            e.edit = Some(Edit::Search);
+            for c in "tipo:jpg,txt praia".chars() {
+                e.char_in(c as u32);
+            }
+            assert_eq!((e.search.as_str(), e.filtros.len()), ("praia", 2));
+            assert_eq!(nomes(e), ["praia.jpg", "praia.txt"]);
+            e.navigate(Some(dir.join("sub")), true);
+            assert!(e.filtros.is_empty() && e.view.len() == 1, "outra pasta começa sem filtro");
+        });
+    }
+
     /// Endereço reservado para documentação: ninguém responde, como um servidor desligado.
     #[test]
     #[ignore = "usa a rede"]
     fn servidor_desligado_nao_trava() {
-        com_janela("rede", &["a.txt"], |e, _| {
+        com_janela("rede", &["a.txt"], |e, dir| {
+            let vivo = dir.join("a.txt");
             OFFSCREEN.with(|o| o.set(false));
             let mut mede = |nome: &str, f: &mut dyn FnMut(&mut Explorer)| {
                 let t = std::time::Instant::now();
@@ -738,6 +883,28 @@ mod testes {
             mede("aba", &mut |e| e.navigate(Some(r"\\192.0.2.1\y\z".into()), false));
             mede("desenhar a aba", &mut |e| e.draw());
             mede("atualizar", &mut |e| e.refresh());
+            let morto = PathBuf::from(r"\\192.0.2.1\w\a.txt");
+            let mut solta = |nome: &str, ok: &dyn Fn(&Explorer) -> bool, f: &mut dyn FnMut(&mut Explorer)| {
+                let t = std::time::Instant::now();
+                f(e);
+                let d = t.elapsed();
+                println!("{nome}: {d:?}");
+                assert!(d < Duration::from_millis(600), "{nome} travou: {d:?}");
+                assert!(ok(e), "{nome}: falhou rápido, não provou nada");
+            };
+            solta("colar endereço", &|e| e.procura.is_some(), &mut |e| e.abrir_colado(r"\\192.0.2.1\v\b.txt"));
+            solta("desenhar", &|e| e.procura.is_some(), &mut |e| e.draw());
+            let vivo = vivo.clone();
+            solta("lista", &|e| e.view.len() == 1 && e.deep.as_ref().is_some_and(|d| !d.done), &mut |e| e.show_list(vec![morto.clone(), vivo.clone()], "x".into(), "x".into()));
+            e.all.push(Entry { path: morto.clone(), ..e.all[0].clone() });
+            let mut solta = |f: &mut dyn FnMut(&mut Explorer)| {
+                let t = std::time::Instant::now();
+                f(e);
+                assert!(t.elapsed() < Duration::from_millis(600), "{:?}", t.elapsed());
+            };
+            solta(&mut |e| e.refresh());
+            solta(&mut |e| drop(e.menu_extras(&[morto.clone()])));
+            assert!(e.deep.as_ref().unwrap().conferindo.is_some());
             OFFSCREEN.with(|o| o.set(true));
         });
     }

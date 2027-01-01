@@ -35,6 +35,7 @@ mod janela;
 pub(crate) mod lixeira;
 #[cfg(target_os = "linux")]
 pub(crate) mod miniaturas;
+mod filtros;
 mod navegar;
 #[cfg(target_os = "linux")]
 mod operacoes;
@@ -219,6 +220,17 @@ enum Hit {
     Refresh,
     Address,
     Search,
+    /// Abre e fecha o painel de filtros.
+    Filtros,
+    /// Fundo do painel (o clique não passa para a lista).
+    FiltroFundo,
+    /// Filtro pronto `i` do painel.
+    Filtro(u8),
+    /// Etiqueta `i` dos ligados.
+    FiltroTira(u8),
+    FiltroLimpa,
+    /// Com subpastas?
+    FiltroOnde(bool),
     TogglePreview,
     ToggleHidden,
     ToggleView,
@@ -391,6 +403,14 @@ struct Leitura {
     de_novo: bool,
 }
 
+/// Endereço digitado ou colado que ainda não se sabe o que é (servidor que não responde).
+struct Procura {
+    rx: std::sync::mpsc::Receiver<Destino>,
+    texto: String,
+    /// Digitado: arquivo é aberto. Colado: só selecionado.
+    abrir: bool,
+}
+
 struct Explorer {
     hwnd: HWND,
     /// Modo de escolha (no lugar do diálogo Abrir/Salvar de outro programa).
@@ -430,6 +450,12 @@ struct Explorer {
     /// Todo o texto do endereço está selecionado (só vale com `Edit::Address`).
     text_all: bool,
     search: String,
+    filtros: Vec<filtros::Filtro>,
+    painel_filtros: bool,
+    /// Escolheu "Com subpastas" no painel.
+    subpastas: bool,
+    /// Quando uma etiqueta saiu: a lista sobe, e o resto do duplo clique cairia num arquivo.
+    etiqueta_saiu: Option<std::time::Instant>,
     show_preview: bool,
     preview: Option<shell::Preview>,
     preview_path: Option<PathBuf>,
@@ -443,6 +469,9 @@ struct Explorer {
     /// A pasta atual não pôde ser lida: este aviso fica.
     pasta_ruim: Option<String>,
     lendo: Option<Leitura>,
+    procura: Option<Procura>,
+    /// "Mover/Copiar para cá" esperando saber o que ainda existe: (itens, destino, mover).
+    cesta_vai: Option<(std::sync::mpsc::Receiver<Vec<PathBuf>>, PathBuf, bool)>,
     /// Prévia de pasta a caminho.
     espiando: Option<std::sync::mpsc::Receiver<FolderPeek>>,
     /// Primeiro aviso de mudança ainda não atendido.
@@ -507,6 +536,8 @@ struct Deep {
     inbox: std::sync::Arc<std::sync::Mutex<(Vec<Entry>, usize, bool)>>, // (novos, pastas vistas, terminou)
     scanned: usize,
     done: bool,
+    /// Conferindo quais resultados ainda existem: os que sumiram.
+    conferindo: Option<std::sync::mpsc::Receiver<std::collections::HashSet<PathBuf>>>,
     /// Lista que não é busca (marcador): o texto da barra de status.
     label: Option<String>,
 }
@@ -613,6 +644,14 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
         if let Ok(v) = std::env::var("ILHOTA_SNAP_COLAR") {
             e.abrir_colado(&v);
         }
+        // ILHOTA_SNAP_FILTROS: texto da busca (os filtros viram etiquetas); ILHOTA_SNAP_PAINEL abre o painel
+        if let Ok(v) = std::env::var("ILHOTA_SNAP_FILTROS") {
+            e.search = v;
+            e.guarda_digitados();
+            e.clear_sel();
+            e.resort();
+        }
+        e.abrir_filtros(std::env::var_os("ILHOTA_SNAP_PAINEL").is_some());
         if std::env::var_os("ILHOTA_SNAP_ENDERECO").is_some() {
             e.editar_endereco();
         }
@@ -967,6 +1006,8 @@ impl Drop for Explorer {
 }
 
 struct Layout {
+    /// Etiquetas dos filtros ligados; altura 0 sem filtro.
+    etiquetas: Rect,
     tabs: Rect,
     tool: Rect,
     cmd: Rect,

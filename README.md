@@ -178,6 +178,12 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
   Barra de endereço: Ctrl+C copia o caminho, Ctrl+V cola e abre (ou botão direito);
   `cmd`, `powershell`, `pwsh` ou `wt` abre o terminal na pasta (Windows).
   Busca nas subpastas (Enter na caixa de busca; aceita `*.pdf`) e Acesso rápido igual ao do Windows.
+  Filtros (botão ao lado de "Ordenar" ou Ctrl+Shift+F): tipo, data e tamanho, nesta pasta ou
+  com subpastas. Os ligados aparecem acima da lista; clicar num deles o tira. Também dá para
+  digitar na busca: `tipo:imagem` (`video`, `musica`, `documento`, `compactado`, `pasta` ou a
+  extensão, `tipo:pdf,docx`), `tamanho:>100mb` (`<1gb`, `1mb..5mb`) e `data:hoje` (`ontem`,
+  `semana`, `mes`, `ano`, `2026`, `12/2026`, `>25/12/2026`).
+  A barra de status mostra o espaço livre do disco.
 - Ilha fechada viva: as barrinhas dançam no ritmo do som que está saindo, o selo do
   Claude respira, os pontinhos fazem onda e a troca música ↔ Claude desliza. Só roda
   enquanto algo toca ou o Claude trabalha (desligue em Comportamento → "Animações na

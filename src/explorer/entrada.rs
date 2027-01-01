@@ -21,6 +21,10 @@ impl Explorer {
         } else if self.edit.is_some() && !matches!(hit, Some(Hit::Address) | Some(Hit::Search) | Some(Hit::PickName)) {
             self.edit = None;
         }
+        // clicar fora do painel de filtros fecha ele
+        if self.painel_filtros && !matches!(hit, Some(Hit::Filtros | Hit::FiltroFundo | Hit::Filtro(_) | Hit::FiltroLimpa | Hit::FiltroOnde(_))) {
+            self.abrir_filtros(false);
+        }
         // um botão da janela apertado antes e solto fora não age mais
         self.win_press = None;
         match hit {
@@ -98,11 +102,18 @@ impl Explorer {
                 }
             }
             Some(Hit::Search) => {
+                self.procura = None;
                 if self.edit != Some(Edit::Search) {
                     self.caret = self.search.chars().count();
                     self.edit = Some(Edit::Search);
                 }
             }
+            Some(Hit::Filtros) => self.abrir_filtros(!self.painel_filtros),
+            Some(Hit::FiltroFundo) => {}
+            Some(Hit::Filtro(i)) => self.alternar_filtro(i),
+            Some(Hit::FiltroTira(i)) => self.tirar_filtro(i),
+            Some(Hit::FiltroLimpa) => self.limpar_filtros(),
+            Some(Hit::FiltroOnde(b)) => self.procurar_em(b),
             Some(Hit::ToggleHidden) => {
                 self.show_hidden = !self.show_hidden;
                 self.resort();
@@ -245,6 +256,9 @@ impl Explorer {
     }
 
     pub(super) fn double_click(&mut self, x: f32, y: f32) {
+        if self.sobra_de_etiqueta() {
+            return;
+        }
         match self.hit(x, y) {
             Some(Hit::Row(i)) | Some(Hit::Drive(i)) => {
                 self.set_single(i);
@@ -264,6 +278,8 @@ impl Explorer {
                     }
                 }
             }
+            // botões de filtro: dois cliques rápidos são dois cliques
+            Some(Hit::Filtro(_) | Hit::FiltroOnde(_) | Hit::Filtros) => self.mouse_down(x, y),
             // duplo clique no vazio da barra de abas (não sobre o nome de uma aba): nova aba
             None if y < TABS_H * self.s => self.new_tab(self.path.clone()),
             _ => {}
@@ -333,7 +349,7 @@ impl Explorer {
         self.resort();
         // parou de digitar: procura nas subpastas também
         self.parar_timer(T_DEEP);
-        if self.search.trim().chars().count() >= 2 {
+        if self.busca_basta() {
             self.timer(T_DEEP, 600);
         }
     }
@@ -363,26 +379,17 @@ impl Explorer {
             0x0D => match edit {
                 Edit::Address => {
                     let t = limpar_caminho(&self.text).to_string();
-                    let d = destino(&t);
-                    #[cfg(windows)]
-                    if d == Destino::Nada && self.abrir_terminal(&t) {
-                        self.edit = None;
-                        self.invalidate();
-                        return;
-                    }
-                    if d != Destino::Nada {
-                        self.edit = None;
-                    }
-                    match d {
-                        Destino::Computador => self.navigate(None, true),
-                        Destino::Pasta(p) => self.navigate(Some(p), true),
-                        Destino::Arquivo(p) => shell::open(&p),
-                        Destino::Nada => self.error = Some(format!("Não encontrei \"{t}\"")),
-                    }
+                    self.ir_para_texto(t, true);
                 }
                 Edit::Search => {
                     // Enter: procura também em todas as subpastas
                     self.edit = None;
+                    // só Enter, sem texto, na cesta ou num marcador: continua nela
+                    if self.search.trim().is_empty() && self.deep.as_ref().is_some_and(|d| d.label.is_some()) {
+                        self.invalidate();
+                        return;
+                    }
+                    self.guarda_digitados();
                     self.start_deep();
                 }
                 Edit::Rename(_) => self.commit_rename(),
@@ -423,6 +430,9 @@ impl Explorer {
                 }
                 if edit == Edit::Search {
                     crate::edit_char(&mut self.search, &mut self.caret, ch);
+                    if ch == 0x20 && self.search.ends_with(' ') {
+                        self.guarda_digitados();
+                    }
                     self.clear_sel();
                     self.scroll = 0.0;
                     self.search_changed();
@@ -459,6 +469,7 @@ impl Explorer {
 
     /// Entra na edição do endereço com o caminho atual todo selecionado.
     pub(super) fn editar_endereco(&mut self) {
+        self.procura = None;
         self.text = self.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         self.caret = self.text.chars().count();
         self.text_all = !self.text.is_empty();
@@ -477,27 +488,47 @@ impl Explorer {
         if t.is_empty() {
             return;
         }
-        let d = destino(t);
-        if d == Destino::Nada {
-            // fica no campo para corrigir
-            self.text = t.to_string();
-            self.caret = self.text.chars().count();
-            self.text_all = false;
-            self.edit = Some(Edit::Address);
-            self.error = Some(format!("Não encontrei \"{t}\""));
-            return;
-        }
+        self.ir_para_texto(t.to_string(), false);
+    }
+
+    /// Descobre o que é o texto numa thread: um servidor desligado não trava a janela.
+    fn ir_para_texto(&mut self, texto: String, abrir: bool) {
+        self.desistir_de_abrir();
         self.edit = None;
+        let t = texto.clone();
+        match self.em_fundo(move || destino(&t)) {
+            Ok(d) => self.chegou_destino(d, texto, abrir),
+            Err(rx) => {
+                self.procura = Some(Procura { rx, texto, abrir });
+                self.timer(T_LISTA, 500);
+            }
+        }
+        self.invalidate();
+    }
+
+    pub(super) fn chegou_destino(&mut self, d: Destino, texto: String, abrir: bool) {
         match d {
             Destino::Computador => self.navigate(None, true),
             Destino::Pasta(p) => self.navigate(Some(p), true),
+            Destino::Arquivo(p) if abrir => shell::open(&p),
             Destino::Arquivo(p) => {
                 if let Some(pasta) = p.parent() {
                     self.navigate(Some(pasta.to_path_buf()), true);
                     self.quando_listar(Depois { foco: Some(p), escolher: true, ..Default::default() });
                 }
             }
-            Destino::Nada => {}
+            #[cfg(windows)]
+            Destino::Nada if abrir && self.abrir_terminal(&texto) => {}
+            Destino::Nada => {
+                self.error = Some(format!("Não encontrei \"{texto}\""));
+                // fica no campo para corrigir
+                if self.edit.is_none() {
+                    self.caret = texto.chars().count();
+                    self.text = texto;
+                    self.text_all = false;
+                    self.edit = Some(Edit::Address);
+                }
+            }
         }
     }
 
@@ -519,6 +550,10 @@ impl Explorer {
                 0x44 => self.editar_endereco(),                                 // Alt+D
                 _ => return false,
             }
+            return true;
+        }
+        if vk == 0x46 && ctrl && shift {
+            self.abrir_filtros(!self.painel_filtros);
             return true;
         }
         if let Some(edit) = self.edit {
@@ -603,6 +638,7 @@ impl Explorer {
                 let on = !self.look;
                 self.set_look(on);
             }
+            v if v == VK_ESCAPE.0 && self.painel_filtros => self.abrir_filtros(false),
             v if v == VK_ESCAPE.0 && self.look => self.set_look(false),
             v if v == VK_ESCAPE.0 && self.pick.is_some() => self.pick_cancelar(),
             v if v == VK_ESCAPE.0 => {
@@ -625,6 +661,7 @@ impl Explorer {
             0x4C if ctrl => self.editar_endereco(),
             0x45 | 0x46 if ctrl => {
                 if self.path.is_some() {
+                    self.procura = None;
                     self.caret = self.search.chars().count();
                     self.edit = Some(Edit::Search);
                 }

@@ -31,7 +31,12 @@ pub fn existe(p: &Path) -> bool {
 /// É uma pasta que existe? A da rede conta como existente: perguntar a um servidor
 /// desligado trava a janela (ao abrir, a lista diz se não deu).
 pub fn pasta_ou_rede(p: &Path) -> bool {
-    super::unidades::de(p).is_some_and(|m| m.rede()) || p.is_dir()
+    de_rede(p) || p.is_dir()
+}
+
+/// Fica num servidor? Responde sem ir à rede.
+pub fn de_rede(p: &Path) -> bool {
+    super::unidades::de(p).is_some_and(|m| m.rede())
 }
 
 /// Esta thread abaixo do normal: usa o que estiver livre sem engasgar a ilha nem o jogo.

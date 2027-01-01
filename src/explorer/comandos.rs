@@ -56,6 +56,7 @@ impl Explorer {
     /// Começou a editar (ou abriu um menu) aqui: a pasta que ainda ia abrir não toma mais
     /// o lugar desta, senão o comando cairia na seleção dela.
     pub(super) fn desistir_de_abrir(&mut self) {
+        self.procura = None;
         self.lendo.take_if(|l| l.abrir.is_some());
         self.esquece_espera();
     }
@@ -97,14 +98,27 @@ impl Explorer {
     }
 
     pub(super) fn show_basket(&mut self) {
-        self.show_list(basket(), "na cesta (escolha uma pasta e use \"Mover para cá\")".into(), "cesta".into());
+        self.show_list(basket_raw(), "na cesta (escolha uma pasta e use \"Mover para cá\")".into(), "cesta".into());
+    }
+
+    /// "Mover/Copiar para cá": vê numa thread o que ainda existe e então age. Se demorar,
+    /// segue quando a resposta chegar (`lista_chegou`), para a pasta pedida agora.
+    pub(super) fn basket_drop(&mut self, mv: bool) {
+        let Some(dest) = self.path.clone() else { return };
+        match self.em_fundo(basket) {
+            Ok(c) => self.soltar_cesta(c, dest, mv),
+            Err(rx) => {
+                self.cesta_vai = Some((rx, dest, mv));
+                self.timer(T_LISTA, 500);
+                self.invalidate();
+            }
+        }
     }
 
     #[cfg(windows)]
-    pub(super) fn basket_drop(&mut self, mv: bool) {
-        let Some(dest) = self.path.clone() else { return };
+    pub(super) fn soltar_cesta(&mut self, cesta: Vec<PathBuf>, dest: PathBuf, mv: bool) {
         // sem diferença de caixa no Windows (a barra de endereço mantém a caixa digitada)
-        let items: Vec<PathBuf> = basket().into_iter().filter(|p| !p.parent().is_some_and(|d| d.to_string_lossy().eq_ignore_ascii_case(&dest.to_string_lossy()))).collect();
+        let items: Vec<PathBuf> = cesta.into_iter().filter(|p| !p.parent().is_some_and(|d| d.to_string_lossy().eq_ignore_ascii_case(&dest.to_string_lossy()))).collect();
         if items.is_empty() {
             return;
         }
@@ -122,38 +136,66 @@ impl Explorer {
             // a lista é trocada logo abaixo: não precisa ler a pasta
             self.entrar(fs::casa(), true, Ok(Vec::new()));
         }
+        self.procura = None;
         self.lendo = None;
         self.stop_deep();
-        let mut entries: Vec<Entry> = Vec::new();
+        let filtra = |mut list: Vec<Entry>, want: Vec<PathBuf>| {
+            let want: HashSet<String> = want.iter().map(|w| fs::chave(w)).collect();
+            list.retain(|e| want.contains(&fs::chave(&e.path)));
+            list
+        };
         let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for p in paths {
             if let Some(d) = p.parent() {
                 by_dir.entry(d.to_path_buf()).or_default().push(p);
             }
         }
-        for (dir, want) in by_dir {
-            if let Ok(list) = fs::list(&dir, &self.onedrive_roots) {
-                let want: HashSet<String> = want.iter().map(|w| fs::chave(w)).collect();
-                entries.extend(list.into_iter().filter(|e| want.contains(&fs::chave(&e.path))));
-            }
-        }
+        // as pastas da rede por último: um servidor desligado não segura as outras
+        // celular: o shell só responde na thread da janela
+        let (celular, mut by_dir): (Vec<_>, Vec<_>) = by_dir.into_iter().partition(|(d, _)| fs::is_shell(d));
+        let prontos: Vec<Entry> = celular.into_iter().filter_map(|(d, want)| Some(filtra(fs::list(&d, &self.onedrive_roots).ok()?, want))).flatten().collect();
+        by_dir.sort_by_cached_key(|(d, _)| fs::de_rede(d));
         self.watch_gen += 1;
+        let gen = self.watch_gen;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inbox = std::sync::Arc::new(std::sync::Mutex::new((prontos, 0, false)));
+        let (c2, i2, roots, avisa) = (cancel.clone(), inbox.clone(), self.onedrive_roots.clone(), self.avisador());
+        let _ = self.em_fundo(move || {
+            let mut avisou = std::time::Instant::now();
+            for (dir, want) in by_dir {
+                if c2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                // antes de um servidor, que pode prender aqui, entrega o que já tem
+                if avisou.elapsed().as_millis() > 120 || fs::de_rede(&dir) {
+                    avisa(WM_SEARCH, gen as usize);
+                    avisou = std::time::Instant::now();
+                }
+                let Ok(list) = fs::list(&dir, &roots) else { continue };
+                i2.lock().unwrap().0.append(&mut filtra(list, want));
+            }
+            i2.lock().unwrap().2 = true;
+            avisa(WM_SEARCH, gen as usize);
+        });
         self.deep = Some(Deep {
             query,
-            gen: self.watch_gen,
-            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            inbox: std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0, true))),
+            gen,
+            cancel,
+            inbox,
             scanned: 0,
-            done: true,
+            done: false,
+            conferindo: None,
             label: Some(what),
         });
         self.search.clear();
-        self.all = entries;
+        self.filtros.clear();
+        self.painel_filtros = false;
+        self.subpastas = false;
+        self.all.clear();
         self.clear_sel();
         self.scroll = 0.0;
         self.close_preview();
-        self.resort();
-        self.invalidate();
+        self.deep_arrived(gen);
     }
 
     /// Começa a renomear os selecionados em lote (o nome vai na barra de endereço).
@@ -201,13 +243,16 @@ impl Explorer {
             tags.push((EXTRA_FIRST + 9, "Sem marcador".into()));
         }
         v.push(MenuExtra::Sub("Marcador".into(), tags));
-        let b = basket();
+        let b = basket_raw();
         if items.iter().all(|p| b.contains(p)) {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x41, "Tirar da cesta".into()));
         } else {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x40, "Pôr na cesta (Ctrl+B)".into()));
         }
-        if let Some(label) = pin_label(items, &batch::pinned_folders()) {
+        // o que é pasta vem da lista: perguntar a um servidor desligado travaria o menu
+        let lidos: HashMap<&Path, bool> = self.all.iter().map(|e| (e.path.as_path(), e.is_dir)).collect();
+        let e_pasta = |p: &Path| !fs::is_shell(p) && lidos.get(p).copied().unwrap_or_else(|| fs::pasta_ou_rede(p));
+        if let Some(label) = pin_label(items, &batch::pinned_folders(), &e_pasta) {
             v.push(MenuExtra::Item(EXTRA_FIRST + 0x50, label.into()));
         }
         if items.len() >= 2 {
@@ -220,7 +265,7 @@ impl Explorer {
                 v.push(MenuExtra::Item(EXTRA_FIRST + 0x60 + k as u32, format!("Compactar em .{}", f.ext())));
             }
         }
-        if items.iter().all(|p| p.is_file()) {
+        if items.iter().all(|p| !fs::is_shell(p) && !e_pasta(p)) {
             for (k, (_, name)) in phones().iter().take(4).enumerate() {
                 v.push(MenuExtra::Item(EXTRA_FIRST + 0x30 + k as u32, format!("Enviar para {name}")));
             }
@@ -368,9 +413,9 @@ impl Explorer {
 }
 
 /// Texto do item de fixar no menu: só para uma pasta (não um disco).
-fn pin_label(items: &[PathBuf], pinned: &[PathBuf]) -> Option<&'static str> {
+fn pin_label(items: &[PathBuf], pinned: &[PathBuf], e_pasta: &dyn Fn(&Path) -> bool) -> Option<&'static str> {
     let [p] = items else { return None };
-    if p.parent().is_none() || !p.is_dir() {
+    if p.parent().is_none() || !e_pasta(p) {
         return None;
     }
     let k = fs::chave(p);
@@ -385,6 +430,7 @@ mod testes_fixar {
     fn rotulo_de_fixar() {
         let dir = std::env::temp_dir();
         let file = std::env::current_exe().unwrap();
+        let pin_label = |i: &[PathBuf], f: &[PathBuf]| super::pin_label(i, f, &|p| p.is_dir());
         assert_eq!(pin_label(&[dir.clone()], &[]), Some("Fixar na lateral"));
         assert_eq!(pin_label(&[dir.clone()], &[dir.clone()]), Some("Desafixar da lateral"));
         assert_eq!(pin_label(&[file], &[]), None);
