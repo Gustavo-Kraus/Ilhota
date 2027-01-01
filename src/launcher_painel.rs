@@ -338,7 +338,7 @@ fn detalhar(target: &str, seguro: bool) -> (Detalhe, PathBuf, bool) {
     if md.is_dir() {
         if let Ok(mut v) = fs::list(&path, &[]) {
             v.retain(|e| !e.hidden());
-            fs::sort(&mut v, fs::SortKey::Name, false, &|_| String::new());
+            fs::sort(&mut v, fs::SortKey::Name, false, &|_| "");
             d.fatos.push(("Dentro".into(), if v.len() == 1 { "1 item".into() } else { format!("{} itens", v.len()) }));
             if !seguro {
                 d.linhas = v.into_iter().take(7).map(|e| e.name).collect();

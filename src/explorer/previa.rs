@@ -9,7 +9,7 @@ fn folder_peek(dir: &Path, onedrive: &[PathBuf], show_hidden: bool) -> FolderPee
     match fs::list(dir, onedrive) {
         Ok(mut items) => {
             items.retain(|e| show_hidden || !e.hidden());
-            fs::sort(&mut items, fs::SortKey::Name, false, &|_| String::new());
+            fs::sort(&mut items, fs::SortKey::Name, false, &|_| "");
             let dirs = items.iter().filter(|e| e.is_dir).count();
             let bytes = items.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
             FolderPeek { dirs, files: items.len() - dirs, bytes, items, err: None }
@@ -23,6 +23,7 @@ impl Explorer {
 
     pub(super) fn close_preview(&mut self) {
         self.preview = None;
+        self.espiando = None;
         if let PreviewKind::Thumb(k) = &self.preview_kind {
             let k = k.clone();
             self.r.remove_image(&k);
@@ -53,7 +54,7 @@ impl Explorer {
         self.close_preview();
         self.preview_path = Some(e.path.clone());
         if e.is_dir {
-            self.preview_kind = PreviewKind::Folder(Box::new(folder_peek(&e.path, &self.onedrive_roots, self.show_hidden)));
+            self.espiar(&e.path);
         } else if e.cloud == Cloud::Online && !allow_download {
             self.preview_kind = PreviewKind::Cloud;
         } else if let Some(p) = self.previa_do_sistema(&e) {
@@ -68,6 +69,45 @@ impl Explorer {
             self.icones.pedir(&key, super::icones::Pedido::Miniatura { path: e.path.clone(), tam, so_cache: false });
             self.preview_kind = PreviewKind::Thumb(key);
         }
+        self.invalidate();
+    }
+
+    /// Prévia de pasta. A leitura é noutra thread: pasta enorme ou de rede não trava a janela.
+    fn espiar(&mut self, dir: &Path) {
+        if fs::is_shell(dir) {
+            self.preview_kind = PreviewKind::Folder(Box::new(folder_peek(dir, &self.onedrive_roots, self.show_hidden)));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, roots, ocultos, avisa) = (dir.to_path_buf(), self.onedrive_roots.clone(), self.show_hidden, self.avisador());
+        let _ = std::thread::Builder::new().name("explorer-previa".into()).spawn(move || {
+            let _ = tx.send(folder_peek(&d, &roots, ocultos));
+            avisa(WM_LISTA, 0);
+        });
+        self.preview_kind = PreviewKind::Lendo;
+        #[cfg(windows)]
+        let ms = if OFFSCREEN.with(|o| o.get()) { 60_000 } else { 40 };
+        #[cfg(target_os = "linux")]
+        let ms = 40;
+        // quase toda pasta chega aqui dentro: sem piscar o "Carregando"
+        match rx.recv_timeout(std::time::Duration::from_millis(ms)) {
+            Ok(p) => self.preview_kind = PreviewKind::Folder(Box::new(p)),
+            Err(_) => {
+                self.espiando = Some(rx);
+                self.timer(T_LISTA, 500);
+            }
+        }
+    }
+
+    pub(super) fn espiada_chegou(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.espiando else { return };
+        self.preview_kind = match rx.try_recv() {
+            Ok(p) => PreviewKind::Folder(Box::new(p)),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => PreviewKind::None,
+        };
+        self.espiando = None;
         self.invalidate();
     }
 
@@ -115,6 +155,43 @@ const TEXT_EXT: &[&str] = &[
     "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "ini", "cfg", "conf", "rs", "py", "js", "ts", "tsx", "jsx", "css", "scss", "html", "htm", "c", "h", "cpp", "hpp", "cs", "java", "go", "kt", "sh", "ps1", "bat", "cmd", "sql", "lua", "env", "gitignore",
 ];
 
+/// UTF-8, UTF-16 (com a marca no começo) ou o ANSI de programas antigos (Windows-1252).
+fn decodifica(b: &[u8]) -> String {
+    let u16s = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| f([c[0], c[1]])).collect::<Vec<_>>());
+    match b {
+        [0xFF, 0xFE, r @ ..] => return u16s(r, u16::from_le_bytes),
+        [0xFE, 0xFF, r @ ..] => return u16s(r, u16::from_be_bytes),
+        _ => {}
+    }
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
+    match std::str::from_utf8(b) {
+        Ok(t) => t.into(),
+        // só a última letra foi cortada pelo limite de leitura
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&b[..e.valid_up_to()]).into(),
+        Err(_) => {
+            const ALTOS: [char; 32] = ['€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ'];
+            b.iter().map(|&c| if (0x80..0xA0).contains(&c) { ALTOS[c as usize - 0x80] } else { c as char }).collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::decodifica;
+
+    #[test]
+    fn texto_em_varias_codificacoes() {
+        let u = |f: fn(u16) -> [u8; 2], marca: [u8; 2]| marca.into_iter().chain("ação".encode_utf16().flat_map(f)).collect::<Vec<u8>>();
+        assert_eq!(decodifica("ação".as_bytes()), "ação");
+        assert_eq!(decodifica(b"\xEF\xBB\xBFa"), "a");
+        assert_eq!(decodifica(&u(u16::to_le_bytes, [0xFF, 0xFE])), "ação");
+        assert_eq!(decodifica(&u(u16::to_be_bytes, [0xFE, 0xFF])), "ação");
+        assert_eq!(decodifica(b"a\xE7\xE3o \x80 \x96"), "ação € –");
+        // cortado no meio do "ã": continua UTF-8
+        assert_eq!(decodifica(&"açã".as_bytes()[..4]), "aç");
+    }
+}
+
 /// Primeiras linhas, se for um arquivo de texto.
 pub(crate) fn text_preview(e: &Entry) -> Option<Vec<String>> {
     // aqui vale o conteúdo, não a extensão; e só arquivo comum (abrir um cano travaria)
@@ -137,6 +214,6 @@ pub(crate) fn text_preview(e: &Entry) -> Option<Vec<String>> {
     if !shell::parece_texto(&buf) {
         return None;
     }
-    let text = String::from_utf8_lossy(&buf);
+    let text = decodifica(&buf);
     Some(text.lines().take(400).map(|l| l.replace('\t', "    ")).collect())
 }

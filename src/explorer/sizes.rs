@@ -56,6 +56,7 @@ pub fn start(dirs: Vec<PathBuf>, notify: impl Fn() + Send + 'static) -> Arc<Atom
     }
     let c = cancel.clone();
     let _ = std::thread::Builder::new().name("tamanho-pastas".into()).spawn(move || {
+        super::fs::prioridade_baixa();
         let mut last = Instant::now();
         for (i, d) in todo.iter().enumerate() {
             if c.load(Ordering::Relaxed) {

@@ -943,6 +943,10 @@ pub fn display_name(path: &Path) -> String {
         return n;
     }
     let fallback = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string_lossy().trim_end_matches('\\').to_string());
+    // o shell iria até o servidor, e um desligado travaria o desenho
+    if super::fs::de_rede(path) {
+        return fallback;
+    }
     let name = unsafe {
         let mut fi = SHFILEINFOW::default();
         let p = HSTRING::from(path.as_os_str());

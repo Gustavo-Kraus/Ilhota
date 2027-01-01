@@ -38,6 +38,8 @@ impl Formato {
 pub enum Pedido {
     Compactar(Formato),
     Extrair,
+    /// Imagens para PNG (`true`) ou JPG.
+    Converter(bool),
 }
 
 /// Um arquivo ou pasta que vai entrar no compactado.
@@ -183,14 +185,6 @@ fn nome_seguro(nome: &str) -> Result<String, String> {
 /// Quantas threads usar para `tarefas` tarefas.
 fn threads(tarefas: usize) -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(tarefas).max(1)
-}
-
-/// Abaixo do normal: usa tudo que estiver livre sem engasgar a ilha nem o jogo.
-fn prioridade_baixa() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
 }
 
 #[cfg(test)]

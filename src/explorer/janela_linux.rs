@@ -379,6 +379,10 @@ impl Tela {
             preview_path: None,
             preview_kind: PreviewKind::Nothing,
             error: None,
+            digitado: None,
+            pasta_ruim: None,
+            lendo: None,
+            espiando: None,
             onedrive_roots: Vec::new(),
             side: Default::default(),
             watch_stop: 0,
@@ -431,9 +435,7 @@ impl Tela {
                 e.show_hidden = true;
                 e.resort();
             }
-            if let Some(i) = e.view.iter().position(|&k| e.all[k].path == p) {
-                e.set_single(i);
-            }
+            e.quando_listar(Depois { foco: Some(p), ..Default::default() });
         }
         true
     }
@@ -566,6 +568,7 @@ impl Tela {
 
     fn menu_em(&mut self, x: f32, y: f32) {
         let e = &mut self.e;
+        e.desistir_de_abrir();
         let h = e.hit(x, y);
         match h {
             Some(Hit::Row(i)) if !e.multi.contains(&i) => e.set_single(i),
@@ -833,6 +836,7 @@ impl Tela {
                 v.into_iter().for_each(|r| e.icone_chegou(r));
             }
             WM_SEARCH => e.deep_arrived(wp as u64),
+            WM_LISTA => e.lista_chegou(),
             WM_SIZES => e.invalidate(),
             WM_CACHES => e.refresh_caches(),
             WM_ARQUIVO => e.arquivo_chegou(),
@@ -869,16 +873,15 @@ impl Tela {
         match id {
             T_REFRESH if matches!(e.edit, Some(Edit::Rename(_) | Edit::Batch)) => e.timer(T_REFRESH, 500),
             T_REFRESH => e.refresh(),
+            T_LISTA => e.lista_chegou(),
             T_PREVIEW => e.update_preview(false),
             T_GIRAR => e.invalidate(),
             T_UNDO => e.undo_tick(),
             T_DEEP if e.edit == Some(Edit::Search) && e.deep.is_none() && e.search.trim().chars().count() >= 2 => e.start_deep(),
             T_FAIXA if self.faixa.is_some() => self.estica(),
             T_ERRO => {
-                // o que continua errado (a pasta sumiu) continua dito
-                e.error = e.path.as_ref().and_then(|p| fs::list(p, &[]).err());
+                e.erro_venceu();
                 self.erro_visto = e.error.clone();
-                e.invalidate();
             }
             _ => drop(e.trabalho_timer(id)),
         }

@@ -95,6 +95,8 @@ use fs::{Cloud, Entry, SortKey};
 use janela::create;
 
 const WM_DIRCHANGED: u32 = WM_APP + 50;
+/// Uma pasta lida em segundo plano chegou (ver `Explorer::ler`).
+const WM_LISTA: u32 = WM_APP + 58;
 const T_REFRESH: usize = 1;
 const T_PREVIEW: usize = 2;
 /// Gira o "carregando" enquanto há ícones/miniaturas a caminho.
@@ -120,6 +122,11 @@ const CACHES_MS: u32 = 3000;
 const T_DEVICES: usize = 8;
 /// Tenta de novo entregar o resultado de compactar/extrair (janela ocupada com menu).
 const T_ARQUIVO: usize = 9;
+/// Apaga o aviso da barra de status depois de um tempo (no Linux, em janela_linux.rs).
+#[cfg(windows)]
+const T_ERRO: usize = 11;
+/// Confere a pasta que está demorando (a mensagem se perde com a janela ocupada).
+const T_LISTA: usize = 12;
 /// A cesta mudou em outra janela: relê.
 const WM_CACHES: u32 = WM_APP + 55;
 /// Compactar/extrair terminou (o resultado está em `Explorer::arquivo`).
@@ -293,6 +300,8 @@ enum ViewMode {
 
 enum PreviewKind {
     Nothing,
+    /// Pasta demorando para ser lida.
+    Lendo,
     Handler,
     Thumb(String),
     Text(Vec<String>),
@@ -359,6 +368,29 @@ struct TabState {
     focus: Option<PathBuf>,
 }
 
+/// O que fazer quando a lista da pasta chegar.
+#[derive(Clone, Default)]
+struct Depois {
+    foco: Option<PathBuf>,
+    scroll: Option<f32>,
+    /// Começa a renomear o `foco`.
+    renomear: bool,
+    /// Leva o nome do `foco` para o campo do modo de escolha.
+    escolher: bool,
+}
+
+type Lista = Result<Vec<Entry>, String>;
+
+/// Pasta que não respondeu na hora (rede, disco dormindo): a thread segue lendo.
+struct Leitura {
+    rx: std::sync::mpsc::Receiver<Lista>,
+    /// Abrindo (pasta, `push` do `navigate`); `None` = relendo a atual.
+    abrir: Option<(PathBuf, bool)>,
+    depois: Depois,
+    /// Pediram para reler enquanto lia.
+    de_novo: bool,
+}
+
 struct Explorer {
     hwnd: HWND,
     /// Modo de escolha (no lugar do diálogo Abrir/Salvar de outro programa).
@@ -403,6 +435,19 @@ struct Explorer {
     preview_path: Option<PathBuf>,
     preview_kind: PreviewKind,
     error: Option<String>,
+    /// O que foi digitado com a lista em foco (pula para o nome) e quando.
+    digitado: Option<(String, std::time::Instant)>,
+    /// O aviso que já tem prazo para sumir.
+    #[cfg(windows)]
+    erro_visto: Option<String>,
+    /// A pasta atual não pôde ser lida: este aviso fica.
+    pasta_ruim: Option<String>,
+    lendo: Option<Leitura>,
+    /// Prévia de pasta a caminho.
+    espiando: Option<std::sync::mpsc::Receiver<FolderPeek>>,
+    /// Primeiro aviso de mudança ainda não atendido.
+    #[cfg(windows)]
+    mudou: Option<std::time::Instant>,
     onedrive_roots: Vec<PathBuf>,
     /// Rc: a pintura pega uma cópia barata da lateral a cada quadro.
     side: std::rc::Rc<Vec<Side>>,
@@ -466,6 +511,8 @@ struct Deep {
     label: Option<String>,
 }
 
+/// Abas fechadas (Ctrl+Shift+T reabre, a última primeiro), de qualquer janela.
+static FECHADAS: std::sync::Mutex<Vec<TabState>> = std::sync::Mutex::new(Vec::new());
 static LAST_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 static LAST_MODE: std::sync::Mutex<Option<ViewMode>> = std::sync::Mutex::new(None);
 static LAST_SORT: std::sync::Mutex<Option<(SortKey, bool)>> = std::sync::Mutex::new(None);
@@ -759,7 +806,7 @@ pub fn open_at(accent: Color, folder: &std::path::Path, select: Option<&std::pat
             x.navigate(Some(folder.to_path_buf()), true);
         }
         if let Some(sel) = select {
-            x.selecionar_caminho(sel);
+            x.quando_listar(Depois { foco: Some(sel.to_path_buf()), ..Default::default() });
         }
         x.invalidate();
         x.hwnd
@@ -836,7 +883,7 @@ impl Explorer {
         #[cfg(target_os = "linux")]
         v.push(Side::Item { label: "Lixeira".into(), path: Some(lixeira::da_casa().join("files")), glyph: '\u{E74D}', usage: None, tag: None });
         // pastas abertas há pouco aqui (as que não estão no acesso rápido nem fixadas)
-        let pinned: Vec<PathBuf> = batch::pinned_folders().into_iter().filter(|p| p.is_dir()).collect();
+        let pinned: Vec<PathBuf> = batch::pinned_folders().into_iter().filter(|p| fs::pasta_ou_rede(p)).collect();
         let shown: Vec<PathBuf> = v.iter().filter_map(|x| if let Side::Item { path: Some(p), .. } = x { Some(p.clone()) } else { None }).chain(pinned.iter().cloned()).collect();
         let recent: Vec<PathBuf> = batch::recent_folders().into_iter().filter(|p| !shown.contains(p) && p.parent().is_some()).take(4).collect();
         if !recent.is_empty() {

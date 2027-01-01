@@ -523,10 +523,7 @@ impl Explorer {
                 self.end_deep();
                 self.refresh();
                 self.offer_undo(format!("Criado {}", shell::display_name(&p)), UndoOp::Created(vec![p.clone()]));
-                if let Some(i) = self.view.iter().position(|&k| self.all[k].path == p) {
-                    self.set_single(i);
-                    self.begin_rename();
-                }
+                self.quando_listar(super::Depois { foco: Some(p), renomear: true, ..Default::default() });
             }
             Err(e) => self.aviso("Não deu para criar o arquivo", fs::motivo(&e)),
         }

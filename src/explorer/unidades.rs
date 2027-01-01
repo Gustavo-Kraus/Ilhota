@@ -29,7 +29,7 @@ impl Montagem {
         self.fonte.starts_with("/dev/") || matches!(self.tipo.as_str(), "tmpfs" | "zfs" | "overlay" | "ramfs")
     }
 
-    fn rede(&self) -> bool {
+    pub fn rede(&self) -> bool {
         matches!(self.tipo.as_str(), "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs" | "fuse.rclone" | "9p" | "virtiofs")
     }
 }

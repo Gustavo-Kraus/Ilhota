@@ -26,6 +26,8 @@ impl Formato {
 pub enum Pedido {
     Compactar(Formato),
     Extrair,
+    /// Imagens para PNG (`true`) ou JPG.
+    Converter(bool),
 }
 
 pub fn compactar(f: Formato, folder: &Path, items: &[PathBuf]) -> Result<PathBuf, String> {

@@ -158,20 +158,14 @@ impl Explorer {
             name = format!("Nova pasta ({n})");
             n += 1;
         }
-        #[cfg(target_os = "linux")]
-        if let Err(e) = std::fs::create_dir(dir.join(&name)) {
+        let nova = dir.join(&name);
+        if let Err(e) = std::fs::create_dir(&nova) {
             self.error = Some(format!("Não deu para criar a pasta: {}", fs::motivo(&e)));
+            self.invalidate();
             return;
         }
-        #[cfg(windows)]
-        let _ = std::fs::create_dir(dir.join(&name));
-        if dir.join(&name).is_dir() {
-            self.offer_undo("Pasta nova criada".into(), UndoOp::Created(vec![dir.join(&name)]));
-            self.refresh();
-            if let Some(i) = self.view.iter().position(|&k| self.all[k].name == name) {
-                self.set_single(i);
-                self.begin_rename();
-            }
-        }
+        self.offer_undo("Pasta nova criada".into(), UndoOp::Created(vec![nova.clone()]));
+        self.refresh();
+        self.quando_listar(Depois { foco: Some(nova), renomear: true, ..Default::default() });
     }
 }

@@ -44,12 +44,20 @@ impl Explorer {
         }
         let Some(i) = self.sel else { return };
         let Some(e) = self.focused().cloned() else { return };
+        self.desistir_de_abrir();
         self.set_single(i);
         self.text = e.name.clone();
         // cursor antes da extensão (como o Windows)
         self.caret = if e.is_dir { self.text.chars().count() } else { e.name.rfind('.').filter(|p| *p > 0).map(|p| e.name[..p].chars().count()).unwrap_or(self.text.chars().count()) };
         self.edit = Some(Edit::Rename(i));
         self.invalidate();
+    }
+
+    /// Começou a editar (ou abriu um menu) aqui: a pasta que ainda ia abrir não toma mais
+    /// o lugar desta, senão o comando cairia na seleção dela.
+    pub(super) fn desistir_de_abrir(&mut self) {
+        self.lendo.take_if(|l| l.abrir.is_some());
+        self.esquece_espera();
     }
 
     pub(super) fn commit_rename(&mut self) {
@@ -75,9 +83,7 @@ impl Explorer {
                     self.all[k].name = new.clone();
                 }
                 self.refresh();
-                if let Some(i) = self.view.iter().position(|&k| self.all[k].path == novo) {
-                    self.set_single(i);
-                }
+                self.quando_listar(Depois { foco: Some(novo), ..Default::default() });
             }
             Err(msg) => self.error = Some(msg),
         }
@@ -113,9 +119,10 @@ impl Explorer {
     /// `what` completa a barra de status ("12 itens {what}").
     pub(super) fn show_list(&mut self, paths: Vec<PathBuf>, what: String, query: String) {
         if self.path.is_none() {
-            let home = fs::casa();
-            self.navigate(home, true);
+            // a lista é trocada logo abaixo: não precisa ler a pasta
+            self.entrar(fs::casa(), true, Ok(Vec::new()));
         }
+        self.lendo = None;
         self.stop_deep();
         let mut entries: Vec<Entry> = Vec::new();
         let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
@@ -157,6 +164,7 @@ impl Explorer {
         }
         self.text = items[0].file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         self.caret = self.text.chars().count();
+        self.desistir_de_abrir();
         self.edit = Some(Edit::Batch);
         self.invalidate();
     }
@@ -170,6 +178,9 @@ impl Explorer {
                 self.error = None;
                 crate::log(&format!("explorador: {} itens renomeados em lote", done.len()));
                 let n = done.len();
+                if n < items.len() {
+                    self.error = Some(format!("{} de {} não deu para renomear", items.len() - n, items.len()));
+                }
                 self.offer_undo(format!("{} renomeados", plural(n, "item", "itens")), UndoOp::Renamed(done.into_iter().map(|(a, b)| (b, a)).collect()));
             }
             Err(e) => self.error = Some(e),
@@ -224,14 +235,14 @@ impl Explorer {
     /// Um comando novo espera o anterior terminar.
     fn arquivar(&mut self, pedido: Pedido, folder: &Path, items: &[PathBuf]) {
         if self.arquivo.is_some() {
-            self.error = Some("Espere a compactação ou extração anterior terminar".into());
+            self.error = Some("Espere a compactação, extração ou conversão anterior terminar".into());
             return;
         }
         if items.is_empty() {
             return;
         }
         #[cfg(target_os = "linux")]
-        if items.iter().any(|p| p.parent() != Some(folder)) {
+        if !matches!(pedido, Pedido::Converter(_)) && items.iter().any(|p| p.parent() != Some(folder)) {
             self.error = Some("Os itens estão em pastas diferentes".into());
             return;
         }
@@ -241,14 +252,16 @@ impl Explorer {
             match pedido {
                 Pedido::Compactar(_) => "Compactando…",
                 Pedido::Extrair => "Extraindo…",
+                Pedido::Converter(_) => "Convertendo…",
             }
             .into(),
         );
         let (avisa, folder, items) = (self.avisador(), folder.to_path_buf(), items.to_vec());
-        let _ = std::thread::Builder::new().name("explorer-arquivo".into()).spawn(move || {
+        let th = std::thread::Builder::new().name("explorer-arquivo".into()).spawn(move || {
             let r = match pedido {
                 Pedido::Compactar(f) => arquivos::compactar(f, &folder, &items),
                 Pedido::Extrair => arquivos::extrair(&items[0]),
+                Pedido::Converter(png) => batch::converter(&items, png),
             };
             if let Ok(mut g) = slot.lock() {
                 *g = Some((pedido, r));
@@ -256,6 +269,10 @@ impl Explorer {
             // se a janela já fechou, a mensagem se perde e o Arc cai junto com o explorador
             avisa(WM_ARQUIVO, 0);
         });
+        if let Err(e) = th {
+            self.arquivo = None; // senão nenhum outro comando começaria
+            self.error = Some(format!("Não deu para começar: {e}"));
+        }
     }
 
     /// Chega o resultado de compactar/extrair (na thread da janela).
@@ -276,6 +293,8 @@ impl Explorer {
                 self.offer_undo("Extraído".into(), UndoOp::Created(vec![d]));
             }
             (Pedido::Extrair, Err(e)) => self.error = Some(format!("Não deu para extrair: {e}")),
+            (Pedido::Converter(_), Ok(_)) => {}
+            (Pedido::Converter(_), Err(e)) => self.error = Some(e),
         }
         self.rebuild_side();
         self.refresh();
@@ -338,16 +357,8 @@ impl Explorer {
                 return;
             }
             0x20 | 0x21 => {
-                // conta as falhas e guarda o primeiro erro (o último escondia os outros)
-                let (mut total, mut falhas, mut primeiro) = (0, 0, None);
-                for p in items.iter().filter(|p| batch::is_image(p)) {
-                    total += 1;
-                    if let Err(e) = batch::convert_image(p, k == 0x20) {
-                        falhas += 1;
-                        primeiro.get_or_insert(e);
-                    }
-                }
-                self.error = primeiro.map(|e| format!("{falhas} de {total} não converteram: {e}"));
+                self.arquivar(Pedido::Converter(k == 0x20), folder, items);
+                return;
             }
             _ => {}
         }

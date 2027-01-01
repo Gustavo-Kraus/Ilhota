@@ -21,6 +21,7 @@ impl Explorer {
     }
 
     pub(super) fn set_single(&mut self, i: usize) {
+        self.esquece_espera();
         self.multi.clear();
         self.multi.insert(i);
         self.sel = Some(i);
@@ -30,16 +31,31 @@ impl Explorer {
         self.invalidate();
     }
 
-    /// Seleciona o item deste caminho, se estiver na lista ("Mostrar na pasta" e colar).
-    pub(super) fn selecionar_caminho(&mut self, alvo: &Path) {
-        let want = alvo.to_string_lossy().to_lowercase();
-        if let Some(i) = self.view.iter().position(|&k| self.all.get(k).is_some_and(|en| en.path.to_string_lossy().to_lowercase() == want)) {
+    /// Seleciona o item deste caminho. Devolve se ele está na lista.
+    pub(super) fn selecionar_caminho(&mut self, alvo: &Path) -> bool {
+        let exato = self.view.iter().position(|&k| self.all[k].path.as_os_str() == alvo.as_os_str());
+        // "Mostrar na pasta" e colar: a caixa do caminho pode vir diferente
+        let i = exato.or_else(|| {
+            let want = alvo.to_string_lossy().to_lowercase();
+            self.view.iter().position(|&k| self.all[k].path.to_string_lossy().to_lowercase() == want)
+        });
+        if let Some(i) = i {
             self.set_single(i);
+        }
+        i.is_some()
+    }
+
+    /// O usuário escolheu (ou largou) um item: o que ia ser selecionado quando a pasta
+    /// lenta chegasse não toma o lugar, senão o próximo comando pegaria o arquivo errado.
+    pub(super) fn esquece_espera(&mut self) {
+        if let Some(l) = &mut self.lendo {
+            l.depois = Depois::default();
         }
     }
 
     /// Clique num item: sozinho, Ctrl (alterna) ou Shift (intervalo).
     pub(super) fn click_item(&mut self, i: usize, ctrl: bool, shift: bool) {
+        self.esquece_espera();
         if self.path.is_none() {
             self.set_single(i);
             return;
@@ -80,10 +96,22 @@ impl Explorer {
         if self.path.is_none() {
             return;
         }
+        self.esquece_espera();
         self.multi = (0..self.view.len()).collect();
         if self.sel.is_none() && !self.view.is_empty() {
             self.sel = Some(0);
         }
+        self.timer(T_PREVIEW, 140);
+        self.invalidate();
+    }
+
+    pub(super) fn inverter_selecao(&mut self) {
+        if self.path.is_none() {
+            return;
+        }
+        self.esquece_espera();
+        self.multi = (0..self.view.len()).filter(|i| !self.multi.contains(i)).collect();
+        (self.sel, self.anchor) = (self.multi.first().copied(), None);
         self.timer(T_PREVIEW, 140);
         self.invalidate();
     }

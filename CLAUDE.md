@@ -80,12 +80,13 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 
 ## Explorador (`src/explorer/`, Alt+X)
 - `mod.rs` estado e tipos | `janela.rs` janela e wndproc | `desenho.rs` layout e hit test
-- `entrada.rs` mouse e teclado | `navegar.rs` abas e navegação | `selecao.rs` seleção e rolagem
+- `entrada.rs` mouse e teclado | `navegar.rs` abas, navegação e leitura das pastas em thread | `selecao.rs` seleção e rolagem
 - `fs.rs` listar pastas, discos, formatação, aparelhos | `busca.rs` busca, filtro, ordem, vigia
 - `shell.rs` shell do Windows (menu, abrir, miniaturas) | `comandos.rs` verbos, renomear, marcadores
 - `editar.rs` excluir, colar, desfazer | `pares.rs` origem↔destino para o desfazer
 - `arquivos.rs` compactar/extrair: `Formato` (formato novo entra aqui e o menu acompanha), nomes seguros, limpeza | `arquivos/zip.rs` zip em paralelo | `arquivos_linux.rs` o mesmo no Linux, pelos programas do sistema
 - `batch.rs` lote, converter, marcadores coloridos, pastas recentes/fixadas | `dnd.rs` arrastar e soltar
+- Depois de `navigate`/`refresh` a lista pode ainda não ter chegado (pasta lenta): selecionar algo nela é por `quando_listar`. Trocou `all`? `marcas` antes, `reordena` + `remarca` depois (índice de `view` não sobrevive)
 - `grade.rs` grade por data | `previa.rs` painel de prévia | `icones.rs` ícones em segundo plano
 - `sizes.rs` tamanho das pastas | `seletor.rs` modo de escolha no lugar de Abrir/Salvar de outros programas e do "Mostrar na pasta" (opção `own_file_dialog`) | `seletor_linux.rs` versão vazia dele
 

@@ -27,13 +27,68 @@ pub fn existe(p: &Path) -> bool {
     p.exists()
 }
 
+/// É uma pasta que existe? A da rede conta como existente: perguntar a um servidor
+/// desligado trava por vários segundos (ao abrir, a lista diz se não deu).
+pub fn pasta_ou_rede(p: &Path) -> bool {
+    de_rede(p) || p.is_dir()
+}
+
+/// Fica num servidor? Responde sem ir à rede.
+pub fn de_rede(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match p.components().next() {
+        Some(Component::Prefix(x)) => match x.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(l) => unsafe { GetDriveTypeW(&HSTRING::from(format!("{}:\\", l as char))) == 4 },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Para comparar caminhos: aqui maiúscula e minúscula são a mesma coisa.
 pub fn chave(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }
 
+/// O erro do sistema em português.
+pub fn motivo(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        PermissionDenied => "sem permissão".into(),
+        NotFound => "a pasta não existe mais".into(),
+        AlreadyExists => "já existe um item com esse nome".into(),
+        StorageFull => "não há espaço no disco".into(),
+        _ => e.to_string(),
+    }
+}
+
+/// Renomeia sem nunca passar por cima do que já existe (o `std::fs::rename` substitui calado).
 pub fn renomear(de: &Path, para: &Path) -> std::io::Result<()> {
-    std::fs::rename(de, para)
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    // sem MOVEFILE_REPLACE_EXISTING: destino ocupado é erro
+    unsafe { MoveFileExW(&HSTRING::from(longo(de).as_os_str()), &HSTRING::from(longo(para).as_os_str()), MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
+/// Caminho perto de 260 letras só funciona na API com `\\?\` na frente.
+fn longo(p: &Path) -> PathBuf {
+    let t = p.to_string_lossy();
+    if t.len() < 240 || !p.is_absolute() || t.starts_with(r"\\?\") {
+        return p.to_path_buf();
+    }
+    let t = t.replace('/', "\\");
+    PathBuf::from(match t.strip_prefix(r"\\") {
+        Some(rede) => format!(r"\\?\UNC\{rede}"),
+        None => format!(r"\\?\{t}"),
+    })
+}
+
+/// Esta thread abaixo do normal: usa o que estiver livre sem engasgar a ilha nem o jogo.
+pub fn prioridade_baixa() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
 }
 
 /// Pasta do usuário.
@@ -147,6 +202,8 @@ pub fn list(dir: &Path, onedrive: &[PathBuf]) -> Result<Vec<Entry>, String> {
         std::io::ErrorKind::NotFound => "Pasta não encontrada".to_string(),
         _ => e.to_string(),
     })?;
+    // fora do OneDrive (quase sempre) nem compara caminho por caminho
+    let onedrive = if onedrive.iter().any(|r| dentro_de(dir, r) || dentro_de(r, dir)) { onedrive } else { &[] };
     let mut out = Vec::new();
     for de in rd.flatten() {
         // metadata() do DirEntry no Windows vem da própria listagem: não abre o

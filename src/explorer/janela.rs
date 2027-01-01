@@ -150,6 +150,12 @@ pub(super) fn create(accent: Color) -> windows::core::Result<()> {
             preview_path: None,
             preview_kind: PreviewKind::Nothing,
             error: None,
+            erro_visto: None,
+            digitado: None,
+            pasta_ruim: None,
+            lendo: None,
+            espiando: None,
+            mudou: None,
             onedrive_roots: onedrive.iter().map(|(_, p)| p.clone()).collect(),
             side: std::rc::Rc::new(Vec::new()),
             watch_stop: 0,
@@ -314,6 +320,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // o menu do Windows pode chamar a janela de volta: não segura o estado durante o menu
             let target = with_win(hwnd, |e| {
+                e.desistir_de_abrir();
                 let h = e.hit(x, y);
                 match h {
                     Some(Hit::Row(i)) if !e.multi.contains(&i) => e.set_single(i),
@@ -447,6 +454,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
         }
+        // Alt+P e Alt+D já foram tratados: o Windows procuraria um menu e apitaria
+        WM_SYSCHAR if matches!(wp.0 as u8 | 0x20, b'p' | b'd') => return LRESULT(0),
         WM_SYSKEYDOWN => {
             if with_win(hwnd, |e| e.key(wp.0 as u16, true)).unwrap_or(false) {
                 return LRESULT(0);
@@ -463,7 +472,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(hwnd, wp.0);
             match wp.0 {
                 T_REFRESH => {
-                    with_win(hwnd, |e| e.refresh());
+                    // renomeando: a lista não muda de lugar embaixo do campo
+                    with_win(hwnd, |e| if matches!(e.edit, Some(Edit::Rename(_) | Edit::Batch)) { e.timer(T_REFRESH, 500) } else { e.refresh() });
+                }
+                T_LISTA => {
+                    if with_win(hwnd, |e| e.lista_chegou()).is_none() {
+                        SetTimer(hwnd, T_LISTA, 200, None);
+                    }
+                }
+                T_ERRO => {
+                    if with_win(hwnd, |e| e.erro_venceu()).is_none() {
+                        SetTimer(hwnd, T_ERRO, 1000, None);
+                    }
                 }
                 T_DEVICES => {
                     with_win(hwnd, |e| reler_dispositivos(e));
@@ -595,6 +615,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let r = *Box::from_raw(lp.0 as *mut super::icones::Resposta);
             entregar_icones(hwnd, Some(r));
         }
+        // com a janela ocupada, o T_LISTA confere depois
+        WM_LISTA => {
+            with_win(hwnd, |e| e.lista_chegou());
+        }
         WM_SIZES => {
             with_win(hwnd, |e| e.invalidate());
         }
@@ -619,7 +643,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let gen = wp.0 as u64;
             with_win(hwnd, |e| {
                 if e.watch_gen == gen {
-                    SetTimer(hwnd, T_REFRESH, 250, None);
+                    e.pasta_mudou();
                 }
             });
         }

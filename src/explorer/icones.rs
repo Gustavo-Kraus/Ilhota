@@ -91,7 +91,12 @@ impl Carregador {
     #[cfg(windows)]
     pub fn new(hwnd: HWND) -> Carregador {
         let h = hwnd.0 as isize;
-        Self::com(move |f, g| trabalhar(f, g, h))
+        Self::com(move |f, g| {
+            // a miniatura de um vídeo leva segundos: os ícones têm uma thread só deles
+            let (f2, g2) = (f.clone(), g.clone());
+            let _ = std::thread::Builder::new().name("explorer-icones-2".into()).spawn(move || trabalhar(f2, g2, h, true));
+            trabalhar(f, g, h, false)
+        })
     }
 
     /// Com o corpo da thread que atende os pedidos.
@@ -115,7 +120,7 @@ impl Carregador {
             Pedido::Icone { .. } => f.icones.push_back((ger, chave.to_string(), p)),
             Pedido::Miniatura { .. } => f.miniaturas.push_back((ger, chave.to_string(), p)),
         }
-        cv.notify_all(); // no Linux há uma thread só de ícones: acordar uma podia ser a errada
+        cv.notify_all(); // há uma thread só de ícones: acordar uma podia ser a errada
     }
 
     pub fn pendente(&self, chave: &str) -> bool {
@@ -171,14 +176,29 @@ pub(super) fn proximo(filas: &Fila, ger: &AtomicU64, so_icones: bool) -> Option<
 }
 
 #[cfg(windows)]
-fn trabalhar(filas: Fila, ger: Arc<AtomicU64>, hwnd: isize) {
+fn trabalhar(filas: Fila, ger: Arc<AtomicU64>, hwnd: isize, so_icones: bool) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
     }
-    while let Some((g, chave, p)) = proximo(&filas, &ger, false) {
+    while let Some((g, chave, p)) = proximo(&filas, &ger, so_icones) {
         let r = match p {
             Pedido::Icone { path, is_dir, real, ext } => {
-                let (icone, tipo) = shell::icon_and_type(&path, is_dir, real);
+                // o SHGetFileInfo falha à toa com duas threads nele ao mesmo tempo, e o ícone
+                // que falha não é pedido de novo: um por vez, e tenta mais duas (a janela e a
+                // dock também o chamam)
+                static VEZ: Mutex<()> = Mutex::new(());
+                let (icone, tipo) = {
+                    let _vez = VEZ.lock().unwrap();
+                    let mut r = shell::icon_and_type(&path, is_dir, real);
+                    for _ in 0..2 {
+                        if r.0.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        r = shell::icon_and_type(&path, is_dir, real);
+                    }
+                    r
+                };
                 let tipo = ext.filter(|_| !tipo.is_empty()).map(|e| (e, tipo));
                 Resposta { chave, ger: g, icone, bitmap: None, tipo }
             }

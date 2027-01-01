@@ -171,11 +171,13 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
   Seleção múltipla (Ctrl/Shift+clique, Ctrl+A, Shift+setas), arrastar e soltar (para
   fora, para pastas e para dentro), lista ou grade com miniaturas, abas.
   Atalhos: Enter, Backspace, Alt+←/→, F2, F5, Del, Ctrl+C/X/V, Ctrl+A, Ctrl+Shift+N,
-  Ctrl+L, Ctrl+F, Ctrl+H (ocultos), Ctrl+P/Alt+P (prévia), Esc (fecha a prévia),
-  Ctrl+T/Ctrl+W/Ctrl+Tab (abas), clique do meio abre pasta em aba nova,
-  Alt+Enter (propriedades).
-  Barra de endereço: Ctrl+C copia o caminho, Ctrl+V cola e abre (ou botão direito).
-  Busca nas subpastas (Enter na caixa de busca) e Acesso rápido igual ao do Windows.
+  Ctrl+Shift+A (inverte a seleção), Ctrl+Shift+C (copia o caminho), Ctrl+L/Alt+D, Ctrl+F, Ctrl+H (ocultos), Ctrl+P/Alt+P (prévia), Esc (fecha a prévia),
+  Ctrl+T/Ctrl+W/Ctrl+Tab (abas), Ctrl+Shift+T (reabre a aba fechada), clique do meio
+  abre pasta em aba nova, Alt+Enter (propriedades), Ctrl+roda (lista ou miniaturas).
+  Digitar o começo de um nome pula para ele.
+  Barra de endereço: Ctrl+C copia o caminho, Ctrl+V cola e abre (ou botão direito);
+  `cmd`, `powershell`, `pwsh` ou `wt` abre o terminal na pasta (Windows).
+  Busca nas subpastas (Enter na caixa de busca; aceita `*.pdf`) e Acesso rápido igual ao do Windows.
 - Ilha fechada viva: as barrinhas dançam no ritmo do som que está saindo, o selo do
   Claude respira, os pontinhos fazem onda e a troca música ↔ Claude desliza. Só roda
   enquanto algo toca ou o Claude trabalha (desligue em Comportamento → "Animações na

@@ -4,14 +4,24 @@
 use super::*;
 #[cfg(windows)]
 use super::janela::caption_ht;
-use std::collections::HashSet;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::time::Duration;
+
+/// Quanto a janela espera uma pasta antes de mostrar "Carregando" e seguir viva. Quase
+/// toda pasta do disco responde antes, e aí nada pisca.
+const ESPERA: Duration = Duration::from_millis(120);
 
 impl Explorer {
     // ---------- abas ----------
 
     pub(super) fn save_tab(&mut self) {
-        let focus = self.focused().map(|e| e.path.clone());
-        self.tabs[self.active] = TabState { path: self.path.clone(), back: self.back.clone(), fwd: self.fwd.clone(), scroll: self.scroll, focus };
+        let mut focus = self.focused().map(|e| e.path.clone());
+        let mut scroll = self.scroll;
+        // a aba ainda não carregou: guarda o lugar para onde ela ia voltar
+        if let Some(Leitura { abrir: Some((_, false)), depois, .. }) = &self.lendo {
+            (focus, scroll) = (depois.foco.clone(), depois.scroll.unwrap_or(0.0));
+        }
+        self.tabs[self.active] = TabState { path: self.path.clone(), back: self.back.clone(), fwd: self.fwd.clone(), scroll, focus };
     }
 
     pub(super) fn switch_tab(&mut self, i: usize) {
@@ -24,18 +34,7 @@ impl Explorer {
         self.back = t.back;
         self.fwd = t.fwd;
         self.navigate(t.path, false);
-        self.restaura_foco(t.focus);
-        self.scroll = t.scroll.min(self.max_scroll());
-        self.invalidate();
-    }
-
-    /// Seleciona de volta o item que estava em foco quando a aba foi deixada.
-    fn restaura_foco(&mut self, focus: Option<PathBuf>) {
-        if let Some(f) = focus {
-            if let Some(i) = self.view.iter().position(|&k| self.all[k].path == f) {
-                self.set_single(i);
-            }
-        }
+        self.quando_listar(Depois { foco: t.focus, scroll: Some(t.scroll), ..Default::default() });
     }
 
     pub(super) fn new_tab(&mut self, path: Option<PathBuf>) {
@@ -50,11 +49,16 @@ impl Explorer {
     }
 
     pub(super) fn close_tab(&mut self, i: usize) {
+        self.save_tab();
+        let mut f = FECHADAS.lock().unwrap();
+        f.push(self.tabs[i].clone());
+        let sobra = f.len().saturating_sub(20);
+        f.drain(..sobra);
+        drop(f);
         if self.tabs.len() <= 1 {
             self.pedir_fechar();
             return;
         }
-        self.save_tab();
         self.tabs.remove(i);
         let next = if i < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
         self.active = next.min(self.tabs.len() - 1);
@@ -62,8 +66,15 @@ impl Explorer {
         self.back = t.back;
         self.fwd = t.fwd;
         self.navigate(t.path, false);
-        self.restaura_foco(t.focus);
-        self.scroll = t.scroll.min(self.max_scroll());
+        self.quando_listar(Depois { foco: t.focus, scroll: Some(t.scroll), ..Default::default() });
+    }
+
+    /// Ctrl+Shift+T: a última aba fechada volta, com o histórico dela.
+    pub(super) fn reabrir_aba(&mut self) {
+        let Some(t) = FECHADAS.lock().unwrap().pop() else { return };
+        self.new_tab(t.path);
+        (self.back, self.fwd) = (t.back, t.fwd);
+        self.quando_listar(Depois { foco: t.focus, scroll: Some(t.scroll), ..Default::default() });
     }
 
     pub(super) fn tab_title(t: &Option<PathBuf>) -> String {
@@ -199,14 +210,91 @@ impl Explorer {
         self.sort = key;
         self.desc = desc;
         *LAST_SORT.lock().unwrap() = Some((self.sort, self.desc));
-        let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
-        let focus = self.focused().map(|e| e.path.clone());
         self.resort();
-        self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
-        self.sel = focus.and_then(|p| self.view.iter().position(|&k| self.all[k].path == p));
         self.invalidate();
     }
 
+    /// Lê a pasta numa thread. `Err`: ainda não respondeu (rede caída, disco acordando).
+    fn ler(&self, dir: &Path) -> Result<Lista, Receiver<Lista>> {
+        // celular: o shell só responde na thread da janela
+        if fs::is_shell(dir) {
+            return Ok(fs::list(dir, &self.onedrive_roots));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, roots, avisa) = (dir.to_path_buf(), self.onedrive_roots.clone(), self.avisador());
+        let th = std::thread::Builder::new().name("explorer-lista".into()).spawn(move || {
+            let _ = tx.send(fs::list(&d, &roots));
+            avisa(WM_LISTA, 0);
+        });
+        if th.is_err() {
+            return Ok(fs::list(dir, &self.onedrive_roots));
+        }
+        // o desenho de teste precisa da lista pronta
+        #[cfg(windows)]
+        let espera = if OFFSCREEN.with(|o| o.get()) { Duration::from_secs(60) } else { ESPERA };
+        #[cfg(target_os = "linux")]
+        let espera = ESPERA;
+        match rx.recv_timeout(espera) {
+            Ok(r) => Ok(r),
+            Err(RecvTimeoutError::Timeout) => Err(rx),
+            Err(RecvTimeoutError::Disconnected) => Ok(Err("Não deu para ler a pasta".into())),
+        }
+    }
+
+    fn esperar(&mut self, rx: Receiver<Lista>, abrir: Option<(PathBuf, bool)>) {
+        self.lendo = Some(Leitura { rx, abrir, depois: Depois::default(), de_novo: false });
+        self.timer(T_LISTA, 500);
+        self.invalidate();
+    }
+
+    /// Faz isto agora, ou quando a pasta que está sendo lida chegar.
+    pub(super) fn quando_listar(&mut self, d: Depois) {
+        if let Some(l) = &mut self.lendo {
+            l.depois = d;
+            return;
+        }
+        let achou = d.foco.is_some_and(|f| self.selecionar_caminho(&f));
+        // digitando em outro campo: não toma o teclado
+        if achou && d.renomear && self.edit.is_none() {
+            self.begin_rename();
+        }
+        if let Some(s) = d.scroll {
+            self.scroll = s.min(self.max_scroll());
+        }
+        if d.escolher {
+            self.pick_seguir();
+        }
+        self.invalidate();
+    }
+
+    /// Confere se chegou o que estava sendo lido (pasta ou prévia de pasta).
+    pub(super) fn lista_chegou(&mut self) {
+        self.espiada_chegou();
+        let r = match self.lendo.as_ref().map(|l| l.rx.try_recv()) {
+            Some(Ok(r)) => Some(r),
+            Some(Err(TryRecvError::Disconnected)) => Some(Err("Não deu para ler a pasta".into())),
+            Some(Err(TryRecvError::Empty)) | None => None,
+        };
+        // só tira a leitura daqui se ela terminou
+        if let Some((r, l)) = r.and_then(|r| Some((r, self.lendo.take()?))) {
+            match l.abrir {
+                Some((p, push)) => self.entrar(Some(p), push, r),
+                None => self.relida(r),
+            }
+            if l.de_novo && l.depois.foco.is_some() {
+                self.refresh(); // o item esperado pode ter nascido depois desta leitura
+            } else if l.de_novo {
+                self.timer(T_REFRESH, 300); // pasta lenta que muda sem parar: com um respiro
+            }
+            self.quando_listar(l.depois);
+        }
+        if self.lendo.is_some() || self.espiando.is_some() {
+            self.timer(T_LISTA, 500);
+        }
+    }
+
+    /// Abre a pasta (`None` = Este Computador). `push`: entra no histórico e, se ela não
+    /// abrir, fica onde está.
     pub(super) fn navigate(&mut self, to: Option<PathBuf>, push: bool) {
         let to = to.map(|p| normalize(&p));
         // unidade ainda não montada: monta e volta aqui com a pasta dela
@@ -214,12 +302,25 @@ impl Explorer {
         if to.as_deref().is_some_and(|p| self.montar(p)) {
             return;
         }
-        let (list, err) = match &to {
-            Some(p) => match fs::list(p, &self.onedrive_roots) {
-                Ok(l) => (l, None),
-                Err(e) => (Vec::new(), Some(e)),
-            },
-            None => (Vec::new(), None),
+        self.lendo = None;
+        let Some(p) = to else { return self.entrar(None, push, Ok(Vec::new())) };
+        match self.ler(&p) {
+            Ok(r) => self.entrar(Some(p), push, r),
+            Err(rx) => {
+                if !push {
+                    // a aba já é a nova: não pode mostrar os arquivos da outra
+                    self.trocar(Some(p.clone()), Vec::new(), None);
+                }
+                self.esperar(rx, Some((p, push)));
+            }
+        }
+    }
+
+    /// A pasta foi lida: passa a ser a atual.
+    pub(super) fn entrar(&mut self, to: Option<PathBuf>, push: bool, lista: Lista) {
+        let (list, err) = match lista {
+            Ok(l) => (l, None),
+            Err(e) => (Vec::new(), Some(e)),
         };
         if err.is_some() && push {
             // não sai da pasta atual: só avisa
@@ -227,14 +328,32 @@ impl Explorer {
             self.invalidate();
             return; // a busca nas subpastas continua: nada mudou de pasta
         }
-        self.stop_deep();
-        self.look = false;
         if push && self.path != to {
             self.back.push(self.path.clone());
             self.fwd.clear();
         }
+        self.trocar(to, list, err);
+        self.start_sizes();
+        self.check_cleanup();
+        self.watch();
+        self.refresh_caches();
+        if let Some(p) = &self.path {
+            // dentro de celular não vai para "Recentes" (o caminho some quando o aparelho sai)
+            if !fs::is_shell(p) {
+                batch::remember_folder(p);
+            }
+            self.rebuild_side();
+        }
+    }
+
+    /// Troca o que a aba mostra, sem ir ao disco.
+    fn trocar(&mut self, to: Option<PathBuf>, list: Vec<Entry>, err: Option<String>) {
+        self.stop_deep();
+        self.look = false;
+        self.digitado = None;
         self.path = to;
         self.all = list;
+        self.pasta_ruim = err.clone();
         self.error = err;
         if self.path.is_none() {
             self.drives = fs::drives();
@@ -244,23 +363,13 @@ impl Explorer {
             self.edit = None;
         }
         self.clear_sel();
+        self.press = None;
         self.scroll = 0.0;
         self.r_clear_thumbs();
         self.icones.nova_geracao();
         self.resort();
-        self.start_sizes();
-        self.check_cleanup();
-        self.watch();
         self.close_preview();
         *LAST_PATH.lock().unwrap() = self.path.clone();
-        self.refresh_caches();
-        if let Some(p) = &self.path {
-            // dentro de celular não vai para "Recentes" (o caminho some quando o aparelho sai)
-            if !fs::is_shell(p) {
-                batch::remember_folder(p);
-            }
-            self.rebuild_side();
-        }
         self.tabs[self.active].path = self.path.clone();
         self.set_title();
         self.invalidate();
@@ -297,9 +406,7 @@ impl Explorer {
             Some(p) => {
                 self.navigate(Some(p), true);
                 // seleciona a pasta de onde viemos, como o Explorer
-                if let Some(i) = self.view.iter().position(|&k| self.all[k].path == cur) {
-                    self.set_single(i);
-                }
+                self.quando_listar(Depois { foco: Some(cur), ..Default::default() });
             }
             None => self.navigate(None, true), // raiz do disco ou aparelho → Este Computador
         }
@@ -307,39 +414,75 @@ impl Explorer {
 
     pub(super) fn refresh(&mut self) {
         self.refresh_caches();
+        #[cfg(windows)]
+        {
+            self.mudou = None;
+        }
         if self.deep.is_some() {
             // na busca nas subpastas a lista é de resultados: só tira o que foi apagado daqui
+            let m = self.marcas();
             self.all.retain(|e| fs::is_shell(&e.path) || fs::existe(&e.path));
-            self.resort();
+            self.reordena();
+            self.remarca(m);
             self.invalidate();
             return;
         }
-        let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
-        let focus = self.focused().map(|e| e.path.clone());
-        if let Some(p) = self.path.clone() {
-            match fs::list(&p, &self.onedrive_roots) {
-                Ok(l) => {
-                    self.all = l;
-                    // no Linux o aviso sai pelo prazo dele (janela_linux.rs), não pela releitura
-                    #[cfg(windows)]
-                    {
-                        self.error = None;
-                    }
-                }
-                Err(e) => self.error = Some(e),
-            }
-        } else {
-            self.drives = fs::drives();
+        // uma leitura por vez: com a pasta lenta, os pedidos não se acumulam
+        if let Some(l) = &mut self.lendo {
+            l.de_novo = true;
+            return;
         }
-        self.resort();
-        self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
-        self.sel = focus.and_then(|f| self.view.iter().position(|&k| self.all[k].path == f));
+        let Some(p) = self.path.clone() else {
+            self.drives = fs::drives();
+            return self.relida(Ok(Vec::new()));
+        };
+        match self.ler(&p) {
+            Ok(r) => self.relida(r),
+            Err(rx) => self.esperar(rx, None),
+        }
+    }
+
+    /// A pasta atual foi lida de novo: troca a lista sem perder seleção nem edição.
+    fn relida(&mut self, lista: Lista) {
+        let m = self.marcas();
+        match lista {
+            Ok(l) => {
+                self.all = l;
+                // o aviso de "não abre" sai; os outros têm o prazo deles
+                if self.pasta_ruim.take().is_some_and(|r| self.error.as_ref() == Some(&r)) {
+                    self.error = None;
+                }
+            }
+            Err(e) => {
+                self.pasta_ruim = Some(e.clone());
+                self.error = Some(e);
+            }
+        }
+        self.reordena();
+        self.remarca(m);
         if self.sel.is_none() {
             self.sel = self.multi.iter().next().copied();
         }
         self.start_sizes();
         self.check_cleanup();
         self.invalidate();
+    }
+
+    /// Passou o prazo do aviso: fica só o que continua errado.
+    pub(super) fn erro_venceu(&mut self) {
+        // "Compactando…" fica até terminar
+        if self.arquivo.is_none() {
+            self.error = self.pasta_ruim.clone();
+        }
+        self.invalidate();
+    }
+
+    /// Algo mudou na pasta: relê depois de uma pausa (rajada), mas nunca mais de 1 s depois
+    /// do primeiro aviso, senão um download em andamento adiaria a releitura para sempre.
+    #[cfg(windows)]
+    pub(super) fn pasta_mudou(&mut self) {
+        let passou = self.mudou.get_or_insert_with(std::time::Instant::now).elapsed().as_millis() as u32;
+        self.timer(T_REFRESH, 1000u32.saturating_sub(passou).clamp(10, 250));
     }
 
     /// Na pasta Downloads: instaladores velhos e zips já extraídos.
@@ -410,4 +553,211 @@ fn normalize(p: &Path) -> PathBuf {
         return PathBuf::from(format!("{s}\\"));
     }
     p.to_path_buf()
+}
+
+#[cfg(all(test, windows))]
+mod testes {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    /// Um explorador de verdade numa janela que nunca aparece, aberto numa pasta nova com
+    /// estes arquivos.
+    fn com_janela(nome: &str, arquivos: &[&str], f: impl FnOnce(&mut Explorer, &Path)) {
+        let dir = std::env::temp_dir().join(format!("ilhota-teste-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for a in arquivos {
+            std::fs::write(dir.join(a), a).unwrap();
+        }
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        batch::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+        OFFSCREEN.with(|o| o.set(true));
+        create([0.0, 0.5, 1.0, 1.0]).unwrap();
+        let hwnd = front_hwnd().unwrap();
+        with_win(hwnd, |e| {
+            e.navigate(Some(dir.clone()), true);
+            e.sort_by(SortKey::Name, false);
+            f(e, &dir);
+        })
+        .unwrap();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn foco(e: &Explorer) -> &str {
+        e.focused().map_or("", |x| x.name.as_str())
+    }
+
+    fn lendo(e: &mut Explorer, abrir: Option<(PathBuf, bool)>) -> std::sync::mpsc::Sender<Lista> {
+        let (tx, rx) = channel();
+        e.lendo = Some(Leitura { rx, abrir, depois: Depois::default(), de_novo: false });
+        tx
+    }
+
+    #[test]
+    fn selecao_e_renomear_seguem_o_arquivo() {
+        com_janela("marcas", &["b.txt", "c.txt", "d.txt"], |e, dir| {
+            e.selecionar_caminho(&dir.join("c.txt"));
+            e.click_item(2, true, false); // c e d
+            e.anchor = Some(1);
+            e.begin_rename(); // no d
+            e.multi = [1, 2].into();
+            // chegam itens que entram na frente (busca nas subpastas, download...)
+            std::fs::write(dir.join("a.txt"), "").unwrap();
+            e.refresh();
+            assert_eq!(foco(e), "d.txt");
+            assert_eq!(e.edit, Some(Edit::Rename(3)));
+            assert_eq!(e.selected_paths(), [dir.join("c.txt"), dir.join("d.txt")]);
+            // outra ordem: os mesmos arquivos
+            e.sort_by(SortKey::Name, true);
+            assert_eq!((foco(e), e.edit), ("d.txt", Some(Edit::Rename(0))));
+            assert_eq!(e.selected_paths().len(), 2);
+            // confirma: renomeia o d, não o que está no lugar dele
+            e.text = "z.txt".into();
+            e.commit_rename();
+            assert!(dir.join("z.txt").exists() && !dir.join("d.txt").exists() && dir.join("a.txt").exists());
+            assert_eq!(foco(e), "z.txt");
+            // apagado por fora enquanto renomeava: a edição acaba, não passa para o vizinho
+            e.begin_rename();
+            std::fs::remove_file(dir.join("z.txt")).unwrap();
+            e.refresh();
+            assert_eq!((e.edit, foco(e)), (None, ""));
+        });
+    }
+
+    #[test]
+    fn clique_que_confirma_o_nome_pega_o_item_clicado() {
+        com_janela("clique", &["a.txt", "b.txt", "c.txt"], |e, dir| {
+            e.selecionar_caminho(&dir.join("a.txt"));
+            e.begin_rename();
+            e.text = "z.txt".into();
+            e.draw();
+            let _ = e.r.save_png(&dir.join("q.png").to_string_lossy());
+            let r = e.hits.iter().find(|(_, h)| *h == Hit::Row(1)).unwrap().0;
+            e.mouse_down(r.x + 60.0, r.y + r.h / 2.0);
+            assert!(dir.join("z.txt").exists());
+            assert_eq!(e.selected_paths(), [dir.join("b.txt")]);
+        });
+    }
+
+    #[test]
+    fn pasta_lenta_nao_troca_antes_de_chegar() {
+        com_janela("lenta", &["a.txt"], |e, dir| {
+            let sub = dir.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("x.txt"), "").unwrap();
+            e.refresh();
+            let tx = lendo(e, Some((sub.clone(), true)));
+            e.quando_listar(Depois { foco: Some(sub.join("x.txt")), ..Default::default() });
+            e.lista_chegou();
+            assert_eq!(e.path.as_deref(), Some(dir), "ainda não chegou: fica onde está");
+            e.draw();
+            let _ = e.r.save_png(&dir.join("q.png").to_string_lossy());
+            tx.send(fs::list(&sub, &[])).unwrap();
+            e.lista_chegou();
+            assert_eq!((e.path.as_deref(), foco(e)), (Some(sub.as_path()), "x.txt"));
+            assert!(e.lendo.is_none());
+            e.go_back();
+            assert_eq!(e.path.as_deref(), Some(dir));
+            // não abriu: avisa e continua na pasta
+            let tx = lendo(e, Some((sub.clone(), true)));
+            tx.send(Err("Pasta não encontrada".into())).unwrap();
+            e.lista_chegou();
+            assert_eq!((e.path.as_deref(), e.error.as_deref()), (Some(dir), Some("Pasta não encontrada")));
+            // o aviso não some com a releitura, só com o prazo
+            e.refresh();
+            assert!(e.error.is_some());
+            e.erro_venceu();
+            assert!(e.error.is_none());
+        });
+    }
+
+    #[test]
+    fn reabre_a_aba_fechada_e_espia_pasta() {
+        com_janela("abas", &["a.txt", "b.txt"], |e, dir| {
+            let sub = dir.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("x.txt"), "").unwrap();
+            e.new_tab(Some(sub.clone()));
+            e.navigate(Some(dir.to_path_buf()), true);
+            e.selecionar_caminho(&dir.join("b.txt"));
+            e.close_tab(1);
+            assert_eq!(e.tabs.len(), 1);
+            e.reabrir_aba();
+            assert_eq!((e.tabs.len(), e.active, e.path.as_deref(), foco(e)), (2, 1, Some(dir), "b.txt"));
+            e.go_back();
+            assert_eq!(e.path.as_deref(), Some(sub.as_path()), "o histórico voltou junto");
+            e.go_up();
+            assert_eq!(foco(e), "sub");
+            e.update_preview(false);
+            assert!(matches!(&e.preview_kind, PreviewKind::Folder(p) if p.files == 1));
+            e.inverter_selecao();
+            assert_eq!(e.selected_paths(), [dir.join("a.txt"), dir.join("b.txt")]);
+        });
+    }
+
+    #[test]
+    fn clique_vence_a_selecao_que_estava_a_espera() {
+        com_janela("espera", &["a.txt", "b.txt"], |e, dir| {
+            let tx = lendo(e, None);
+            e.quando_listar(Depois { foco: Some(dir.join("b.txt")), renomear: true, ..Default::default() });
+            e.click_item(0, false, false);
+            tx.send(fs::list(dir, &[])).unwrap();
+            e.lista_chegou();
+            assert_eq!((foco(e), e.edit), ("a.txt", None));
+            let pai = dir.parent().unwrap().to_path_buf();
+            let tx = lendo(e, Some((pai.clone(), true)));
+            e.quando_listar(Depois { foco: Some(dir.to_path_buf()), ..Default::default() });
+            e.click_item(1, false, false);
+            tx.send(fs::list(&pai, &[])).unwrap();
+            e.lista_chegou();
+            assert_eq!((e.path.as_deref(), e.selected_paths().len()), (Some(pai.as_path()), 0));
+        });
+    }
+
+    /// Endereço reservado para documentação: ninguém responde, como um servidor desligado.
+    #[test]
+    #[ignore = "usa a rede"]
+    fn servidor_desligado_nao_trava() {
+        com_janela("rede", &["a.txt"], |e, _| {
+            OFFSCREEN.with(|o| o.set(false));
+            let mut mede = |nome: &str, f: &mut dyn FnMut(&mut Explorer)| {
+                let t = std::time::Instant::now();
+                f(e);
+                let d = t.elapsed();
+                println!("{nome}: {d:?}, lendo: {}", e.lendo.is_some());
+                assert!(d < Duration::from_millis(600), "{nome} travou: {d:?}");
+                assert!(e.lendo.is_some(), "falhou rápido: não provou nada");
+            };
+            mede("entrar", &mut |e| e.navigate(Some(r"\\192.0.2.1\x".into()), true));
+            mede("desenhar", &mut |e| e.draw());
+            mede("aba", &mut |e| e.navigate(Some(r"\\192.0.2.1\y\z".into()), false));
+            mede("desenhar a aba", &mut |e| e.draw());
+            mede("atualizar", &mut |e| e.refresh());
+            OFFSCREEN.with(|o| o.set(true));
+        });
+    }
+
+    #[test]
+    fn releitura_lenta_nao_acumula() {
+        com_janela("fila", &["a.txt"], |e, dir| {
+            let tx = lendo(e, None);
+            let velha = fs::list(dir, &[]);
+            std::fs::write(dir.join("b.txt"), "").unwrap();
+            e.refresh(); // chegou pedido no meio: não começa outra leitura
+            assert!(e.lendo.as_ref().unwrap().de_novo);
+            e.quando_listar(Depois { foco: Some(dir.join("b.txt")), ..Default::default() });
+            tx.send(velha).unwrap();
+            e.lista_chegou();
+            assert_eq!((e.view.len(), foco(e)), (2, "b.txt"));
+            // começou a renomear: a pasta que ia abrir desiste
+            let _tx = lendo(e, Some((dir.join("x"), true)));
+            e.begin_rename();
+            assert!(e.lendo.is_none() && matches!(e.edit, Some(Edit::Rename(_))));
+        });
+    }
 }

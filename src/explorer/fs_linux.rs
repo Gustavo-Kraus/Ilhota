@@ -28,6 +28,20 @@ pub fn existe(p: &Path) -> bool {
     p.symlink_metadata().is_ok()
 }
 
+/// É uma pasta que existe? A da rede conta como existente: perguntar a um servidor
+/// desligado trava a janela (ao abrir, a lista diz se não deu).
+pub fn pasta_ou_rede(p: &Path) -> bool {
+    super::unidades::de(p).is_some_and(|m| m.rede()) || p.is_dir()
+}
+
+/// Esta thread abaixo do normal: usa o que estiver livre sem engasgar a ilha nem o jogo.
+pub fn prioridade_baixa() {
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, 5);
+    }
+}
+
 /// Para comparar caminhos: aqui maiúscula e minúscula são diferentes.
 pub fn chave(p: &Path) -> String {
     p.to_string_lossy().into_owned()

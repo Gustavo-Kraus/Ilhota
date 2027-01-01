@@ -2,17 +2,21 @@
 //! campos (endereço, busca, renomear).
 
 use super::*;
-use std::collections::HashSet;
 
 impl Explorer {
     // ---------- entrada ----------
 
     pub(super) fn mouse_down(&mut self, x: f32, y: f32) {
         let (ctrl, shift) = self.ctrl_shift();
-        let hit = self.hit(x, y);
+        let mut hit = self.hit(x, y);
         if let Some(Edit::Rename(_)) = self.edit {
             if !matches!(hit, Some(Hit::Row(i)) if Some(Edit::Rename(i)) == self.edit) {
+                // confirmar muda a ordem da lista: o clique continua sendo do item que estava ali
+                let clicado = if let Some(Hit::Row(i)) = hit { self.view.get(i).map(|&k| self.all[k].path.clone()) } else { None };
                 self.commit_rename();
+                if let Some(p) = clicado {
+                    hit = self.view.iter().position(|&k| self.all[k].path == p).map(Hit::Row);
+                }
             }
         } else if self.edit.is_some() && !matches!(hit, Some(Hit::Address) | Some(Hit::Search) | Some(Hit::PickName)) {
             self.edit = None;
@@ -130,15 +134,12 @@ impl Explorer {
                     self.desc = matches!(k, SortKey::Modified | SortKey::Size);
                 }
                 *LAST_SORT.lock().unwrap() = Some((self.sort, self.desc));
-                let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
-                let focus = self.focused().map(|e| e.path.clone());
                 self.resort();
-                self.multi = self.view.iter().enumerate().filter(|(_, &k)| keep.contains(&self.all[k].path)).map(|(i, _)| i).collect();
-                self.sel = focus.and_then(|p| self.view.iter().position(|&k| self.all[k].path == p));
             }
             Some(Hit::Row(i)) => {
                 // clicar num item já selecionado (sem Ctrl/Shift) pode ser o começo de um arrasto
                 if self.multi.contains(&i) && !ctrl && !shift {
+                    self.esquece_espera();
                     self.sel = Some(i);
                 } else {
                     self.click_item(i, ctrl, shift);
@@ -149,6 +150,7 @@ impl Explorer {
             Some(Hit::Drive(i)) => self.set_single(i),
             Some(Hit::Content) => {
                 if !ctrl {
+                    self.esquece_espera();
                     self.clear_sel();
                     self.timer(T_PREVIEW, 60);
                 }
@@ -217,6 +219,13 @@ impl Explorer {
         self.press = None;
         let folder = self.path.clone()?;
         let items = self.selected_paths();
+        // busca e cesta: o arrasto do Windows procura todos na pasta do primeiro
+        #[cfg(windows)]
+        if self.deep.is_some() && !shell::mesma_pasta(&items) {
+            self.error = Some("Os itens estão em pastas diferentes".into());
+            self.invalidate();
+            return None;
+        }
         (!items.is_empty()).then_some((folder, items))
     }
 
@@ -295,6 +304,13 @@ impl Explorer {
             self.invalidate();
             return;
         }
+        // Ctrl+roda: miniaturas (para cima) ou lista
+        if self.ctrl_shift().0 {
+            if delta != 0 && (delta > 0) != (self.mode == ViewMode::Grid) {
+                self.toggle_view();
+            }
+            return;
+        }
         let (rh, _) = self.row_metrics(&l);
         let step = rh * if self.grid() { 1.0 } else { 3.0 } * (delta as f32 / 120.0);
         self.scroll = (self.scroll - step).clamp(0.0, self.max_scroll());
@@ -322,20 +338,25 @@ impl Explorer {
         }
     }
 
+    /// No meio de digitar um nome com a lista em foco.
+    fn digitando(&self) -> bool {
+        self.digitado.as_ref().is_some_and(|(_, t)| t.elapsed().as_millis() < 900)
+    }
+
     pub(super) fn char_in(&mut self, ch: u32) {
         let Some(edit) = self.edit else {
-            // digitar com a lista em foco pula para o primeiro nome que começa assim
-            // (o espaço é da visualização rápida)
-            if let Some(c) = char::from_u32(ch).filter(|c| !c.is_control() && *c != ' ') {
-                let c = c.to_lowercase().next().unwrap_or(c);
-                if self.path.is_some() && !self.view.is_empty() {
-                    let start = self.sel.map(|i| i + 1).unwrap_or(0);
-                    let n = self.view.len();
-                    if let Some(i) = (0..n).map(|j| (start + j) % n).find(|&i| self.all[self.view[i]].name.to_lowercase().starts_with(c)) {
-                        self.set_single(i);
-                    }
+            // digitar com a lista em foco pula para o nome que começa assim
+            // (o espaço, fora do meio de um nome, é da visualização rápida)
+            let Some(c) = char::from_u32(ch).filter(|c| !c.is_control() && (*c != ' ' || self.digitando())) else { return };
+            let mut t = if self.digitando() { self.digitado.take().map(|d| d.0).unwrap_or_default() } else { String::new() };
+            t.extend(c.to_lowercase());
+            if self.path.is_some() {
+                let nomes: Vec<&str> = self.view.iter().map(|&k| self.all[k].name.as_str()).collect();
+                if let Some(i) = achar_nome(&nomes, self.sel, &t) {
+                    self.set_single(i);
                 }
             }
+            self.digitado = Some((t, std::time::Instant::now()));
             return;
         };
         match ch {
@@ -343,6 +364,12 @@ impl Explorer {
                 Edit::Address => {
                     let t = limpar_caminho(&self.text).to_string();
                     let d = destino(&t);
+                    #[cfg(windows)]
+                    if d == Destino::Nada && self.abrir_terminal(&t) {
+                        self.edit = None;
+                        self.invalidate();
+                        return;
+                    }
                     if d != Destino::Nada {
                         self.edit = None;
                     }
@@ -409,6 +436,27 @@ impl Explorer {
         self.invalidate();
     }
 
+    /// "cmd", "powershell", "pwsh" ou "wt" digitado no endereço: abre o terminal nesta
+    /// pasta, como no Explorer. Devolve se era um deles.
+    #[cfg(windows)]
+    fn abrir_terminal(&mut self, t: &str) -> bool {
+        use std::os::windows::process::CommandExt;
+        let Some(nome) = ["cmd", "powershell", "pwsh", "wt"].into_iter().find(|n| t.eq_ignore_ascii_case(n)) else { return false };
+        let mut c = std::process::Command::new(format!("{nome}.exe"));
+        if let Some(p) = self.path.as_deref().filter(|p| !fs::is_shell(p)) {
+            c.current_dir(p);
+            if nome == "wt" {
+                // ele abre na pasta do perfil, não na herdada; `;` separa comandos dele
+                c.arg("-d").arg(p.to_string_lossy().replace(';', "\\;"));
+            }
+        }
+        // CREATE_NEW_CONSOLE: a Ilhota não tem console para ele herdar
+        if let Err(e) = c.creation_flags(0x10).spawn() {
+            self.error = Some(format!("Não deu para abrir o {nome}: {}", if e.kind() == std::io::ErrorKind::NotFound { "não está instalado".into() } else { e.to_string() }));
+        }
+        true
+    }
+
     /// Entra na edição do endereço com o caminho atual todo selecionado.
     pub(super) fn editar_endereco(&mut self) {
         self.text = self.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
@@ -446,8 +494,7 @@ impl Explorer {
             Destino::Arquivo(p) => {
                 if let Some(pasta) = p.parent() {
                     self.navigate(Some(pasta.to_path_buf()), true);
-                    self.selecionar_caminho(&p);
-                    self.pick_seguir();
+                    self.quando_listar(Depois { foco: Some(p), escolher: true, ..Default::default() });
                 }
             }
             Destino::Nada => {}
@@ -469,6 +516,7 @@ impl Explorer {
                     }
                 }
                 v if v == 0x50 => self.set_preview_visible(!self.show_preview), // Alt+P (como o Explorer)
+                0x44 => self.editar_endereco(),                                 // Alt+D
                 _ => return false,
             }
             return true;
@@ -550,6 +598,7 @@ impl Explorer {
             v if v == VK_F2.0 => self.begin_rename(),
             v if v == VK_DELETE.0 && shift => self.verb("delete", true),
             v if v == VK_DELETE.0 => self.delete_selected(),
+            v if v == VK_SPACE.0 && self.digitando() => return false, // é do nome: chega em char_in
             v if v == VK_SPACE.0 => {
                 let on = !self.look;
                 self.set_look(on);
@@ -568,12 +617,22 @@ impl Explorer {
                 let next = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
                 self.switch_tab(next);
             }
+            // voltar e avançar do teclado
+            0xA6 => self.go_back(),
+            0xA7 => self.go_fwd(),
+            0x41 if ctrl && shift => self.inverter_selecao(),
             0x41 if ctrl => self.select_all(),
             0x4C if ctrl => self.editar_endereco(),
             0x45 | 0x46 if ctrl => {
                 if self.path.is_some() {
                     self.caret = self.search.chars().count();
                     self.edit = Some(Edit::Search);
+                }
+            }
+            0x43 if ctrl && shift => {
+                let t: Vec<String> = self.selected_paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                if !t.is_empty() {
+                    crate::set_clipboard(&t.join("\n"));
                 }
             }
             0x43 if ctrl => self.verb("copy", true),
@@ -591,6 +650,7 @@ impl Explorer {
                 self.resort();
             }
             0x50 if ctrl => self.set_preview_visible(!self.show_preview),
+            0x54 if ctrl && shift => self.reabrir_aba(),
             0x54 if ctrl => self.new_tab(self.path.clone()),
             0x57 if ctrl => self.close_tab(self.active),
             0x31 if ctrl && shift => {
@@ -625,5 +685,39 @@ impl Explorer {
             p.set_rect(self.preview_host_rect());
         }
         self.invalidate();
+    }
+}
+
+/// Item que começa com o que foi digitado, a partir do que está em foco. A mesma letra
+/// repetida passa pelos nomes que começam com ela.
+fn achar_nome(nomes: &[&str], sel: Option<usize>, t: &str) -> Option<usize> {
+    let n = nomes.len();
+    let c = t.chars().next()?;
+    let busca = |t: &str, de: usize| (0..n).map(|j| (de + j) % n).find(|&i| nomes[i].to_lowercase().starts_with(t));
+    let uma = t.chars().all(|x| x == c);
+    // "aa" pode ser mesmo o começo de um nome ("Aarão")
+    if !uma || t.chars().count() > 1 {
+        if let Some(i) = busca(t, sel.unwrap_or(0)) {
+            return Some(i);
+        }
+    }
+    if uma { busca(c.encode_utf8(&mut [0; 4]), sel.map_or(0, |i| i + 1)) } else { None }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::achar_nome;
+
+    #[test]
+    fn digitar_acha_o_nome() {
+        let n = ["Abacaxi", "amora", "Banana", "bola 2", "bola 3"];
+        assert_eq!(achar_nome(&n, None, "b"), Some(2));
+        assert_eq!(achar_nome(&n, Some(2), "bo"), Some(3)); // segue de onde está
+        assert_eq!(achar_nome(&n, Some(3), "bola 3"), Some(4));
+        assert_eq!(achar_nome(&n, Some(3), "bola"), Some(3)); // já bate: não pula
+        assert_eq!(achar_nome(&n, Some(0), "aa"), Some(1)); // letra repetida: o próximo
+        assert_eq!(achar_nome(&n, Some(1), "aaa"), Some(0));
+        assert_eq!(achar_nome(&n, Some(1), "x"), None);
+        assert_eq!(achar_nome(&[], None, "x"), None);
     }
 }

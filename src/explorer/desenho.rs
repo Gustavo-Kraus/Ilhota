@@ -127,6 +127,12 @@ impl Explorer {
 
     #[cfg(windows)]
     pub(super) fn paint(&mut self, hdc: HDC) {
+        if self.error != self.erro_visto {
+            self.erro_visto = self.error.clone();
+            if self.error.is_some() {
+                self.timer(T_ERRO, 8000);
+            }
+        }
         self.draw();
         if let Err(e) = self.r.present_dc(hdc) {
             eprintln!("explorador present: {e:?}");
@@ -143,6 +149,9 @@ impl Explorer {
         let mut drop_map: Vec<(Rect, PathBuf)> = Vec::new();
         let drop_hover = self.alvo_do_arrasto();
         // pastas com milhares de tipos: limita o cache de ícones
+        if self.r.image_count() > 900 {
+            self.r_clear_thumbs(); // as que estão na tela voltam sozinhas
+        }
         if self.r.image_count() > 900 {
             self.r.clear_images();
             self.preview_kind = match std::mem::replace(&mut self.preview_kind, PreviewKind::Nothing) {
@@ -662,7 +671,8 @@ impl Explorer {
                     self.r.round_rect(Rect::new(tile.x, tile.y + tile.h - 3.0 * s, tile.w, 3.0 * s), 1.5 * s, accent);
                 }
                 let thumb_r = Rect::new(tile.x + (tile.w - THUMB * s) / 2.0, tile.y + 8.0 * s, THUMB * s, THUMB * s);
-                let gkey = format!("g:{}", e.path.display());
+                // a data na chave: o arquivo mudou, a miniatura é outra
+                let gkey = format!("g:{}|{}", e.path.display(), e.modified);
                 let mut drawn = false;
                 if !e.is_dir {
                     // no Linux, sem miniatura fica o ícone
@@ -762,6 +772,7 @@ impl Explorer {
         if count == 0 {
             let msg = match &self.error {
                 Some(e) => e.clone(),
+                None if self.lendo.is_some() => "Carregando…".into(),
                 None if self.deep.as_ref().is_some_and(|d| !d.done) => "Procurando nas subpastas…".into(),
                 None if !self.search.is_empty() => "Nenhum item corresponde à pesquisa".into(),
                 None => "Esta pasta está vazia".into(),
@@ -787,10 +798,15 @@ impl Explorer {
             st = if let Some(lb) = &d.label {
                 format!("{count} {} {lb}", if count == 1 { "item" } else { "itens" })
             } else if d.done {
-                format!("{count} resultado(s) para \"{}\" nas subpastas ({} pastas)", d.query, d.scanned)
+                let fim = if self.all.len() >= busca::MAX_ACHADOS { "só os primeiros: refine a busca".into() } else { plural(d.scanned, "pasta", "pastas") };
+                format!("{count} resultado(s) para \"{}\" nas subpastas ({fim})", d.query)
             } else {
                 format!("Procurando \"{}\"…  {count} até agora, {} pastas vistas", d.query, d.scanned)
             };
+        }
+        // a pasta pedida demora: diz qual é (a atual segue na tela)
+        if let Some((p, true)) = self.lendo.as_ref().and_then(|l| l.abrir.as_ref()) {
+            st = format!("Abrindo {}…", p.file_name().map_or(p.to_string_lossy(), |n| n.to_string_lossy()));
         }
         let ns = self.multi.len();
         if ns > 0 && !computer {
@@ -910,6 +926,7 @@ impl Explorer {
                     self.r.text("Selecione um arquivo", Rect::new(area.x, my + 46.0 * s, area.w, 22.0 * s), 13.5 * s, fg, Align::Center, true);
                     self.r.text("A prévia aparece aqui (espaço abre grande)", Rect::new(area.x, my + 70.0 * s, area.w, 20.0 * s), 11.5 * s, dim, Align::Center, false);
                 }
+                PreviewKind::Lendo => self.r.text("Carregando…", Rect::new(area.x, area.y + area.h * 0.38, area.w, 22.0 * s), 12.5 * s, dim, Align::Center, false),
                 PreviewKind::Handler => {} // o Windows desenha na caixa da prévia
                 PreviewKind::Thumb(k) => {
                     // enquanto a miniatura não chega, a área fica vazia

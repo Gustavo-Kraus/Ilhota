@@ -133,7 +133,7 @@ fn recent_file() -> PathBuf {
 
 /// Últimas pastas abertas no explorador (a mais nova primeiro).
 pub fn recent_folders() -> Vec<PathBuf> {
-    std::fs::read_to_string(recent_file()).unwrap_or_default().lines().map(PathBuf::from).filter(|p| p.is_dir()).collect()
+    std::fs::read_to_string(recent_file()).unwrap_or_default().lines().map(PathBuf::from).filter(|p| super::fs::pasta_ou_rede(p)).collect()
 }
 
 /// Desenho de teste (`--explorer-snapshot`): não grava nada do usuário.
@@ -229,7 +229,8 @@ pub fn batch_names(items: &[PathBuf], base: &str) -> Vec<(PathBuf, PathBuf)> {
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+            // pasta não tem extensão: o ".2" de "Projeto v1.2" é do nome
+            let ext = p.extension().filter(|_| !p.is_dir()).map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
             let n = format!("{:0width$}", i + 1);
             let name = format!("{} ({n}){ext}", base.trim());
             (p.clone(), p.with_file_name(name))
@@ -297,6 +298,28 @@ pub(super) fn unique(p: PathBuf) -> PathBuf {
 pub fn is_image(p: &Path) -> bool {
     let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(e.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "webp" | "heic" | "jfif" | "ico")
+}
+
+/// Converte as imagens destes itens (numa thread). Devolve a pasta delas.
+pub fn converter(items: &[PathBuf], png: bool) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    super::fs::prioridade_baixa();
+    // conta as falhas e guarda o primeiro erro (o último escondia os outros)
+    let (mut total, mut falhas, mut primeiro) = (0, 0, None);
+    for p in items.iter().filter(|p| is_image(p)) {
+        total += 1;
+        if let Err(e) = convert_image(p, png) {
+            falhas += 1;
+            primeiro.get_or_insert(e);
+        }
+    }
+    match primeiro {
+        Some(e) => Err(format!("{falhas} de {total} não converteram: {e}")),
+        None => Ok(items[0].parent().unwrap_or(Path::new("")).to_path_buf()),
+    }
 }
 
 /// Converte para PNG (`png`) ou JPG; o original fica. Devolve o arquivo novo.
@@ -375,6 +398,35 @@ mod tests {
         assert_eq!(sobre_branco(&[0, 0, 0, 0]), vec![255, 255, 255]); // totalmente transparente
         assert_eq!(sobre_branco(&[10, 20, 30, 255]), vec![10, 20, 30]); // opaco: cor intacta
         assert_eq!(sobre_branco(&[0, 0, 0, 128]), vec![127, 127, 127]); // meio-termo
+    }
+
+    #[test]
+    fn renomear_nao_substitui_e_lote_com_ponto() {
+        let d = std::env::temp_dir().join(format!("ilhota-teste-renomear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Projeto v1.2")).unwrap();
+        let (a, b) = (d.join("a.txt"), d.join("b.txt"));
+        std::fs::write(&a, "A").unwrap();
+        std::fs::write(&b, "B").unwrap();
+        assert!(renomear(&a, &b).is_err());
+        assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"A".to_vec(), b"B".to_vec()));
+        // só a caixa mudou
+        renomear(&a, &d.join("A.txt")).unwrap();
+        assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name() == "A.txt"));
+        renomear(&d.join("A.txt"), &a).unwrap();
+        // troca de nomes entre os dois
+        assert_eq!(rename_pairs(&[(a.clone(), b.clone()), (b.clone(), a.clone())]).len(), 2);
+        assert_eq!(std::fs::read(&a).unwrap(), b"B");
+        // caminho comprido
+        let longa = d.join("p".repeat(120)).join("q".repeat(120));
+        if std::fs::create_dir_all(&longa).is_ok() {
+            std::fs::write(longa.join("x"), "").unwrap();
+            renomear(&longa.join("x"), &longa.join("y")).unwrap();
+        }
+        // o ponto do nome de uma pasta não é extensão
+        let r = batch_names(&[d.join("Projeto v1.2"), a], "N");
+        assert_eq!((r[0].1.clone(), r[1].1.clone()), (d.join("N (1)"), d.join("N (2).txt")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

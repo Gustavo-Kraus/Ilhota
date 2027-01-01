@@ -5,7 +5,8 @@
 //! é escrito aqui porque a crate `zip` não aceita dados já comprimidos por fora.
 //! Extrair: a crate `zip` lê, cada thread cuida de uma entrada.
 
-use super::{nome_livre, nome_seguro, prioridade_baixa, threads, Item, PEDACO};
+use super::{nome_livre, nome_seguro, threads, Item, PEDACO};
+use crate::explorer::fs::prioridade_baixa;
 use flate2::{Compress, Compression, FlushCompress, Status};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, FileTimes, OpenOptions};
