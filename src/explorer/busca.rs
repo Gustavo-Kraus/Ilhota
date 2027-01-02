@@ -205,7 +205,10 @@ impl Explorer {
         fs::sort(&mut self.all, self.sort, self.desc, &ty);
         // mesmo corte do início da busca nas subpastas (start_deep), senão a lista esvazia
         let busca = self.busca();
-        self.view = (0..self.all.len()).filter(|&k| (self.show_hidden || !self.all[k].hidden()) && (busca.vazia() || busca.casa(&self.all[k]))).collect();
+        self.mapa_lugares.clear(); // são índices da `view` antiga
+        // no mapa os ocultos também contam: ocupam espaço
+        let ocultos = self.show_hidden || self.no_mapa();
+        self.view = (0..self.all.len()).filter(|&k| (ocultos || !self.all[k].hidden()) && (busca.vazia() || busca.casa(&self.all[k]))).collect();
         self.groups.clear();
         if self.sort == SortKey::Modified && self.path.is_some() {
             let st = crate::platform::local_time();

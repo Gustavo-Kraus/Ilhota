@@ -84,15 +84,20 @@ fn abrir_imagem(r: impl std::io::BufRead + std::io::Seek) -> Option<DynamicImage
     Some(img)
 }
 
+fn do_disco(p: &Path) -> Option<DynamicImage> {
+    abrir_imagem(std::io::BufReader::new(std::fs::File::open(p).ok()?))
+}
+
 fn decodificar(p: &Path, ext: &str, lado: u32) -> Option<DynamicImage> {
     match ext {
-        "png" | "jpg" | "jpeg" | "jfif" => abrir_imagem(std::io::BufReader::new(std::fs::File::open(p).ok()?)),
+        "png" | "jpg" | "jpeg" | "jfif" => do_disco(p),
+        "bmp" => do_disco(p).or_else(|| ffmpeg(p, "0", Some(lado))),
         "pdf" => rodar("pdftoppm", |c| {
             c.args(["-png", "-singlefile", "-scale-to", &lado.to_string()]).arg(p);
         }),
         // capa de música e foto: o primeiro quadro; vídeo: um pouco adiante, que o começo costuma ser preto
         "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" => ffmpeg(p, "3", Some(lado)).or_else(|| ffmpeg(p, "0", Some(lado))),
-        "gif" | "bmp" | "webp" | "heic" | "heif" | "tif" | "tiff" | "ico" | "avif" | "psd" | "mp3" | "flac" | "m4a" => ffmpeg(p, "0", Some(lado)),
+        "gif" | "webp" | "heic" | "heif" | "tif" | "tiff" | "ico" | "avif" | "psd" | "mp3" | "flac" | "m4a" => ffmpeg(p, "0", Some(lado)),
         _ => None,
     }
 }
@@ -127,7 +132,9 @@ pub fn converter(src: &Path, png: bool) -> Result<PathBuf, String> {
     let nome = src.file_name().unwrap_or_default().to_string_lossy();
     let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let img = match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "jfif" => decodificar(src, &ext, 0),
+        "png" | "jpg" | "jpeg" | "jfif" => do_disco(src),
+        // sem depender do ffmpeg, que pode não estar instalado
+        "bmp" => do_disco(src).or_else(|| ffmpeg(src, "0", None)),
         _ => ffmpeg(src, "0", None),
     }
     .ok_or_else(|| format!("Não deu para ler {nome}"))?;

@@ -60,6 +60,11 @@ fn achar_pronto(f: &Filtro) -> Option<&'static Pronto> {
     PRONTOS.iter().find(|p| p.campo == f.0 && p.valor == f.1)
 }
 
+/// A cor do tipo deste arquivo no painel de filtros.
+pub(super) fn cor_do_tipo(e: &Entry) -> Option<Color> {
+    PRONTOS.iter().find(|p| p.campo == Campo::Tipo && p.exts.contains(&e.ext.as_str())).map(|p| p.cor)
+}
+
 /// "1,5gb" em bytes; sem unidade, já são bytes.
 fn bytes(t: &str) -> Option<u64> {
     let fim = t.find(|c: char| !c.is_ascii_digit() && c != ',' && c != '.').unwrap_or(t.len());

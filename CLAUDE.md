@@ -90,6 +90,7 @@ Grandes (mais de 1000 linhas, busque e leia só o trecho): `ui launcher phone se
 - `batch.rs` lote, converter, marcadores coloridos, pastas recentes/fixadas | `dnd.rs` arrastar e soltar
 - Depois de `navigate`/`refresh` a lista pode ainda não ter chegado (pasta lenta): selecionar algo nela é por `quando_listar`. Trocou `all`? `marcas` antes, `reordena` + `remarca` depois (índice de `view` não sobrevive)
 - `grade.rs` grade por data | `previa.rs` painel de prévia | `icones.rs` ícones em segundo plano
+- `mapa.rs` modo mapa (blocos do tamanho do que ocupam; `no_mapa` diz se está à mostra, `grid()` falso não quer dizer lista)
 - `sizes.rs` tamanho das pastas | `seletor.rs` modo de escolha no lugar de Abrir/Salvar de outros programas e do "Mostrar na pasta" (opção `own_file_dialog`) | `seletor_linux.rs` versão vazia dele
 
 ## Conexões SSH/RDP (`src/conexoes/`)

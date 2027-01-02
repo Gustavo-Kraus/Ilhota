@@ -34,7 +34,7 @@ impl Explorer {
         };
         let banner_h = if self.cleanup.is_some() { 64.0 * s } else { 0.0 };
         let banner = Rect::new(content.x, content.y, content.w, banner_h);
-        let head_h = if self.grid() || self.path.is_none() { 0.0 } else { HEAD_H * s };
+        let head_h = if self.grid() || self.no_mapa() || self.path.is_none() { 0.0 } else { HEAD_H * s };
         let etiquetas = Rect::new(content.x, content.y + banner_h, content.w, if self.filtros.is_empty() { 0.0 } else { 44.0 * s });
         let header = Rect::new(content.x, etiquetas.y + etiquetas.h, content.w, head_h);
         let list = Rect::new(content.x, header.y + head_h, content.w, content.h - head_h - banner_h - etiquetas.h);
@@ -365,12 +365,16 @@ impl Explorer {
         }
         // à direita: ordenar e modos de exibição
         let mut rx = l.cmd.w - 10.0 * s;
+        // na janela estreita só pelo atalho: o botão empurraria "Ordenar" para cima dos comandos
+        let com_mapa = self.pode_mapa() && l.cmd.w > 700.0 * s;
+        let (no_mapa, grade) = (self.no_mapa(), self.mode == ViewMode::Grid);
         let toggles = [
             (Hit::TogglePreview, '\u{E8A1}', self.show_preview, "Painel de prévia (Alt+P)"),
-            (Hit::ToggleHidden, G_EYE, self.show_hidden, "Itens ocultos (Ctrl+H)"),
-            (Hit::ToggleView, if self.mode == ViewMode::Grid { G_LIST } else { G_GRID }, false, if self.mode == ViewMode::Grid { "Ver em lista" } else { "Ver em grade" }),
+            (Hit::ToggleHidden, G_EYE, self.show_hidden || no_mapa, if no_mapa { "O mapa sempre mostra os ocultos" } else { "Itens ocultos (Ctrl+H)" }),
+            (Hit::ToggleMapa, '\u{EB05}', no_mapa, if no_mapa { "Voltar ao modo normal (Ctrl+Shift+M)" } else { "Mapa do disco (Ctrl+Shift+M)" }),
+            (Hit::ToggleView, if grade != no_mapa { G_LIST } else { G_GRID }, false, if grade != no_mapa { "Ver em lista" } else { "Ver em grade" }),
         ];
-        for (hit, g, on, label) in toggles {
+        for (hit, g, on, label) in toggles.into_iter().filter(|t| com_mapa || t.0 != Hit::ToggleMapa) {
             rx -= 36.0 * s;
             let rr = Rect::new(rx, cy, 36.0 * s, ch);
             if on {
@@ -503,7 +507,7 @@ impl Explorer {
         hits.push((l.content, Hit::Content));
         let computer = self.path.is_none();
         let cols = self.columns(&l);
-        if !self.grid() {
+        if !self.grid() && !self.no_mapa() {
             let heads: Vec<(SortKey, &str, f32, f32, Align)> = if computer {
                 vec![(SortKey::Name, "Nome", cols.name_x, cols.name_w, Align::Left)]
             } else {
@@ -583,7 +587,7 @@ impl Explorer {
             (lo, last)
         } else {
             let first_row = (self.scroll / rh).floor().max(0.0) as usize;
-            let rows_vis = (l.list.h / rh).ceil() as usize + 1;
+            let rows_vis = if self.no_mapa() { 0 } else { (l.list.h / rh).ceil() as usize + 1 };
             ((first_row * per).min(count), ((first_row + rows_vis) * per).min(count))
         };
         if self.grouped() {
@@ -616,6 +620,9 @@ impl Explorer {
                 self.r.text(&n.to_string(), Rect::new(cols.name_x + lw + 8.0 * s, gy + 8.0 * s, 60.0 * s, gh - 8.0 * s), 11.5 * s, dim, Align::Left, false);
                 self.r.hline(cols.name_x + lw + 34.0 * s, gy + 8.0 * s + (gh - 8.0 * s) / 2.0, l.content.x + l.content.w - 18.0 * s - (cols.name_x + lw + 34.0 * s), line);
             }
+        }
+        if self.no_mapa() {
+            self.desenhar_mapa(&l, drop_hover.as_ref(), &mut hits, &mut drop_map);
         }
         for i in first..last {
             if computer {
@@ -831,6 +838,9 @@ impl Explorer {
                 format!("Procurando{}…  {count} até agora, {} pastas vistas", if d.query.is_empty() { String::new() } else { format!(" \"{}\"", d.query) }, d.scanned)
             };
         }
+        if self.no_mapa() {
+            st = self.texto_do_mapa();
+        }
         // a pasta pedida demora: diz qual é (a atual segue na tela)
         if let Some((p, true)) = self.lendo.as_ref().and_then(|l| l.abrir.as_ref()) {
             st = format!("Abrindo {}…", p.file_name().map_or(p.to_string_lossy(), |n| n.to_string_lossy()));
@@ -846,7 +856,8 @@ impl Explorer {
         }
         let ns = self.multi.len();
         if ns > 0 && !computer {
-            let size: u64 = self.multi.iter().filter_map(|&i| self.view.get(i)).map(|&k| &self.all[k]).filter(|e| !e.is_dir).map(|e| e.size).sum();
+            let mapa = self.no_mapa();
+            let size: u64 = self.multi.iter().filter_map(|&i| self.view.get(i)).map(|&k| &self.all[k]).map(|e| if mapa { self.peso(e) } else if e.is_dir { 0 } else { e.size }).sum();
             st.push_str(&format!("   ·   {ns} {}", if ns == 1 { "item selecionado" } else { "itens selecionados" }));
             if size > 0 {
                 st.push_str(&format!("   ·   {}", fs::size_text(size)));
@@ -1168,7 +1179,7 @@ pub(super) fn caption_buttons(w: f32, s: f32) -> [(Rect, Hit); 3] {
     [(at(0), Hit::WinMin), (at(1), Hit::WinMax), (at(2), Hit::WinClose)]
 }
 
-fn icon_key(e: &Entry) -> String {
+pub(super) fn icon_key(e: &Entry) -> String {
     // pastas personalizadas (somente leitura/sistema) e .exe/.lnk têm ícone próprio
     let custom_dir = e.is_dir && e.attrs & 0x5 != 0;
     if (custom_dir || shell::has_own_icon(&e.ext)) && e.cloud != Cloud::Online {
@@ -1190,7 +1201,7 @@ fn wants_thumb(ext: &str) -> bool {
 
 /// "OneDrive - Pessoal › Documentos › Faturas" (ou caminho com ›).
 #[allow(clippy::too_many_arguments)]
-fn draw_edit(r: &mut Renderer, text: &str, caret: usize, rect: Rect, size: f32, fg: Color, accent: Color, tudo: bool) {
+pub(super) fn draw_edit(r: &mut Renderer, text: &str, caret: usize, rect: Rect, size: f32, fg: Color, accent: Color, tudo: bool) {
     let s = r.scale;
     let before: String = text.chars().take(caret).collect();
     let tw = r.text_width(&before, size, false);

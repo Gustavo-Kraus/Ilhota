@@ -61,7 +61,11 @@ impl Explorer {
             self.set_single(i);
             return;
         }
-        if shift {
+        if shift && self.no_mapa() {
+            // vizinhos no mapa não são vizinhos na lista: o intervalo pegaria o que não está à vista
+            self.multi.insert(i);
+            (self.sel, self.anchor) = (Some(i), Some(i));
+        } else if shift {
             let a = self.anchor.unwrap_or(i);
             let (lo, hi) = (a.min(i), a.max(i));
             if !ctrl {
@@ -163,7 +167,7 @@ impl Explorer {
     }
 
     pub(super) fn grid(&self) -> bool {
-        self.mode == ViewMode::Grid && self.path.is_some()
+        self.mode == ViewMode::Grid && self.path.is_some() && !self.no_mapa()
     }
 
     fn grid_cols(&self, l: &Layout) -> usize {
@@ -185,7 +189,7 @@ impl Explorer {
 
     /// Linha do tempo à mostra (lista, ordem por data).
     pub(super) fn grouped(&self) -> bool {
-        !self.grid() && self.path.is_some() && !self.groups.is_empty()
+        !self.grid() && !self.no_mapa() && self.path.is_some() && !self.groups.is_empty()
     }
 
     pub(super) fn group_h(&self) -> f32 {
@@ -215,6 +219,9 @@ impl Explorer {
 
     pub(super) fn content_h(&self, l: &Layout, rh: f32, per: usize) -> f32 {
         let n = self.item_count();
+        if self.no_mapa() {
+            return 0.0; // cabe todo na tela
+        }
         if let Some(gg) = self.grid_groups(l) {
             gg.height()
         } else if self.grouped() {
@@ -225,7 +232,7 @@ impl Explorer {
     }
 
     pub(super) fn ensure_visible(&mut self) {
-        let Some(i) = self.sel else { return };
+        let Some(i) = self.sel.filter(|_| !self.no_mapa()) else { return };
         let l = self.layout();
         let (rh, per) = self.row_metrics(&l);
         if let Some(gg) = self.grid_groups(&l) {

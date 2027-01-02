@@ -36,6 +36,7 @@ pub(crate) mod lixeira;
 #[cfg(target_os = "linux")]
 pub(crate) mod miniaturas;
 mod filtros;
+mod mapa;
 mod navegar;
 #[cfg(target_os = "linux")]
 mod operacoes;
@@ -234,6 +235,7 @@ enum Hit {
     TogglePreview,
     ToggleHidden,
     ToggleView,
+    ToggleMapa,
     ClosePreview,
     /// Fundo escurecido da visualização rápida (clicar fecha).
     LookBg,
@@ -503,6 +505,11 @@ struct Explorer {
     sizes_job: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Pastas que a conta em andamento está somando (para não recomeçar à toa).
     sizes_dirs: Vec<PathBuf>,
+    /// Modo mapa ligado (ver `no_mapa`) e onde ficou cada bloco: (índice em `view`, lugar), do maior ao menor.
+    mapa: bool,
+    mapa_lugares: Vec<(usize, Rect)>,
+    /// As abas desta janela voltam na próxima vez.
+    lembra: bool,
     /// Acesso rápido lido pela thread (ela deixa aqui e avisa com WM_QUICK).
     #[cfg(windows)]
     quick_recebe: std::sync::Arc<std::sync::Mutex<Option<Vec<PathBuf>>>>,
@@ -655,13 +662,17 @@ pub fn snapshot(out: &str, folder: Option<PathBuf>, select: Option<usize>, singl
         if std::env::var_os("ILHOTA_SNAP_ENDERECO").is_some() {
             e.editar_endereco();
         }
+        // ILHOTA_SNAP_MAPA: modo mapa
+        if std::env::var_os("ILHOTA_SNAP_MAPA").is_some() {
+            e.alternar_mapa();
+        }
         e.hover = None;
         // os ícones/miniaturas chegam da linha de fundo: espera todos (até 10 s)
         let inicio = std::time::Instant::now();
         loop {
             e.draw();
             let _ = e.r.save_png(out); // cada desenho termina num PNG (fecha o quadro)
-            if !e.icones.ocupado() || inicio.elapsed().as_secs() >= 10 {
+            if !e.icones.ocupado() && !(e.mapa && e.medindo()) || inicio.elapsed().as_secs() >= 10 {
                 break;
             }
             unsafe {
@@ -697,8 +708,19 @@ pub fn toggle(accent: Color) {
         }
         return;
     }
-    if let Err(e) = create(accent) {
-        crate::log(&format!("explorador não abriu: {e:?}"));
+    abrir_com_abas(accent);
+}
+
+/// Abre a janela com as abas da última vez.
+#[cfg(windows)]
+fn abrir_com_abas(accent: Color) {
+    let salvas = navegar::abas_salvas();
+    if let Some((t, i)) = &salvas {
+        *LAST_PATH.lock().unwrap() = t[*i].clone();
+    }
+    match create(accent) {
+        Ok(()) => drop(with_exp(|e| e.com_abas(salvas))),
+        Err(e) => crate::log(&format!("explorador não abriu: {e:?}")),
     }
 }
 
@@ -714,9 +736,7 @@ pub fn show() {
         },
         None => {
             let accent = *ACCENT.lock().unwrap();
-            if let Err(e) = create(accent) {
-                crate::log(&format!("explorador não abriu: {e:?}"));
-            }
+            abrir_com_abas(accent);
         }
     }
 }

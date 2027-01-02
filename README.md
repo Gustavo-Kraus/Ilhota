@@ -184,6 +184,9 @@ Configure tudo pela própria ilha (engrenagem no rodapé ou botão direito no í
   extensão, `tipo:pdf,docx`), `tamanho:>100mb` (`<1gb`, `1mb..5mb`) e `data:hoje` (`ontem`,
   `semana`, `mes`, `ano`, `2026`, `12/2026`, `>25/12/2026`).
   A barra de status mostra o espaço livre do disco.
+  Mapa do disco (botão ao lado de "Ver em grade" ou Ctrl+Shift+M): os itens da pasta em blocos do
+  tamanho do que ocupam, com os ocultos; duplo clique entra, e o mesmo botão volta ao modo normal.
+  O que só está na nuvem conta zero. As abas abertas voltam quando o explorador é reaberto.
 - Ilha fechada viva: as barrinhas dançam no ritmo do som que está saindo, o selo do
   Claude respira, os pontinhos fazem onda e a troca música ↔ Claude desliza. Só roda
   enquanto algo toca ou o Claude trabalha (desligue em Comportamento → "Animações na

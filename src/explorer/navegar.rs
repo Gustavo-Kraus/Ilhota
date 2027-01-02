@@ -24,6 +24,31 @@ impl Explorer {
         self.tabs[self.active] = TabState { path: self.path.clone(), back: self.back.clone(), fwd: self.fwd.clone(), scroll, focus };
     }
 
+    /// Põe as abas da última vez em volta da que já está aberta (a ativa delas), e passa a lembrar.
+    pub(super) fn com_abas(&mut self, salvas: Option<(Vec<Option<PathBuf>>, usize)>) {
+        if let Some((t, i)) = salvas {
+            let atual = std::mem::take(&mut self.tabs[0]);
+            self.tabs = t.into_iter().map(|path| TabState { path, ..Default::default() }).collect();
+            self.tabs[i] = atual;
+            self.active = i;
+        }
+        self.lembra = true;
+        self.invalidate();
+    }
+
+    /// Grava as abas para a próxima vez. A cada mudança, e não ao fechar: desligar o PC não avisa.
+    pub(super) fn grava_abas(&self) {
+        if !self.lembra || self.pick.is_some() || batch::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let t: Vec<Option<PathBuf>> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        if let Some(t) = abas_texto(&t, self.active) {
+            // por um arquivo ao lado: desligar no meio não corta um caminho
+            let (p, novo) = (abas_arquivo(), abas_arquivo().with_extension("tmp"));
+            let _ = std::fs::write(&novo, t).and_then(|_| std::fs::rename(&novo, p));
+        }
+    }
+
     pub(super) fn switch_tab(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
@@ -41,6 +66,7 @@ impl Explorer {
         self.save_tab();
         self.tabs.push(TabState { path, ..Default::default() });
         let n = self.tabs.len() - 1;
+        self.lembra = true; // montou um conjunto de abas: é esse que volta
         self.active = n; // sem salvar de novo: a aba nova ainda está vazia
         self.back.clear();
         self.fwd.clear();
@@ -412,6 +438,7 @@ impl Explorer {
         self.close_preview();
         *LAST_PATH.lock().unwrap() = self.path.clone();
         self.tabs[self.active].path = self.path.clone();
+        self.grava_abas();
         self.set_title();
         self.invalidate();
     }
@@ -535,6 +562,9 @@ impl Explorer {
     /// do primeiro aviso, senão um download em andamento adiaria a releitura para sempre.
     #[cfg(windows)]
     pub(super) fn pasta_mudou(&mut self) {
+        if let Some(p) = &self.path {
+            sizes::venceu(p, false);
+        }
         let passou = self.mudou.get_or_insert_with(std::time::Instant::now).elapsed().as_millis() as u32;
         self.timer(T_REFRESH, 1000u32.saturating_sub(passou).clamp(10, 250));
     }
@@ -577,16 +607,17 @@ impl Explorer {
     }
 
     /// Começa a somar as pastas da lista (as que aparecem primeiro, antes).
-    fn start_sizes(&mut self) {
+    pub(super) fn start_sizes(&mut self) {
         // dentro de celular não há tamanho de pasta (cada uma seria lida pelo aparelho)
         let dirs: Vec<PathBuf> = if self.path.as_deref().is_none_or(fs::is_shell) || self.deep.is_some() {
             Vec::new()
         } else {
-            self.view.iter().map(|&k| &self.all[k]).filter(|e| e.is_dir).map(|e| e.path.clone()).collect()
+            let pastas = |v: &mut dyn Iterator<Item = &Entry>| v.filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+            // o mapa mostra também as ocultas, e filtrar não muda o que precisa ser medido
+            if self.no_mapa() { pastas(&mut self.all.iter()) } else { pastas(&mut self.view.iter().map(|&k| &self.all[k])) }
         };
         // mesma lista e a conta ainda rodando (a thread guarda uma cópia do Arc): não recomeça do zero
-        let rodando = self.sizes_job.as_ref().is_some_and(|j| std::sync::Arc::strong_count(j) > 1);
-        if rodando && self.sizes_dirs == dirs {
+        if self.medindo() && self.sizes_dirs == dirs {
             return;
         }
         if let Some(c) = self.sizes_job.take() {
@@ -597,8 +628,35 @@ impl Explorer {
             return;
         }
         let avisa = self.avisador();
-        self.sizes_job = Some(sizes::start(dirs, move || avisa(WM_SIZES, 0)));
+        // o mapa precisa do número inteiro, e uma pasta enorme não pode segurar as outras
+        let (max, linhas) = if self.no_mapa() { (usize::MAX, 3) } else { (sizes::MAX_ENTRIES, 1) };
+        self.sizes_job = Some(sizes::start(dirs, max, linhas, move || avisa(WM_SIZES, 0)));
     }
+}
+
+fn abas_arquivo() -> PathBuf {
+    crate::config::dir().join("abas.txt")
+}
+
+pub(super) fn abas_salvas() -> Option<(Vec<Option<PathBuf>>, usize)> {
+    abas_de(&std::fs::read_to_string(abas_arquivo()).ok()?)
+}
+
+/// Uma linha com o número da aba ativa e uma por aba (vazia: "Este Computador"). O que está
+/// num celular fica de fora: o caminho some quando o aparelho sai.
+fn abas_texto(abas: &[Option<PathBuf>], ativa: usize) -> Option<String> {
+    let ok = |p: &Option<PathBuf>| p.as_ref().is_none_or(|p| !fs::is_shell(p) && p.to_str().is_some_and(|t| !t.contains('\n')));
+    let ficam: Vec<_> = abas.iter().enumerate().filter(|(_, p)| ok(p)).collect();
+    let nova = ficam.iter().position(|(i, _)| *i == ativa).unwrap_or(0);
+    let linhas: String = ficam.iter().map(|(_, p)| format!("{}\n", p.as_ref().map(|p| p.display().to_string()).unwrap_or_default())).collect();
+    (!ficam.is_empty()).then(|| format!("{nova}\n{linhas}"))
+}
+
+fn abas_de(t: &str) -> Option<(Vec<Option<PathBuf>>, usize)> {
+    let mut l = t.lines();
+    let ativa: usize = l.next()?.trim().parse().ok()?;
+    let abas: Vec<Option<PathBuf>> = l.map(|p| (!p.is_empty()).then(|| PathBuf::from(p))).collect();
+    (ativa < abas.len()).then_some((abas, ativa))
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -801,6 +859,80 @@ mod testes {
             std::fs::remove_file(dir.join("a.txt")).unwrap();
             e.refresh();
             assert_eq!(e.all.len(), 1);
+        });
+    }
+
+    #[test]
+    fn abas_voltam_como_estavam() {
+        let p = |t: &str| Some(PathBuf::from(t));
+        let abas = vec![p(r"C:\Ação e reação"), None, p("::{20D04FE0}\\celular"), p(r"D:\")];
+        // a do celular sai, e a ativa continua sendo a mesma
+        let t = abas_texto(&abas, 3).unwrap();
+        assert_eq!(abas_de(&t), Some((vec![abas[0].clone(), None, abas[3].clone()], 2)));
+        assert_eq!(abas_texto(&abas[2..3], 0), None);
+        for ruim in ["", "0\n", "x\nC:\\", "5\nC:\\\n"] {
+            assert_eq!(abas_de(ruim), None, "{ruim:?}");
+        }
+        com_janela("abas-voltam", &["a.txt"], |e, dir| {
+            assert!(!e.lembra);
+            e.com_abas(Some((vec![None, Some(dir.to_path_buf()), None], 1)));
+            assert_eq!((e.lembra, e.tabs.len(), e.active, e.path.as_deref()), (true, 3, 1, Some(dir)));
+            e.switch_tab(0);
+            assert!(e.path.is_none());
+            e.switch_tab(1);
+            assert_eq!(e.path.as_deref(), Some(dir));
+        });
+    }
+
+    #[test]
+    fn mapa_na_janela() {
+        com_janela("mapa", &["a.txt", "b.png"], |e, dir| {
+            std::fs::create_dir(dir.join("pasta")).unwrap();
+            std::fs::write(dir.join("pasta/x.bin"), vec![0u8; 60_000]).unwrap();
+            std::fs::write(dir.join("a.txt"), vec![0u8; 30_000]).unwrap();
+            std::fs::write(dir.join("c.zip"), vec![0u8; 20_000]).unwrap();
+            e.refresh();
+            e.alternar_mapa();
+            let pinta = |e: &mut Explorer| {
+                e.draw();
+                let _ = e.r.save_png(&dir.join("q.tmp").to_string_lossy());
+            };
+            let t = std::time::Instant::now();
+            while e.medindo() && t.elapsed().as_secs() < 10 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            pinta(e);
+            let nome = |e: &Explorer, i: usize| e.all[e.view[i]].name.clone();
+            let nomes: Vec<String> = e.mapa_lugares.iter().map(|b| nome(e, b.0)).collect();
+            // b.png (5 bytes) é pequeno demais para um bloco
+            assert_eq!(nomes, ["pasta", "a.txt", "c.zip"]);
+            assert_eq!(e.max_scroll(), 0.0);
+            // clique no bloco escolhe o item certo; Shift só acrescenta o clicado
+            let meio = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let ((_, r0), (i1, _), (i2, _)) = (e.mapa_lugares[0], e.mapa_lugares[1], e.mapa_lugares[2]);
+            let (x, y) = meio(r0);
+            e.mouse_down(x, y);
+            assert_eq!(e.selected_paths(), [dir.join("pasta")]);
+            e.click_item(i2, false, true);
+            assert!(e.multi.len() == 2 && !e.multi.contains(&i1));
+            // as setas andam pelos blocos: à direita do maior fica outro
+            e.click_item(e.mapa_lugares[0].0, false, false);
+            assert!(e.key(VK_RIGHT.0, false) && e.sel != Some(e.mapa_lugares[0].0));
+            // renomear o que não tem bloco: a caixa aparece e é do arquivo certo
+            assert!(e.selecionar_caminho(&dir.join("b.png")));
+            e.begin_rename();
+            pinta(e);
+            let i = e.sel.unwrap();
+            assert!(e.edit == Some(Edit::Rename(i)) && nome(e, i) == "b.png" && e.hits.iter().any(|h| h.1 == Hit::Row(i)));
+            e.edit = None;
+            pinta(e);
+            // duplo clique entra, e o mapa segue ligado
+            e.double_click(x, y);
+            assert!(e.path.as_deref() == Some(&dir.join("pasta")) && e.no_mapa());
+            e.go_back();
+            e.alternar_mapa();
+            pinta(e);
+            assert!(!e.no_mapa() && e.mapa_lugares.len() < e.view.len());
         });
     }
 

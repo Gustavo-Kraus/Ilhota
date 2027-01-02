@@ -403,6 +403,9 @@ impl Tela {
             groups: Vec::new(),
             sizes_job: None,
             sizes_dirs: Vec::new(),
+            mapa: false,
+            mapa_lugares: Vec::new(),
+            lembra: false,
             undo: None,
             arquivo: None,
             cleanup: None,
@@ -421,8 +424,16 @@ impl Tela {
         let _ = std::thread::Builder::new().name("programas".into()).spawn(|| drop(programas::todos()));
         let mut t = Tela { e, entrega, menu: None, faixa: None, apertado: false, mouse: (0.0, 0.0), erro_visto: None };
         if !t.abrir_pedida() {
-            let p = LAST_PATH.lock().unwrap().clone().or_else(fs::casa);
-            t.e.navigate(p, false);
+            // com outra janela aberta (F3), esta é só mais uma
+            if ABERTAS.lock().unwrap().len() > 1 {
+                let p = LAST_PATH.lock().unwrap().clone().or_else(fs::casa);
+                t.e.navigate(p, false);
+            } else {
+                let salvas = super::navegar::abas_salvas();
+                let p = salvas.as_ref().map_or_else(|| LAST_PATH.lock().unwrap().clone().or_else(fs::casa), |(t, i)| t[*i].clone());
+                t.e.navigate(p, false);
+                t.e.com_abas(salvas);
+            }
         }
         t
     }
@@ -489,7 +500,7 @@ impl Tela {
         }
         let (ctrl, shift) = self.e.ctrl_shift();
         // nas colunas de data, tipo e tamanho arrastar seleciona, como no vazio
-        let coluna = matches!(h, Some(Hit::Row(i)) if !self.e.grid() && !ctrl && !shift && !self.e.multi.contains(&i)) && {
+        let coluna = matches!(h, Some(Hit::Row(i)) if !self.e.grid() && !self.e.no_mapa() && !ctrl && !shift && !self.e.multi.contains(&i)) && {
             let l = self.e.layout();
             x > self.e.columns(&l).name_x + self.e.columns(&l).name_w
         };
@@ -534,7 +545,12 @@ impl Tela {
         if q.w.max(q.h) < DRAG_START * e.s {
             return;
         }
-        let dentro = (0..e.view.len()).filter(|&i| clip_rect(e.lugar(&l, i), q).is_some());
+        // no mapa só o que tem bloco: os menores não estão à vista
+        let dentro: Vec<usize> = if e.no_mapa() {
+            e.mapa_lugares.iter().filter(|(_, r)| clip_rect(Rect::new(r.x, r.y - l.list.y, r.w, r.h), q).is_some()).map(|b| b.0).collect()
+        } else {
+            (0..e.view.len()).filter(|&i| clip_rect(e.lugar(&l, i), q).is_some()).collect()
+        };
         let novos: BTreeSet<usize> = f.antes.iter().copied().chain(dentro).collect();
         if novos != e.multi {
             e.multi = novos;
@@ -682,7 +698,7 @@ impl Tela {
         let ver = [
             Item::separador(),
             Item::novo(TUDO, "Selecionar tudo").icone('\u{E73E}').atalho("Ctrl+A"),
-            Item::novo(OCULTOS, "Itens ocultos").icone(G_EYE).atalho("Ctrl+H").marcado(self.e.show_hidden),
+            Item::novo(OCULTOS, "Itens ocultos").icone(G_EYE).atalho("Ctrl+H").marcado(self.e.show_hidden || self.e.no_mapa()),
             Item::novo(ATUALIZAR, "Atualizar").icone(G_REFRESH).atalho("F5"),
         ];
         let mut v = if lixeira::base_de(&pasta).is_some() {
@@ -735,6 +751,7 @@ impl Tela {
             (NOVO_ARQUIVO, _) => e.criar_arquivo(&a.pasta, "Novo arquivo.txt", b""),
             (COLAR, _) => e.paste(),
             (TUDO, _) => e.select_all(),
+            (OCULTOS, _) if e.no_mapa() => {} // o mapa sempre mostra
             (OCULTOS, _) => {
                 e.show_hidden = !e.show_hidden;
                 e.resort();

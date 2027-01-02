@@ -114,11 +114,13 @@ impl Explorer {
             Some(Hit::FiltroTira(i)) => self.tirar_filtro(i),
             Some(Hit::FiltroLimpa) => self.limpar_filtros(),
             Some(Hit::FiltroOnde(b)) => self.procurar_em(b),
-            Some(Hit::ToggleHidden) => {
+            Some(Hit::ToggleHidden) if !self.no_mapa() => {
                 self.show_hidden = !self.show_hidden;
                 self.resort();
             }
+            Some(Hit::ToggleHidden) => {}
             Some(Hit::ToggleView) => self.toggle_view(),
+            Some(Hit::ToggleMapa) => self.alternar_mapa(),
             Some(Hit::TogglePreview) => self.set_preview_visible(!self.show_preview),
             Some(Hit::ClosePreview) if self.look => self.set_look(false),
             Some(Hit::LookBg) => self.set_look(false),
@@ -218,6 +220,7 @@ impl Explorer {
                         self.active = i;
                     }
                     self.tab_drag = Some(j);
+                    self.grava_abas();
                     self.invalidate();
                 }
             }
@@ -241,18 +244,26 @@ impl Explorer {
     }
 
     fn toggle_view(&mut self) {
+        if self.no_mapa() {
+            return self.alternar_mapa(); // volta ao modo de antes
+        }
         self.mode = if self.mode == ViewMode::List { ViewMode::Grid } else { ViewMode::List };
         *LAST_MODE.lock().unwrap() = Some(self.mode);
         self.scroll = 0.0;
-        // os ícones vêm no tamanho certo para cada modo
-        #[cfg(target_os = "linux")]
-        for k in ["dir", "e:", "p:"] {
-            self.r.remove_prefix(k);
-        }
-        #[cfg(target_os = "linux")]
-        self.icones.nova_geracao();
+        self.icones_de_novo();
         self.ensure_visible();
         self.invalidate();
+    }
+
+    /// Os ícones vêm no tamanho certo para cada modo.
+    pub(super) fn icones_de_novo(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            for k in ["dir", "e:", "p:"] {
+                self.r.remove_prefix(k);
+            }
+            self.icones.nova_geracao();
+        }
     }
 
     pub(super) fn double_click(&mut self, x: f32, y: f32) {
@@ -322,7 +333,7 @@ impl Explorer {
         }
         // Ctrl+roda: miniaturas (para cima) ou lista
         if self.ctrl_shift().0 {
-            if delta != 0 && (delta > 0) != (self.mode == ViewMode::Grid) {
+            if delta != 0 && !self.no_mapa() && (delta > 0) != (self.mode == ViewMode::Grid) {
                 self.toggle_view();
             }
             return;
@@ -618,6 +629,23 @@ impl Explorer {
                 return true;
             }
         }
+        if self.no_mapa() {
+            let para = match vk {
+                v if v == VK_DOWN.0 => Some(self.bloco_vizinho(0.0, 1.0)),
+                v if v == VK_UP.0 => Some(self.bloco_vizinho(0.0, -1.0)),
+                v if v == VK_RIGHT.0 => Some(self.bloco_vizinho(1.0, 0.0)),
+                v if v == VK_LEFT.0 => Some(self.bloco_vizinho(-1.0, 0.0)),
+                v if v == VK_HOME.0 || v == VK_PRIOR.0 => Some(self.mapa_lugares.first().map(|b| b.0)),
+                v if v == VK_END.0 || v == VK_NEXT.0 => Some(self.mapa_lugares.last().map(|b| b.0)),
+                _ => None,
+            };
+            if let Some(para) = para {
+                if let Some(i) = para.filter(|i| *i < n) {
+                    self.move_focus(i, shift);
+                }
+                return true;
+            }
+        }
         match vk {
             v if v == VK_DOWN.0 && n > 0 => self.move_focus(cur.map(|i| (i + per).min(last)).unwrap_or(0), shift),
             v if v == VK_UP.0 && n > 0 => self.move_focus(cur.map(|i| i.saturating_sub(per)).unwrap_or(0), shift),
@@ -629,7 +657,12 @@ impl Explorer {
             v if v == VK_END.0 && n > 0 => self.move_focus(last, shift),
             v if v == VK_RETURN.0 => self.open_selected(),
             v if v == VK_BACK.0 => self.go_up(),
-            v if v == VK_F5.0 => self.refresh(),
+            v if v == VK_F5.0 => {
+                if let Some(p) = &self.path {
+                    sizes::venceu(p, true);
+                }
+                self.refresh();
+            }
             v if v == VK_F2.0 => self.begin_rename(),
             v if v == VK_DELETE.0 && shift => self.verb("delete", true),
             v if v == VK_DELETE.0 => self.delete_selected(),
@@ -682,6 +715,7 @@ impl Explorer {
                 self.refresh_caches();
             }
             0x4E if ctrl && shift => self.new_folder(),
+            0x48 if ctrl && self.no_mapa() => {} // o mapa sempre mostra os ocultos
             0x48 if ctrl => {
                 self.show_hidden = !self.show_hidden;
                 self.resort();
@@ -690,12 +724,19 @@ impl Explorer {
             0x54 if ctrl && shift => self.reabrir_aba(),
             0x54 if ctrl => self.new_tab(self.path.clone()),
             0x57 if ctrl => self.close_tab(self.active),
+            0x4D if ctrl && shift => self.alternar_mapa(),
             0x31 if ctrl && shift => {
+                if self.no_mapa() {
+                    self.alternar_mapa();
+                }
                 if self.mode != ViewMode::Grid {
                     self.toggle_view();
                 }
             }
             0x36 if ctrl && shift => {
+                if self.no_mapa() {
+                    self.alternar_mapa();
+                }
                 if self.mode != ViewMode::List {
                     self.toggle_view();
                 }
